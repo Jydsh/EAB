@@ -139,6 +139,13 @@ describe('本轮能力路由', () => {
     expect(routeCapabilities('以后都按这个格式写').memoryRule).toBe(true)
   })
 
+  it('视频理解只在明确看视频时下发，不和画图混淆', () => {
+    expect(routeCapabilities('分析一下这个视频，看看里面讲了什么').video).toBe(true)
+    expect(routeCapabilities('看看这段视频的内容').video).toBe(true)
+    expect(routeCapabilities('帮我画一张海报').video).toBe(false)
+    expect(routeCapabilities('分析一下这个视频').content).toBe(false)
+  })
+
   it('业务数据问题里出现组织名称，不会被误判成通讯录查询', () => {
     expect(routeCapabilities('东环线班组最近录入了多少条检查整治记录').org).toBe(false)
   })

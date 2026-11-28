@@ -29,6 +29,8 @@ export interface CapabilityRoute {
   memoryRule: boolean
   /** 按文字生成图片（独立内容工具，不进入对话主链路） */
   content: boolean
+  /** 对已上传视频做抽帧、转写与画面描述 */
+  video: boolean
 }
 
 export interface CapabilityRouteOptions {
@@ -68,6 +70,8 @@ const MEMORY_RULE_TEXT =
   /(以后|今后|从今以后|统一|始终|一律|都按|记住|规则|标准|规范)|(?:不要|别再)[^。；;]{0,12}(?:再|以后|下次|每次|都|统一|一律)/i
 const CONTENT_TEXT =
   /(画图|画一张|画个|画一幅|帮我画|生成图片|生成一张|生成一幅|配图|插画|插图|海报|封面图|头像|贴纸|文生图|image generation|generate image|draw (?:a|an|me)|illustration)/i
+const VIDEO_TEXT =
+  /(分析(?:一下)?(?:这个|这段|该)?视频|看看(?:这个|这段)?视频|视频(?:里|中)(?:讲了什么|说了什么|有什么|内容)|这段视频|视频理解|video analy(?:sis|ze)|analy[sz]e (?:this|the) video)/i
 const BUSINESS_TEXT =
   /(检查|整治|台账|记录|录入|统计|数量|几条|多少条|明细|报表|工单|数据|接口|汇总|填报)/i
 
@@ -195,6 +199,7 @@ export function routeCapabilities(
     browser: BROWSER_TEXT.test(text),
     memoryRule: MEMORY_RULE_TEXT.test(text),
     content: CONTENT_TEXT.test(text),
+    video: VIDEO_TEXT.test(text),
   }
 }
 
@@ -223,7 +228,7 @@ export const CAPABILITY_TOOL_GROUPS = {
     'office.export',
     'office.gui',
   ],
-  project: ['project.exec', 'project.job'],
+  project: ['project.exec', 'project.job', 'terminal'],
   /** 本地项目文件工具；只在 local 空间下发，云空间继续走 workspace.*。 */
   projectFiles: [
     'project.list',
@@ -242,4 +247,5 @@ export const CAPABILITY_TOOL_GROUPS = {
   browser: ['browser'],
   memoryRule: ['memory.propose'],
   content: ['content.generate_image'],
+  video: ['content.analyze_video'],
 } as const

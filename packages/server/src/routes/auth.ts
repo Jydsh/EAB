@@ -26,22 +26,34 @@ import { clearSessionCookie } from '../console-auth.js'
 import { createConsoleMemberSession } from '../console-member-session.js'
 import { hasAnyConsolePagePermission } from '../console-permissions.js'
 import { effectiveNetwork } from '../network-settings.js'
+import { contactViewOf, findUserByLoginAccount } from '../login-identities.js'
+import {
+  isValidNationalId,
+  maskAccount,
+  nationalIdDigest,
+  nationalIdLast4,
+  normalizeNationalId,
+} from '../national-id.js'
+import { readSecurePayload, secureLoginPublicKey } from '../secure-login.js'
 
 const MAX_FAILS = 5
 const LOCK_MS = 10 * 60 * 1000
 const COOKIE_DAYS = 7
 
-interface UserRow {
-  id: string
-  company_id: string
-  name: string
-  employee_no: string | null
-  email: string | null
-  mobile: string | null
-  password_hash: string | null
-  status: string
-  disabled_at: number | null
-  deleted_at: number | null
+/** 登录响应只返回目录中的公开字段；不把邮箱/手机号等身份属性带进前端。 */
+function publicPerson(person: ReturnType<typeof findPerson>) {
+  if (!person) return null
+  return {
+    id: person.id,
+    name: person.name,
+    title: person.title,
+    avatar: person.avatar,
+    deptId: person.deptId,
+    deptPath: person.deptPath,
+    deptName: person.deptName,
+    companyId: person.companyId,
+    companyName: person.companyName,
+  }
 }
 
 function failKey(req: FastifyRequest, account: string): string {
@@ -901,32 +913,29 @@ function beginWecomLogin(
 }
 
 export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void {
+  /** 登录页只拿公钥，不需要会话；私钥永远不出进程。 */
+  app.get('/api/security/public-key', async (_req, reply) => {
+    reply.header('cache-control', 'no-store')
+    return ok(secureLoginPublicKey())
+  })
+
   app.post<{ Body: { account?: string; password?: string } }>(
     '/api/auth/login',
     async (req, reply) => {
-      const account = String(req.body?.account ?? '').trim()
-      const password = String(req.body?.password ?? '')
+      const payload = readSecurePayload<{ account?: unknown; password?: unknown }>(req)
+      const account = String(payload.account ?? '').trim()
+      const password = String(payload.password ?? '')
       if (!account || !password) {
         throw new EabError(EC.VALIDATION, '请输入账号和密码')
       }
       const key = failKey(req, account)
       checkLock(deps.db, key)
-      /** 手机号可能带 +86 / 空格 / 横线；落库与登录都用同一套归一化 */
-      const mobileAccount = normalizeMobile(account)
 
-      const row = deps.db
-        .prepare(
-          `SELECT id, company_id, name, employee_no, email, mobile, password_hash, status, disabled_at, deleted_at
-             FROM users
-            WHERE lower(employee_no) = lower(?) OR lower(email) = lower(?)
-               OR (mobile IS NOT NULL AND mobile <> '' AND (mobile = ? OR mobile = ?))
-            ORDER BY created_at LIMIT 1`,
-        )
-        .get(account, account, mobileAccount, account) as unknown as UserRow | undefined
+      const row = findUserByLoginAccount(deps.db, account, deps.config.dbPath)
       if (!row || !verifyPassword(row.password_hash, password)) {
         recordFail(deps.db, key)
         throw new EabError(EC.AUTH_REQUIRED, '账号或密码不正确', {
-          hint: '账号是工号、邮箱或手机号；连续错 5 次会锁定 10 分钟',
+          hint: '账号是工号、邮箱、手机号或身份证号；连续错 5 次会锁定 10 分钟',
         })
       }
       if (row.status !== 'active' || row.disabled_at !== null || row.deleted_at !== null) {
@@ -964,9 +973,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
         result: 'success',
         ip: req.ip ?? null,
         channel: 'web',
-        detail: { account },
+        detail: { account: maskAccount(account) },
       })
-      return ok({ person, roles: roleCodesOf(deps.db, row.id) })
+      return ok({ person: publicPerson(person), roles: roleCodesOf(deps.db, row.id) })
     },
   )
 
@@ -1079,7 +1088,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       detail: { provider: 'dingtalk', externalUserId, unionId: profile.unionId, mode: 'embedded-qr' },
     })
     return ok({
-      person,
+      person: publicPerson(person),
       roles: roleCodesOf(deps.db, member.user_id),
       redirectPath: safeRedirectPath(loginState.redirect_path),
     })
@@ -1562,11 +1571,191 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       .prepare('SELECT password_set_at FROM users WHERE id = ?')
       .get(userId) as { password_set_at?: number | null } | undefined
     return ok({
-      person,
+      person: publicPerson(person),
       roles: roleCodesOf(deps.db, userId),
       company: { id: person.companyId, name: person.companyName },
       passwordConfigured: passwordRow?.password_set_at != null,
+      contact: contactViewOf(deps.db, userId),
     })
+  })
+
+  /** 设置页只返回掩码，完整手机号/邮箱/身份证号不回传。 */
+  app.get('/api/me/contact', async (req) => {
+    const userId = readSessionUserId(deps.db, req)
+    if (!userId) throw new EabError(EC.AUTH_REQUIRED, '未登录')
+    return ok({ contact: contactViewOf(deps.db, userId) })
+  })
+
+  /**
+   * 本人绑定登录账号：手机号、邮箱、身份证号都可作为登录账号。
+   * 必须带当前登录密码；三个标识在公司内唯一；身份证号只落 HMAC 摘要与后 4 位。
+   */
+  app.post<{
+    Body: {
+      phone?: string
+      email?: string
+      nationalId?: string
+      password?: string
+      clearPhone?: boolean
+      clearEmail?: boolean
+      clearNationalId?: boolean
+    }
+  }>('/api/me/contact', async (req) => {
+    const userId = readSessionUserId(deps.db, req)
+    if (!userId) throw new EabError(EC.AUTH_REQUIRED, '未登录')
+    const payload = readSecurePayload<{
+      phone?: unknown
+      email?: unknown
+      nationalId?: unknown
+      password?: unknown
+      clearPhone?: unknown
+      clearEmail?: unknown
+      clearNationalId?: unknown
+    }>(req)
+    const password = String(payload.password ?? '')
+    const key = failKey(req, `contact:${userId}`)
+    checkLock(deps.db, key)
+
+    const row = deps.db
+      .prepare(
+        `SELECT company_id, password_hash, password_set_at,
+                login_phone, login_email, national_id_hash, national_id_last4
+           FROM users WHERE id = ? AND deleted_at IS NULL`,
+      )
+      .get(userId) as
+      | {
+          company_id: string
+          password_hash: string | null
+          password_set_at: number | null
+          login_phone: string | null
+          login_email: string | null
+          national_id_hash: string | null
+          national_id_last4: string | null
+        }
+      | undefined
+    if (!row) throw new EabError(EC.AUTH_REQUIRED, '成员不存在')
+    if (row.password_set_at === null || !row.password_hash) {
+      throw new EabError(EC.VALIDATION, '请先设置登录密码，再绑定登录账号', {
+        hint: '在设置页「账号安全 → 修改密码」里先设置密码；绑定需要密码确认。',
+      })
+    }
+    if (!password || !verifyPassword(row.password_hash, password)) {
+      recordFail(deps.db, key)
+      throw new EabError(EC.VALIDATION, '当前密码不正确')
+    }
+
+    const has = (field: string) => Object.prototype.hasOwnProperty.call(payload, field)
+    let phone = row.login_phone ?? ''
+    let email = row.login_email ?? ''
+    let nationalHash = row.national_id_hash ?? ''
+    let nationalLast4 = row.national_id_last4 ?? ''
+
+    if (payload.clearPhone === true) {
+      phone = ''
+    } else if (has('phone')) {
+      const raw = String(payload.phone ?? '').trim()
+      if (raw) {
+        phone = normalizeMobile(raw)
+        if (!/^\d{6,15}$/.test(phone)) {
+          throw new EabError(EC.VALIDATION, '手机号格式不正确', {
+            hint: '可以带 +86、空格或横线；系统会统一归一化后再保存。',
+          })
+        }
+      } else {
+        phone = ''
+      }
+    }
+
+    if (payload.clearEmail === true) {
+      email = ''
+    } else if (has('email')) {
+      const raw = String(payload.email ?? '').trim().toLowerCase()
+      if (raw) {
+        if (raw.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
+          throw new EabError(EC.VALIDATION, '邮箱格式不正确')
+        }
+        email = raw
+      } else {
+        email = ''
+      }
+    }
+
+    if (payload.clearNationalId === true) {
+      nationalHash = ''
+      nationalLast4 = ''
+    } else if (has('nationalId')) {
+      const raw = String(payload.nationalId ?? '').trim()
+      if (raw) {
+        if (!isValidNationalId(raw)) {
+          throw new EabError(EC.VALIDATION, '身份证号格式或校验位不正确')
+        }
+        const normalized = normalizeNationalId(raw)
+        nationalHash = nationalIdDigest(deps.config.dbPath, normalized)
+        nationalLast4 = nationalIdLast4(normalized)
+      } else {
+        nationalHash = ''
+        nationalLast4 = ''
+      }
+    }
+
+    const duplicate = deps.db
+      .prepare(
+        `SELECT id, name FROM users
+          WHERE company_id = ? AND id <> ? AND deleted_at IS NULL AND (
+            (? <> '' AND (login_phone = ? OR mobile = ? OR lower(employee_no) = lower(?))) OR
+            (? <> '' AND (login_email = ? OR lower(email) = lower(?) OR lower(employee_no) = lower(?))) OR
+            (? <> '' AND national_id_hash = ?)
+          )
+          LIMIT 1`,
+      )
+      .get(
+        row.company_id,
+        userId,
+        phone,
+        phone,
+        phone,
+        phone,
+        email,
+        email,
+        email,
+        email,
+        nationalHash,
+        nationalHash,
+      ) as { id: string; name: string } | undefined
+    if (duplicate) {
+      throw new EabError(EC.VALIDATION, '这个手机号、邮箱或身份证号已被其他成员绑定', {
+        hint: '同一个登录标识只能绑定一个成员；请联系管理员处理历史冲突。',
+      })
+    }
+
+    const now = Date.now()
+    const bound = Boolean(phone || email || nationalHash)
+    deps.db
+      .prepare(
+        `UPDATE users
+            SET login_phone = ?, login_email = ?, national_id_hash = ?, national_id_last4 = ?,
+                login_contact_bound_at = ?, updated_at = ?
+          WHERE id = ? AND company_id = ?`,
+      )
+      .run(phone, email, nationalHash, nationalLast4, bound ? now : null, now, userId, row.company_id)
+
+    clearFails(deps.db, key)
+    appendAudit(deps.db, {
+      companyId: row.company_id,
+      actorUserId: userId,
+      action: 'auth.login_identity.bind',
+      resourceType: 'user',
+      resourceId: userId,
+      result: 'success',
+      ip: req.ip ?? null,
+      channel: 'web',
+      detail: {
+        phone: Boolean(phone),
+        email: Boolean(email),
+        nationalId: Boolean(nationalHash),
+      },
+    })
+    return ok({ contact: contactViewOf(deps.db, userId) })
   })
 
   /** 改自己的密码：校验旧密码 → 换新哈希 → 吊销其它会话 → 给当前浏览器重新签一个 */
@@ -1575,8 +1764,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
     async (req, reply) => {
       const userId = readSessionUserId(deps.db, req)
       if (!userId) throw new EabError(EC.AUTH_REQUIRED, '未登录')
-      const oldPassword = String(req.body?.oldPassword ?? '')
-      const newPassword = String(req.body?.newPassword ?? '')
+      const payload = readSecurePayload<{ oldPassword?: unknown; newPassword?: unknown }>(req)
+      const oldPassword = String(payload.oldPassword ?? '')
+      const newPassword = String(payload.newPassword ?? '')
       if (newPassword.length < 8) throw new EabError(EC.VALIDATION, '新密码至少 8 位')
       if (newPassword.length > 128) throw new EabError(EC.VALIDATION, '新密码最多 128 位')
       const row = deps.db

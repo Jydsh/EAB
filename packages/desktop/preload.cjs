@@ -56,12 +56,19 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       cwd: String(options?.cwd || ''),
       cols: Number(options?.cols) || 100,
       rows: Number(options?.rows) || 30,
+      conversationId: String(options?.conversationId || ''),
+      resumeId: String(options?.resumeId || ''),
     }),
+  terminalAdopt: (id, conversationId) =>
+    ipcRenderer.invoke('eab:terminal-adopt', String(id || ''), String(conversationId || '')),
   terminalInput: (id, data) =>
     ipcRenderer.send('eab:terminal-input', String(id || ''), String(data || '')),
+  terminalResize: (id, cols, rows) =>
+    ipcRenderer.send('eab:terminal-resize', String(id || ''), Number(cols) || 0, Number(rows) || 0),
   terminalClose: (id) => ipcRenderer.invoke('eab:terminal-close', String(id || '')),
   terminalRestart: (id) => ipcRenderer.invoke('eab:terminal-restart', String(id || '')),
   terminalCopy: (text) => ipcRenderer.invoke('eab:terminal-copy', String(text || '')),
+  terminalReadClipboard: () => ipcRenderer.invoke('eab:terminal-clipboard-read'),
   onTerminalData: (callback) => {
     if (typeof callback !== 'function') return () => undefined
     const handler = (_event, payload) => callback(payload)
@@ -74,7 +81,20 @@ contextBridge.exposeInMainWorld('eabDesktop', {
     ipcRenderer.on('eab:terminal-exit', handler)
     return () => ipcRenderer.removeListener('eab:terminal-exit', handler)
   },
+  onTerminalMeta: (callback) => {
+    if (typeof callback !== 'function') return () => undefined
+    const handler = (_event, payload) => callback(payload)
+    ipcRenderer.on('eab:terminal-meta', handler)
+    return () => ipcRenderer.removeListener('eab:terminal-meta', handler)
+  },
+  onTerminalOpen: (callback) => {
+    if (typeof callback !== 'function') return () => undefined
+    const handler = (_event, payload) => callback(payload)
+    ipcRenderer.on('eab:terminal-agent-open', handler)
+    return () => ipcRenderer.removeListener('eab:terminal-agent-open', handler)
+  },
   checkUpdates: () => ipcRenderer.invoke('eab:update-check'),
+  getUpdateState: () => ipcRenderer.invoke('eab:update-state-get'),
   downloadUpdate: () => ipcRenderer.invoke('eab:update-download'),
   applyUpdate: () => ipcRenderer.invoke('eab:update-apply'),
   onState: (callback) => {

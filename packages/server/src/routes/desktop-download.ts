@@ -10,7 +10,6 @@ import { defaultHomeDir } from '../settings.js'
 import { desktopDownloadPage, type DownloadPageRelease } from './desktop-download-page.js'
 
 const SETUP_RE = /^EAB-Setup-([\w.-]+)-x64\.exe$/i
-const PORTABLE_RE = /^EAB-Desktop-Windows-x64(?:-([\w.-]+))?\.zip$/i
 const MANIFEST_NAME = 'desktop-release.json'
 const DEFAULT_REMOTE_BASE = 'https://github.com/Jydsh/EAB/releases/latest/download'
 const REMOTE_MANIFEST_TTL_MS = 5 * 60 * 1000
@@ -35,15 +34,6 @@ interface DesktopRelease {
   remoteUrl: string
   platform: string
   arch: string
-}
-
-interface PortableRelease {
-  artifact: DesktopArtifact
-  fileName: string
-  version: string
-  sha256: string
-  size: number
-  publishedAt: string
 }
 
 const digestCache = new Map<string, { mtimeMs: number; size: number; sha256: string }>()
@@ -301,57 +291,6 @@ async function materializeRelease(release: DesktopRelease): Promise<DesktopArtif
   }
 }
 
-function listPortableReleases(): PortableRelease[] {
-  const fallbackVersion = listSetupReleases()[0]?.version || readVersion()
-  const byVersion = new Map<string, PortableRelease>()
-  const mtimes = new Map<string, number>()
-  for (const dir of releaseDirs()) {
-    if (!existsSync(dir)) continue
-    try {
-      for (const name of readdirSync(dir)) {
-        const match = PORTABLE_RE.exec(name)
-        if (!match) continue
-        const file = path.join(dir, name)
-        if (!existsSync(file)) continue
-        // 旧便携包文件名没有版本号，沿用当前最新桌面版本的归档位；
-        // 新构建会同时产出带版本号的副本，后续历史版本可按版本号精确下载。
-        const version = String(match[1] || fallbackVersion || '').replace(/^v/i, '')
-        if (!version) continue
-        const stat = statSync(file)
-        const existing = byVersion.get(version)
-        if (existing && (mtimes.get(version) || 0) >= stat.mtimeMs) continue
-        byVersion.set(version, {
-          artifact: {
-            file,
-            name,
-            size: stat.size,
-            contentType: 'application/zip',
-          },
-          fileName: name,
-          version,
-          sha256: sha256File(file),
-          size: stat.size,
-          publishedAt: new Date(stat.mtimeMs).toISOString(),
-        })
-        mtimes.set(version, stat.mtimeMs)
-      }
-    } catch {
-      // 目录不可读时继续尝试下一个候选目录。
-    }
-  }
-  return [...byVersion.values()].sort((left, right) => compareVersions(right.version, left.version))
-}
-
-function findPortable(): DesktopArtifact | null {
-  return listPortableReleases()[0]?.artifact || null
-}
-
-function findPortableByVersion(version: string): PortableRelease | null {
-  const target = String(version || '').trim().replace(/^v/i, '')
-  if (!target) return null
-  return listPortableReleases().find((release) => release.version === target) || null
-}
-
 function toPageRelease(release: DesktopRelease): DownloadPageRelease {
   return {
     version: release.version,
@@ -363,17 +302,10 @@ function toPageRelease(release: DesktopRelease): DownloadPageRelease {
   }
 }
 
-function pageHtml(release: DesktopRelease | null, releases: DesktopRelease[], portables: PortableRelease[], serverVersion: string): string {
+function pageHtml(release: DesktopRelease | null, releases: DesktopRelease[], serverVersion: string): string {
   return desktopDownloadPage({
     latest: release ? toPageRelease(release) : null,
     releases: releases.map(toPageRelease),
-    portables: portables.map((portable) => ({
-      name: portable.fileName,
-      size: portable.size,
-      sha256: portable.sha256,
-      publishedAt: portable.publishedAt,
-      version: portable.version,
-    })),
     serverVersion,
   })
 }
@@ -425,7 +357,7 @@ export function registerDesktopDownloadRoutes(app: FastifyInstance, _deps: Serve
     const catalog = local.length ? local : release ? [release] : []
     return reply
       .type('text/html; charset=utf-8')
-      .send(pageHtml(release, catalog, listPortableReleases(), readVersion()))
+      .send(pageHtml(release, catalog, readVersion()))
   })
 
   // 桌面端版本清单：更新源固定在当前 EAB 服务器，远端清单只用于服务器没有本地包时回源。
@@ -477,8 +409,6 @@ export function registerDesktopDownloadRoutes(app: FastifyInstance, _deps: Serve
   app.get('/download/desktop/windows', async (_req, reply) => {
     const release = await desktopRelease()
     if (release) return sendRelease(reply, release)
-    const portable = findPortable()
-    if (portable) return sendArtifact(reply, portable)
     return sendMissing(reply)
   })
 
@@ -499,24 +429,5 @@ export function registerDesktopDownloadRoutes(app: FastifyInstance, _deps: Serve
     const release = await desktopRelease()
     if (!release) return sendMissing(reply)
     return sendRelease(reply, release)
-  })
-
-  app.get('/download/desktop/portable', async (req, reply) => {
-    const query = (req.query || {}) as Record<string, unknown>
-    const requested = String(query.version || '').trim().replace(/^v/i, '')
-    if (requested) {
-      const release = findPortableByVersion(requested)
-      if (!release) {
-        return sendMissing(
-          reply,
-          '未找到该版本的便携包',
-          `发布目录中没有 <code>EAB-Desktop-Windows-x64-${escapeHtml(requested)}.zip</code> 或对应的当前构建，请从版本档案选择其他版本。`,
-        )
-      }
-      return sendArtifact(reply, release.artifact)
-    }
-    const artifact = findPortable()
-    if (!artifact) return sendMissing(reply)
-    return sendArtifact(reply, artifact)
   })
 }

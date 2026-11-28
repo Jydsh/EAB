@@ -9,6 +9,8 @@
  * 看到增量」；没配就是纯进程内广播，行为与升级前一致。
  */
 import type { PubSubBackend } from './backends/pubsub.js'
+import type { AgentPlanView } from './agent-plan.js'
+import type { ChatSubflowBranch } from './chat-subflows.js'
 export interface ChatLiveMessage {
   id: string
   role: 'user' | 'assistant'
@@ -54,6 +56,16 @@ export interface ChatLiveToolEvent {
   tool: ChatLiveToolEventPayload
 }
 
+/** 任务计划版本变化：网页任务卡据此实时更新阶段和步骤，不必等整轮回答结束。 */
+export interface ChatLivePlanEvent {
+  type: 'plan'
+  companyId: string
+  userId: string
+  sessionId: string
+  messageId?: string
+  plan: AgentPlanView
+}
+
 /** 后台子 Agent 的进度事件：父回合可能已经结束，仍要让已打开页面的团队面板持续更新。 */
 export interface ChatLiveSubAgentEvent {
   type: 'subagent'
@@ -61,6 +73,17 @@ export interface ChatLiveSubAgentEvent {
   userId: string
   sessionId: string
   data: unknown
+}
+
+/** 父任务卡里的子 Agent 分支：历史和实时共用同一份结构，按父 run 定位实时气泡。 */
+export interface ChatLiveSubflowEvent {
+  type: 'subflow'
+  companyId: string
+  userId: string
+  sessionId: string
+  runId: string
+  messageId?: string
+  subflows: ChatSubflowBranch[]
 }
 
 /** 工具审批：网页聊天里直接弹「允许一次 / 拒绝」，不用切到控制台。 */
@@ -107,7 +130,9 @@ export type ChatLiveEventPayload =
   | ChatLiveEvent
   | ChatLiveDeltaEvent
   | ChatLiveToolEvent
+  | ChatLivePlanEvent
   | ChatLiveSubAgentEvent
+  | ChatLiveSubflowEvent
   | ChatLiveApprovalEvent
   | ChatModelsChangedEvent
   | ChatAssistantChangedEvent
@@ -187,7 +212,9 @@ export function initChatEventBridge(pubsub: PubSubBackend | null): void {
           (event.type === 'message' ||
             event.type === 'delta' ||
             event.type === 'tool' ||
+            event.type === 'plan' ||
             event.type === 'subagent' ||
+            event.type === 'subflow' ||
             event.type === 'approval' ||
             event.type === 'models' ||
             event.type === 'assistant' ||

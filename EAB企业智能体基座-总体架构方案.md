@@ -416,7 +416,7 @@ core-domain                         →  无依赖（领域模型、scope 常量
 | 自研 IM / 自研富文本编辑器 | 复用渠道与现成编辑器，别造第二套 |
 | 前端自研状态机做权限 | 见 ADR-13，能力清单下发 |
 | Dify/FastGPT 作为内核 | 见 ADR-02，只做外接 provider |
-| Electron 桌面端（2026-11-26 第十轮后调整） | 作为**可选 Windows 客户端**正式推进，但不是默认入口：Web / Node 仍是零安装主形态，桌面客户端只访问已有 EAB 服务，不自带服务端。桌面端复用同一套业务 UI，增加原生 `WebContentsView` 网页标签、首次启动服务地址配置和 Windows 便携包分发；Android/iOS/浏览器继续使用 Web 右侧工作台 |
+| Electron 桌面端（2026-11-26 第十轮后调整） | 作为**可选 Windows 客户端**正式推进，但不是默认入口：Web / Node 仍是零安装主形态，桌面客户端只访问已有 EAB 服务，不自带服务端。桌面端复用同一套业务 UI，增加原生 `WebContentsView` 网页标签、首次启动服务地址配置和 Windows 安装包分发；Android/iOS/浏览器继续使用 Web 右侧工作台 |
 
 ### 4.3 设计语言与动效层
 
@@ -433,6 +433,20 @@ core-domain                         →  无依赖（领域模型、scope 常量
 - 新页面先写“场景—主效果—辅助效果—参数—边界—验收”，写不出来就不加。
 
 **当前实现**：`chat.html` / `index.html` 已引入 `ui-motion.css` 与 `ui-motion.js`；`app.ts` 显式放行四个静态文件。已接入 `.mem-list` 的错峰进入、`.agent-chat-panel.is-running` 的运行流光；`/ui-motion-lab.html` 作为 16 种效果的可视验收页。规范与技能见 `docs/EAB-高级UI动效规范-2026-11-24.md` 与 `eab-ui-motion`。后续 React 组件继续复用同一套 token 与 `data-motion` 语义，不另造第二套动效体系。
+
+#### 4.3.1 视觉降噪：去 AI 味的三条硬规则（2026-11-28）
+
+**背景**：界面的“AI 味”不来自品牌绿，而来自三件事——所有元素同等抢眼、白底 + 1px 边框 + 圆角 + 阴影铺满整屏、状态切换瞬时跳变。管理控制台与员工端统一按三条规则收敛：
+
+1. **一屏只留一个重点。** 品牌绿只用于主操作、运行中/成功状态和当前选中项；其余按钮、标签、图标、统计数字一律中性灰或软底。同一屏不再出现三个以上实心绿按钮。
+2. **去掉装饰性边框。** 面板、表格、统计组、表单容器不再用 1px 描边 + 白卡；改用 `surface-2` 软底分区、白格分隔或纯留白。边框只保留给画布节点、可聚焦控件等确有交互语义的对象。
+3. **状态变化要平滑。** 页签、筛选、侧栏选中、主题切换使用 120–200ms 的 `background-color / color / border-color / opacity` 过渡，不动布局；深色与浅色两套变量同时覆盖，禁止硬编码 `#344054`、`#fcfcfd` 这类浅色值。
+
+**落地方式**：`packages/server/public/admin-refresh.css` 作为控制台最后一份样式表加载，晚于 `app.css`、`theme.css`、`ui-motion.css`，只做覆盖、不改 JS 逻辑与接口；`app.ts` 的 console surface 静态白名单显式放行该文件（员工端仍返回 404，保持隔离）。员工端对应规则追加在 `chat.css` 末尾。
+
+**已覆盖范围**：概览、组织与权限（成员/部门/角色/角色详情/权限审批）、知识与模型（知识库/模型接入/工具）、连接与平台（渠道/数据连接/在线文档/公司设置）、功能管理（插件/技能）、运营与审计（用量/额度/审计/任务中心/审批）、系统（运行与准入/并发与队列/Agent 管理/后台作业/启动动画/系统与运维/系统更新），浅色与深色均已逐页截图核对。英文眉题（`YOUR WORKSPACE`、`PERSONAL SKILL INSTALLER`、`BINDING CHECKLIST` 等）统一删除或改中文。
+
+**验收口径**：浅色下每页只保留一个实心主按钮；深色下标签、表头、分组标题、页签文字不得出现黑字压深底；输入框聚焦只改边框色、不画 outline 或外圈阴影；表格不再单独套白卡。
 
 ---
 
@@ -670,7 +684,62 @@ invited ──激活──> active ──离职同步──> disabled ──归�
 | 设备管理 | `session.device_fingerprint` + `last_seen_ip`，控制台可查看与吊销 |
 | 渠道机器人 | **不复用用户 session**：机器人侧每次消息都重新按 senderId 构造 subject（无状态、毫秒级） |
 
+### 6.5.1 自助登录账号与登录加密（2026-11-28）
+
+**目标**：员工在设置页自己绑定手机号、邮箱、身份证号，三者都能作为登录账号；密码与个人信息不能以明文出现在网络请求里。
+
+**账号字段与组织通讯录分离**（迁移 `0109_login_identities.sql`）：
+
+| 字段 | 用途 | 约束 |
+|---|---|---|
+| `login_phone` | 本人绑定的手机号登录账号 | 归一化为纯数字；公司内唯一 |
+| `login_email` | 本人绑定的邮箱登录账号 | 小写；公司内唯一 |
+| `national_id_hash` | 身份证号 HMAC-SHA256 盲索引 | 不存明文；公司内唯一 |
+| `national_id_last4` | 设置页/审计掩码 | 只存后 4 位 |
+| `login_contact_bound_at` | 最近绑定时间 | 全清空时置空 |
+
+**为什么另开字段**：`users.email/mobile` 是组织同步的通讯录字段，下一次钉钉/飞书/企微同步会覆盖。自助绑定写 `login_*`，既不会被同步冲掉，也不会污染通讯录展示。
+
+**统一账号查询**：`findUserByLoginAccount()` 一个入口覆盖六类账号——工号、目录邮箱、目录手机号、本人绑定邮箱、本人绑定手机号、身份证号。员工端 `/api/auth/login`、控制台 `/api/console/unified-login`、成员后台 `/api/console/member/login` 全部走它，避免三处 SQL 各写一套、漏掉新字段。
+
+**绑定规则**：
+- 必须已登录 + 当前密码正确；未设置密码时先引导设置密码。
+- 手机号去 `+86`/空格/横线后 6–15 位数字；邮箱标准格式；身份证只支持中国大陆 18 位，校验出生日期与加权校验位。
+- 手机号、邮箱、身份证号在**同一公司内唯一**，冲突直接拒绝，不做“猜一个”。
+- 绑定前同时检查同公司其他人的**组织邮箱、组织手机号、工号**：不能把别人目录里的登录标识抢过来；统一查询按“工号 → 本人绑定邮箱 → 本人绑定手机号 → 身份证 → 目录邮箱 → 目录手机号”的优先级匹配，避免同名时登到错人。
+- 身份证号只落 `HMAC-SHA256(EAB_LOGIN_ID_PEPPER, 归一化号码)` 与后 4 位；pepper 首次使用时生成 32 字节写入运行目录 `secrets.json`（生产为 `.eab-dev/secrets.json`），重启后仍能匹配。
+- 审计只记“绑定了哪几类”，不记明文值；登录审计账号用 `maskAccount()`。
+- 当前没有短信/邮件服务商，暂不做所有权验证码；现阶段凭证是“已登录 + 当前密码 + 唯一性”，后续接 SMS/SMTP OTP 时在同一接口加验证步骤即可。
+
+**端到端信封加密**（`POST /api/auth/login`、`POST /api/auth/password`、`POST /api/me/contact` 及控制台三个登录入口）：
+
+```
+浏览器                                    服务端
+GET /api/security/public-key   →  进程启动生成的 RSA-2048 公钥（keyId、TTL 600s）
+生成一次性 AES-256-GCM 密钥
+RSA-OAEP-SHA256(公钥, AES key)
+POST {__enc:'v1', keyId, key, iv, data}
+                                      RSA 解包 → AES-GCM 解密
+                                      校验 __ts ±120s、__nonce 未使用
+                                      再进入账号/密码/绑定逻辑
+```
+
+- 明文 JSON 内含 `__ts` 与一次性 `__nonce`，服务端进程内 TTL 缓存防重放；AES-GCM 自带完整性校验。
+- **非回环地址直接拒绝明文**；`127.0.0.1` 保留明文兼容给 CLI、脚本与 `app.inject` 测试，避免本机运维被锁死。
+- 登录、`/api/auth/me`、`/api/me` 响应不再返回目录 `email/mobile` 明文，只返回 `contact` 掩码（`138****8000`、`li***@domain`、`**************1234`）。
+- 浏览器 `crypto.subtle` 只在安全上下文可用：本机 `127.0.0.1` 与 HTTPS 可用；通过 `http://192.168.x.x` 访问时必须先配 TLS，否则页面会明确提示“当前地址不是安全上下文”。
+
+**TLS 是独立防线**：信封加密只保护密码与 PII 请求体；会话 Cookie 仍可能被中间人窃取。配置 `EAB_TLS_CERT` / `EAB_TLS_KEY`（可选 `EAB_TLS_CA`）后，员工端口与管理端口都以 HTTPS 启动，Cookie 依 `req.protocol` 自动加 `Secure`。生产环境必须启用 TLS 或可信反向代理；HTTP 只适合本机开发。
+
+**残余风险**：
+- 被动抓包：信封加密后看不到密码、手机号、邮箱、身份证号。
+- 主动中间人篡改 HTTP 页面/公钥：仍可替换前端脚本，必须靠 HTTPS 证书解决，信封加密不能替代 TLS。
+- 无短信/邮件所有权验证：恶意抢先绑定他人手机号/邮箱只能靠“公司内唯一 + 已登录 + 当前密码”降低，后续补 OTP。
+- 落库边界：密码只存哈希，身份证只存 HMAC 与后 4 位；绑定手机号/邮箱为了精确登录检索仍存明文，依赖运行目录 ACL 与磁盘加密保护库文件。
+- 多实例边界：nonce 去重缓存在进程内，多实例部署时要换成共享缓存（如 Redis）才能跨实例防重放；当前按单实例运行。
+
 ### 6.6 群聊与群身份（易漏的越权点）
+
 
 | 场景 | 规则 |
 |---|---|
@@ -1933,14 +2002,14 @@ interface ModelRoute {
 
 > 注意：OpenAI 官方、Anthropic、Gemini、Azure OpenAI 都没有标准 rerank 接口；把它们的对话模型标成 `rerank` 会在调用时得到明确的“没有 /rerank”错误，而不是静默返回空结果。
 
-**决策 / 语音 / 图片（已实现调用）与视频（仍留位）**：
+**决策 / 语音 / 图片 / 视频（均已实现调用）**：
 
 | 链路 | 用途 | 口径 |
 |---|---|---|
 | 决策模型 | `router.intent / agent.model_choice` | 温度 0、超时 3–5s、JSON + schema、失败重试 1 次、规则兜底；未配置保持现状 |
 | 语音 | `asr.default / tts.default` | 入站 ASR、出站 TTS 两条独立链路；长音频走 `ai_jobs`；V1 不做实时双向语音 |
 | 图片生成 | `image.default` | 独立内容接口 `POST /api/content/images` 与内置工具 `content.generate_image`；生成后存个人云空间，不进对话上下文 |
-| 视频 | `video.analyze` | **仅端点与用途位**：临时存储 → ffmpeg 探参数 → 抽关键帧 → 音轨 ASR → 视觉描述 → 文本汇总 → 结果落 `ai_jobs.result_json`，运行时调用尚未实现 |
+| 视频 | `video.analyze` | v1 已落地：个人云空间视频 → ffmpeg 探参数与抽帧 → 音轨 ASR → 视觉描述 → 文本汇总 → 回写 Markdown 报告；入口 `POST /api/content/videos/analyze` 与工具 `content.analyze_video`；单文件 50MB、时长 600s、最多 8 帧 |
 
 **已落地控制台接口**：`GET /api/console/model-routes` 返回 12 个用途的绑定与当前生效模型（`source: route | fallback | none`）；`PUT /api/console/model-routes/:purpose` 绑定/解绑，能力不匹配返回 400，且校验失败不清掉原绑定。`GET /api/console/providers/:id/models` 的每个模型带 `suggested{modelType,label,capabilities,endpointKind,confidence,basis,api}`；`POST .../models/import` 接受 `models: [{modelKey, capabilities, endpointKind}]`，把推断结果或人工改写的类型直接写入 `models.capabilities / endpoint_kind`。模型列表不再返回任务实测白名单字段。
 
@@ -4035,7 +4104,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 
 **仍未实现（不要按“已完成”对外说明）**
 
-- `video.analyze` 只有端点、用途和设计管线，运行时调用未接。
+- `video.analyze` v1 已落地（`POST /api/content/videos/analyze`、`content.analyze_video`）；剩余是真实视觉/ASR 模型端到端验收，以及对话里直接拖入视频的引用链路。
 - 移动端 Capacitor 壳、访客门户。
 - 企微真实回调 AES 解密、真实厂商租户端到端。
 - AGT-05b：strict 沙箱代码与白名单已落地；剩余是在装有 Docker Desktop 或 bwrap 的机器上做真实容器执行、断网和越界写入验收。
@@ -4284,7 +4353,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 
 1. **D1：桌面壳与手动原生浏览（2026-11-25 已落地）**。新增 `packages/desktop`，Electron 主进程加载现有 EAB Chat，提供 `window.eabDesktop`；网页标签改为原生 `WebContentsView`；标签条、地址栏、前进后退刷新、关闭标签已跑通；桌面模式停止取帧。此阶段 Agent 仍走服务端浏览器，但桌面手动浏览已经不再投屏。
 2. **D2：Agent 原生控制（2026-11-26 第十三轮已落地）**。没有另起 localhost 控制桥，而是把桌面文件桥扩成通用任务桥：`kind='browser'` 任务经 `register / jobs / result` 下发到 Electron 主进程，对右侧 `WebContentsView` 执行 `list/open/activate/snapshot/click/type/scroll/navigate/back/forward/reload/screenshot/close`。服务端在 `browser` 工具里按桌面设备头路由；桌面离线或没有设备时，`list/activate` 返回 409，不偷偷回退到另一个页面。详见 §5.5 与 23.3.7.5。
-3. **D3：桌面交付（2026-11-26 第一版已落地）**。桌面壳不随包启动本地服务，首次启动填写已有 EAB 地址；Windows 便携包由 `pnpm desktop:build` 生成，服务端提供 `/download/desktop` 下载页；自动更新、代码签名、正式安装包和崩溃恢复待补。
+3. **D3：桌面交付（2026-11-26 第一版已落地）**。桌面壳不随包启动本地服务，首次启动填写已有 EAB 地址；Windows 安装包由 `pnpm desktop:build` 生成，服务端提供 `/download/desktop` 下载页；便携分发已于 2026-11-29 移除，桌面端只保留 NSIS 安装包；自动更新、代码签名和崩溃恢复待补。
 
 #### D1 实现与验收（2026-11-25）
 
@@ -4336,13 +4405,13 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 ### 23.3.7 Windows 桌面客户端分发（2026-11-26 第十轮）
 
 - 定位：桌面客户端是 Web 的可选超集，不是第二套产品。它加载同一个 `/chat` 工作台，复用服务端登录、权限、会话和 Agent；额外提供原生 Chromium 网页标签、独立窗口和首次启动服务地址配置。Web / Node 仍为零安装默认入口。
-- 首次启动：无配置时加载本地 `setup.html`；地址来源优先级 `EAB_DESKTOP_URL` > `%APPDATA%\EAB\desktop-config.json` > 安装目录 `resources\app\desktop-config.json`。Windows 安装包会把下载来源写入安装目录配置，首次启动直接绑定提供安装包的服务器；只有便携版、来源识别失败或用户主动改服务器时才需要手动填写。保存后写入用户配置并进入聊天页；配置损坏、协议非法或带账号密码时拒绝并留在配置页。
+- 首次启动：无配置时加载本地 `setup.html`；地址来源优先级 `EAB_DESKTOP_URL` > `%APPDATA%\EAB\desktop-config.json` > 安装目录 `resources\app\desktop-config.json`。Windows 安装包会把下载来源写入安装目录配置，首次启动直接绑定提供安装包的服务器；只有来源识别失败或用户主动改服务器时才需要手动填写。保存后写入用户配置并进入聊天页；配置损坏、协议非法或带账号密码时拒绝并留在配置页。
 - 会话：主窗口与所有原生标签统一使用 `persist:eab-web-<owner>` 分区，登录一次即可共享；第三方站点仍按同源策略隔离。`EAB_DESKTOP_COOKIE` 只在开发态注入，打包版忽略。
 - 设置页：Web 端「客户端」分组显示「下载桌面版」，桌面端显示「EAB 服务器」和「检查更新」，前者可重新打开配置页，后者可手动检查、下载或重启安装；对应 IPC 为 `eab:server-info`、`eab:save-server`、`eab:get-server`、`eab:open-server-settings`、`eab:update-check`、`eab:update-download`、`eab:update-apply`。
-- 构建：`pnpm desktop:installer` 先用 `build-win-portable.mjs` 复制 Electron 运行时、应用代码和 setup 页，生成便携目录与 zip；再写 `installer/generated/build.nsh`，调用 NSIS 3 编译 `EAB-Setup-<版本>-x64.exe`。安装器脚本为 `installer/eab-installer.nsi`，品牌资源在 `installer/assets`，不依赖 electron-builder。`.gitignore` 已排除 `packages/desktop/release/`。
+- 构建：`pnpm desktop:installer` 先用 `build-win-app.mjs` 复制 Electron 运行时、应用代码和 setup 页，生成安装包用的应用目录；再写 `installer/generated/build.nsh`，调用 NSIS 3 编译 `EAB-Setup-<版本>-x64.exe`。安装器脚本为 `installer/eab-installer.nsi`，品牌资源在 `installer/assets`，不依赖 electron-builder。`.gitignore` 已排除 `packages/desktop/release/`。
 - 安装向导：欢迎 → 选择安装位置（默认 `C:\Program Files\EAB`，可点“浏览”改路径）→ 安装进度 → 完成并默认勾选“立即启动 EAB”。安装前 `taskkill /IM EAB.exe /F /T`，避免 Electron 文件被占用；写入开始菜单 `EAB` 程序组、公共桌面快捷方式、`HKLM\Software\EAB`（记住上次安装路径）和 `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\EAB` 卸载项。安装目录写 `.eab-install` 标记，卸载时据此确认目录归属，避免用户误选根目录后递归删除。
 - 卸载向导：欢迎 → 卸载选项（默认保留 `%APPDATA%\EAB`；勾选后删除登录状态和服务地址）→ 确认 → 进度 → 完成。卸载删除程序目录、开始菜单、桌面快捷方式和注册表项。
-- 分发：服务端 `GET /download/desktop` 提供下载中心；`GET /download/desktop/windows` 优先返回最新 Setup EXE，安装包缺失时退回 zip；`GET /download/desktop/setup` 只返回 EXE，新增 `?version=<版本号>` 按版本返回历史包；`GET /download/desktop/portable` 只返回便携 zip，同样支持 `?version=<版本号>` 按版本返回历史归档。路由在 `packages/server/src/routes/desktop-download.ts`，整页 HTML 拆到 `desktop-download-page.ts`，由 `app.ts` 注册。
+- 分发：服务端 `GET /download/desktop` 提供下载中心；`GET /download/desktop/windows` 返回最新 Setup EXE；`GET /download/desktop/setup` 只返回 EXE，支持 `?version=<版本号>` 按版本返回历史包。便携版入口和 zip 归档已于 2026-11-29 移除。路由在 `packages/server/src/routes/desktop-download.ts`，整页 HTML 拆到 `desktop-download-page.ts`，由 `app.ts` 注册。
 - 本机验收：默认 `C:\Program Files\EAB` 和自定义 `D:\...\install-test` 两条路径都安装成功；自定义路径安装后 `InstallLocation`、`UninstallString`、开始菜单和公共桌面快捷方式均指向自定义目录。卸载向导五页可走通，默认保留 `%APPDATA%\EAB\desktop-config.json`；程序目录、注册表卸载项、开始菜单和桌面快捷方式均被清理。安装器资源包含 `eab.ico`、`wizard.bmp`、`header.bmp`，窗口、快捷方式和卸载项共用该图标。
 - 图标资源：`installer/assets/eab.ico` 必须是 Windows 能解析的多尺寸 ICO，由同目录 `eab.png` 生成 16/24/32/48/64/128/256 七个尺寸；安装段创建 `$INSTDIR\assets` 并释放该文件，快捷方式与 `DisplayIcon` 才能稳定显示品牌图标。
 - 未完成：`dp_*` / `bp_*` pageId 统一、Web 到桌面的免登录握手、安装包代码签名、macOS/Linux 构建。安装包未签名，Windows 可能提示“未知发布者”；自动更新链路已落地，见下节。
@@ -4369,11 +4438,12 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 
 - 服务端清单：`build-win-installer.mjs` 构建结束生成 `packages/desktop/release/desktop-release.json`，包含 `version`、`platform`、`arch`、`file`、`size`、`sha256`、`publishedAt`、`notes`。
 - 服务端接口：`GET /api/desktop/update?platform=win32&arch=x64&currentVersion=...` 返回 `version / hasUpdate / downloadUrl / fileName / size / sha256 / publishedAt / notes / channel / source`；`GET /api/desktop/version` 返回当前可用版本。`downloadUrl` 固定相对路径 `/download/desktop/setup`，只从当前 EAB 服务器下载；`/download/desktop/setup` 优先返回清单里的同一个安装包，保证 SHA256 与实际文件一致。
-- 客户端状态机：启动后 12 秒检查一次，之后每 4 小时检查；状态经 `eab:update-state` 广播为 `checking / current / available / downloading / ready / error`。发现新版本弹原生「下载并安装 / 稍后」，下载到 `%APPDATA%\EAB\updates`，边下边算 SHA256，校验 `size` 和 `sha256`，任务栏显示进度。
-- 安装：下载完成后弹「立即重启并安装 / 稍后」；确认后写 `updates/apply-update.ps1`，用 `Start-Process -Verb RunAs` 触发一次 UAC，静默执行安装器 `/S`，完成后从 `HKLM\Software\EAB\InstallDir` 启动新客户端；脚本把退出码或异常写 `updates/apply-update.log`。
-- 界面：发现更新时顶栏出现「发现 v<版本>」胶囊；下载中显示百分比；下载完成变实心「重启安装 v<版本>」；设置页「检查更新」显示当前版本、检查中、下载进度、已就绪或失败原因。点击胶囊或设置行分别执行检查 / 下载 / 安装，不新增常驻入口。
+- 客户端状态机：启动后 12 秒检查一次，之后每 4 小时检查；状态经 `eab:update-state` 广播为 `checking / current / available / downloading / ready / installing / error`。发现新版本后不再弹“是否下载”，直接进入后台自动下载；下载到 `%APPDATA%\EAB\updates`，边下边算 SHA256，校验 `size` 和 `sha256`，任务栏显示进度。下载失败只在状态里显示原因，不弹框打断。
+- 就绪持久化：下载完成后写 `%APPDATA%\EAB\updates\pending-update.json`（`version / file / sha256 / size / publishedAt / savedAt`）；客户端重启时 `restorePendingUpdate()` 校验文件存在、大小和 SHA256，有效则直接恢复 `ready`，不必重新下载。用户换了 EAB 服务器时清理旧 `pending-update.json` 并把 `ready / available` 重置为 `idle`。
+- 安装：下载完成不自动弹框；用户点顶栏胶囊或设置页「重启安装」时才弹唯一一次「立即重启并安装 / 稍后」。确认后写 `updates/apply-update.ps1`，用 `Start-Process -Verb RunAs` 触发一次 UAC，静默执行安装器 `/S`。安装器原地覆盖 `$INSTDIR`，不需要卸载旧版本；结束后从 `HKLM\Software\EAB\InstallDir` 启动新客户端。脚本记录开始、安装器退出码、重启路径和异常到 `updates/apply-update.log`。2026-11-28 修复了安装器 `taskkill /T` 误杀更新辅助进程、以及 UAC 未确认就提前关客户端的问题，见 23.3.7.61；自动下载与单次确认安装见 23.3.7.63。
+- 界面：发现更新时顶栏出现「发现新版本 v<版本>，正在后台下载…」胶囊；下载中显示百分比；下载完成变实心「重启安装 v<版本>」；点一次确认后变「正在安装 v<版本>」。设置页「检查更新」显示当前版本、检查中、下载进度、已就绪或失败原因。页面刷新或客户端重启后通过 `desktopBrowserHost.getUpdateState()` 拉回当前 `ready` 状态，不依赖错过的广播事件。
 - 验收：临时把清单版本改为 `2026.11.25` 后，桌面端启动自动弹「发现 EAB 桌面版 v2026.11.25」，顶栏出现胶囊；下载进度到 100%，SHA256/大小校验通过后弹「已下载完成」；恢复清单后接口 `hasUpdate:false`，正式版本仍是 `2026.11.24`。修复了下载流未 `end()` 导致 `finished()` 永久等待、进度停在 81% 的问题。
-- 未做：真正跨版本的“下载→静默安装→重启→版本变化”闭环需先确定下一版版本号并重新构建；安装阶段 UAC 仍需用户点一次“是”。
+- 已完成：`v2026.11.28` 已按用户确认构建，本机 `2026.11.27 → 2026.11.28` 原地覆盖、自动重启和版本变化已在 23.3.7.61 实测。2026-11-28 又按用户确认的 `v2026.11.29` 完成自动下载、`pending-update.json` 重启恢复和单次确认安装；测试客户端 `2026.11.28 → 2026.11.29` 以及本机 `C:\Program Files\EAB` 均升级到 29，安装阶段 UAC 仍需用户点一次“是”。
 
 #### 23.3.7.4 内网 HTTP 语音与品牌图标（2026-11-26 第十二轮）
 
@@ -4381,7 +4451,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 - 变更服务器：在首次配置页或设置页保存一个此前未声明的 HTTP origin 时，先落盘配置并自动重启一次，让新的可信来源在 Chromium 启动阶段生效；HTTPS、localhost 和同 origin 修改不重启。
 - 作用范围：只信任当前 EAB 服务 origin，不把右侧用户自己打开的第三方 HTTP 站点一起提升为可信来源。生产环境仍建议 HTTPS；该开关是桌面客户端对内网 HTTP 部署的兼容措施。
 - 验收（局域网 `http://192.168.1.13:8787`）：`isSecureContext=true`、`navigator.mediaDevices.getUserMedia` 存在；使用 Chromium 虚拟麦克风实际拿到 1 条 audio track，`voiceSupported()` 为 true；把 `state.transcribeAvailable` 置真后语音按钮可见。
-- 品牌图标：`eab.ico` 重新生成为 16/24/32/48/64/128/256 多尺寸；构建便携版时用 `rcedit` 把 ICO、ProductName、FileDescription、FileVersion 写入 `EAB.exe`，安装器再释放一份到 `$INSTDIR\assets`。标题栏、任务栏、桌面快捷方式和资源管理器统一显示 EAB 图标，不再显示 Electron 原子图标或通用文件图标。
+- 品牌图标：`eab.ico` 重新生成为 16/24/32/48/64/128/256 多尺寸；构建桌面应用时用 `rcedit` 把 ICO、ProductName、FileDescription、FileVersion 写入 `EAB.exe`，安装器再释放一份到 `$INSTDIR\assets`。标题栏、任务栏、桌面快捷方式和资源管理器统一显示 EAB 图标，不再显示 Electron 原子图标或通用文件图标。
 
 #### 23.3.7.5 Agent 原生操作右侧标签与标签持久化（2026-11-26 第十三轮）
 
@@ -4417,9 +4487,9 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 **桌面本地项目读取修复（2026-11-26）**
 - 现象：桌面端新建项目弹窗工作目录一直显示“添加本地文件夹”，底部停在“正在读取桌面设备…”，创建按钮不可用。
 - 根因不是 Windows 文件权限，而是安装测试版用的是旧桌面包：`preload.cjs` 只有 `isDesktop`，没有 `getDesktopInfo / pickDirectory / bindProject`；`main.mjs` 也没有 `local-files` 模块。前端 `ensureDesktopInfo()` 因接口不存在直接返回空，设备标签永远不会变成已识别状态。
-- 构建缺陷：`scripts/build-win-portable.mjs` 原来只复制 `main.mjs / preload.cjs / setup.html`，漏了 `main.mjs` 启动即 import 的 `local-files.mjs`，即使重新打包也会因缺模块启动失败。已把复制列表改为 `main.mjs / preload.cjs / local-files.mjs / setup.html`。
+- 构建缺陷：`scripts/build-win-app.mjs` 原来只复制 `main.mjs / preload.cjs / setup.html`，漏了 `main.mjs` 启动即 import 的 `local-files.mjs`，即使重新打包也会因缺模块启动失败。已把复制列表改为 `main.mjs / preload.cjs / local-files.mjs / setup.html`。
 - 修复后真机验收：安装版 `getDesktopInfo()` 返回 `dev_8a74b97ce0e94d8dbda90d74e0a57e78 / DESKTOP-LK59VNR / win32 / x64`，弹窗底部显示 `DESKTOP-LK59VNR · 项目目录保存在这台电脑上`；点击“添加本地文件夹”能打开 Windows 原生目录对话框；`bindProject('lp_probe123','D:\\AI kaifa\\EAB')` 与 `unbindProject` 均成功。
-- 打包验收：新建的 `release/EAB-Desktop-Windows-x64/resources/app` 含 `local-files.mjs`（21,223 字节），`preload.cjs` 含项目接口，`main.mjs` 含 `import './local-files.mjs'`；启动便携包后 `getDesktopInfo / pickDirectory / bindProject` 均为 `function`，设备信息正常返回。
+- 打包验收：新建的 `release/EAB-Windows-x64-app/resources/app` 含 `local-files.mjs`（21,223 字节），`preload.cjs` 含项目接口，`main.mjs` 含 `import './local-files.mjs'`；启动应用目录后 `getDesktopInfo / pickDirectory / bindProject` 均为 `function`，设备信息正常返回。
 
 #### 23.3.7.6 项目侧栏纯文件夹化与文件删除（2026-11-26）
 
@@ -4604,6 +4674,32 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 - “新建文件”创建空文本文件，不内置内容编辑器；创建后通过右键“打开/编辑”进入现有预览与编辑器。
 - 安装包仍是 `2026.11.24`，本轮只更新源码；打包版需重新构建并安装后才能看到同样界面。
 
+#### 23.3.7.11.1 云空间标签页文件/文件夹拖拽引用（2026-11-28）
+
+**问题与需求**
+
+右侧「云空间」标签页里的文件和文件夹行只是普通按钮，没有 `draggable`，也没有 `dragstart`，所以无法像左侧云空间列表那样拖进输入区做引用。要求两端行为一致：云空间标签页里的**文件和文件夹**都能整行拖到输入区；松手后只生成 `workspace` 引用（文件带 `fileId`，文件夹带路径与文件数），不复制、不上传、不打开预览。
+
+**实现**
+
+- `packages/server/public/chat.js`：`renderCloudSpacePane()` 生成的文件/文件夹行加 `draggable="true"`；`dragstart` 复用 `startWorkspaceDrag()`，文件夹通过 `workspaceFolderMeta()` 取名称、文件数、子文件夹数，文件通过 `fileById()` 取 `fileId / relPath / size / mime / shared`；`dragend` 移除 `is-dragging`。
+- 拖放仍由现有 `.composer` 的 `drop` → `addWorkspaceReference()` 处理，和左侧云空间、对话引用共用一套逻辑。
+- 云空间面板自身的 `dragenter/dragover/drop` 只认 `DataTransfer.files` 且排除 `application/x-eab-workspace-ref`，因此内部对象拖拽不会被误判成上传；从桌面拖入文件仍按 §23.3.7.11 上传到当前目录。
+- `packages/server/public/chat.css`：`.cloud-row[draggable='true']` 使用 `cursor: grab`；`.cloud-row.is-dragging` 降到 55% 透明度，和 `.side-file` 一致。
+- `chat.html` 的 `chat.css / chat.js` 缓存版本更新为 `20261128dragref1`，避免旧缓存继续跑不带拖拽的脚本。
+
+**验收**
+
+- 刷新 `127.0.0.1:8787/chat` 后，右侧云空间 4 个可见行全部为 `draggable=true`。
+- 用 `DataTransfer` 触发文件行 `dragstart` 再在 `.composer` 触发 `drop`：生成 `README.md` 引用 chip，MIME 为 `application/x-eab-workspace-ref`，`fileId` 与路径完整。
+- 同样触发文件夹行：生成“对话导出”文件夹引用 chip，携带 1 个文件计数；测试后已清空，不留在会话引用里。
+- `node --check packages/server/public/chat.js` 通过；本轮无后端改动。
+
+**边界**
+
+- 拖拽只做引用，不在拖拽时读取文件正文；正文由发送阶段按现有 workspace 引用逻辑读取。
+- 外部文件拖入云空间面板仍是上传，不支持递归上传整个文件夹。
+
 #### 23.3.7.12 会话与右侧多标签收口：空草稿不登记、标签按会话常驻（2026-11-26 第五轮）
 
 **需求与结论**
@@ -4643,20 +4739,20 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 - 桌面原生标签仍然是隐藏保活，不是销毁重建；长期多对话会累计页面对象，后续需要 LRU 或标签上限。
 - 草稿首条消息与用户立即切走存在竞态：当前只收养“发送后仍停在草稿直到 `meta` 返回”的主路径；后台自动收养未做。
 - 桌面安装包仍为 `2026.11.24`，本轮桌面只改源码并通过源码 CDP 验收；打包版需重新构建安装后才能获得 `eab:adopt-browser-session` 与新的前端逻辑。
-- 桌面安装包版本与网页同源：`build-win-portable.mjs` / `build-win-installer.mjs` 都读取项目根 `package.json` 的 `version`，和 `/api/health` 显示值一致，不再单独使用 `packages/desktop/package.json` 的版本。发版时只改根版本，桌面 Setup、`desktop-release.json`、网页健康接口和下载页会保持一致。
+- 桌面安装包版本与网页同源：`build-win-app.mjs` / `build-win-installer.mjs` 都读取项目根 `package.json` 的 `version`，和 `/api/health` 显示值一致，不再单独使用 `packages/desktop/package.json` 的版本。发版时只改根版本，桌面 Setup、`desktop-release.json`、网页健康接口和下载页会保持一致。
 
 #### 23.3.7.13 v2026.11.26 桌面发布与服务器下载（2026-11-27）
 
 **目标**
 
 1. 根包、桌面包、`/api/health`、安装包和 `desktop-release.json` 统一为 `2026.11.26`；Git 标签和 Release 使用 `v2026.11.26`。
-2. 桌面安装包和便携包上传 GitHub Release，仓库可直接下载。
+2. 桌面安装包上传 GitHub Release，仓库可直接下载。
 3. 服务器升级后仍具备桌面下载能力：安装包不能只放在 `packages/desktop/release`，否则 `eab update` 整包替换 `packages` 时会丢失。
 4. 对话页增加显眼的「下载桌面端」入口，不再只藏在设置里。
 
 **实现**
 
-- `packages/desktop/scripts/build-win-installer.mjs`：构建后把 Setup、便携 zip、`desktop-release.json` 同步到数据目录；优先级为 `EAB_DESKTOP_RELEASE_DIR` > `EAB_HOME/desktop-release` > 仓库 `.eab-dev/desktop-release`。
+- `packages/desktop/scripts/build-win-installer.mjs`：构建后把 Setup 和 `desktop-release.json` 同步到数据目录；优先级为 `EAB_DESKTOP_RELEASE_DIR` > `EAB_HOME/desktop-release` > 仓库 `.eab-dev/desktop-release`。
 - `packages/server/src/routes/desktop-download.ts`：发布目录新增数据目录优先；本地无包时从 `EAB_DESKTOP_RELEASE_URL`（默认 `https://github.com/Jydsh/EAB/releases/latest/download`）读取 `desktop-release.json`，首次下载把 EXE 拉回数据目录并校验 SHA256，后续直接读本地。
 - `packages/server/public/chat.html` + `chat.js`：网页端顶栏新增 `#open-desktop-download`「下载桌面端」，桌面宿主隐藏；设置里的入口保留。
 - `.gitignore`：桌面 `release`、`installer/generated`、日志和 `node_modules` 不进 Git；桌面源码、安装器脚本和品牌资源进 Git。
@@ -4671,7 +4767,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 **验收**
 
 - `/api/health`、根 `package.json`、`packages/desktop/package.json`、安装包文件名和 `desktop-release.json` 的版本一致。
-- `/download/desktop` 显示 `v2026.11.26`，Setup 和便携包大小正确；`/api/desktop/update?currentVersion=2026.11.24` 返回 `hasUpdate=true`。
+- `/download/desktop` 显示 `v2026.11.26`，Setup 大小正确；`/api/desktop/update?currentVersion=2026.11.24` 返回 `hasUpdate=true`。
 - 重启服务、模拟 `eab update` 删除 `packages` 后，数据目录中的安装包仍可下载。
 - 清空数据目录后首次请求会回源 GitHub 并缓存，第二次请求直接走本地。
 
@@ -4691,9 +4787,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 - 发布目录扫描从“只挑 mtime 最新的 Setup”改为 `listSetupReleases()` 扫描 `EAB-Setup-*-x64.exe` 全部历史文件，按版本号倒序生成归档；每个归档独立计算或沿用清单 SHA256，`publishedAt` 优先读 `desktop-release.json`，否则取文件 mtime。
 - `GET /download/desktop/setup?version=<版本号>` 精确匹配发布目录中的历史包；找不到返回 404，不静默回落到最新版。无 `version` 参数时保持原行为，始终返回最新版，兼容桌面自动更新。
 - 页面客户端脚本用 `navigator.userAgentData` 的 `architecture` / `bitness` 与 UA 兜底识别 Windows、macOS、Linux、Android、iOS、HarmonyOS；Windows x64 高亮 `data-platform="windows-x64"` 并显示“当前设备”，Windows ARM64 提示先使用 x64 兼容包，非 Windows 设备把主按钮切到“查看平台支持计划”，同时保留 Windows 包下载入口。
-- 便携版也进入同一套归档：`listPortableReleases()` 扫描 `EAB-Desktop-Windows-x64.zip` 与 `EAB-Desktop-Windows-x64-<版本>.zip`，按版本倒序去重；固定名 zip 视为最新构建，带版本号副本保留历史。`build-win-portable.mjs` 每次压缩后额外复制一份带版本号 zip，`build-win-installer.mjs` 发布缓存同时同步固定名与版本号副本。
-- `GET /download/desktop/portable?version=<版本号>` 精确匹配历史便携包；无参数仍返回最新便携包，未知版本返回 404。
-- 当前发布目录只有 `EAB-Desktop-Windows-x64.zip`，没有更早的便携归档，因此现在页面显示“1 个归档”；从下一次版本构建开始，带版本号副本会持续累积并可独立回滚。
+- 2026-11-29 起便携版分发已移除：不再扫描或生成 `EAB-Desktop-Windows-x64*.zip`，下载页不显示便携版区块，`GET /download/desktop/portable` 返回 404；桌面端只通过 NSIS 安装包分发。
 
 **验收**
 
@@ -4701,9 +4795,8 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 - 浏览器标签显示 EAB 品牌图标而非默认圆点，标签标题保持“下载 EAB · 桌面版与移动端”；下载页控制台无品牌接口报错。
 - 版本档案同时出现 `v2026.11.26` 与 `v2026.11.24`，历史行带“历史”标记和独立下载链接。
 - `GET /download/desktop/setup?version=2026.11.24` 返回 `EAB-Setup-2026.11.24-x64.exe`，`content-length` 与文件一致；不存在的版本返回 404。
-- 便携版面板显示当前归档的版本、大小、日期、SHA256 和下载入口；存在旧便携归档时，面板底部列出“更早归档”，每条按 `?version=` 独立下载。
 - 平台矩阵同时呈现 5 个桌面端和 3 个移动端版本位，未发布平台只显示“规划中/预留通道”，不产生虚假下载入口。
-- `desktop-download.test.ts` 覆盖历史版本列表、按版本下载、历史便携包下载与未知版本 404；`pnpm typecheck` 通过；真实浏览器控制台无报错。
+- `desktop-download.test.ts` 覆盖历史版本列表、按版本下载和未知版本 404；`pnpm typecheck` 通过；真实浏览器控制台无报错。
 
 #### 23.3.7.15 定时任务页满宽与文案精简（2026-11-27）
 
@@ -5025,6 +5118,8 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 
 #### 23.3.7.27 桌面本机终端（2026-11-27）
 
+> 2026-11-28 起，本节描述的 `child_process` 管道方案已被 23.3.7.38 的 node-pty + xterm.js 真终端替换；底部输入框、固定 `PS> ` 提示符和逐行 `<div>` 输出均已移除。以下内容保留为历史记录。
+
 **目标**
 
 - 桌面版右侧“新标签页”补上「打开终端」胶囊，打开后在右侧工作台生成独立「终端」标签，和网页标签、云空间、审批、文件预览并列。
@@ -5323,7 +5418,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 **发布内容**
 
 - 定时任务：编辑/重新启用/物理删除、过期单次拦截、流式回复与钉钉过程面板、六种间隔单位、自定义连续时间选择器、可搜索回推目标、成功对勾与统计数字滚动。
-- 桌面端：本机 PowerShell 终端标签、版本档案下载中心、历史安装包/便携包独立下载、带版本号便携 zip 副本。
+- 桌面端：本机 PowerShell 终端标签、版本档案下载中心、历史安装包独立下载。
 - 员工端：960px 侧栏断点、定时任务窄屏单列、隐藏滚动条、分界线胶囊仅悬停/拖拽显示。
 - 图表：定时任务按投递渠道收窄，钉钉只使用 7 种原生图表。
 
@@ -5331,12 +5426,1011 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 
 - 根目录 `pnpm typecheck` 通过。
 - `pnpm test` 全量通过（259 个测试文件、1632 个用例），测试日志保存在 `.eab-dev/release-test-20261127.log`。
-- Windows 便携包和 NSIS 安装包使用 `2026.11.27` 构建，安装包、便携 zip、`desktop-release.json` 同步写入 `.eab-dev/desktop-release` 并上传 Release。
-- 安装包 `EAB-Setup-2026.11.27-x64.exe`，113074274 字节，SHA256 `8f5d4fd35c4ff880e5bd4c63ea0152ee949c76f6e81a251e1d7f9a5cca2b9f0e`；便携包 `EAB-Desktop-Windows-x64.zip`，158277244 字节，SHA256 `3e78fa647113274be2b883eba777797b0f62583924452b2ed50b4fdab6ebf17`。
+- NSIS 安装包使用 `2026.11.27` 构建，安装包和 `desktop-release.json` 同步写入 `.eab-dev/desktop-release` 并上传 Release；当时的便携包产物已于 2026-11-29 随便携分发一起移除。
+- 安装包 `EAB-Setup-2026.11.27-x64.exe`，113074274 字节，SHA256 `8f5d4fd35c4ff880e5bd4c63ea0152ee949c76f6e81a251e1d7f9a5cca2b9f0e`。
 - `/api/health` 返回 `2026.11.27`；`/download/desktop` 同时列出 `v2026.11.27` 与 `v2026.11.26`。
-- GitHub Release 资产包含源码 zip、Windows 安装包、便携 zip 和更新清单。
+- GitHub Release 资产包含源码 zip、Windows 安装包和更新清单；便携 zip 已删除。
 
-### 23.5 下一阶段（B1）
+#### 23.3.7.38 桌面本机终端升级为真实 PTY + xterm.js（2026-11-28）
+
+**替换原因**
+
+- 23.3.7.27 的 `spawn('powershell.exe')` + stdin/stdout 管道不是 TTY：提示符被强行固定为 `PS> `、关闭 `PSStyle`、前端剥离 ANSI 后把输出拆成逐行 `<div>`，底部另设输入框。
+- 该结构无法支持真实的 Tab 补全、↑↓ 历史、Ctrl+R、Ctrl+C、全屏 TUI、ANSI 颜色/光标、跨盘后的真实提示符，也无法让 `git`、`npm`、`python`、`ssh` 等交互式程序正常工作。仅删除底部输入框不会改变行为。
+- 改为 `node-pty` 真 PTY + `xterm.js` 终端模拟器：键盘、提示符、补全、历史、信号和重绘全部交给 shell，前端只负责显示和转发按键。
+
+**进程与数据流**
+
+- 主进程 `packages/desktop/main.mjs` 不再直接加载 node-pty。它用 `process.execPath` 加 `ELECTRON_RUN_AS_NODE=1` 启动独立子进程 `packages/desktop/terminal-host.mjs`，node-pty 只在子进程内加载，避免原生 PTY 影响主进程 IPC 消息循环。
+- 宿主协议是逐行 JSON：stdin 收 `create` / `input` / `resize` / `close` / `shutdown`，stdout 发 `{req,ok,id,pid,backend}` 结果与 `{event:'data',id,data}`、`{event:'exit',id,code,signal}` 事件，stderr 只写诊断。
+- 主进程把 PTY 输出按 12ms / 64KB 批量合并，通过 `eab:terminal-data` 推给渲染进程；`eab:terminal-create` 是 async `ipcMain.handle`，`preload.cjs` 用 `ipcRenderer.invoke`。
+- 关闭会话先 `taskkill /pid <pid> /T /F` 结束进程树，再 `term.kill()`；应用退出时统一 `destroyAllTerminals()` 与 `stopTerminalHost()`，避免残留 PowerShell。
+
+**Shell 与 PTY 后端**
+
+- 默认 shell 优先 PowerShell 7：`C:\Program Files\PowerShell\7\pwsh.exe`、`7-preview`、`%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`，其次 PATH 中的 `pwsh.exe`；找不到时回退 `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`。`isRealPowerShellPath` 排除 `\sandbox_runtime\` 与 `\Doubao\User Data\` 下的包装器。
+- 启动参数为 `-NoLogo -NoExit -Command <init>`；init 设置 UTF-8、静默进度条、PS7 的 `PSStyle.OutputRendering='Ansi'`，并把 `prompt` 固定为稳定格式 `PS <当前目录>> `，供主进程识别 Agent 命令是否结束；不强制 `-NoProfile`。
+- 宿主首次尝试 ConPTY，报错后缓存并回退 WinPTY。两者都是真实 PTY；当前本机 ConPTY 仍报 `Cannot launch conpty`，实际 backend 为 `winpty`，真实提示符、中文、颜色和光标序列均正常。
+
+**前端**
+
+- `chat.html` 终端面板只有 `div#terminal-xterm`，没有底部命令输入框；顶部保留「清屏 / 复制 / 重启 / 关闭」，底部保留快捷键提示。
+- `chat.js` 使用 `window.Terminal` 与 `window.FitAddon.FitAddon` 创建 xterm；`term.onData` 直接把按键数据写进 PTY，`term.onResize` 调 `terminalResize` 同步 cols/rows。
+- 键盘：Tab、↑↓、Ctrl+R、Ctrl+C 等由 xterm 原样发送；有选区时 Ctrl+C 复制、无选区时 Ctrl+C 中断；Ctrl+Shift+C 复制、Ctrl+V 或右键粘贴。
+- 尺寸：`FitAddon` + `ResizeObserver` 负责容器变化后的重算；另加 `window.resize` 兜底，窗口最大化/还原或拖动边框时重新 `fit`，避免 Electron 某些版本下 ResizeObserver 不随同一次布局触发。
+- `chat.css` 只保留 xterm 容器样式，隐藏 viewport 滚动条但保留滚轮滚动；xterm helper textarea 聚焦只改边框色，不画 outline 或外圈阴影。
+- xterm 静态资源 vendor 到 `packages/server/public/vendor/xterm/`；`packages/server/src/app.ts` 新增受限路由 `/vendor/xterm/:file`，只放行 `xterm.js`、`xterm.css`、`addon-fit.js` 与两份 LICENSE。
+
+**打包**
+
+- `scripts/build-win-app.mjs` 复制 `terminal-host.mjs`，并把 `node-pty` 的 `package.json`、`lib/`、`prebuilds/win32-x64/` 放进 `resources/app/node_modules/node-pty`；排除 `.test.js` 与 `.pdb`，避免多带约 23MB 调试符号。
+- 安装包复用应用目录的 `appDir`，因此安装版同样携带真终端运行时；`build-win-installer.mjs` 不需要重复复制。
+
+**验证**
+
+- Electron `--terminal-probe`：`ok:true`、`stage:"done"`、`backend:"winpty"`；捕获真实提示符、中文输出、`cd D:\` 后 `PS D:\>`、`$PWD.Path` 返回 `D:\`、`exit` 退出码 0，复制通过。
+- 真实桌面窗口：右侧「Windows PowerShell 本机」显示 `PS C:\Users\shq>`，状态「运行中 · PID 21316」，没有底部输入框；`term_mwzqo5mw_1` 会话由宿主 `session term_... backend=winpty` 启动。
+- 逐项按键：终端内直接输入 `echo 中文终端`；`cd D:\` 后提示符变 `PS D:\>`，`echo $PWD.Path` 返回 `D:\`；`Get-Chi` + Tab 补全为 `Get-ChildItem`；`cd C:\Windows\Sys` + Tab 补全为 `cd C:\Windows\System`；↑ 唤回上一条命令；`ctrl+c` 中断 `ping -t 127.0.0.1`，输出 Ping 统计并回到 `PS C:\Users\shq>`。
+- 交互式程序：输入 `node` 进入 Node.js v22.23.2 REPL，`1+1` 返回 `2`，`.exit` 回到 PowerShell。
+- 复制/粘贴：`term.selectAll()` 633 字符后 Ctrl+Shift+C 写入剪贴板；Ctrl+V 把 `echo 粘贴测试` 粘到提示符并正常执行。
+- 滚动：`1..60` 输出后滚轮上滚可查看历史行，滚动条隐藏但滚动有效。
+- 尺寸：终端 `cols=82 / rows=44`；容器收窄到 300px 后重算为 `cols=37`，恢复后回到 `cols=82`。
+- 打包验证：重打应用目录 152.2MB；用目录内 `EAB.exe` + `ELECTRON_RUN_AS_NODE=1` 启动 `resources/app/terminal-host.mjs`，成功 `create` 会话、输出「打包终端正常」、`cd D:\` 后 `PS D:\>`、ANSI 颜色序列存在、`exit` 退出码 0，证明 node-pty 预编译件已随包携带。
+- 本轮未重打 NSIS 安装包：构建时检测到 `C:\Program Files\EAB\EAB.exe` 正在运行，`build-win-installer.mjs` 主动中止；安装包下次构建会复用同一 `appDir` 并携带终端运行时。
+
+#### 23.3.7.39 终端按对话绑定，Agent 与用户共用同一 PTY（2026-11-28）
+
+**目标**
+
+- 右侧终端不再是一个全局伪终端，而是和网页标签、终端标签一样绑定当前对话：每个对话各自保存终端打开态、当前标签、PTY 会话、cwd 与 shell。
+- 切换对话时保存当前对话的终端状态并恢复目标对话的终端；切走只收起界面，不杀 PTY 进程，切回来仍是同一个 PID、同一段历史和同一个当前目录。
+- Agent 能使用终端全部能力：执行命令、读取输出、向交互式程序输入、发 Ctrl+C、关闭/重启；默认与用户共用同一个 PTY，不再另开一个后台黑框。
+
+**桌面主进程**
+
+- `main.mjs` 以 `chat_sessions.id`（草稿态用 `state.sessionId`）为归属键维护 `terminalByConversation` 与 `terminalSessions`。`createTerminalSession` 接收 `conversationId` / `resumeId`：同一对话直接复用；resume 命中时返回已有会话、历史与 cwd；新建时登记映射并执行 `trimTerminalSessions`。
+- 终端进程保留上限 `TERMINAL_RETAIN_LIMIT=4`，超出按 `lastActiveAt` 回收最久未用的会话；回收时结束 activeRun、关闭宿主 PTY，并清理子进程树，不影响当前对话。
+- 页面刷新不再销毁终端：原先 `did-start-navigation` 里的 `destroyAllTerminals()` 已移除。刷新后前端按会话快照 `resume`，PTY 和 PID 留在主进程里，屏幕用历史恢复。
+- 草稿落库后 `adoptTerminalSession` 把终端从临时会话 id 改挂到正式 `chat_sessions.id`；`closeTerminalSession` 统一清理映射、定时器、activeRun 与宿主会话。
+- 用户输入跟踪 `session.pendingInput`：用户可能在提示符里敲了半行，Agent 执行前按等量退格（`\x7f`）清掉，不再用 Ctrl+U。实测 WinPTY 会把 `\x15` 当可打印字符拼进命令，产生 `^Uecho` 这类错误。
+- Agent 命令结束识别不再依赖 OSC 633：WinPTY/Windows PowerShell 会过滤 ESC，OSC、`[Console]::Write` 的控制序列都到不了 pty 原始流。现在把 `prompt` 固定为 `PS <cwd>> `，主进程在每条命令的原始输出尾部匹配“输出后重新出现提示符”即结束本次 run，并从提示符解析 cwd。该方案在 WinPTY 下稳定，代价是 PowerShell 提示符不再跟随用户自定义主题。
+- 命令超时默认 120 秒，超时自动发 Ctrl+C；`detached:true` 最多等 180ms 就返回 running，交给后续 `send` / `read` / `interrupt` 处理长驻或交互程序。
+
+**Agent 工具与审批**
+
+- 服务端 `routes/tools.ts` 新增内置工具 `terminal`，动作包括 `open / ensure / run / exec / send / input / read / snapshot / interrupt / ctrl-c / close / restart`。要求桌面在线、`context.sessionId` 非空；`run` 的桥超时为命令超时加 15 秒。
+- `desktop-bridge.ts` 新增 `kind:'terminal'` 与 `terminalCall`，terminal job 异步执行，避免阻塞桌面桥。Agent 首次使用时自动 `openTerminalForConversation`，并向页面发 `eab:terminal-agent-open`，前端自动打开终端标签并 resume 同一个 PTY。
+- `tool-approval.ts` 把 `terminal` 加入命令执行类工具，并按动作审批：`run / send / input / close / restart` 属于可审批动作；`open / ensure / read / snapshot / interrupt` 免审。默认「按需确认」只拦风险命令，见 23.3.7.40。审批单与参数哈希绑定，只能核销一次，5 分钟过期，聊天内需有 `approval:decide` 权限。
+- 审批卡既通过全局 `publishChatEvent` 广播，也直接写入当前 POST SSE 流。前台回合进行中时全局事件流会主动丢弃同一条消息，只靠广播会导致卡片永远不出现；`onToolApprovalPending` 同时调用 `emitSse('approval', ...)` 后，卡片才会在回答气泡里实时出现。
+- 前端 `chat.js` 的 `createAiTurn` 增加 `.approval-slot`，`turn.approval(request)` 渲染工具名、参数摘要、过期时间与“允许执行 / 拒绝”；调用 `POST /api/chat/tool-approvals/:id/decide`，成功后更新卡片状态并打开终端标签。
+- `project.exec` 在桌面本地项目上不再直接执行命令，提示改用 `terminal`，避免同一台机器出现两个互不相知的命令执行通道。
+
+**前端按对话恢复**
+
+- `currentWorkbenchShell` / `emptyWorkbenchShell` 增加 `terminalOpen / terminalSessionId / terminalCwd / terminalShell`；`applyWorkbenchShell` 恢复终端 tab，`clearWorkbenchShell` 只清界面状态、不杀进程。
+- `restoreTerminalForSession` 在 `restoreBrowserTabsForSession` 中 await 调用；`discardDraftTerminal` 接入 `discardDraftSession` 与 `switchBrowserTabScope`；`adoptBrowserTabsForSession` 同时调用 `terminalAdopt`。
+- `startTerminalSession` 支持 `conversationId / resumeId / restoreHistory`；resume 时 `reset` 后写回历史，带切会话竞态保护。`openTerminalPane` 重新打开时用 `resumeId` 取历史。
+- `bindTerminalStreams` 新增 `onTerminalMeta` 更新 cwd/shell/pid 并持久化快照；新增 `onTerminalOpen`：Agent 在某个对话首次使用终端时，自动打开该对话的终端标签并接上同一 PTY。
+
+**真实窗口验收（2026-11-28）**
+
+- 按对话切换：当前 `东环线有多少人` 会话终端 PID `18220`；切到 `当前公司有哪些部门` 后 `#terminal-pane hidden=true`，旧会话快照仍保留 `terminalOpen:true, terminalSessionId:term_mwzsely8_1`；切回恢复 PID `18220`。
+- 刷新保留：修复 `did-start-navigation` 后刷新页面，终端 PID 仍为 `13364`，屏幕恢复到 `PS C:\Users\shq>`，没有重新创建进程。
+- Agent 审批与执行：向会话发送“在右侧终端执行命令 echo EAB终端联动测试并读取输出”。模型调用 `terminal`，界面自动打开终端并显示“本机终端 · 执行中”；回答气泡出现审批卡“本机终端 / action=run command=echo EAB终端联动测试”；点“允许执行”后命令写入右侧 PTY，屏幕出现 `echo EAB终端联动测试` 与 `EAB终端联动测试`，约 14.9 秒后工具返回，Agent 在同一条回答里给出输出并说明提示符已回显。
+- 新建 / 关闭 / 重启通道、切换会话恢复、页面刷新保留均已在本机桌面窗口验证；`node --check` 覆盖 `main.mjs`、`preload.cjs`、`chat.js`，根 `tsc -p tsconfig.json --noEmit` 通过。
+- 尚未重打安装包：`packages/desktop/release/EAB-Setup-2026.11.27-x64.exe` 仍不包含本轮按对话绑定与审批改动；版本号仍为 `2026.11.27`。
+
+#### 23.3.7.40 终端审批三档：始终询问 / 按需确认 / 全部允许（2026-11-28）
+
+**需求**
+
+- 每次 Agent 使用终端都弹审批太打扰。输入区新增终端审批选择：`始终询问`、`按需确认`、`全部允许` 三档。
+- 新对话默认 `按需确认`；用户手动切换后，选择保存在当前对话，刷新、切走再切回、网页端与桌面端都保持一致。
+- 这个选择只影响 `terminal` 工具，不改变其它工具、角色权限和 scope 校验。
+
+**数据与接口**
+
+- 迁移 `0107_chat_terminal_approval.sql` 给 `chat_sessions` 增加 `terminal_approval_mode TEXT NOT NULL DEFAULT 'smart'`，历史会话统一回填 `smart`。
+- `PATCH /api/chat/sessions/:id/terminal-approval` 保存当前会话选择，body `{mode: 'always' | 'smart' | 'allow'}`，校验 `chat:use` 和会话归属。
+- `GET /api/chat/sessions/:id/messages` 返回 `session.terminalApprovalMode`；前端打开会话时恢复胶囊和菜单选中态。
+- 草稿会话未落库时，选择先保存在前端；首条消息的 `/api/chat/messages` 带 `terminalApprovalMode`，由 `ensureSession` 写入新会话，避免“新对话先选全部允许、落库后又变回按需确认”。
+
+**三档语义**
+
+- `始终询问`：`run / send / input / close / restart` 都生成审批卡，读输出、打开终端、快照、中断仍免审。
+- `按需确认`：`run` 按命令风险判断。明确的只读命令直接执行，例如 `echo`、`dir`、`Get-ChildItem`、`Get-Content`、`git status`、`node --version`。可能改文件、联网、装软件、结束进程的命令仍弹卡，包括 `Remove-Item`、重定向 `>`、`Invoke-WebRequest`、`git push`、`npm install`、`Start-Process`、`taskkill`、关闭/重启终端等。`send / input` 默认不重复询问，避免进入 `node`、`python`、`ssh` 等交互程序后每敲一行都要批一次；但输入文本本身含删改文件、联网、装软件、结束进程的明显命令时仍会拦截。
+- `全部允许`：不再为终端动作生成审批卡，Agent 可直接写入同一 PTY、发送按键、关闭或重启；角色权限、工具 scope、桌面在线状态仍在审批门禁之前校验。
+- 命令风险判断按 `;`、`&&`、`||`、`|` 和换行拆段，只要有一段不是明确只读就按风险处理；未知命令、脚本调用、`$()`、反引号、重定向一律不自动放行。宁可多问一次，也不默认信任未知命令。
+
+**前端**
+
+- `chat.html` 在输入区「项目」胶囊旁新增 `#terminal-approval-chip` 与 `#terminal-approval-menu`；菜单向上展开，三项各带图标、标题、说明和勾选态。
+- `chat.js` 新增 `renderTerminalApprovalChip`、`renderTerminalApprovalMenu`、`setTerminalApprovalMode`；选择后 PATCH 保存，失败回滚并提示。`enterBlankDraft` 重置为 `smart`，`openSession` 按服务端 `terminalApprovalMode` 恢复。
+- 网页端和桌面端加载同一个 `chat` 页面与同一套 API，所以选择器、保存和恢复天然一致；桌面端只多了一层 `terminal` 的本机桥。
+
+**验收（2026-11-28）**
+
+- `packages/server/test/tool-approval.test.ts`：10 条通过；新增覆盖安全/风险命令识别、三档动作判断，以及 `ensureToolApproval` 在 `smart` 下跳过 `echo`、在 `smart` 下拦截 `Remove-Item`、在 `allow` 下全部跳过。
+- 新对话默认显示「按需确认」；发送“在右侧终端执行 echo EAB终端联动测试并读取输出”后没有审批卡，工具约 294ms 返回，说明安全命令已直接执行。
+- 新对话手动改为「全部允许」并发送 `echo`：没有审批卡，工具约 294ms 返回，会话落库 `terminal_approval_mode='allow'`，说明草稿首条消息能保留用户选择。
+- 将 `东环线有多少人` 会话切到「始终询问」，数据库 `terminal_approval_mode='always'`；切到别的会话再切回、以及整页刷新后，胶囊都恢复「始终询问」。再发 `echo EAB始终询问测试`，审批卡正常出现；点拒绝后卡片显示“已拒绝，这条命令不会执行”。
+- 菜单截图：`.eab-dev/terminal-approval-menu-20261128.png`；`node --check chat.js`、根 `tsc -p tsconfig.json --noEmit` 均通过。
+- 已知限制：风险判断是命令文本启发式，不是沙箱；用户选「全部允许」后终端命令的文件/网络影响由操作系统权限决定，EAB 不再逐条拦。旧安装包仍未包含本轮改动。
+
+#### 23.3.7.41 员工端工作对话：工作记录与五阶段轨道（2026-11-28）
+
+**目标与边界**
+
+- 员工端不再把一次任务压成“一问一答”：回答正文上方要能显示任务级耗时、真实工具轨迹和计划阶段，形成“任务头 → 轨迹 → 结论”的阅读顺序。
+- 过程必须来自真实事件与运行快照，不能由模型另外写一份“过程日志”。没有工具、没有计划的普通问答不显示任务卡，避免形式大于内容。
+- 本轮先做 P0/P1：P0 消费现有 `chat_messages.meta_json`；P1 给 `agent_plan_steps` 增加阶段。跨消息任务、等待授权时长、验收证据模型留到 P2，不在本轮伪造。
+
+**P0：任务卡与真实轨迹**
+
+- `chat.js` 增加 `formatRunDuration`、`runPanelHtml`、`runStepHtml`、`runStepKind`、`runKindSummary`。单行步骤复用 `toolInlineLabel()`，例如“读取某文件 · 全文 N 行”“编辑某文件 · +N −N”；展开详情复用 `toolDetailHtml()`。
+- 任务头以任务级时钟“已处理 X”为主，计划标题只在有显式标题时作为次级信息，状态/进度靠右；工具耗时之和只在旧消息缺少 `timing.wallMs` 时显示为“工具合计”，不冒充任务总耗时。
+- 运行中每秒更新计时；`done` 用服务端 `timing.wallMs` 校准，`fail/stop` 固定失败或停止态；进入澄清等待时停止计时，避免把用户等待算进执行耗时。
+- 历史消息默认策略：运行中或步骤 ≤6 展开；历史长任务 >6 步折叠，点任务头可展开。计划工具 `plan.write / plan.step` 本身从执行轨迹中过滤，避免把“写计划”当成业务动作。
+- `chat.ts` 以 `turnStartedAt` 为基准记录 `runStartedAt / runFinishedAt / timing.wallMs`；只有本回合确实调用过计划工具时才读取当前计划，防止把上一轮计划错误挂到当前消息。`meta` 写入 `plan`，`done` 同时回传计划快照和运行时间。
+
+**P1：五阶段轨道**
+
+- 迁移 `0108_agent_plan_phase.sql` 给 `agent_plan_steps` 增加 `phase TEXT NOT NULL DEFAULT ''`；历史步骤留空，表示不套固定阶段。
+- 阶段枚举固定为 `requirements / design / development / testing / acceptance`。`plan.write` 的步骤 schema 增加可选 `phase`，同时接受“需求梳理 / 方案设计 / 开发实现 / 测试验证 / 验收交付”等中文别名；服务端不认识的值留空，不推测伪造。
+- 系统提示只在工程、设计、开发、测试、交付类任务要求模型填 `phase`；普通查询、文书、单一小文件读写不硬套五阶段。
+- 前端 `runPhasesHtml()` 按真实步骤归属计算五个节点的状态：失败优先，其次执行中、部分完成、完成；没有对应步骤的阶段显示空心“未规划”，不显示成已完成。没有 `phase` 的旧计划继续回退为无边框步骤文本。
+- 阶段轨道是低对比横向节点：6px 状态点 + 11px 标签 + 1px 连接线；完成态只加深点和文字，不做大面积填色；执行中仅点脉冲。它与任务头、工具轨迹共用同一层级，不新增第二张卡。
+- `chat-events.ts` 增加 `ChatLivePlanEvent`，`plan.write / plan.step` 成功后同时写本地 SSE 与全局事件总线；网页收到 `plan` 事件先更新运行快照，再更新当前实时气泡，刷新或远端回合结束时仍以 `meta.plan` 为准。
+- `meta` 增加 `planId / planKey`，消息级 `runId` 与计划 ID 可直接对应，避免历史消息只能靠标题猜计划。
+
+**P1.5：工作叙述式头部（2026-11-28）**
+
+- 任务头从“标题 + 状态点”改为“已处理 X 分 Y 秒”为主信息：时间用 13px、任务标题降为 11.5px 次级信息；无显式计划标题时不再用“执行过程”占位。
+- 头部下方增加 1px 虚线分界，完成态、运行态和折叠态都保留；折叠后只留“已处理时钟 + 虚线”，不再露出工具列表。
+- 工具动作行去掉集中式竖线缩进，改为与正文左对齐的“13px 图标 + 动作名”单行；完成后不再逐条显示耗时，只有执行中/失败显示状态，避免抢正文。
+- 终端动作的轨迹文案从工具名“本机终端”改为真实命令，例如“运行 ping 127.0.0.1 -n 6”；普通读取、编辑、搜索继续复用 `toolInlineLabel()` 的具体路径与结果。
+- 旧计划的圆角胶囊改为无边框步骤文本，保留“计划”前缀与状态点；五阶段轨道继续低对比横向连接，不另造容器。
+
+**验收（2026-11-28）**
+
+- P0：真实计划任务完成后任务头显示“共用时 13 秒 / 5/5 步”（P1.5 后统一改为“已处理 13秒”），刷新页面后计划、耗时、步骤仍完整恢复；折叠后任务头高度 30px，展开恢复。
+- P1：真实五阶段任务完成后显示“已处理 36 秒 / 5/5 步”，五个节点均为完成态；等待过程中曾出现 `0/5 步`、五节点 pending，随后 `plan` 事件把节点与计数推进到 `5/5`，证明不是前端假进度。
+- 数据库核对：最新计划五步 `phase` 分别为 `requirements / design / development / testing / acceptance`，旧计划五步 `phase=''`；页面上前者渲染五阶段轨道，后者渲染五段无边框步骤文本。
+- P1.5 运行态：真实终端任务显示“已处理 9秒 / 执行中 / 1 个动作”，动作行为“运行 ping 127.0.0.1 -n 6 / 执行中”；完成后同一任务固定为“已处理 17秒 / 已完成 / 1 个动作”，动作行只保留命令，不再显示逐条耗时。
+- P1.5 折叠态：任务头（含虚线）高度 37.8px，`.run-body` 高度 0、`aria-expanded=false`；展开后恢复动作行。桌面宽 1367px 下任务区宽 742.4px，虚线完整横跨，无横向溢出。
+- P1.5 历史回退：旧计划仍渲染 5 段无边框步骤文本，`.run-phase` 为 0；新计划渲染 5 个 `.run-phase`、`.run-plan-step` 为 0。
+- `packages/server/test/agent-plan.test.ts` 5 条、`prompt-compiler.test.ts` 14 条通过；`node --check chat.js`、根 `pnpm typecheck` 通过。
+- 截图：`.eab-dev/taskcard-p15-20261128.png`（五阶段头部与虚线）、`.eab-dev/taskcard-p15-tools-20261128.png`（动作行）、`.eab-dev/taskcard-p15-running-20261128.png`（运行/完成态）、`.eab-dev/taskcard-p15-collapsed-20261128.png`（折叠态）、`.eab-dev/taskcard-p15-old-plan-20261128.png`（旧计划回退）。
+
+**已知限制**
+
+- P1.5 只完成视觉与文案编排，动作行仍集中在回答正文之前；要让动作真正落在对应段落之间，需要服务端在工具开始时记录 `answerOffset`，前端按偏移切分正文，旧消息无偏移时继续回退当前结构。
+- 仍是“一轮消息 = 一个任务卡”，跨多轮任务、后台子 Agent 完成后的时长、等待用户授权的真实耗时尚未合并；这些需要 P2 的 `task_runs / task_steps / task_artifacts`。
+- 五阶段是规范枚举，不是所有任务都必须有五段；某阶段没有计划步骤时明确显示空心，不能用后续工具事件反推阶段。
+- 工具步骤尚未按 `phase` 分组，当前阶段轨道与工具轨迹是同一任务卡里的两层信息；按阶段归组需要服务端在工具事件上携带 `phase/stepSeq`。
+- 旧消息没有 `meta.plan` 时只能显示工具轨迹和“工具合计”，不能精确恢复当时计划。
+
+#### 23.3.7.42 员工端工作对话：统一工作记录时间线（2026-11-28）
+
+**目标与判断**
+
+- 用户要的不是“把思考挪到工具上方”，而是让思考和工具动作成为同一条工作记录里的事件：每一段思考、每一次工具调用都有发生时刻，真实先后一眼可读。
+- 统一记录只使用服务端事件与运行快照，不由前端猜测“这段思考属于哪个工具”。旧消息没有时间线时继续回退旧的思考面板 + 工具轨迹，避免历史对话被新结构破坏。
+- 视觉按“树蕨”处理：一条极细时间主干贯穿整次任务，节点标记事件，思考是从主干伸出的可展开枝，工具动作是同一主干的短枝；不画树形插画，不新增卡片，不把过程铺成正文。
+
+**事件模型与排序**
+
+- 新增 `packages/server/src/chat-timeline.ts`，定义 `AgentTimelineReasoningItem / AgentTimelineToolItem / AgentTimelineItem`；每条事件至少包含 `kind / id / seq / round / atMs / answerOffset`，思考带 `text`，工具带 `toolId / name`。
+- `buildAgentTimeline()` 负责合并、排序和统一编号：按 `atMs` 升序；同一毫秒内思考先于工具；工具之间保留原 trace 顺序；排序后重新生成连续 `seq`。
+- 思考总量默认上限 8000 字符，超出截断并保留省略号，避免 `meta.reasoning` 与时间线双份大文本把消息元数据放大。
+- `chat.ts` 在每轮模型结果返回后记录思考段，`atMs` 取“本轮第一段思考真正到达”相对 `bodyStartedAt` 的偏移，而不是请求发出时刻；这样实时气泡与 done 回放的 `+Xs` 一致，不会在完成时突然跳回 `+0s`。`answerOffset` 取本轮开始时的正文长度；创建工具 trace 时写入 `round / atMs / answerOffset`。`meta`、SSE `done` 与非流式 `message` 都返回 `timeline`。
+- `chat-runs.ts` 的 `ChatRunSnapshot` 增加 `timeline`；实时 reasoning 增量合并为同一段，工具起点同步写入，页面刷新或 SSE 重连后仍能按真实顺序恢复。
+
+**前端渲染与布局**
+
+- `chat.js` 增加 `normalizeRunTimeline / visibleRunTimeline / formatRunOffset / runReasoningPreview / runCotHtml / runFlowItemHtml / runTimelineHtml / runTimelineCounts`；历史回放只读 `rich.timeline`，实时回合维护 `workTimeline`。
+- 时间列使用 `+0s / +11s / +1:03`；同秒事件靠序号兜底。思考项是 `<details class="run-cot">`，头部保留“思考 / 思考中”、预览和箭头，正文可展开；工具项复用 P1.5 的动作行。
+- 任务头计数扩展为“N 段思考 · M 个动作”；只有思考、只有工具、计划任务三种情况分别显示对应计数，不把计划工具当成业务动作。
+- `chat.css` 增加 `.run-flow / .run-flow-item / .run-flow-time / .run-flow-node / .run-flow-main / .run-cot` 一组样式：30px 时间列 + 10px 节点列 + 自适应内容列；1px 主干、6px 事件节点、4px 横向短枝；思考正文使用浅品牌色左引线与极浅渐变底，展开高度上限 260px。
+- 完成态节点保持低对比，运行中的最后一段思考节点使用品牌色低频呼吸，工具运行/失败分别用中性色和失败色；`prefers-reduced-motion` 下关闭动画。窄屏 620px 以下收窄时间列，不隐藏时间与节点。
+
+**验收（2026-11-28）**
+
+- 真实两段思考 + 两次终端任务：任务头显示“已处理 20秒 / 已完成 / 2 段思考 · 2 个动作”；时间线依次为 `+0s 思考`、`+11s 运行 ping 127.0.0.1 -n 2`、`+13s 运行 ping 127.0.0.1 -n 3`、`+15s 思考`，顺序与真实事件一致。
+- 刷新页面后同一消息仍按上述顺序回放；思考段默认折叠，点开后正文完整显示；页面不再为这条消息额外渲染独立思考面板，旧消息仍保留原回退结构。
+- 单工具任务显示“已处理 10秒 / 已完成 / 1 个动作”，时间线为 `+3s 运行 ping 127.0.0.1 -n 4`，说明没有思考时不会伪造思考段。
+- 时间戳稳定性：同一段思考在实时运行中显示 `+8s`，任务完成后仍是 `+8s`，不会因为回放而跳回 `+0s`；运行中最后一段思考标记 `is-live / 思考中`，工具节点显示为运行态。
+- 计划任务与旧计划消息未出现重复思考：计划阶段轨道、旧步骤文本仍按 P1.5 路径渲染。
+- `packages/server/test/chat-timeline.test.ts` 3 条通过，覆盖严格时序、同毫秒思考优先且工具原顺序不丢、空事件过滤与思考截断；`node --check chat.js`、根 `pnpm typecheck` 通过。
+- 截图：`.eab-dev/taskcard-p16-timeline-20261128.png`（单工具时间线）、`.eab-dev/taskcard-p16-timeline-expanded-20261128.png`（思考展开态）、`.eab-dev/taskcard-p16-timeline-collapsed-20261128.png`（刷新后折叠回放）、`.eab-dev/taskcard-p16-timeline-running-20261128.png`（运行态）、`.eab-dev/taskcard-p16-timeline-stable-20261128.png`（完成后时间戳不变）。
+
+**已知限制**
+
+- `answerOffset` 已写入思考与工具事件，正文按偏移切分已由 23.3.7.43 落地；本节的统一时间线只负责事件顺序，正文切分与动作行交错的边界见下一节。
+- 实时思考的自动展开策略仍保守：运行中只显示一行预览和“思考中”，需要用户点开查看全文；后续可按思考长度或首次工具调用自动展开一次。
+- 一轮消息仍对应一个任务卡；跨轮任务、子 Agent 后台完成、等待授权耗时还没有合并到同一条时间线。
+- 旧消息没有 `timeline` 时不能反推真实顺序，只能保留旧的上下结构；这是有意的兼容边界，不用前端时间猜测补齐。
+
+#### 23.3.7.43 员工端工作对话：正文段插入工作记录（2026-11-28）
+
+**目标与判断**
+
+- 豆包式工作记录不是“过程在上、回答在下”的两段式，而是正文边写边发生：先写一句判断，运行工具，再写下一句，再运行工具，最后收束。EAB 需要在同一条时间主干上按 `answerOffset` 插回这些正文段，让“正文 → 动作 → 正文”成为真实发生顺序。
+- 服务端已经记录每个事件的 `answerOffset`，不再新增一套正文事件或改写模型输出；前端只把最终正文按偏移切开，动作之后的内容继续留在末尾回答块，避免把整段长回答塞进可折叠的任务记录。
+- 这是粗粒度交错：工具前的正文进工作记录，最后一次动作之后的正文仍作为结论块。正文段不是“工具”，不应带时长或运行态；视觉上用“正文”标签和空心节点把它们与思考、工具区分开。
+
+**前端实现**
+
+- `chat.js` 新增 `splitRunAnswerTimeline(input, tools, text)`：过滤非法/计划工具后，按每个事件 `answerOffset`（UTF-16 正文偏移）把文本切段；切出的非空文本生成 `kind:'answer'` 的前端派生项，`seq` 继承其后事件，`atMs:null`，不改服务端 timeline；返回 `{ timeline, tail, tailOffset, inline }`。
+- `normalizeRunTimeline` 接受 `answer`；`visibleRunTimeline` 只保留有文本的正文段；正文段不进入“思考 / 动作”计数，任务头仍显示 `N 段思考 · M 个动作`。
+- `runFlowItemHtml` 增加正文行：时间列显示“正文”，节点改为空心小点，内容复用 `renderAnswer` 与 `.answer-text` 的 Markdown 排版；正文行没有运行态、没有时长、没有 hover 动作。
+- 历史回放 `historyAiBubble` 先切分再渲染：`runCard` 接收派生后的 timeline，回答块只渲染 `tail`；只有正文段、没有尾部正文时不再输出空 `.answer-text`。
+- 实时 `createAiTurn` 的 `renderRunPanel` 使用切分后的 timeline；`renderStreamingAnswer` 按 `tailOffset` 裁掉已进入工作记录的正文；工具事件完成后立即重绘一次回答块，把工具前正文从下方“搬回”时间线。`reset()` 同时清空 `workTimeline`，避免澄清续跑复用旧任务记录。
+- `chat.css` 增加 `.run-flow-time.is-answer / .run-flow-node.is-answer / .run-flow-item.is-answer::after / .run-answer`：正文标签 9px 低对比、空心 5px 节点、更短的横向枝、正文保持 13.5px/1.75 行高；不新增卡片、底色或左侧竖线，保持树蕨主干的低噪声。
+
+**验收（2026-11-28）**
+
+- 真实任务“先说明回环检查 → ping -n 2 → 再说明第二次检查 → ping -n 3 → 三段汇总”在 `8787` 完成：任务头 `已处理 26秒 / 已完成 / 3 段思考 · 2 个动作`；时间线依次为 `+8s 思考`、`正文 我先检查本机回环地址…`、`+12s 运行 ping -n 2`、`+14s 思考`、`正文 第一次检查通过；接着做第二次检查…`、`+16s 运行 ping -n 3`、`+19s 思考`，最后三段落回末尾回答块。
+- 刷新页面后同一条消息按相同顺序回放，正文段仍在对应动作之前，没有重复正文，也没有把思考面板重新渲染成独立块。
+- `node --check chat.js` 通过；本轮未改服务端时间线类型与测试，`chat-timeline.test.ts` 3 条仍通过；`pnpm typecheck` 通过。
+- 截图：`.eab-dev/taskcard-p17-inline-20261128.png`（完成态正文交错）、`.eab-dev/taskcard-p17-inline-reload-20261128.png`（刷新回放）、`.eab-dev/taskcard-p17-cot-expanded-20261128.png`（思考展开与正文段并存）、`.eab-dev/taskcard-p17-inline-running-20261128.png`（运行态正文已在动作之前）、`.eab-dev/taskcard-p17-final-20261128.png`（最终版 completed 回放）。
+
+**已知限制**
+
+- 正文切分依赖服务端 `answerOffset` 与前端正文完全一致；模型收尾被门禁重写成不同文本时，偏移可能落在新文本的近似位置，前端按“尽量不越界”截断，必要时回退为尾部正文。
+- 正文段是前端派生项，不进入消息持久化；刷新后靠服务端 timeline + 最终正文重新切分，若旧消息没有 `timeline` 或没有 `answerOffset`，仍回退为完整回答块。
+- 子 Agent 内部思考与工具已在 23.3.7.44 并入父任务卡的子分支；23.3.7.43 只负责父时间线的正文段。
+- 工具前的正文在折叠态不可见；这是“工作记录可折叠”的代价。当前默认对 6 步以内任务展开，长任务需要用户点开才能看到夹在动作之间的正文。
+
+
+#### 23.3.7.44 员工端工作对话：子 Agent 侧枝并入父工作记录（2026-11-28）
+
+**目标与判断**
+
+- 父任务卡只显示一次 `agent_spawn`，团队进度卡另有一套子 Agent 列表；用户要看清“谁在什么时候思考、跑了什么工具”，必须把子 Agent 过程挂回父工作记录，而不是再开一张并列任务卡。
+- 子 Agent 不是新的顶层任务，也不改写父时间线事件模型：在父 `agent_spawn` 动作行下面挂一段独立、默认折叠的侧枝。父层保留“派发”动作，子层保留它自己的真实顺序。
+- 历史与实时共用同一份结构：历史从父消息 `meta.subflows` 回放；实时优先用团队面板的 `subagent` 状态投影，服务端 `subflow` SSE 作为补充。刷新后不依赖内存，长任务也不把 `meta` 撑爆。
+
+**服务端记录与持久化**
+
+- 新增 `packages/server/src/chat-subflows.ts`：`ChatSubflowBranch` 保存 `key / childId / title / parentKey / status / startedAt / updatedAt / timeline / tools`；`applySubflowEvent` 按 `reasoning → 合并连续思考`、`tool → 只记一次并建运行态`、`tool_result → 回填状态与摘要`、`done → succeeded/failed/cancelled`、`question → waiting` 归并事件；`serializeSubflows` 按 `startedAt` 排序，最多 12 个分支、每支 48 条时间线、24 个工具、单段思考最多 6000 字符。
+- `chat-runs.ts` 的 `ChatRunSnapshot` 增加 `subflows`，`noteChatRunSubflows` 只更新运行快照；`chat-events.ts` 增加 `ChatLiveSubflowEvent` 并加入 Redis 跨实例白名单。
+- `routes/chat.ts` 增加 `syncSubflowMeta` / `readSubflowsForParent`：后台子 Agent 每次事件先写入父进度卡 `meta.subflows`，父消息绑定后同时写入父消息；父消息最终 `meta` 与 `done` SSE 都带上 `subflows`。
+- 分支按 `agent_spawn` 的 `tasks[].key` 归位；`tasks` 既可能是数组，也可能是模型直接给的 JSON 字符串，两种都要解析。
+
+**前端渲染**
+
+- `chat.js` 增加 `normalizeSubflows`，子层时间线复用 `normalizeRunTimeline`，工具复用 `normalizeRecoveredToolCalls`；`runSubflowsForTrace` 按 key 匹配，只在最后一个派发动作接住未按键匹配的分支，避免重复。
+- 分支用 `<details class="run-subflow">`：摘要行是空心节点、标题、`N 段思考 · M 个动作`、状态和 chevron；展开体是同一套 `runTimelineHtml`，但缩进更深、时间更小、节点更小、颜色更淡。
+- 实时 `createAiTurn` 维护 `subflowView`；`subagent` 事件到达后，从团队面板的 `agentRuns` 投影出 `key / title / status / timeline / tools`，写入当前父回合；`subflow` SSE 按 `runId` 精确匹配，匹配不到时退回当前父回合。历史 `historyAiBubble` 直接读 `rich.subflows`。
+- 父任务结束时，仍停在 `waiting/running` 的子分支显示“未完成”，避免父卡已完成、子卡还写“等待答复”的状态矛盾；子层不跑独立计时器，时间标签相对分支 `startedAt`，保持低噪声。
+- `chat.css` 增加 `.run-subflows / .run-subflow / .run-subflow-head / .run-subflow-node / .run-subflow-body` 与子层 `.run-flow-item` 的更小尺寸；620px 媒体查询下子层进一步压缩为 `20px 8px 1fr`、主干 `23px`、横枝 `26px`。
+
+**验收（2026-11-28）**
+
+- 真实任务“并行两个子 Agent，各跑 `ping 127.0.0.1 -n 1`，先说明再执行”在 `8787` 完成：父任务卡 `已处理 33秒 / 已完成 / 1 段思考 · 1 个动作`，派发动作下出现 `寅虎（回环检查 A -n 1）` 与 `卯兔（回环检查 B -n 1）` 两条子分支；卯兔展开后是 `+… 思考` 与终端动作，按真实顺序排列。
+- 实时路径已验证：任务运行中分支随 `subagent` 事件出现并更新状态，不再等刷新；刷新后从 `meta.subflows` 回放同样两条分支，父层和子层顺序一致。
+- 服务端新增 `packages/server/test/chat-subflows.test.ts` 3 条：思考合并/工具回填/结束状态；同一工具只记一次、晚到结果回填；序列化稳定顺序与 `waiting/failed` 状态。`pnpm test packages/server/test/chat-subflows.test.ts` 3/3 通过，`pnpm typecheck` 通过，`node --check chat.js` 通过。
+- 截图：`.eab-dev/taskcard-p18-subflow-20261128.png`（历史回放，父任务卡内嵌两条子分支、第一条展开）、`.eab-dev/taskcard-p18-live-20261128.png`（实时任务完成态，分支随 `subagent` 事件出现，卯兔分支展开显示思考与“向父 Agent 提问”）。
+
+**已知限制**
+
+- 子 Agent 正文 `content` 与父子问答正文已由 23.3.7.45 并入侧枝；本节只保留思考/工具基线。
+- 分支按 `key` 合并同一子 Agent 的多次尝试的问题已由 23.3.7.45 按 `attempt` 拆分。
+- 父任务卡折叠时子分支不可见，这是嵌套折叠的预期代价；子分支默认折叠，长任务需手动展开。
+- 实时投影依赖团队面板已收到同一条 `subagent` 事件；若页面在子 Agent 启动后才打开，先以刷新后的 `meta.subflows` 为准。
+
+
+#### 23.3.7.45 员工端工作对话：子 Agent 正文/问答、attempt 与状态收口（2026-11-28）
+
+**目标与判断**
+
+- 23.3.7.44 的侧枝只显示子 Agent 的思考与工具，和豆包真实任务轨迹相比仍缺“它说了什么、问了什么、父 Agent 怎么回”。P1.9 把子 Agent 正文、向父 Agent 提问、父 Agent 回应、最终汇报按真实发生顺序放进同一侧枝，不新开任务卡。
+- 同一子 Agent 重试不能被并成一条混乱分支；父卡结束、子 Agent 仍在跑、子 Agent 稍后失败，这三种状态要在服务端和前端说同一种话。
+- 视觉仍沿用 23.3.7.44 的树蕨式层级：子层不新增卡片、底色或运行态动画；正文和问答只替换节点标签与文字，保持低噪声。
+
+**服务端记录与持久化**
+
+- `chat-subflows.ts` 新增 `ChatSubflowAnswerItem`（`kind:'answer'`，带 `label`）与 `ChatSubflowTimelineItem = AgentTimelineItem | ChatSubflowAnswerItem`；`ChatSubflowBranch.timeline` 改为联合类型。
+- `appendAnswer(branch, event, atMs, label, mergeWithPrevious)` 把连续 `content` 合并成同一段“正文”，单段最多 6000 字符；`content → 正文`、`question → 提问`、`guidance → 回应`、`report → 汇报`。`statusOf` 为 `report` 增加 `failed/cancelled` 映射。
+- `settleSubflows(branches, now)` 只把仍为 `running/waiting` 的分支改为 `failed`，不改时间线与工具记录。`routes/chat.ts` 在父消息落库时，仅当 `parentTeamProgress.state !== 'running'` 才收口；后台子 Agent 仍在跑时保留真实 `running/waiting`，避免父卡先显示“已完成”就把子分支误判失败。
+- 父消息 INSERT 后先 `syncSubflowMeta(...)` 把收口后的分支写回进度卡和父消息，再 `linkTeamProgressToParent(...)`，避免 link 用未收口快照覆盖。
+- 分支表内部键改为 `branchMapKeyOf(event)`：首轮用任务 key，`attempt > 0` 用 `${key}#${attempt}`，同一子 Agent 重试事件不再合并；`serializeSubflows` 输出 `attempt`，排序按 `startedAt → key → attempt`。
+- `ChatSubflowEvent` 与 `ChatSubflowBranch` 都增加 `attempt`；服务端不推断 attempt，只认子 Agent 事件里真实带上的值。
+- 新增进程内 `liveSubflowBranches`（按 `parentRunId` 共享，引用计数释放）：后台 `backgroundEmit` 与父 Agent 的 `agent_message` 回应共用同一张分支表。父 Agent 发送 guidance 时不再只广播团队面板，而是先 `applySubflowEvent(...guidance)` 把“回应”和 `running` 写回分支，再 `serializeSubflows` / `syncSubflowMeta` / 发布 `subflow`，避免侧枝永远停在“等待答复”。
+
+**前端渲染**
+
+- `normalizeRunTimeline` 保留 `label`；正文行时间列显示 `item.label || '正文'`，复用 `.run-flow-time.is-answer`。`runSubflowCounts` 增加正文计数，摘要可显示 `2 段思考 · 2 个动作 · 3 段正文`。
+- `liveSubflowsForParent` 除思考/工具外，也读取团队面板 `thread` 的 `content / report / question / guidance / answer`，映射到侧枝 `answer` 项；`chat-subflows.ts` 的 `answer` 项与前端投影语义一致。
+- `normalizeSubflows` 保留 `attempt`；`liveSubflowsForParent` 从 `agentRuns` 投影 `attempt`。分支标题在 `attempt > 0` 时显示 `（第N次）`，`data-subflow-key` 与 `data-subflow-attempt` 同时存在，便于展开状态按 `key#attempt` 找回。
+- `renderRunPanel` 在重绘前收集 `.run-subflow[open]` 的 `key#attempt`，重绘后按同一键重新打开；实时子分支更新不会把用户已经展开的侧枝重新折叠。该保持只在页面内重绘有效，整页刷新后不持久化。
+- 新增 `parentTeamProgressView`：`setParentTeamProgress` 后把 `teamRunning` 作为 `active` 传入 `renderRunPanel`；历史 `historyAiBubble` 读取 `rich.teamProgress.state`，团队进度仍 `running` 时任务头保持“执行中”，避免父消息先落库、子 Agent 还在跑时显示“已完成”。
+
+**验收（2026-11-28）**
+
+- 真实任务“并行两个子 Agent，各先说明再执行 `ping -n 1`，缺终端就提问”在 `8787` 的新任务卡呈现：父卡 `已处理 1分16秒 / 执行中 / 1 段思考 · 1 个动作`，派发动作下两条分支：`未羊（回环检查1） 2 段思考 · 2 个动作 · 3 段正文 等待答复`、`子鼠（回环检查2） 1 个动作 · 2 段正文 等待答复`。
+- 展开未羊后依次为 `+1:31 思考` → `正文 我先查一下当前会话是否有可用的终端/命令执行工具。` → `+1:33 搜索工具目录` → `+2:21 思考` → `正文 本机终端工具可用，我现在执行 ping 127.0.0.1 -n 1 检查回环连通性。` → `+2:33 向父 Agent 提问` → `提问 …`；历史回放 `meta.subflows` 同样保留正文与问答标签。
+- 620 CSS 视口下读取到的几何：对话列 620、任务卡 588、父工作记录 445、分支摘要行 459；分支标题 `90 / scrollWidth 90`、计数 `129` 与 `86`、状态 `38`，无横向溢出；子分支网格为 `20px 8px 1fr`。该轮像素截图受浏览器合成层影响没有捕到文字层，620 的像素截图不作为有效证据，布局以 DOM 几何核验。
+- 服务端 `chat-subflows.test.ts` 由 3 条扩到 6 条，覆盖正文/问答、未完成收口、attempt 拆分；6/6 通过。`pnpm typecheck` 通过，`node --check chat.js` 通过。
+
+**已知限制**
+
+- 子 Agent 的 `done` 最终文字没有进入侧枝，避免与最后一段 `content` 重复；是否还要作为“汇报”行展示，尚未拍板。
+- 子分支展开状态只在页面内重绘保持；整页刷新后回到默认折叠。跨刷新保持已由 23.3.7.46 承接。
+- 服务端 `settleSubflows` 的“父消息先落库、后台子 Agent 后失败”路径已有实现与单测，但尚未用真实后台任务复验；同一 `attempt` 拆分也只有单测，没有真实重试任务截图。
+- 620 窄屏只有 DOM 几何验收，没有有效像素截图；若后续需要视觉签字，需换一种不丢失文字层的截图方式补齐。
+
+
+#### 23.3.7.46 员工端工作对话：子 Agent 侧枝展开跨刷新保持（2026-11-28）
+
+**问题**
+
+23.3.7.45 的展开保持只在 `renderRunPanel` 重绘前收集 `.run-subflow[open]`，同一页面内的实时更新不会折叠用户打开的分支；但整页刷新后历史气泡重新渲染，所有侧枝回到默认折叠。用户正在看一条长分支时刷新，会丢失阅读位置。
+
+**实现**
+
+- 前端以父消息 `messageId` 为归属，在 localStorage 键 `eab.chat.runSubflowOpen.v1:<messageId>` 里记录该消息下展开的 `key#attempt` 集合；单条最多 32 个，空集合删除键，避免长会话把存储塞满。
+- `historyAiBubble` 渲染前调用 `readRunSubflowOpen(options.messageId)`，把集合传给 `runPanelHtml`；渲染链 `runTimelineHtml → runFlowItemHtml → runSubflowsHtml → runSubflowBranchHtml` 逐层透传，恢复时直接给 `<details>` 输出 `open`，不靠渲染后异步点开。
+- `bindToolToggles` 对每条 `.run-subflow` 只绑一次 `toggle`；展开/收起后读取该父消息当前所有 `[open]` 分支，写回同一存储键。监听器在事件发生时读 `node.dataset.messageId`，所以服务端回填消息 ID 后再展开/收起也能写入。
+- 删除消息时按 `result.deletedIds` 清理对应存储键，避免留下没有归属对象的孤儿记录。
+- 不新增服务端字段或数据表：这是单设备的阅读位置，不是任务事实，不改变 `meta.subflows`，也不跨设备同步。
+
+**验收（2026-11-28）**
+
+- taskT 父消息 `msg_2a2af439-51de-437d-9e5f-baf4a8dab085`，展开 `ping-1`（未羊）后整页 reload：`ping-1 open=true`、`ping-2 open=false`；再收起后 reload：两条都 `false`。
+- 从设置页切回 `chat?company=c1&cb=taskT` 完整导航后仍恢复展开；截图 `.eab-dev/taskcard-p110-persist-final-20261128.png`（1367×964）。
+- 静态版本 `chat.js?v=20261128subflowopen2` 返回 200；控制台唯一 4xx 是未启用的 `/api/dev/personas` 404，没有脚本报错。
+
+**已知限制**
+
+- 只记子 Agent 侧枝的展开状态；父任务工作记录整体的展开/收起仍未持久化。
+- 记录属于当前浏览器与设备；换设备、清站点数据或隐私模式不保留。
+- 实时气泡在拿到服务端 `messageId` 之前展开的侧枝，刷新后不保证恢复；消息 ID 回填后再次展开/收起才会写入。历史回放与任务完成后的查看不受影响。
+
+
+
+#### 23.3.7.47 员工端工作对话：任务卡默认收起与终端能力边界（2026-11-28）
+
+**问题**
+
+用户对照豆包运行态提出两点：任务卡默认收起，收起后仍保留一条会随执行推进不断变化的最新动作；本机终端只在 EAB 桌面端存在，网页端不应该出现这项能力。
+
+此前 `runPanelHtml` 与 `renderRunPanel` 都是 `active || stepCount <= 6` 默认展开，运行中尤其容易把整条轨迹铺开；折叠后只留任务头，没有“最新动作”行。终端工具虽然执行时会因为桌面桥不在线而失败，但 `toolSpecsForActor` / `searchToolCatalog` 没有按桌面来源过滤，网页端的工具目录仍然会给出 `terminal`，模型会先尝试再被拒绝。
+
+**实现**
+
+- `runPanelHtml` 与 `renderRunPanel` 的 `defaultExpanded` 改为 `false`：任何新任务卡默认收起，只有用户主动展开后才显示完整计划与轨迹；`renderRunPanel` 仍保留“当前已展开则继续展开”的页面内选择。
+- 收起态头部只留任务时钟，`title / state / count / sep` 在 `.run-panel.is-collapsed` 下隐藏；虚线下方新增 `.run-collapsed` 单行动作，右侧自带 `›`，点它与点任务头一样展开。
+- `runCollapsedPreview` 从 `visibleRunTimeline` 的最后一个真实事件取摘要：工具取 `runStepLabel`（终端显示命令、文件读取显示路径、编辑显示 `+N −N`、网页读取显示 URL）；正文取首行预览；没有事件时回退到计划中当前步骤，再回退到“已完成任务”。任务完成后跳过尾部思考，优先保留最后一条工具或正文，避免收起行变成空泛的“已完成任务”。活动态且没有更具体的工具/正文事件时显示“思考中”；该文案由 23.3.7.51 修正，本节最初写的“继续处理任务”已不再使用。
+- 每次 `renderRunPanel` 重绘都会重新计算收起行；思考分段、正文增量、工具开始/完成各自触发重绘，因此收起行会随最新事件变化，不靠定时器轮询。
+- 终端能力在目录层和执行层双重门控：`toolSpecsForActor` 仅在 `desktopOrigin === true` 时保留 `terminal`；`searchToolCatalog` 与 `tool.search` 沿用同一来源；`executeTool` 在审批和并发之前直接拒绝非桌面来源。`routes/chat.ts` 从 `x-eab-desktop` 得到 `desktopOrigin`，父回合传给 `executeTool`，并在派生子 Agent/后台子 Agent 时透传 `desktopOrigin` 与 `desktopDeviceId`；子 Agent 不再出现“桌面端派出去却拿不到终端”的空档。
+- 网页端输入区的“终端审批方式”胶囊最初按 `desktopBrowserHost` 隐藏；23.3.7.51 起网页端也显示，只用于预先设置，终端执行仍要求同账号桌面桥在线；23.3.7.52 起该胶囊收进输入区“…”更多设置；23.3.7.54 又把该设置改为“…”主菜单 + 右侧二级选项。
+
+**验收（2026-11-28）**
+
+- 网页端 `chat?company=c1`：`.terminal-approval-picker` 为 `hidden=true / display:none`；`chat.js?v=20261128collapsed4` 加载成功；历史任务卡全部 `is-collapsed has-preview`，`.run-body` 为 `display:none`，`.run-collapsed` 为 `flex`。
+- 历史长任务 taskT 收起态只显示 `已处理 1分16秒` + `并行子 Agent`；点开后恢复 `执行中 / 1 段思考 · 1 个动作` 和完整时间线，收起后回到单行；截图 `.eab-dev/taskcard-p111-collapsed-20261128.png`（1367×963）。
+- 新任务“分三轮读取 example.com / example.org / example.net”：收起态 `已处理 12秒` + `读取 https://example.net`；展开后依次为 `+3s 读取 example.com`、`+5s 思考`、`+3s 正文`、`+5s 读取 example.org`、`+8s 读取 example.net`，最后三行汇总；截图 `.eab-dev/taskcard-p111-expanded-20261128.png`。该任务验证了收起行取的是最后一个真实动作，而不是固定摘要。
+- `tool-search.test.ts` 扩到 13 条：网页端目录与 `tool.search` 都不出现 `terminal`，桌面来源目录与搜索都出现，网页端直接调用执行层被拒绝并返回“只在 EAB 桌面端可用”；13/13 通过。`pnpm typecheck`、`node --check chat.js` 通过。
+- 补充验证 `+5s` 思考、`+3s` 正文来自同一任务的展开轨迹；收起态只在任务时钟推进和事件重绘时更新，不额外制造动画。
+
+**已知限制**
+
+- 任务卡整体的展开/收起只保持当前页面内，不跨刷新持久化；23.3.7.46 只管子 Agent 侧枝，不覆盖父任务卡。
+- 收起行是前端派生摘要，不写入 `meta`；刷新后按同一份 timeline/tools 重新计算，不保证与断线前的最后一帧逐字相同。
+- 桌面端子 Agent 继承来源与设备已接线，但尚未用真实桌面端“父 Agent 派子 Agent 跑终端”的端到端任务复验；网页端禁止终端已由单测覆盖。
+- 终端能力按请求标记选择目录，真正执行还需要同账号桌面桥在线；网页端隐藏后不会借用其他已在线桌面。
+
+#### 23.3.7.48 员工端对话：消息操作、反馈与对话延续（2026-11-28）
+
+**问题**
+
+员工端此前只有“重试 / 删除”两条消息动作，缺豆包式消息操作：复制、朗读、点赞/点踩、追问、转为文档、在新对话中继续、反馈与举报，也没有可写入数据库的评价与举报记录。用户对照豆包截图要求补齐这些能力，并且必须落成真实功能，不能只摆图标。
+
+**需求与交互**
+
+- 用户消息悬停显示“复制 / 在新对话中继续 / 编辑后重发 / 更多”；AI 回答显示“复制 / 朗读 / 有帮助 / 没帮助 / 在新对话中继续 / 更多”。删除不再占用内联栏，只放在“更多”菜单。
+- AI 更多菜单：追问、转为文档编辑、在新对话中继续、反馈与举报、删除；用户更多菜单初版为追问、在新对话中继续、编辑后重发、撤回、删除，后续 23.3.7.49 按豆包收敛为“引用 / 删除”。菜单项与右键菜单共用同一套定位和关闭逻辑。
+- 复制用户消息取正文；复制 AI 回答取去掉引用、按钮和元信息的纯文本。复制后按钮短暂显示“已复制”。
+- 点赞/点踩是互斥的持久评价：点赞直接切换；点踩首次弹出原因（不准确 / 不完整 / 没有帮助 / 格式问题 / 其他 + 补充说明），已选中再点取消。刷新或重新进入会话后按服务端记录恢复按钮状态。
+- 举报独立于评价：原因（不准确 / 有害内容 / 侵权或隐私 / 其他 + 说明）单独提交，不覆盖已有点赞/点踩；已举报的消息在菜单中显示“已举报”并禁用。
+- 追问把原消息正文压成一行、截 180 字，以 `> 引用` 放到输入框顶部，保留已有草稿并在末尾补“追问：”，随后聚焦到末尾。
+- 转为文档生成 Markdown：标题取上一条用户消息或回答首行，文件名带 `YYYYMMDD-HHMMSS`，写入工作区“对话导出/”，并自动打开右侧文件面板进入编辑态。
+- 在新对话中继续：从当前会话新建空白草稿，并挂上上一段会话的“对话历史 常驻引用”；首条消息落库前引用仍然有效。
+- 朗读优先服务端语音；未配置语音模型或员工关闭服务端语音时退回浏览器 `SpeechSynthesisUtterance` 中文朗读。按钮支持开始、暂停、继续和停止，状态写入 `aria-label / aria-pressed / data-tip`。
+
+**实现**
+
+- 新增 `0110_chat_message_feedback.sql`：`chat_message_feedback` 以 `message_id + user_id` 唯一，保存 `rating up/down`、原因、详情和更新时间；`chat_message_reports` 单独保存举报，不与评价共用行。
+- `routes/chat.ts` 新增 `PUT /api/chat/messages/:id/feedback` 与 `POST /api/chat/messages/:id/report`，均只允许评价 AI 回答，并按当前公司与员工校验消息归属；历史消息接口返回当前员工的 `feedback` 与 `reported`。删除消息时按 400 条一批清理两张表，避免留下孤立评价。
+- `chat.js` 新增 `MESSAGE_ACTION_ICONS`、`messageFooterMarkup`、`ensureMessagePayload`、`messageCopyText`、`copyAnswerText`、`syncMessageFeedback`、`saveMessageFeedback`、`openMessageFeedbackDialog`、`openMessageReportDialog`、`beginFollowUpFromMessage`、`answerDocumentName`、`exportAnswerToDocument`、`continueInNewChat`。`appendMessage` 把历史 `feedback / reported` 写进节点 dataset 和按钮状态。
+- 历史消息节点偶发缺少 `chatMessage` 属性，但 `dataset.messageId` 与按钮状态正常；统一用 `ensureMessagePayload` 从 dataset、角色、气泡正文和时间重建最小 payload，复制、评价、举报、菜单、反馈弹层与内联点击都走这层兜底，避免旧消息操作报错。
+- `openWorkspaceFile` 的文本/Markdown 分支在 `mode:'edit'` 且具备 owner 时调用 `beginWorkspaceEdit()`，转出的 `.md` 才能直接进入编辑态，而不是只做只读预览。
+- 朗读按钮改为常驻图标；服务端音频路径在按钮上挂 `onclick` 负责暂停/继续/停止，浏览器兜底路径也挂同一套切换。内联点击在 `dataset.speaking === 'true'` 且存在 `onclick` 时直接交给按钮自身，不再以空文本重入 `speakAnswer`，修复二次点击无法暂停的问题。
+
+**验收（2026-11-28）**
+
+- `chat-message-feedback.test.ts` 2/2：覆盖点赞→点踩→取消、历史恢复、用户消息拒绝评价、举报持久化、删除后 feedback/report 两表清空；`pnpm typecheck` 与 `node --check packages/server/public/chat.js` 通过。
+- 历史会话：用户消息悬停 4 个图标；AI 回答 6 个图标，更多菜单完整；复制后 `data-tip` 变为“已复制”。
+- 点赞后 `dataset.feedbackRating=up`、按钮 `is-active`、`aria-pressed=true`；再点取消清空；点踩选择“不完整”并填说明，刷新后仍恢复 `rating='down'`。数据库确认存在 `rating='down', reason='不完整'`。
+- 举报“不准确 + 第二轮没有给出页面标题”后 `dataset.reported=1`，菜单变“已举报”且 disabled；数据库 report 行存在。`COUNT(*)` 复查 feedback 1 行、report 1 行。
+- 转文档生成 `对话导出/请分三轮读取网页标题：第一轮只读 https e-20261128-161921.md`（文件 id `01M8GKSJ1J2EM8CEHZR6J071SJ`），右侧文件面板显示“编辑中”，正文以 `# 请分三轮读取网页标题...` 开头。
+- 在新对话中继续后出现“对话历史 常驻引用”chip；发送“引用对话里最后一轮读的是哪个网址？只回答网址。”后 5 秒回答 `https://example.net`，证明引用在首条消息前保留并被模型读到。
+- 追问后输入框出现 `> 第一轮完成：...` 引用块与末尾“追问：”，原有草稿保留且焦点落到末尾。
+- 朗读点击后 `data-tip=暂停朗读`、`aria-pressed=true`、浏览器 `speechSynthesis.speaking=true`；再点后 `paused=true`、`aria-label=继续朗读`，再点恢复朗读。
+- 截图：`.eab-dev/msg-actions-p112-20261128.png`、`msg-user-actions-p112-20261128.png`、`msg-user-menu-p112-20261128.png`、`msg-menu-p112-20261128.png`、`msg-feedback-p112-20261128.png`、`msg-report-p112-20261128.png`、`msg-branch-p112-20261128.png`。
+
+**已知限制**
+
+- 评价与举报只接受 AI 回答；用户消息只能复制、追问、编辑、撤回或删除。
+- 举报原因与点踩原因当前是产品预置项，是否完全符合公司合规口径尚未拍板。
+- 删除会直接清理消息、评价与举报，不提供回收站或撤销。
+- “在新对话中继续”引用的是整段上一会话，尚未按轮次裁剪；上下文成本需要继续观察。
+- 转为文档当前只产出 Markdown；需要 Word 样式需另做导出器。
+- 历史消息 payload 兜底只重建最小字段；依赖完整 `chatMessage` 的旧路径仍需继续排查。
+- 浏览器朗读是服务端语音不可用时的兜底，音色与停顿取决于本机语音包。
+
+#### 23.3.7.49 消息记忆入口与用户菜单收敛（2026-11-28）
+
+**问题**
+
+对照豆包截图还有两处不一致：AI 回答把“长期记忆 · 想起了 N 条”直接挂在正文后面，打断阅读；用户消息三个点打开后仍有多项菜单。豆包的做法是把记忆收进消息操作栏，用“参考的记忆”图标按需展开；用户消息菜单只保留“引用 / 删除”。
+
+**实现**
+
+- `MESSAGE_ACTION_ICONS` 新增 `memory` 图标；AI 操作栏在“没帮助”之后固定放一个 `data-memory-reference` 按钮，默认 `hidden`，只有本轮确实带长期记忆或历史会话命中时才显示，`data-tip="参考的记忆"`。
+- 历史回答的 `historyAiBubble` 不再把 `memoryCard` 拼进 `evidenceHtml`；记忆面板仍生成在 `.memory-slot` 里，但该容器始终 `hidden`，只作为数据源。`answer-evidence` 的显隐只看知识库来源和附件。
+- 实时回答的 `setMemorySources` 同步改为只写数据、不显示正文后的记忆面板，并调用 `refreshMemoryReference(node)`。`node.chatMemory` 统一保存 `{ longTerm, hits, scope }`，历史消息在 `appendMessage` 时从 `rich` 归一化。
+- 新增 `#memory-popover` 与 `showMemoryPopover`：从隐藏的 `.memory-slot` 读取 `.memory-title / .memory-summary / .memory-body`，按面板生成“参考的记忆”浮层；点图标打开，点关闭、点外部、滚动或 Esc 关闭。`aria-expanded` 与按钮 active 态同步。
+- 用户消息菜单在 `showMessageMenu` 内单独分支：只输出“引用（`followup`）+ 删除”，不再渲染标题、分支、编辑后重发和撤回；AI 菜单保持原有五项。引用仍复用 `beginFollowUpFromMessage`，把消息压成一行插入输入框。
+- `.memory-popover` 采用 360px 上限、最大 340px 高、内部滚动，沿用低对比边框与阴影；记忆条目继续复用 `.memory-item / .ltm-reason`，不新造一套视觉。
+
+**验收（2026-11-28）**
+
+- `chat.js?v=20261128memicon1` / `chat.css?v=20261128memicon1` 加载成功；`node --check chat.js` 通过。
+- 有长期记忆的回答：`.memory-slot` 为 `hidden=true`，页面可见文本不再包含“长期记忆 · 想起了 1 条”；AI 操作栏为 7 个图标，多出的一个是“参考的记忆”。
+- 点击记忆图标后浮层标题为“参考的记忆”，长记忆示例显示“长期记忆 · 想起了 1 条 / 事实 · 公司 0.65 / 词面命中 2 个词 · 公司 · 重要性 0.50”；会话记忆示例显示“参考了 2 段本会话记忆”。点关闭后浮层 `hidden=true`。
+- 用户消息三个点菜单只有“引用 / 删除”两项；点“引用”后输入框写入 `> :8787` 与末尾“追问：”，菜单关闭且焦点落到输入框。
+- 截图：`.eab-dev/msg-memory-icon-20261128.png`、`msg-memory-popover-20261128.png`、`msg-user-menu-compact-20261128.png`。
+
+**已知限制**
+
+- 记忆图标只在当前消息确实有召回时出现；没有记忆的回答不会显示空入口。
+- 浮层内容取自当前消息的隐藏记忆面板，若旧历史没有 `longTermMemoryRecall / memoryHits`，就不会出现入口。
+- 记忆浮层当前只读，不提供从消息直接删除某条记忆的入口；删除仍走“我的记忆”。
+
+#### 23.3.7.50 消息底部两行排布与 AI 菜单去标题（2026-11-28）
+
+**问题**
+
+豆包的消息底部先显示时间，悬停时在时间下方再展开操作栏；EAB 原来把时间和操作栏放在同一行，操作按钮出现时与时间横向挤在一起。AI 更多菜单还保留了消息预览标题，和豆包“菜单只列操作”的做法不一致。
+
+**实现**
+
+- `.msg-footer` 从横向 flex 改为单列 grid：`width:max-content`、`grid-template-columns:max-content`；`.msg-time` 固定第 1 行并右对齐，`.msg-actions` 固定第 2 行并左对齐。
+- `min-height:44px` 预留两行高度；操作栏继续用透明度过渡显示/隐藏，悬停只改变可见性，不改变消息高度，因此列表不会抖动。
+- `showMessageMenu` 的 AI 分支不再渲染 `.session-menu-title`，同时删除只为该标题服务的 `text / preview` 局部变量；AI 菜单从“追问、转为文档编辑、在新对话中继续、反馈与举报、删除”直接开始。用户分支仍只有“引用 / 删除”。
+- 静态版本升级为 `chat.css?v=20261128footer1` / `chat.js?v=20261128footer1`。
+
+**验收（2026-11-28）**
+
+- 用户消息底部：时间 `14:34` 在气泡右下方第 1 行，悬停后四个操作图标出现在第 2 行左侧；`.msg-footer` 实测 `112×44`，`opacity=1 / visibility=visible`，操作行不覆盖气泡。
+- AI 消息底部：时间 `14:35` 在第 1 行右侧，7 个操作图标在第 2 行左侧；`.msg-footer` 实测 `196×44`，记忆图标仍在“没帮助”之后。
+- AI 更多菜单可见文本为“追问 | 转为文档编辑 | 在新对话中继续 | 反馈与举报 | 删除”，`.session-menu-title=false`；用户菜单仍为“引用 | 删除”。
+- `node --check packages/server/public/chat.js`、`pnpm typecheck` 通过。
+- 截图：`.eab-dev/msg-footer-two-row-realhover-20261128.png`、`msg-footer-ai-realhover-20261128.png`、`msg-menu-no-title-20261128.png`。
+
+**已知限制**
+
+- 本版两行排布固定预留 44px；23.3.7.51 已按反馈撤销，时间改为跟在“更多”后并默认隐藏。
+- 操作栏在触屏上仍依赖点击消息后的焦点态；本轮只验收了鼠标悬停。
+
+#### 23.3.7.51 时间入口、思考中状态与网页端终端审批设置（2026-11-28）
+
+**问题**
+
+用户标注指出三处：消息时间是独立一行且默认可见，应该排到悬停操作栏的“更多”之后，并且默认不显示；运行中的折叠行一直写“继续处理任务”，模型在思考时没有“正在工作”的反馈；终端审批设置只在桌面端出现，网页端看不到，网页端打开菜单还会被输入框的 `backdrop-filter` 裁切。
+
+**实现**
+
+- `.msg-footer` 恢复单行 flex，宽度 `max-content`、高度 28px；DOM 顺序保持“操作图标 → 时间”，时间自然落在“更多”之后。`.msg-time` 默认 `opacity:0`、`pointer-events:none`，仅在 `.msg:hover` 或 `.msg:focus-within` 时显示，避免默认占一行。
+- `runCollapsedPreview` 的 reasoning 分支和“没有时间线事件”的 active 兜底都改为 `思考中`；完成态仍为 `已完成任务`。`runCollapsedPreviewHtml` 给运行中的折叠行加 `is-active`，图标做 1.6s 低对比呼吸，`prefers-reduced-motion` 下关闭动画。
+- 终端审批胶囊不再按 `desktopBrowserHost` 隐藏，网页端也显示并更新三档状态；`.terminal-approval-picker`、`.terminal-approval-menu` 提升到 40/60 层。
+- `.composer-box:has(.terminal-approval-menu:not([hidden]))` 临时移除 `backdrop-filter`，菜单关闭后恢复；否则 Chromium 会把向上展开的浮层裁在输入框内。
+- 静态版本升级为 `chat.css?v=20261128p114d` / `chat.js?v=20261128p114d`。
+
+**验收（2026-11-28）**
+
+- 默认消息时间 `opacity=0`；悬停后用户消息时间为 `17:04`，位于“更多”右侧；AI 消息时间 `17:14` 同样位于“更多”右侧，底部行高 28px。
+- 新建“只回复两个字：收到。”任务，1 秒时收起行为“思考中”，`is-active=true`；完成后切为“已完成任务”，正文为“收到”。
+- 网页端输入区可见“按需确认”胶囊；点开后完整显示三档说明，不再被裁切；“始终询问”切换成功、再切回“按需确认”成功。菜单关闭后 `backdrop-filter` 恢复为 `blur(12px) saturate(1.08)`。
+- `node --check packages/server/public/chat.js`、`pnpm typecheck` 通过。
+- 截图：`.eab-dev/msg-time-after-more-20261128.png`、`msg-ai-time-after-more-20261128.png`、`run-thinking-label-20261128.png`、`web-approval-chip-20261128.png`、`web-approval-menu-20261128.png`。
+
+**已知限制**
+
+- 网页端只保存终端审批偏好，真正执行终端仍要求同账号桌面桥在线；网页本身没有终端能力。
+- 触屏没有 hover，时间依赖 `focus-within` 才出现；本轮只验收了桌面鼠标。
+- 输入区网页端审批胶囊在本节验收后由 23.3.7.52 收进“…”更多设置，不再单独占位；审批能力与三档状态不变。
+
+#### 23.3.7.52 输入区低频入口收进“…”更多设置（2026-11-28）
+
+**问题**
+
+23.3.7.51 让网页端终端审批胶囊恢复显示后，输入框左侧同时出现 `+ / 模型 / 思考 / 项目 / 终端审批` 五个入口，横向过挤，也偏离豆包“主操作留在输入框、低频设置收进三点菜单”的信息组织。用户提交浅灰圆角三点按钮截图，明确要求按这个图标收纳。
+
+**实现**
+
+- 输入区新增 `#composer-overflow`：30×30 浅灰圆角按钮，内部三颗 3px 圆点；按钮带 `aria-haspopup="menu"`、`aria-expanded` 和动态 `data-tip`，提示当前项目与终端审批状态。
+- 新增 `#composer-more-menu`，向上展开，宽 320px、最大高 `min(420px, calc(100vh - 180px))`，分“项目”和“终端审批方式”两段，中间用虚线分隔；窄屏 `right:0` 防出屏。
+- CSS 只隐藏 `.composer-left > .space-picker` 与 `.composer-left > .terminal-approval-picker`；`+ / 模型 / 思考` 保持原位。菜单打开时 `#composer-more` 的展开态与浅灰背景同步。
+- 项目段不另写一套列表：`renderComposerMoreMenu()` 调用现有 `renderSpaceMenu()`，把 `#space-menu` 的 HTML 复制进 `#composer-more-projects`，再给副本重新绑定 `assignConversationToProject()` / `beginNewLocalProject()` / `assignConversationSpace('cloud')`；字段、桌面在线标记、创建新项目和不使用项目都沿用原逻辑。
+- 审批段由 `TERMINAL_APPROVAL_META` 生成三档 `menuitemradio`，显示图标、名称、说明与选中勾；点击后复用 `setTerminalApprovalMode()`，关闭菜单、更新隐藏胶囊状态并保存到会话。
+- `renderComposerMoreState()` 在项目已选时给三点按钮加 `has-context` 小绿点，并把项目名写进 tooltip；`renderSpaceChip()` 与 `renderTerminalApprovalChip()` 都调用它，项目或审批变化后无需重开菜单即可同步。
+- `positionComposerMoreMenu()` 打开时按输入框整体顶边重算 `bottom` 与 `max-height`，菜单底边停在 `.composer-box` 上方 8px，不覆盖输入文字；窗口尺寸变化时重算。
+- 点击菜单外部、按 `Esc`、选择项目或审批后统一 `hideComposerMoreMenu()`；`Esc` 关闭后焦点回到三点按钮。`.composer-box:has(.composer-more-menu:not([hidden]))` 同样临时移除 `backdrop-filter`，避免向上浮层被裁切。
+- 静态版本升级为 `chat.css?v=20261128p115b` / `chat.js?v=20261128p115b`。
+
+**验收（2026-11-28）**
+
+- 输入框左侧只剩 `+`、模型选择、思考强度和 `…`；`.space-picker` 与 `.terminal-approval-picker` 的 `offsetWidth=0`。三点按钮可见，初始 tooltip 为“更多输入设置 · 终端审批：按需确认”。
+- 点开菜单完整显示：项目段有 `cs / 桌面在线` 与“不使用项目”，审批段为“始终询问 / 按需确认 / 全部允许”，当前档带勾；菜单矩形 `320×343.8`，底边距 `.composer-box` 顶边 8px（实测 7.99px），不覆盖输入文字，也未被裁切。
+- 点“全部允许”后菜单关闭，tooltip 与隐藏胶囊标签同步为“全部允许”；再打开选“按需确认”成功回退。
+- 点项目 `cs` 后菜单关闭，`space-chip-label` 变为 `cs`，三点按钮出现 `has-context`，tooltip 变为“更多输入设置 · 项目：cs · 终端审批：按需确认”；再选“不使用项目”恢复为“项目”，小绿点消失。
+- `node --check packages/server/public/chat.js`、`pnpm typecheck` 通过。
+- 截图：`.eab-dev/composer-overflow-final2-20261128.png`。
+
+**已知限制**
+
+- 当前只收纳“项目”和“终端审批”，思考强度、模型选择仍留在输入框；是否继续下沉需按实际拥挤程度决定。
+- “创建新项目”入口复用了原菜单逻辑，本轮只验收项目选择与不使用项目，未在网页端完成新建项目全流程。
+- 三点按钮在项目已选时显示小绿点，审批非默认档不单独标点，只通过 tooltip 和菜单勾选表达，避免一个点承载两种含义。
+- 23.3.7.54 已按豆包参考把本节的单层平铺菜单改成两级菜单；本节 320px 单层菜单与截图仅作历史记录。
+
+#### 23.3.7.54 输入区“…”改为主菜单 + 二级选项（2026-11-28）
+
+**问题**
+
+23.3.7.52 把项目列表和三档审批一次平铺进 320×343.8 的面板，视觉上仍是一个大设置清单，没有豆包“先选设置类别，再展开具体选项”的层级。用户再次提交豆包截图，指出当前设计有问题：三点菜单应先出现对应选项，选项下面还要有二级选择。
+
+**实现**
+
+- `#composer-more-menu` 缩成 208px 主菜单，去掉“更多设置”标题，只保留两行：`项目`（右侧显示当前项目名或“不使用项目”）和`终端审批`（右侧显示“始终询问 / 按需确认 / 全部允许”）。每行 44px 高，由 22px 图标、14px 标签、11px 当前值、12px 右箭头组成；当前展开行用浅绿底和品牌色图标。
+- 新增 `#composer-more-flyout` 二级面板，宽 372px，内含两个互斥列表：`#composer-more-projects` 与 `#composer-more-approval`。点击主菜单行调用 `openComposerMorePanel(panel)`，只显示对应列表，并把该行 `aria-expanded=true`。
+- 二级审批选项加高到 58px：28px 图标、14px 标题、12px 说明和 16px 选中勾，恢复豆包截图里的“图标 + 标题 + 灰色说明 + 右侧勾”结构；项目行加高到 40px，保留项目名、桌面在线标记、路径和“不使用项目”勾选。
+- `positionComposerMoreFlyout(row)` 把二级面板放到主菜单右侧 8px，优先与当前行顶部对齐；内容过高时整体上移，底边与主菜单底边一起停在 `.composer-box` 顶边上方 8px，最大高 420px 并内部滚动。宽度按 `min(372px, 100vw - 24px)` 收敛，右侧不够时向左回退，避免出屏。
+- 再次点击同一行收起二级面板；点击外部关闭整个菜单；按 `Esc` 第一次只关二级面板，第二次关主菜单并把焦点还给三点按钮；窗口尺寸变化时同时重算主菜单和当前二级面板。
+- `renderComposerMoreState()` 同步主菜单两行的当前值、按钮 tooltip 和小绿点；项目或审批落库后无需重开菜单即可更新。
+- 静态版本升级为 `chat.css?v=20261128p116d` / `chat.js?v=20261128p116d`。
+
+**验收（2026-11-28）**
+
+- 点 `…` 主菜单矩形 `208×101.6`，文本为“项目 / cs / 终端审批 / 按需确认”；不再直接展示审批三档。
+- 点“终端审批”行后，二级面板 `372×217`，右边缘距主菜单 8px，底边 `832.6` 与主菜单一致，距 `.composer-box` 顶边 `840.6` 为 `7.99px`，不覆盖输入框；三档选项均显示图标、标题、说明，当前“按需确认”带勾。
+- 点“项目”行后，二级面板 `372×97.4`，显示 `cs / 桌面在线` 与“不使用项目 ✓”；主菜单行保持浅绿展开态。
+- 点“全部允许”后整个菜单关闭，`#composer-more-approval-value` 与 tooltip 同步为“全部允许”；再次打开选择“按需确认”成功回退。
+- 点项目 `cs` 后菜单关闭，`#composer-more-project-value` 变为 `cs`，tooltip 为“更多输入设置 · 项目：cs · 终端审批：按需确认”；再选“不使用项目”恢复。
+- `node --check packages/server/public/chat.js`、`pnpm typecheck` 通过。
+- 截图：`.eab-dev/composer-nested-menu-p116d-20261128.png`、`composer-nested-projects-p116d-20261128.png`。
+
+**已知限制**
+
+- 本轮只做“点击展开”，没有做豆包式的悬停自动展开；避免鼠标经过主菜单时二级面板频繁跳变。
+- 极窄视口下二级面板只能按视口宽度收敛，可能压住主菜单一部分；桌面 1367px 已验收，620px 触屏未验收。
+- 主菜单目前只有“项目 / 终端审批”两类，没有豆包里的“技能 / 插件”；EAB 输入区尚未接入对应入口。
+
+
+#### 23.3.7.53 任务卡动效：连续动作、高度展开与完成收束（2026-11-28）
+
+**问题**
+
+对照豆包任务轨迹，EAB 已有任务卡、思考、工具、五阶段和子 Agent 侧枝，但运行时的三处观感不像“正在工作”：展开/收起用 `display:none` 硬切；每次 SSE 事件整块替换 `innerHTML`，折叠行的最新动作会跳变，展开态已读行也会丢失视觉位置；完成时图标和状态直接静默换掉，没有收束。用户要求先把豆包这套设计拆透，再做同级实现。
+
+**拆解**
+
+- 豆包收起态不是摘要卡，而是“任务时钟 + 最新动作”两层信息，最新动作随思考、工具、正文推进实时变化；收起态不展示标题、状态和计数。
+- 展开态是一条树状时间线：左侧相对时间，中间节点，右侧动作文本；思考、工具、正文按发生顺序穿插，工具行还能继续展开参数与结果。
+- 高级感来自低对比配色、细小线性图标、状态连续和克制的动画，不是动画数量多。
+- 思考只展示可公开的思考摘要，不把模型内部完整推理原样摊开；EAB 的“思考”保持同一口径。
+
+**实现**
+
+- `runCollapsedPreview` 改为返回 `{ icon, label, kind, active }`：活动态且最后事件为思考时为 `think / 思考中`；工具与正文按最后事件；完成且没有时间线事件时为 `done / 已完成任务`。`runCollapsedPreviewHtml` 输出 `data-run-preview-kind`、`aria-live="polite"` 和更完整的 `aria-label`。
+- `runPanelHtml` 在 `.run-body` 内增加 `.run-body-inner` 裁剪层；`.run-body` 从 `display:none` 改为 `height:auto; overflow:hidden`，展开高度 360ms、透明度 240ms；`.run-panel.is-collapsed .run-body` 为 `height:0; opacity:0; pointer-events:none`。
+- `renderRunPanel` 不再每次整块替换，改走 `patchRunPanel` 原地更新：只替换 `.run-head` 内部、折叠行和 `.run-body-inner`，保留面板已展开状态和节点；折叠时 body 仍静默更新，展开时直接看到最新内容。
+- `swapRunCollapsedText` / `swapRunCollapsedIcon` 负责最新动作切换：文案先淡出上移 3px，再换字淡入；图标先缩小淡出，再换 SVG 淡入；相同文案或图标不重复动画。
+- `replaceRunBodyAnimated` 在展开态替换前记录 `.run-flow-item[data-flow-id]` 的视口矩形，替换后对已有项做 FLIP，对新项做 4px 上浮淡入，最多延迟 4 个 28ms 步进。
+- `setRunPanelCollapsed` 点击头或折叠行时按真实 `scrollHeight` 做高度过渡：展开从 0 到内容高度，收起从当前高度到 0，结束后清理 inline height/opacity；`prefers-reduced-motion` 或 WAAPI 不可用时直接切类。
+- 活动态转为完成态时加一次 `is-finishing`，图标 520ms 收一下；`.run-cot.is-live .run-cot-kicker::after` 增加 4px 呼吸点表示思考流仍在进行；`prefers-reduced-motion` 下这两处动画都关闭。
+- 静态版本升级为 `chat.css?v=20261128runmotion1` / `chat.js?v=20261128runmotion1`。
+
+**验收（2026-11-28）**
+
+- 真实任务：新对话发送“读取 README.md 和 AGT-08_测试用例摘要.md 的开头…”，2 秒时折叠行为 `当前动作：思考中`；8 秒时切为 `当前动作：列出我的文件和文件夹`，`data-run-preview-kind=tool`，说明文案和图标都完成了连续切换。
+- 同一任务在运行中展开：`.run-panel` 为 `has-preview`，`.run-body` 实测高度 87px、3 个 flow item；任务完成后 `is-active=false`，面板仍保持展开，没有被完成态回弹成收起。
+- 静态历史卡：页面上的 4 个 `.run-panel` 默认 `is-collapsed has-preview`，`.run-body` 计算高度 0、`opacity=0`；点开最后一张卡，`getAnimations()` 返回 height `0→31px` 与 opacity 动画，手动推进 180/360ms 后高度到 31px；收起关键帧为 `31→0`，推进 360ms 后回到 0。
+- 展开长任务：`scrollHeight=311`，能看到完整树状时间线、`+2s / +9s / +11s...` 相对时间、思考行和工具行；收起后高度回到 0，恢复单行“列出我的文件和文件夹”。截图 `.eab-dev/taskcard-runmotion-expanded-20261128.png`、`.eab-dev/taskcard-runmotion-collapsed-20261128.png`。
+- `node --check packages/server/public/chat.js`、`pnpm typecheck` 通过。
+
+**已知限制**
+
+- 当前自动化环境的 `document.timeline.currentTime=0`、rAF 不推进，不能按真实墙钟观察中间帧；本轮用 `Animation.currentTime` 手动推进验证关键帧和终点，真实 Chrome 不受此限制。
+- `replaceRunBodyAnimated` 的 FLIP 新步骤插入已接入真实 `patchRunPanel` 路径，但本轮任务只有 3 个 flow item，尚未用连续多步任务逐帧观察新项延迟。
+- 快速任务在 620ms 内结束，未捕获到 `is-finishing` 的完成瞬间；本轮只验证了完成后的展开保持和状态收束。
+- 窄屏、真实键盘/屏幕阅读器、`aria-live` 播报频率尚未验收。
+- 父任务卡展开/收起状态仍只保持当前页面，不跨刷新；折叠行不主动展示“等待确认 / 有失败 / 已停止”，这些状态仍只在展开头部显示，是否要在收起行动作旁露轻量标签尚未拍板。
+
+#### 23.3.7.54 思考中接入实时思考摘要（2026-11-28）
+
+**问题**
+
+23.3.7.53 的收起行在活动态只显示“思考中”，而 SSE `reasoning` 增量只更新展开态的 `.run-cot`，折叠行本身不跟着变。用户看到的是一个静止标签，仍缺少“正在输出”的视觉反馈；用户要求“思考中后面要跟上实时的思考内容”。
+
+**实现**
+
+- `runCollapsedPreview` 的活动 reasoning 分支新增 `detail: runReasoningPreview(item.text, true)`，继续使用 `livePreview` 取最新 92 字；长段落没有换行时不会停在开头。
+- `runCollapsedPreviewHtml` 在“思考中”后输出 `.run-collapsed-detail`，有内容时给按钮加 `has-detail`；label 继续 `aria-live="polite"`，detail 设 `aria-hidden="true"`，避免每个 token 都触发屏幕阅读器播报。
+- `appendWorkReasoning` 的增量分支调用 `updateRunCollapsedReasoning(last.text)`，只更新折叠行 detail 和展开 `.run-cot`，不重排整张任务卡；`patchRunPanel` 用 `syncRunCollapsedDetail` 在工具/正文切换时同步或清空 detail。
+- CSS：`.run-collapsed.has-detail .run-collapsed-label` 不参与伸缩，detail 用 `flex:1 1 0`、右对齐、左侧 14px `mask-image` 渐隐；空间不足时裁掉左侧旧内容，始终保留最新输出。detail 为空时 `:empty` 隐藏，工具/正文状态不受影响。
+- 静态版本升级为 `chat.css?v=20261128runthink1` / `chat.js?v=20261128runthink1`。
+
+**验收（2026-11-28）**
+
+- 新对话发 Python/JS 异步对比：任务卡为 `is-active is-collapsed has-preview`，label 为 `思考中`，detail 从 `…pt 异步原生内置…` 连续更新到 `…确保中文，简洁。`；MutationObserver 记录 20+ 次变化，时间从 5096ms 到 6131ms，证明不是静态摘要。
+- 多工具任务：`已处理 9秒` + `思考中` + 右侧实时英文思考片段；detail 实测宽度 665px、`text-align:right`、左侧 mask 生效，`.run-body` 高度 0，仍保持收起态。截图 `.eab-dev/run-thinking-detail-live-20261128.png`。
+- 任务结束后 detail 清空、`has-detail` 去掉，折叠行恢复 `已完成任务` 或最后工具动作，不残留思考文本。
+- `node --check chat.js`、`pnpm typecheck` 通过。
+- 测试会话已删除，未写入用户既有会话。
+
+**已知限制**
+
+- 只接 reasoning 增量；工具与正文的折叠行仍用动作文本，不做实时正文摘要。
+- detail 是视觉摘要且 `aria-hidden="true"`，完整思考仍在展开 `.run-cot` 中；屏幕阅读器按展开时间线获取全文。
+- 取最新 92 字并右对齐；极窄屏可显示的最新字数更少，但不会把最新内容裁在右侧。
+- 思考文本语言取决于模型，中文任务也可能出现英文思考片段，前端不做翻译。
+
+#### 23.3.7.55 任务卡补终端命令结果：退出码与最后一行输出（2026-11-28）
+
+**问题**
+
+23.3.7.53/54 解决了任务卡“正在工作”的连续观感，但工具态折叠行仍只显示动作名，例如 `运行 node --version`；展开工具明细又直接铺一段被 1200 字截断的 JSON，用户看不到命令到底输出了什么。终端动作因此和文件读取、网页读取不在同一个信息层级。
+
+**实现**
+
+- 服务端新增 `AgentToolTerminalView`（`kind=terminal`、`outputTail`、`exitCode`、`running`、`timedOut`）和 `buildTerminalToolView`；只保留终端输出尾部 1400 字，避免整段滚动历史进入 DOM。`trace.view` 接入工具结果事件与历史消息存储，旧消息没有 view 时自动回退。
+- 前端新增 `plainTerminalText` 去 ANSI/光标控制、`terminalTailLine` 取最后一行有意义输出（过滤 PowerShell/bash 提示符），以及 `runStepResultDetail`。工具完成后折叠行在动作名右侧补 `退出码 0 · v24.11.0`，运行中显示 `执行中`；失败显示错误摘要；`project.exec` 没有 view 时从摘要 JSON 回退解析 `stdout/stderr/exitCode`。
+- 展开态新增 `toolTerminalCardHtml`，把终端输出放进结构化 `命令输出` 行，替代原始 JSON；原有的工具参数、失败状态和批次入口不变。
+- 静态版本升级为 `20261128p117` 系列缓存标记（当前服务实际加载 `20261128p117d`）。
+
+**验收（2026-11-28）**
+
+- `buildTerminalToolView` 单测：`output` 尾部、`exitCode=0`、`running=false` 正常；运行中 `exitCode=null` 不再被 `Number(null)` 误判成 0；空输出+运行中返回 `running=true`。
+- 前端纯函数用例：完成后 `退出码 0 · v24.11.0`；运行中 `执行中`；失败 `退出码 1 · error TS2322`；`project.exec` 摘要 `退出码 0 · tests passed`；终端工具错误还原为“桌面端终端未连接”；ANSI 颜色码不进入卡片文本。
+- 真实页面：刷新 `http://127.0.0.1:8787/chat` 已加载 `chat.js?v=20261128p117c`；新建对话发送终端任务后，任务卡正常收起、展开、完成，控制台无 pageerror；当前员工角色没有 `terminal` 工具，任务在“搜索工具目录”后如实结束，未进入终端执行，因此真实终端结果卡尚不能在该角色下验收。
+- `node --check packages/server/public/chat.js`、`pnpm typecheck` 通过。
+
+**已知限制**
+
+- 当前是“工具结果级”输出，不是逐字符实时输出。桌面端 PTY 的 `data` 事件目前只发给 xterm，不经过服务端；要在任务卡里实时滚动 stdout，需要新增桌面桥到服务端的终端进度上行和聊天 SSE 的 `tool_progress` 事件，不能只靠前端拼命令。
+- 终端输出只保留尾部，展开卡不承担完整日志查看；完整输出仍应由终端面板、批次文件或工具结果本身承载。
+- 技术员角色默认没有 terminal 工具；本轮的真实页面只验证了任务卡不受新代码影响，终端结果卡的真实链路需要具备 terminal 权限的账号和在线桌面桥复验。
+- 窄屏下命令名和输出尾行仍可能被右侧渐隐裁短；目前优先保留最新输出，不额外提供单独展开输出的入口。
+
+#### 23.3.7.56 输入区浮层统一定位与可见性修复（2026-11-28）
+
+**问题**
+
+23.3.7.54 的“…”主菜单向上展开后位置正常，但用户随后打开“思考”档位菜单时，菜单向上顶到输入区内部，底边压在输入框上；同一输入区的模型、思考、添加、终端审批和“…”各自沿用旧 CSS 的 `bottom: calc(100% + 8px)`，高度、水平对齐和观感不统一。用户要求先理解“浮层应停在对话区、不能压住输入框”，再统一这套设计。
+
+**实现**
+
+- 新增 `positionComposerPopover(menu, trigger)` 作为输入区所有向上浮层的唯一定位入口：以 `.composer-box` 顶边为基准，菜单底边固定在输入框上方 8px；水平从触发按钮左边缘开始，超出视口时向左回退并保留 12px 安全边距；先按 CSS `max-height` 与输入框上方可用高度收敛最大高度，再写 `top/left` 并清掉 `bottom/right`。
+- 模型、思考、“添加”、终端审批、“…”主菜单全部改走该函数；“…”的 `positionComposerMoreMenu()` 只保留为通用函数的薄包装。窗口 `resize` 时对当前打开的浮层重算位置。
+- 修复“…”主菜单的调用顺序：先 `menu.hidden=false` 再做定位，避免函数在元素隐藏时提前返回、菜单退回旧 CSS 的输入区内部位置。
+- 修复浮层“几何正确但看不见”：`.composer-box` 的 `backdrop-filter` 会把超出输入框的子元素裁掉。`chat.css` 的 `:has` 规则从终端审批和“…”扩展到 `#model-menu`、`#think-menu`，同时清掉 `backdrop-filter` 与 `-webkit-backdrop-filter`。
+- 统一观感：`#model-menu`、`#think-menu`、`#add-menu`、`#terminal-approval-menu`、`#composer-more-menu`、`#composer-more-flyout` 共用 14px 圆角、`0 14px 38px rgba(16,24,40,.16)` 阴影、`z-index:70` 和视口宽度上限；模型/思考选项标题统一到 13px、说明统一到 11px。
+- 二级面板仍由 `positionComposerMoreFlyout(row)` 管理，右贴主菜单 8px、底边与主菜单一起停在输入框上方 8px。
+- 静态版本升级为 `chat.css?v=20261128p117d` / `chat.js?v=20261128p117d`。
+
+**验收（2026-11-28）**
+
+- “思考”菜单矩形 `258×169.75`，`bottom=832.36`，`.composer-box` 顶边 `840.6`，间距 `8.24px`；`backdrop-filter:none`，真实截图可见，菜单完整落在对话区。
+- 模型菜单 `292×300`，`bottom=832.61`，间距 `7.99px`；内部滚动，不再因高度顶到视口外。
+- “添加”菜单 `184×117.1`，`bottom=832.70`，间距 `7.9px`，左边缘与加号按钮对齐。
+- “…”主菜单 `208×101.6`，`bottom=832.21`，间距 `8.39px`；审批二级 `372×217`，`bottom=832.61`，间距 `7.99px`，与主菜单底边齐平。
+- 审批选择“全部允许”后主菜单关闭、当前值与 tooltip 同步；重新选择“按需确认”成功回退。
+- `node --check packages/server/public/chat.js`、`pnpm typecheck` 通过。
+- 截图：`.eab-dev/composer-think-menu-p117d-20261128.png`、`composer-model-menu-p117d-20261128.png`、`composer-more-p117c-20261128.png`。
+
+**已知限制**
+
+- 620px 触屏窄屏尚未逐项截图；当前靠 `max-height` 和视口夹取保证不出屏，未做移动端专属排布。
+- 模型菜单条目较多，统一字号后仍依赖内部滚动；没有做搜索或分组。
+- “添加”菜单左对齐触发按钮，不与输入框左边缘对齐；这是按钮锚点规则，不是独立偏移。
+
+#### 23.3.7.57 输入区“终端审批”改为“操作授权”（2026-11-28）
+
+**问题**
+
+用户标注“…”菜单里的“终端审批 / 按需确认”行，指出这里显示的不应被理解成终端命令设置：这个能力是 Agent 执行风险操作前，先向用户确认授权。原文案把范围收窄成“终端”，既没有表达授权语义，也让用户误以为它只管终端命令。
+
+**实现**
+
+- “…”主菜单第二行从 `终端审批` 改为 `操作授权`，仍保留盾牌图标、当前档位和右箭头；tooltip / `aria-label` 同步为“操作授权：按需确认”。
+- 审批二级面板顶部增加一行说明：`Agent 执行风险操作前，按你的授权策略决定是否确认`，把入口的能力语义先讲清楚，再列三档。
+- 三档说明改为先讲风险、再讲范围：
+  - `始终询问`：每次执行有风险的操作前，都先等你确认。
+  - `按需确认`：只在高风险动作前询问；读取、查看等不改动环境的操作不打扰。
+  - `全部允许`：终端与进程操作不再询问；其他高风险操作仍按安全策略确认。
+- 旧胶囊、菜单标题、保存成功/失败提示统一改成“操作授权”；底层 `terminalApprovalMode` 字段和 PATCH 接口保持不变，避免破坏已有会话数据。
+- 服务端权限边界不变：文件写入、联网、安装、结束进程等高风险工具仍由 `ensureToolApproval` 的 `always` 策略逐次审批，不会因为这里选“全部允许”而放开；本轮只修正语义和文案，不扩大授权面。
+- 静态版本升级为 `chat.css?v=20261128p118c` / `chat.js?v=20261128p118c`。
+
+**验收（2026-11-28）**
+
+- 主菜单行文本为 `操作授权 / 按需确认`；按钮 tooltip 为 `更多输入设置 · 项目：cs · 操作授权：按需确认`。
+- 二级面板文本依次为“Agent 执行风险操作前，按你的授权策略决定是否确认”“始终询问 / 按需确认 / 全部允许”；矩形 `372×247.05`，底边距输入框 `7.94px`，不覆盖输入框。
+- 选“全部允许”后当前值/tooltip 同步为“全部允许”；重新选“按需确认”成功回退。
+- `node --check packages/server/public/chat.js` 通过；截图 `.eab-dev/composer-operation-auth-p118c-20261128.png`。
+
+**已知限制**
+
+- 当前可调范围仍只是终端与进程操作；如果产品要把文件写入、联网、安装等所有风险操作都纳入这三档，需要把 `terminalApprovalMode` 提升为通用 `operationApprovalMode`，同时改 API、数据库迁移和服务端 `ensureToolApproval` 的 bypass 分支，不能只改前端文案。
+- “操作授权”是四字短标签，没有在窄屏下验证换行；当前 208px 主菜单在 1367px 视口内正常。
+
+#### 23.3.7.58 项目选择改为从输入区向上展开（2026-11-28）
+
+**问题**
+
+“…”菜单点“项目”后，主菜单留在原位，项目二级从右侧单独弹出一张 372px 浮卡。它和豆包“点项目后由输入框向上带出项目设置”的行为不一致：项目列表被塞进窄卡，右侧浮卡与输入区分离，用户还需要同时看两个层。
+
+**实现**
+
+- 新增 `#composer-project-panel`，作为 `.composer-shell` 的兄弟节点放在 `.composer-box` 之后，不再放进 `.composer-box` 内部，避免被 `backdrop-filter` 裁切。
+- 面板定位改为相对输入区：`left:12px` 对齐输入框内边距，`bottom:calc(100% + 8px)` 停在输入框上方 8px；宽度 `calc(100% - 24px)`，几乎铺满输入区，最大高度 `min(420px, 100vh - 180px)`，项目多时在面板内滚动。
+- 点“项目”后先关闭“…”主菜单与右侧 flyout，只保留向上项目面板；点“操作授权”仍走原来的右侧二级，两种面板互斥。
+- `fillComposerProjectPicker(host)` 统一生成项目行、绑定选择项目、“创建新项目”和“不使用项目”，项目 flyout 与向上项目面板复用同一套 HTML 和事件，避免两套字段漂移。
+- 入场动画只动 `transform` 与 `opacity`：`translateY(18px) scale(.985)` → `translateY(0) scale(1)`，220ms；视觉上从输入框上沿向上浮出，不使用 `height/margin` 动画。`prefers-reduced-motion` 下直接显示；另设 260ms 兜底 `animation.finish()`，避免窗口失焦时动画停在 `opacity:0`。
+- 面板获得焦点但不画 outline；点击外部、Esc、再次点“…”都会关闭面板并回到输入区。
+- 静态版本升级为 `chat.css?v=20261128p119` / `chat.js?v=20261128p119`。
+
+**验收（2026-11-28）**
+
+- 1367×963 视口：输入框 `976×104.6`，x=327.6，y=840.6；项目面板 `952×108.4`，x=339.6，底边 `832.6`，间距 `8.00px`，与输入框左右各内缩 12px，不再出现在输入框右侧。
+- 激活项目 `cs` 的面板显示文件夹、名称、`桌面在线`、`C:\Users\shq\Desktop\cs` 和右侧勾选；未归属项目时“不使用项目”带勾选。
+- 点“项目”后 `#composer-more-menu.hidden=true`、`#composer-more-flyout.hidden=true`，项目面板 `hidden=false`；不再同时保留主菜单和右侧浮卡。
+- 点“不使用项目”或项目行会关闭面板；Esc 关闭面板并把焦点交回“…”；点页面其他区域关闭面板；再点“…”会关闭面板并重新展开主菜单。
+- “操作授权”仍为右侧 `372×247.05` 二级面板，底边距输入框 `7.94px`，与项目面板互不干扰。
+- `node --check packages/server/public/chat.js` 通过；截图 `.eab-dev/composer-project-sheet-p119-final-20261128.png`。
+
+**已知限制**
+
+- 当前面板只承载项目列表和“不使用项目”；“创建新项目”仍只在桌面宿主显示，网页端没有可用的本地文件夹选择能力；“搜索项目”尚未做。
+- 面板在 620px 触屏窄屏下只按输入区宽度左右各内缩 12px 收敛，尚未逐项截图。
+
+#### 23.3.7.59 推理强度改为模型菜单左侧二级浮层（2026-11-28）
+
+**问题**
+
+点模型菜单底部的“推理强度”后，EAB 会隐藏模型列表，把整张菜单换成只有推理档位的窄面板。用户参考豆包的交互指出“点击推理强度这个选项是在侧边的”：模型列表应继续保留，推理强度作为模型菜单左侧的二级浮层展开，这样用户能同时看到当前模型和推理档位。
+
+**实现**
+
+- `setModelThinkPanel()` 不再隐藏 `#model-menu-list`；只控制 `#model-think-panel` 与底部行的 `aria-expanded`，模型菜单保持完整高度。
+- `#model-think-panel` 改为绝对定位在模型菜单左侧：`right:calc(100% + 8px)`、`bottom:0`，宽 `190px`、最大高 `300px`，独立边框、圆角和阴影，`z-index:72`。
+- `.model-menu:has(.model-think-panel:not([hidden]))` 时把菜单的 `overflow` 改为 `visible`，避免侧边浮层被模型菜单的圆角裁切；列表自身仍负责滚动。
+- 侧栏选项改成与参考一致的紧凑单行：只显示“低 / 中 / 高”，隐藏说明文案，行高 34px，右侧保留勾选。
+- 再次点“推理强度”收起侧栏；选中档位后关闭模型菜单；点模型菜单外部时模型菜单关闭，下次重新打开会复位到列表态。
+- 静态版本升级为 `chat.css?v=20261128p120` / `chat.js?v=20261128p120`。
+
+**验收（2026-11-28）**
+
+- 1367×963 视口：模型菜单 `292×420`，x=1063，y=412.6；推理侧栏 `190×111.6`，x=865.8，y=720.2，与菜单左缘间距 `7.2px`，底边与菜单底边对齐。
+- 侧栏展开时 `#model-menu-list.hidden=false`，模型列表仍完整显示并可滚动；侧栏选项为“低 / 中 / 高”，当前“高”带勾选和选中底色。
+- 再次点“推理强度”侧栏收起、列表仍可见；点页面其他区域关闭模型菜单；重新打开模型菜单时侧栏处于收起态。
+- `node --check packages/server/public/chat.js` 通过；截图 `.eab-dev/model-think-side-p120-20261128.png`。
+
+**已知限制**
+
+- 侧栏固定 190px，极窄视口（约 375px）下可能超出左边界；620px 下模型菜单与侧栏合计 490px 仍可容纳，但未逐项截图。
+- 侧栏为紧凑模式，模型配置里的档位说明被隐藏；如果后续需要解释，需要把侧栏加宽或改为可展开说明。
+- 侧栏没有入场动画，沿用即时展开，避免与模型菜单自身的定位动画叠加。
+
+#### 23.3.7.60 视频理解最小闭环（2026-11-28）
+
+**问题**
+
+`video.analyze` 此前只有端点类型、用途位和设计管线：控制台能绑定视频用途，但没有运行时、没有 HTTP 入口、没有内容工具，用户上传视频后无法得到任何分析结果。AGT-19 也因此只能算“图片生成已落地”，视频侧一直空着。
+
+**实现**
+
+- 新增 `packages/server/src/video-analysis.ts`，复用仓库已有的 `ffmpeg-static`，不引入新的系统 ffmpeg 依赖。
+- `probeVideo()` 用 `ffmpeg -hide_banner -i` 读 stderr，解析 `Duration:`、视频流的编码/宽高/帧率和音频流；有效视频文件退出码为 1 也接受，避免把“能解析但无输出文件”误判为失败。
+- `extractFrames()` 按 `fps=1/interval,scale=640:-2` 抽 JPEG，最多 8 张，时间点用 `index * interval` 回推；先 `mkdirSync(frameDir, { recursive: true })`，避免 Windows 下 image2 muxer 找不到目录。
+- `extractAudio()` 抽 16kHz 单声道 PCM WAV，最多前 600 秒；空文件或小于 1KB 视为无音轨。
+- `describeFrames()` 把最多 8 张关键帧按“第 N 帧”顺序拼成一条 `chat.vision` 多模态消息，只要求描述可见内容，不推断画外信息。
+- `summarize()` 用 `chat.default` 汇总关键帧描述、音轨转写和用户关注点；没有汇总模型时用“元数据 + 画面描述 + 转写”兜底，不阻断整个分析。
+- 结果统一为 `durationSec / width / height / hasAudio / frames / visualDescription / transcript / summary / modelKeys / truncated / notes`，`renderVideoReport()` 生成含文件信息、汇总、音轨转写、画面描述、抽帧时间点和说明的 Markdown。
+- `routes/content.ts` 新增 `analyzeVideoToWorkspace()` 与 `POST /api/content/videos/analyze`：入参 `{ fileId, prompt? }`，从个人云空间读取视频，不新开视频上传通道；扩展名和 MIME 必须是 MP4 / MOV / WebM / MKV / AVI，否则在进入 ffmpeg 前直接拒绝。分析完成后把 `视频分析-<原名>-<日期时间>-<随机>.md` 存回个人云空间，返回结果、报告文件和下载地址。
+- `routes/tools.ts` 新增 `content.analyze_video`，入参 `fileId` 必填、`prompt` 可选；执行结果返回摘要、转写、画面描述、时长/分辨率/音轨、帧时间点、报告文件 id/名称/下载地址，让对话能直接引用报告。
+- `capability-route.ts` 新增 `video` 能力标志与 `VIDEO_TEXT`，只在“分析视频 / 看看视频 / 视频里讲了什么 / 视频理解”等明确意图时下发工具；`CAPABILITY_TOOL_GROUPS.video = ['content.analyze_video']`。
+
+**验收（2026-11-28）**
+
+- `packages/server/test/video-analysis.test.ts`：用 `ffmpeg-static` 生成 2 秒 `testsrc` 合成 MP4，断言时长 >1.5 秒、320×240、无音轨、抽到帧、`notes` 含“没有音轨”、报告含“第 1 帧”。
+- `packages/server/test/video-analysis-route.test.ts`：`app.inject` 走 `/api/workspace/files` 上传视频 → `POST /api/content/videos/analyze`，断言返回摘要、抽帧、`hasAudio=false`、报告名匹配 `视频分析-sample`，并实际下载报告确认 `text/markdown` 与“抽帧时间点”；非视频文件在 ffmpeg 前返回 400。
+- `packages/server/test/capability-route.test.ts` 新增视频意图断言；“分析一下这个视频”不会误触发内容工具组，画海报不会误触发视频工具。
+- 相关 3 个测试文件 15 条通过；`pnpm typecheck` 通过；全量 `pnpm test` 265 个文件 / 1658 条通过。
+- 本地服务重启后 `POST /api/content/videos/analyze` 返回 401（未登录）而不是 404，确认新路由已加载；带登录态的真实模型端到端仍待做。
+- 文档同步更新 11.10 视频行、20.2.2 “仍未实现”、附录 B 与附录 C.6。
+
+**已知限制**
+
+- 当前用 demo 供应商跑通的是管线与接口，`callModel` 返回空时画面描述为空、汇总走兜底；真实视觉模型和真实 ASR 端点的端到端尚未验收。
+- 入口要求先有个人云空间 `fileId`；聊天输入框直接拖入视频还没有专门的上传/引用路径。
+- 抽帧固定按时间间隔，不做镜头切换检测；快速剪辑或长时间静止画面可能漏掉关键内容。
+- 分析是同步请求，长视频可能占用较长时间；尚未改为 `ai_jobs` 异步任务，也没有进度事件。
+- 单文件 50MB、时长 600 秒、最多 8 帧、帧宽 640，超出部分截断并记录 `truncated/notes`。
+- 只做视频理解，不做视频生成；AGT-19 的“视频生成”仍未落地。
+
+#### 23.3.7.61 桌面一键更新改为原地覆盖（2026-11-28）
+
+**问题**
+
+点击「立即重启并安装」后，EAB 会关闭，但版本没有变化，也没有自动重新打开；`%APPDATA%\EAB\updates\apply-update.log` 没有正常的安装结束记录。安装器本身已经是原地覆盖 `$INSTDIR`，不存在“必须先卸载旧版本”的步骤，问题出在更新过程的进程关系：
+
+- NSIS 安装段使用 `taskkill /IM EAB.exe /F /T`。自动更新先启动 `powershell.exe`，再由它启动安装器；PowerShell 是 EAB 的子进程，`/T` 会结束 EAB 整棵进程树，把正在等待安装器的 PowerShell 一并结束。
+- `applyUpdate()` 在启动脚本 700ms 后无条件 `app.quit()`。用户还没点 UAC 或 UAC 被取消时，客户端已经先关闭，表现为“点了没反应、版本没变”。
+- 旧脚本只在失败时写日志，成功路径没有开始、安装器退出码和重启记录，无法判断卡在哪一步。
+
+**实现**
+
+- `installer/eab-installer.nsi` 的安装段和卸载段都改成只结束 `EAB.exe` 映像，不再用 `/T`：Electron 的渲染、GPU 子进程同样是 `EAB.exe`，`/IM` 已能覆盖；PowerShell 和安装器不会被误杀。安装段连续结束两次并留出等待时间，主进程退出后立即开始覆盖文件。
+- 覆盖写入前显式 `SetOverwrite on`，升级时直接替换旧文件，不需要卸载；快捷方式、卸载项、`.eab-install` 版本标记和 `HKLM\Software\EAB` 原位更新，`%APPDATA%\EAB` 登录状态和服务器地址保留。
+- `apply-update.ps1` 改为完整日志：开始时写 `begin / installer / currentPid`，安装器返回后写 `installer exit`，读取 `HKLM\Software\EAB\InstallDir`（失败回退 `$env:ProgramFiles\EAB`），确认 `EAB.exe` 存在后写 `restart` 并启动，成功写 `ok`，异常写 `error`。
+- 辅助脚本不再把 `Start-Process -Verb RunAs` 为空的 `ExitCode` 当成失败：先从安装包 `VersionInfo.FileVersion` 取目标版本，安装器返回后最多轮询 60 秒，等 `HKLM\Software\EAB\Version` 或 `.eab-install` 等于目标版本才重启；版本不匹配写 `installed version mismatch`，避免安装没完成就启动旧客户端。
+- `applyUpdate()` 不再提前 `app.quit()`：安装器取得管理员权限后会自己结束 EAB；如果用户取消 UAC，客户端保持打开，日志留下原因。另加 120 秒兜底计时器，届时主进程仍在就回到 `error` 状态并提示“安装没有开始，可能取消了管理员权限”。
+- 更新状态新增 `installing`：设置页提示“安装器会原地覆盖，不需要卸载旧版本”，顶栏胶囊显示“正在安装 v<版本>”；安装中再次点击不会重复检查或重复下载。
+- 确认框文案明确写“原地覆盖升级，不需要卸载旧版本”。员工端静态版本改为 `chat.js?v=20261128update1`。
+
+**验收（2026-11-28）**
+
+- `node --check packages/desktop/main.mjs`、`node --check packages/server/public/chat.js` 通过。
+- 从 `main.mjs` 提取出的 `apply-update.ps1` 用 PowerShell AST 解析通过；安装器 NSIS 编译通过。
+- 按用户确认的新版本号 `v2026.11.28`，根 `package.json`、`packages/desktop/package.json` 改为 `2026.11.28`；最终重建 `EAB-Setup-2026.11.28-x64.exe`：`108.5 MB`（`113,808,294` 字节），SHA256 `e6e3fb6483f8cb7d076763969f3838ce0910d02cf379a1dc1bdc672aaa187764`；`desktop-release.json` 与 `.eab-dev/desktop-release` 同步为该包。
+- 打包目录 `resources/app/main.mjs` 已确认包含 `expectedVersion`、版本轮询、`updateApplyTimer`、`installing` 状态和新的确认文案；用 `EAB.exe --probe` 启动打包版，输出 `{"ok":true,"title":"Example Domain","url":"https://example.com/"}` 后正常退出。
+- 服务端 `/api/desktop/update?currentVersion=2026.11.27` 返回 `version=2026.11.28`、`hasUpdate=true`、`sha256=e6e3fb...`；`HEAD /download/desktop/setup` 返回 `200`，`Content-Length=113808294`，文件名 `EAB-Setup-2026.11.28-x64.exe`；`/api/health` 返回 `2026.11.28`。
+- 本机在 `C:\Program Files\EAB` 上完成 `2026.11.27 → 2026.11.28` 原地覆盖：未卸载旧版本，注册表 `HKLM\Software\EAB\Version` 与 `.eab-install` 都变为 `2026.11.28`，随后 EAB 自动重启，主窗口标题为「EAB 工作台」。
+- 用最终安装包再次执行完整更新辅助脚本，`%APPDATA%\EAB\updates\apply-update.log` 依次记录 `begin`、`installer=...`、`currentPid`、`installer exit 0`、`installed=2026.11.28 expected=2026.11.28`、`restart=C:\Program Files\EAB\EAB.exe`、`ok`；安装器结束后新 EAB 进程在数秒内启动。
+
+**已知限制**
+
+- 安装阶段仍需要用户点一次 Windows UAC“是”；不做绕过 UAC 的提权。
+- 安装包未代码签名，Windows 可能提示“未知发布者”。
+- 后续每次新版本仍按 `vYYYY.MM.DD` 规则先确认版本号，再构建并更新 `desktop-release.json`。
+
+> 2026-11-29 发布收口：按用户要求删除 2026.11.28 / 2026.11.29 的旧安装包后，正式发布版本重新定为 `v2026.11.28`。本节以下的 `v2026.11.29` 记录只保留为内部构建与更新验证历史，不代表对外发布版本。
+
+#### 23.3.7.63 桌面更新自动下载与单次确认安装（2026-11-28）
+
+**问题**
+
+23.3.7.3 的更新链路虽然能原地覆盖，但操作仍是“发现新版本 → 弹框问是否下载 → 下载完成 → 再弹框问是否安装”，用户至少要确认两次；下载完成后如果关掉客户端，内存里的 `ready` 状态会丢失，下次启动又要重新检查、重新下载。
+
+**实现**
+
+- `packages/desktop/main.mjs` 删除旧的 `showUpdatePrompt / updateDialogOpen / updatePromptedFor`；发现 `hasUpdate` 后只广播 `available`，立即 `void autoDownloadUpdate(state)`，同一版本用 `updateAutoDownloadedFor` 去重，失败时重置以便下轮重试。
+- 新增 `updatesDir()`、`pendingUpdatePath()`、`readPendingUpdate()`、`removePendingUpdate()`、`writePendingUpdate()`、`restorePendingUpdate()`；下载完成后写 `pending-update.json`（`version / file / sha256 / size / publishedAt / savedAt`），启动时校验文件存在、大小和 SHA256，有效则恢复 `ready`。`checkForUpdates()` 在 `ready` 状态直接返回，避免 4 小时定时检查冲掉已下载状态。
+- `downloadUpdate(info, options)` 增加 `silent`；自动下载失败不弹框，只在状态里显示错误；手动下载仍弹错误框。下载成功不再自动弹安装框，只把状态设为 `ready`。
+- `applyUpdate()` 改为 `async`，只执行**已经确认**的安装，不再弹系统原生 `dialog.showMessageBox`；唯一一次确认改由员工端页面自绘浮层负责。确认后写 `apply-update.ps1`、`apply-update.vbs`，更新辅助进程逻辑不变。
+- 新增 IPC `eab:update-state-get`，`preload.cjs` 暴露 `getUpdateState()`，`chat.js` 的 `bindDesktopUpdates()` 启动/刷新时主动拉取当前状态。
+- **更新确认改为 EAB 自绘浮层**：`chat.js` 新增 `openUpdateReadyDialog(update)`，`chat.css` 新增 `eab-update-*` 样式。456px 卡片、EAB 品牌绿、版本迁移 `v当前 → v最新`、三条事实（SHA256/大小已校验、原地覆盖保留登录与项目、安装会中断 Agent 任务与终端会话）、UAC 脚注和「稍后 / 立即重启并安装」；复用 `modal-overlay` 的遮罩、Tab 焦点锁、Esc/点击遮罩取消、关闭后焦点恢复与背景滚动锁，入场只做 opacity + translateY + scale，`prefers-reduced-motion` 下关闭位移和缩放。
+- `triggerDesktopUpdate()` 在 `ready` 时先打开自绘浮层，用户确认后才调用 `desktopBrowserHost.applyUpdate()`；`applyUpdate` 返回 `{started:false}` 时回写错误并保持 `ready`，不会出现“页面弹窗 + 原生弹窗”的两次确认。
+- 切换 EAB 服务器时清理旧 `pending-update.json`，并把 `ready / available` 重置为 `idle`。
+- **安装辅助进程修正**：直接 `spawn('powershell.exe', ..., { stdio: 'ignore' })` 在 Windows GUI 进程里会让 `powershell.exe` 拿不到有效控制台句柄，进程 0.1 秒内以退出码 0 静默结束，脚本一行都不执行。改为写 `apply-update.vbs`，用 `wscript.exe` 这个 GUI 宿主执行 `WshShell.Run cmd, 0, False`，由它启动隐藏的 PowerShell；`apply-spawn.log` 记录启动与退出，`error` 事件时把状态退回 `ready` 并显示失败原因。`apply-update.ps1` 的 UAC、原地覆盖和重启逻辑不变。
+
+**验收（2026-11-28）**
+
+- 按用户确认的 `v2026.11.29`，根 `package.json`、`packages/desktop/package.json` 为 `2026.11.29`；更新确认改造后重建 `EAB-Setup-2026.11.29-x64.exe`：`108.6 MB`（`113,869,134` 字节），SHA256 `b642511d9bd81756ef03ad923dfd85feeedb8b9251a6cd2887ec580808c04c1c`；`desktop-release.json` 与 `.eab-dev/desktop-release` 同步为该包。
+- 用“29 代码 + `resources/app/package.json` 伪装 28”的测试客户端 `.eab-dev/EAB-test-28-new` 启动，约 30 秒内自动下载完成，`pending-update.json` 的 `sha256` 为 `b642511d...c1c`、`size` 为 `113869134`；顶栏显示绿色「重启安装 v2026.11.29」，全程没有下载确认框。
+- 点击胶囊只出现一个 EAB 自绘浮层：标题「EAB v2026.11.29 已就绪」、版本迁移 `v2026.11.28 → v2026.11.29`、`SHA256 b642511d9bd8 · 108.6 MB`、原地覆盖与任务中断说明；Esc、关闭按钮和遮罩点击都等于「稍后」，保持 `ready`。
+- 点「立即重启并安装」后不再出现系统原生确认框，直接进入一次 Windows UAC；`apply-spawn.log` 记录 `begin wscript=...`、`spawned pid=...`，`apply-update.log` 记录 `begin`、`installer exit 0`、`installed=2026.11.29 expected=2026.11.29`、`restart=C:\Program Files\EAB\EAB.exe`、`ok`。
+- 本机 `C:\Program Files\EAB` 自动重启后，`HKLM\Software\EAB\Version` 与 `.eab-install` 均为 `2026.11.29`，客户端底部版本显示 `v2026.11.29`。
+- 员工端静态版本改为 `chat.js?v=20261128updatedialog1` 与 `chat.css?v=20261128updatedialog1`，`chat.html` 引用同步更新；深色/浅色预览分别见 `.eab-dev/update-dialog-preview-dark.png`、`.eab-dev/update-dialog-preview.png`。
+
+**已知限制**
+
+- 自动下载和恢复就绪都不需要用户操作，但安装阶段仍需用户点一次 Windows UAC“是”；不做绕过 UAC 的提权。
+- 安装包未代码签名，UAC 会显示“未知发布者”。
+- 自动下载不做灰度、限速和断点续传；下载失败会在状态里显示原因，下轮检查重试。
+- 安装重启会中断当前 Agent 任务和终端会话，因此不做全自动静默重启，保留单次确认。
+
+
+
+**命名与定位**
+
+- 这套“按真实发生时刻展示任务、思考、过程说明、工具动作”的设计正式命名为**时序思维链**（Temporal Chain of Thought，TCT）。
+- 它不是为了把过程写得更多，而是把三类语义拆开：`reasoning` 是模型内部思考，`progress` 是工具前对用户的过程说明，`tool` 是真实动作，最终回答只放在回答块。四者共用 `atMs / seq / round`，用户看到的顺序就是真实发生顺序。
+- **所有 Agent 统一使用这条协议**：主 Agent、前台/后台子 Agent、后续新增的任何 Agent 执行路径，都必须把过程话写成 `progress`，把结论写成最终回答；不得再把过程前缀拼进 `chat_messages.text`，也不得由前端猜哪段是过程。
+
+**服务端实现**
+
+- `chat-timeline.ts` 的 `AgentTimelineItem` 扩展为 `reasoning | progress | tool`；新增 `AgentTimelineProgressItem`，带 `text / round / atMs / answerOffset / label`。同一毫秒排序固定为“思考 → 说明 → 工具”，思考与说明合计 8000 字符上限。
+- `routes/chat.ts` 在每轮工具调用前捕获 `result.text` 为 `progressText`，落成 `kind:'progress'`；`ask_user` 轮不落过程说明，避免问题重复。最终回答改为 `finalAnswerOverride ?? text.slice(lastToolTextEnd)`，`chat_messages.text` 只保存最后一个工具之后的结论。
+- 门禁重写、轮次耗尽收尾、预算停止、后台派发轮都显式设置 `finalAnswerOverride`，不依赖字符位置猜结论；收尾失败仍按 P0 标记 `partial`。
+- `chat-runs.ts` 的 `noteChatRunTool` 在工具起点把实时快照里已经流出的正文转成 `progress` 并清空 `snapshot.text`；刷新/重连恢复的正文只可能是最终回答。
+- `chat-subflows.ts` 的 `appendAnswer` 增加 `kind` 参数；子 Agent 的 `content` 落成 `progress`、时间列显示“说明”；`question / guidance / report` 仍是 answer，分别显示“提问 / 回应 / 汇报”。子 Agent 与主 Agent 共用同一套语义。
+
+**前端渲染**
+
+- `chat.js` 的 `normalizeRunTimeline / visibleRunTimeline` 接受 `progress`；`splitRunAnswerTimeline` 遇到显式 `progress` 时直接使用完整时间线 + 完整 `text`，不再按 `answerOffset` 反切，只有旧消息没有 `progress` 才走兼容拆分。
+- `runFlowItemHtml` 对 `progress` 显示真实 `+Xs`，正文前加“说明”小标题；`runPanelHtml` 在展开任务卡顶部增加“时序思维链”标签，计数为“N 段思考 · N 段说明 · N 个动作”。
+- 实时 `createAiTurn().tool(event)` 在工具开始时把当前 `rawAnswer` 移入 `workTimeline` 的 `progress` 项并清空回答块，工具执行期间不会再把“我再查一下”留在最终回答区。
+- `chat.css` 新增 `.run-chain-head / .run-chain-label / .run-note-kicker`，过程说明用弱化正文样式；不新增卡片、不把说明铺成正式回答。
+
+**验收（2026-11-28）**
+
+- 真实工具对话“请先说明你准备怎么查，然后再搜索一下重庆今天的天气”在 `8787` 完成：运行中任务卡顶部显示“时序思维链”，计数 `1 段思考 · 1 段说明 · 1 个动作`；`+5s 说明` 显示“准备直接调用天气工具…”；回答区为空，过程话没有提前落进回答。
+- 完成后 assistant `msg_125c8023-5aa1-4500-bde4-adf54d187396`、run `76bed7e6-97d5-4098-8523-49cb73ea4a51`：`chat_messages.text` 以“重庆今天（2026年11月28日）天气如下”开头，不含过程前缀；`meta.timeline` 为 `reasoning → progress → tool → reasoning`，`progress` 文本保留在时间线中。
+- 另一次无过程话的搜索任务 `msg_c2ac9c0b-abe9-42b9-96f3-a88e738985bd` 没有伪造 `progress`，最终回答同样只含结论；证明“有过程才记录，不硬造说明”。
+- `pnpm typecheck` 通过；`node --check packages/server/public/chat.js` 通过；`chat-timeline.test.ts` 4/4、`chat-subflows.test.ts` 6/6、`chat-finalize-after-tools.test.ts` 3/3、`chat-events.test.ts` 5/5、`chat-stream-release.test.ts` 9/9、`chat-tool-failure-recovery.test.ts` 1/1，共 6 个文件 28 条通过。
+
+**已知限制**
+
+- 全量 `pnpm test` 本轮未重新取得完整结果；上述为 P2 相关 6 个测试文件的定向结果。
+- 跨页面/远程实时快照的 `progress` 只随下一次快照或最终 `done` 对齐；当前页通过 `tool` 事件本地搬移正文，其他已打开页面尚未单独实测。
+- 旧消息没有 `progress` 时仍按 P1 的 `answerOffset` 兼容拆分；这是一种历史回退，不是新执行路径。
+- 只有模型在工具前确实写了正文才产生“说明”；纯工具链任务不会为了展示而生成过程话。
+
+#### 23.3.7.62 桌面端侧边栏版本号（2026-11-28）
+
+**需求与设计**
+
+- 只在 EAB 桌面端显示，网页端保持原有“下载桌面端”入口，不出现两套底部信息。
+- 位置固定在左侧栏最底部，做成一条轻量的品牌签名（brand signature），不新增卡片、不占滚动区；不使用整行边框，改用两端淡出的渐变细线，避免状态栏的廉价感。
+- 左侧是 11px 四格品牌点阵 + `EAB` + `桌面端`：点阵呼应左上角产品标志，`EAB` 用 10px/650 字重和 .16em 字距，`桌面端` 用 9px 低对比字距，主次清楚但不喧宾夺主。
+- 右侧版本号放进 22px 高的轻磨砂胶囊：极浅渐变、1px 低对比描边、内高光，10.5px 等宽数字；它不是按钮，没有 hover 和点击态，只承担版本徽标。
+- 版本来源是桌面主进程的 `app.getVersion()`，经 preload 的 `getDesktopInfo()` 返回；网页端没有宿主时整行隐藏，不拿服务端版本冒充客户端版本。
+- 读取失败时显示 `v—`，鼠标悬停标题说明“版本未读取到”，不静默消失。
+- 浅色与深色主题分别取侧栏底色、描边和文字层级；深色下只保留低强度白线和半透明胶囊，不发绿光、不做彩色渐变。
+
+**实现**
+
+- `chat.html` 在 `side-bottom` 之后新增 `#side-version`：`.side-version-brand` 内含 `.side-version-mark`（四格点阵）、`.side-version-name`（`EAB`）、`.side-version-edition`（`桌面端`），右侧为 `#side-version-number`，默认 `hidden`。
+- `chat.js` 新增 `renderDesktopVersion()`：仅当 `desktopBrowserHost` 存在时取消隐藏，读取 `state.desktopInfo.version` 后写入 `v2026.11.28` 形式；网页端维持隐藏。调用点放在登录成功、侧栏用户渲染之后，不依赖模型列表是否加载成功。
+- `chat.css` 新增 `.side-version / .side-version-mark / .side-version-name / .side-version-edition / .side-version-number`，用渐变发丝线、品牌点阵和磨砂版本胶囊建立层级；并补深色主题。桌面端隐藏原来的下载卡片，底部只保留版本行。
+- 静态资源版本升到 `chat.css?v=20261128deskver4`、`chat.js?v=20261128deskver4`。
+
+**验收**
+
+- 网页端刷新后 `#side-version` 为 `display:none`，“下载桌面端”仍显示，原有侧栏高度和滚动不受影响。
+- 用完整桌面宿主 API（`isDesktop=true`、`getDesktopInfo` 返回 `version=2026.11.28`、其余宿主方法占位）在真实聊天页回放，且保留 `李鹏` 登录态与 2 条会话：侧栏底部显示四格点阵 + `EAB` + `桌面端`，右侧 `v2026.11.28` 胶囊；原下载卡片隐藏，整行 263px × 43px，品牌组约 79px、版本胶囊约 76px，无换行、无横向溢出；恢复网页模式后版本行重新隐藏、下载卡片恢复。
+- 版本号来自客户端自身，不随当前服务端 `2026.11.27` 变化。
+
+**已知限制**
+
+- 本轮验证使用页面侧桌面宿主数据回放；已安装的 `EAB.exe` 需要刷新页面或下次启动后才能看到这一行，安装包本身不需要重新构建（页面由服务端提供）。
+- 版本号只读展示，不提供“检查更新”点击；更新入口仍在设置页。
+
+#### 23.3.7.64 定时任务目标选择弹层定位修复（2026-11-29）
+
+**问题**
+
+定时任务页的“结果回推到”目标选择浮层使用 `position: fixed` 和视口 `left/top`，但仍挂在 `.schedules-main` 内。页面入场动画 `eabSurfaceIn` 以 `both` 填充结束帧，祖先保留 `matrix(...)` 变换，fixed 元素改为相对该祖先定位：触发器在视口 `x=902`，浮层实际落在 `x=1158`，正好叠加表单容器约 256px 的左偏移和 58px 的上偏移，右侧被裁切。
+
+**实现**
+
+- `bindScheduleTargetPicker()` 在绑定事件前把 `#schedule-target-popover` 挂到 `document.body`，与已有的 `#schedule-time-popover` 保持同一种视口级浮层做法；`left/top` 计算逻辑、边缘收口和空间不足翻上的策略不变。
+- `closeSchedulesPage()` 同时关闭目标选择和时间选择浮层，避免 portal 到 body 后在切换页面时残留。
+- 搜索过滤、点击选项回写隐藏 `select`、点击外部关闭、Esc/焦点移出关闭和窗口 resize/scroll 重定位均保持原行为。
+
+**验收**
+
+- 视口 `1296 × 963`，触发器 `x=910–1250`、底部 `y=580`；浮层 `x=910–1250`、顶部 `y=586`，与触发器完全对齐，右侧未被裁切。
+- 输入“钉钉”后只保留钉钉选项，点击后隐藏 select 回写 `dingtalk`、触发器显示“钉钉”；点击外部和返回聊天页都能关闭浮层。
+
+
 
 1. 服务端加密凭据库：账号密码只在浏览器进程注入，模型上下文不接触明文。
 2. 二维码优先：识别登录二维码并提示用户扫码；图形验证码/短信/2FA 转人工接管。
@@ -5398,6 +6492,8 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 | 无鉴权上下文 | Subject + PDP | 需要声明能力，未声明的调用直接失败 |
 | 自由安装 | 审批 + 令牌 | 安装流程变了，需要管理员参与 |
 
+**时序思维链（Temporal Chain of Thought，TCT）**：EAB 对 Agent 任务执行过程的统一命名。它把思考、过程说明、工具动作按真实发生时刻排进同一条工作记录，最终回答单独收口；所有 Agent 共用同一协议，不再把过程话混入回答。实现见 23.3.7.61 与 `packages/server/src/chat-timeline.ts`。
+
 ## 附录 B：本文件与代码的对应关系
 
 | 章节 | 对应代码位置 |
@@ -5415,6 +6511,29 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 | 23.3.7.27 桌面本机终端 | `packages/desktop/main.mjs` 的 `terminalSessions` / `createTerminalSession` / 终端 IPC、`preload.cjs` 的 `terminalCreate` 等桥方法、`chat.html` 的 `#web-draft-terminal` / `#terminal-pane`、`chat.js` 的 `terminalAvailable` / `openTerminalPane` / `bindTerminalPane`、`chat.css` 末尾“本机终端”整段 |
 | 23.3.7.31 间隔任务首次执行时间 | `packages/server/src/schedule.ts` 的 `ScheduleRule.startAt` / `nextAnchoredIntervalRun` / `assertIntervalStartFuture`、`packages/server/src/routes/schedules.ts` 的 `startAt` 入参、`chat.html` 的 `#schedule-interval-date` / `#schedule-interval-time` / `#schedule-interval-at`、`chat.js` 的 `setScheduleIntervalFields` / `refreshScheduleIntervalPreview`、`chat.css` 的 `.schedule-interval-plan` 整段 |
 | 23.3.7.32 对话/工作台分界线 | `packages/server/public/chat.css` 的 `.file-split-resizer` 与三类 `--file/team/web-split` 网格、`chat.js` 的 `splitBounds` / `bindFileSplitResizer` / `restoreWebSplitRatio`、`chat.html` 的 `#file-split-resizer` |
+| 23.3.7.41 工作对话任务卡与五阶段 | `chat.js` 的 `formatRunDuration` / `runPanelHtml` / `runPhasesHtml` / `runPlanHtml` / `runStepHtml` / `runStepLabel` / `renderRunPanel`、`chat.css` 的 `.run-panel` / `.run-head` / `.run-rule` / `.run-phases` / `.run-step-row`、`chat.ts` 的 `turnStartedAt` / `usedPlan` / `meta.planId`、`chat-events.ts` 的 `ChatLivePlanEvent`、`agent-plan.ts` 的 `AgentPlanPhase`、`0108_agent_plan_phase.sql`、`routes/tools.ts` 的 `plan.write` phase 入参 |
+| 23.3.7.42 统一工作记录时间线 | `packages/server/src/chat-timeline.ts` 的 `buildAgentTimeline`；`chat.ts` 的 `reasoningSegments` / `bodyStartedAt` / `timeline()`；`chat-runs.ts` 的 `ChatRunSnapshot.timeline`；`chat.js` 的 `normalizeRunTimeline` / `runTimelineHtml` / `runCotHtml` / `appendWorkReasoning`；`chat.css` 的 `.run-flow` / `.run-flow-item` / `.run-flow-node` / `.run-cot` |
+| 23.3.7.43 正文段插入工作记录 | `chat.js` 的 `splitRunAnswerTimeline` / `visibleRunTimeline` / `runFlowItemHtml` / `historyAiBubble` / `renderRunPanel` / `renderStreamingAnswer`、`chat.css` 的 `.run-flow-time.is-answer` / `.run-flow-node.is-answer` / `.run-answer` |
+| 23.3.7.44 子 Agent 侧枝 | `packages/server/src/chat-subflows.ts` 的 `applySubflowEvent` / `serializeSubflows`；`chat-runs.ts` 的 `subflows` / `noteChatRunSubflows`；`chat-events.ts` 的 `ChatLiveSubflowEvent`；`routes/chat.ts` 的 `syncSubflowMeta` / `readSubflowsForParent` / `backgroundEmit`；`chat.js` 的 `normalizeSubflows` / `liveSubflowsForParent` / `notifyLiveSubflows` / `runSubflowsHtml` / `runSubflowBranchHtml`；`chat.css` 的 `.run-subflows` / `.run-subflow` / `.run-subflow-body` |
+| 23.3.7.45 子分支正文/问答、attempt 与状态收口 | `packages/server/src/chat-subflows.ts` 的 `ChatSubflowAnswerItem` / `appendAnswer` / `settleSubflows` / `branchMapKeyOf`；`routes/chat.ts` 的父消息落库收口与 `syncSubflowMeta` → `linkTeamProgressToParent` 顺序；`chat.js` 的 `normalizeRunTimeline` label / `liveSubflowsForParent` 正文投影 / `runSubflowCounts` / `runSubflowBranchHtml` attempt 标题 / `renderRunPanel` 展开保持 / `parentTeamProgressView`；`chat.css` 的 `.run-flow-time.is-answer` 与 620px 子层网格 |
+| 23.3.7.46 子分支展开跨刷新保持 | `chat.js` 的 `RUN_SUBFLOW_OPEN_KEY_PREFIX` / `runSubflowBranchKey` / `readRunSubflowOpen` / `writeRunSubflowOpen` / `historyAiBubble` 的 `openSubflows` 透传 / `runSubflowsHtml` / `runSubflowBranchHtml` 的 `open` / `bindToolToggles` 的 `toggle` 监听 / `deleteMessage` 的存储键清理 |
+| 23.3.7.47 任务卡默认收起与终端能力边界 | `chat.js` 的 `runCollapsedPreview` / `runCollapsedPreviewHtml` / `runPanelHtml` / `renderRunPanel` / `bindToolToggles` / `toolInlineLabel` 的 `web.fetch` URL / `renderTerminalApprovalChip`；`chat.css` 的 `.run-panel.is-collapsed` / `.run-collapsed*`；`routes/tools.ts` 的 `ToolExecutionContext.desktopOrigin` / `toolSpecsForActor` / `toolSpecsForAgent` / `searchToolCatalog` / `executeTool` 的终端门禁；`routes/chat.ts` 的 `desktopOrigin` 透传与子 Agent 继承；`desktop-bridge.ts` 的 `isDesktopOrigin` |
+| 23.3.7.48 消息操作、反馈与对话延续 | `0110_chat_message_feedback.sql`；`routes/chat.ts` 的 `ownedMessageRow` / 历史消息 feedback+reported / feedback 与 report 路由 / 删除清理；`chat.js` 的 `MESSAGE_ACTION_ICONS` / `messageFooterMarkup` / `ensureMessagePayload` / `messageCopyText` / `copyAnswerText` / `syncMessageFeedback` / `saveMessageFeedback` / `openMessageFeedbackDialog` / `openMessageReportDialog` / `beginFollowUpFromMessage` / `answerDocumentName` / `exportAnswerToDocument` / `continueInNewChat` / `appendMessage` / `speakAnswerNow` / `speakAnswerWithBrowser`；`chat.css` 的 `.msg-actions` / `.msg-action` / `.msg-voice` / `.feedback-modal` |
+| 23.3.7.49 参考记忆图标与用户菜单收敛 | `chat.js` 的 `MESSAGE_ACTION_ICONS.memory` / `messageFooterMarkup` / `memoryReferenceFromRich` / `hasMemoryReference` / `refreshMemoryReference` / `showMemoryPopover` / `hideMemoryPopover` / `historyAiBubble` / `setMemorySources` / `showMessageMenu`；`chat.html` 的 `#memory-popover`；`chat.css` 的 `.msg-action.msg-memory` / `.memory-popover` |
+| 23.3.7.50 消息底部两行排布与 AI 菜单去标题 | `chat.js` 的 `showMessageMenu`；`chat.css` 的 `.msg-footer` / `.msg-time` / `.msg-actions`；`chat.html` 的静态版本 `footer1` |
+| 23.3.7.51 时间入口、思考中状态与网页端终端审批设置 | `chat.js` 的 `runCollapsedPreview` / `runCollapsedPreviewHtml` / `renderTerminalApprovalChip`；`chat.css` 的 `.msg-footer` / `.msg-time` / `.run-collapsed.is-active` / `.terminal-approval-picker` / `.terminal-approval-menu` / `.composer-box:has(...)`；`chat.html` 的静态版本 `p114d` |
+| 23.3.7.52 输入区低频入口收进“…” | `chat.html` 的 `#composer-overflow` / `#composer-more` / `#composer-more-menu` / `#composer-more-projects` / `#composer-more-approval`、静态版本 `p115b`；`chat.js` 的 `renderComposerMoreState` / `renderComposerMoreMenu` / `positionComposerMoreMenu` / `bindComposerOverflow` / `hideComposerMoreMenu`；`chat.css` 的 `.composer-overflow` / `.composer-more-*` / `.composer-left > .space-picker` / `.composer-left > .terminal-approval-picker` / `.composer-box:has(.composer-more-menu:not([hidden]))` |
+| 23.3.7.54 输入区“…”两级菜单 | `chat.html` 的 `#composer-more-menu` 两行 `data-more-row` / `#composer-more-project-value` / `#composer-more-approval-value` / `#composer-more-flyout`、静态版本 `p116d`；`chat.js` 的 `openComposerMorePanel` / `positionComposerMoreFlyout` / `hideComposerMoreFlyout` / `renderComposerMoreState` / `renderComposerMoreMenu` / `bindComposerOverflow`；`chat.css` 的 `.composer-more-row` / `.composer-more-flyout` / `.composer-more-approval-option` / `.composer-more-projects .space-menu-project` |
+| 23.3.7.56 输入区浮层统一定位 | `chat.js` 的 `positionComposerPopover` / `positionComposerMoreMenu` / `bindComposerOverflow` 打开顺序；`chat.css` 的 `.composer-box:has(#model-menu)` / `.composer-box:has(#think-menu)` 去 `backdrop-filter`、末尾输入区浮层统一圆角/阴影/层级与模型、思考选项字号；静态版本 `p117d` |
+| 23.3.7.57 输入区操作授权文案 | `chat.html` 的 `.composer-more-row[data-more-row="approval"]` 标签与 `#terminal-approval-chip` aria；`chat.js` 的 `TERMINAL_APPROVAL_META` / `renderTerminalApprovalChip` / `renderTerminalApprovalMenu` / `renderComposerMoreState` / `renderComposerMoreMenu` / 保存提示；`chat.css` 的 `.composer-more-approval-head`；静态版本 `p118c` |
+| 23.3.7.58 项目选择向上展开 | `chat.html` 的 `#composer-project-panel` / `#composer-project-panel-list`；`chat.js` 的 `hideComposerProjectPanel` / `fillComposerProjectPicker` / `renderComposerProjectPanel` / `openComposerProjectPanel` / `openComposerMorePanel` / `bindComposerOverflow`；`chat.css` 的 `.composer-project-panel` / `.composer-project-panel-list` / `@keyframes composer-project-panel-in`；静态版本 `p119` |
+| 23.3.7.59 推理强度侧栏 | `chat.html` 的 `#model-think-row` / `#model-think-panel` aria；`chat.js` 的 `setModelThinkPanel` / `renderThinkingMenu` / `setThinkingEffort`；`chat.css` 的 `.model-menu:has(.model-think-panel:not([hidden]))` / `.model-think-panel` 及其紧凑 `.think-option`；静态版本 `p120` |
+| 23.3.7.60 视频理解最小闭环 | `packages/server/src/video-analysis.ts` 的 `probeVideo` / `extractFrames` / `extractAudio` / `describeFrames` / `summarize` / `analyzeVideoBuffer` / `renderVideoReport`；`routes/content.ts` 的 `analyzeVideoToWorkspace` / `POST /api/content/videos/analyze`；`routes/tools.ts` 的 `content.analyze_video`；`capability-route.ts` 的 `video` / `VIDEO_TEXT`；测试 `video-analysis.test.ts` / `video-analysis-route.test.ts` |
+| 23.3.7.61 桌面一键更新原地覆盖 | `packages/desktop/installer/eab-installer.nsi` 的安装/卸载 `taskkill /IM EAB.exe /F` 与 `SetOverwrite on`；`packages/desktop/main.mjs` 的 `applyUpdate` / `apply-update.ps1` / `installing` 状态与 120 秒兜底；`packages/server/public/chat.js` 的 `renderDesktopUpdate` / `triggerDesktopUpdate`；静态版本 `update1` |
+| 23.3.7.61 时序思维链与过程/回答分离 | `packages/server/src/chat-timeline.ts` 的 `AgentTimelineProgressItem` / `AgentTimelineTextInput` / `buildAgentTimeline`；`routes/chat.ts` 的 `progressText` / `finalAnswerOverride` / `finalAnswer`；`chat-runs.ts` 的 `noteChatRunTool`；`chat-subflows.ts` 的 `appendAnswer`；`chat.js` 的 `splitRunAnswerTimeline` / `runFlowItemHtml` / `runPanelHtml` / `createAiTurn().tool`；`chat.css` 的 `.run-chain-head` / `.run-note-kicker`；静态版本 `final3` |
+| 23.3.7.63 桌面更新自动下载与单次确认安装 | `packages/desktop/main.mjs` 的 `autoDownloadUpdate` / `pendingUpdatePath` / `restorePendingUpdate` / `writePendingUpdate` / `downloadUpdate({silent})` / `applyUpdate` / `apply-update.vbs` / `apply-spawn.log`；`preload.cjs` 的 `getUpdateState`；`chat.js` 的 `openUpdateReadyDialog` / `renderDesktopUpdate` / `bindDesktopUpdates`；`chat.css` 的 `eab-update-*`；静态版本 `20261128updatedialog1` |
+| 23.3.7.62 桌面端侧边栏版本号 | `chat.html` 的 `#side-version` / `.side-version-brand` / `.side-version-mark` / `#side-version-number`；`chat.js` 的 `renderDesktopVersion` 与 `ensureDesktopInfo`；`chat.css` 的 `.side-version*`（渐变发丝线、四格点阵、磨砂版本胶囊、深色主题）；桌面版本来源 `packages/desktop/main.mjs` 的 `desktopInfo` / `preload.cjs` 的 `getDesktopInfo`；静态版本 `deskver4` |
+| 23.3.7.53–55 任务卡连续动效、实时思考与终端结果 | `chat.js` 的 `runCollapsedPreview` / `patchRunPanel` / `setRunPanelCollapsed` / `replaceRunBodyAnimated` / `syncRunCollapsedDetail` / `updateRunCollapsedReasoning` / `runStepResultDetail` / `plainTerminalText` / `terminalTailLine` / `toolTerminalCardHtml`；`chat.css` 的 `.run-body` / `.run-collapsed*` / `.run-flow*` / `.run-cot.is-live`；`chat.ts` 的 `AgentToolTerminalView` / `buildTerminalToolView` / `trace.view`；`chat.html` 静态版本 `p117` 系列 |
 | 16 接口契约 | `packages/server/src/routes/*.ts`（实况）；没有独立的 shared-types 包 |
 | 18 工程结构 | `packages/*`、`scripts/smoke-http.mjs` |
 | 20 进度 | 本文件 20.2.2、`docs/EAB-P*-2026-11-24.md`、`docs/EAB-Agent框架对照审计与能力建设需求-2026-11-23.md` |
@@ -5501,7 +6620,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 
 **当前仍未实现（按影响排序）**
 
-1. `video.analyze` 运行时调用：只有端点类型、用途位与设计管线。
+1. `video.analyze` 剩余项：v1 已落地，真实视觉/ASR 模型端到端和对话内直接拖视频尚未验收。
 2. AGT-05b `project.exec` strict 沙箱的**真实隔离验收**：Docker/bwrap 执行、断网和越界写入尚未在具备后端的机器上验证。
 3. 移动端、访客门户、企微真实回调。
 4. AGT-21 剩余项：真实厂商延迟、10 万 chunk 检索、子 Agent 并发、双实例与阶梯加压；v1 基线已落地，不能当成生产容量上限。

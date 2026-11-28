@@ -2,7 +2,7 @@
 /**
  * 构建 Windows EXE 安装包：
  * 1. 生成品牌 ico / 向导位图（缺失时）；
- * 2. 复用 build-win-portable.mjs 生成完整 Electron 应用目录；
+ * 2. 复用 build-win-app.mjs 生成完整 Electron 应用目录；
  * 3. 写 NSIS 构建配置；
  * 4. 调用本机缓存的 NSIS 编译安装包。
  *
@@ -19,7 +19,7 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const packageRoot = path.resolve(here, '..')
 const installerDir = path.join(packageRoot, 'installer')
 const generatedDir = path.join(installerDir, 'generated')
-const appDir = path.join(packageRoot, 'release', 'EAB-Desktop-Windows-x64')
+const appDir = path.join(packageRoot, 'release', 'EAB-Windows-x64-app')
 const releaseDir = path.join(packageRoot, 'release')
 
 function commandPath(name) {
@@ -103,7 +103,7 @@ function findOutput() {
  * eab update 会整包替换 packages，安装包会被一起删掉。
  * 这里同步一份到数据目录，服务端优先从那里读，升级后仍能下载。
  */
-function publishToReleaseCache(finalFile, manifestFile, version) {
+function publishToReleaseCache(finalFile, manifestFile) {
   const dir = process.env.EAB_DESKTOP_RELEASE_DIR?.trim()
     ? path.resolve(process.env.EAB_DESKTOP_RELEASE_DIR.trim())
     : process.env.EAB_HOME?.trim()
@@ -112,10 +112,6 @@ function publishToReleaseCache(finalFile, manifestFile, version) {
   mkdirSync(dir, { recursive: true })
   copyFileSync(finalFile, path.join(dir, path.basename(finalFile)))
   copyFileSync(manifestFile, path.join(dir, 'desktop-release.json'))
-  const portableZip = path.join(releaseDir, 'EAB-Desktop-Windows-x64.zip')
-  if (existsSync(portableZip)) copyFileSync(portableZip, path.join(dir, 'EAB-Desktop-Windows-x64.zip'))
-  const versionedPortableZip = path.join(releaseDir, `EAB-Desktop-Windows-x64-${version}.zip`)
-  if (existsSync(versionedPortableZip)) copyFileSync(versionedPortableZip, path.join(dir, path.basename(versionedPortableZip)))
   return dir
 }
 
@@ -126,8 +122,8 @@ function main() {
   ensureAssets()
   assertAppNotRunning()
 
-  // 先构建应用目录；这一步同时产出便携 zip，保留旧下载方式。
-  execFileSync(process.execPath, [path.join(packageRoot, 'scripts', 'build-win-portable.mjs')], {
+  // 先构建应用目录；安装包直接打包这个目录，不再产出便携 zip。
+  execFileSync(process.execPath, [path.join(packageRoot, 'scripts', 'build-win-app.mjs')], {
     stdio: 'inherit',
     cwd: packageRoot,
   })
@@ -174,10 +170,10 @@ function main() {
     size,
     sha256,
     publishedAt: new Date().toISOString(),
-    notes: 'EAB Windows 桌面版安装包；支持内网 HTTP 语音、品牌图标、服务器驱动更新和本地项目工作区（原生目录选择、项目文件面板）。',
+    notes: 'EAB Windows 桌面版安装包；支持内网 HTTP 语音、品牌图标、本地项目工作区（原生目录选择、项目文件面板），以及后台自动下载、就绪状态持久化、EAB 自绘更新确认浮层和单次确认安装的桌面更新。',
   }
   writeFileSync(path.join(releaseDir, 'desktop-release.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
-  const cacheDir = publishToReleaseCache(finalFile, path.join(releaseDir, 'desktop-release.json'), version)
+  const cacheDir = publishToReleaseCache(finalFile, path.join(releaseDir, 'desktop-release.json'))
   console.log(`Installer: ${finalFile}`)
   console.log(`Size: ${(size / 1024 / 1024).toFixed(1)} MB`)
   console.log(`SHA256: ${sha256}`)

@@ -7,18 +7,9 @@ export interface DownloadPageRelease {
   notes: string
 }
 
-export interface DownloadPagePortable {
-  name: string
-  size: number
-  sha256: string
-  publishedAt: string
-  version: string
-}
-
 export interface DesktopDownloadPageInput {
   latest: DownloadPageRelease | null
   releases: DownloadPageRelease[]
-  portables: DownloadPagePortable[]
   serverVersion: string
 }
 
@@ -138,28 +129,14 @@ function versionRow(release: DownloadPageRelease, index: number): string {
   </div>`
 }
 
-function portableRow(release: DownloadPagePortable): string {
-  return `<a class="portable-history-row" href="/download/desktop/portable?version=${encodeURIComponent(release.version)}">
-    <span class="portable-row-version">${escapeHtml(shortVersion(release.version))}</span>
-    <span class="portable-row-meta">${escapeHtml(mb(release.size))} MB · ${escapeHtml(formatDate(release.publishedAt))}</span>
-    <span class="portable-row-download" aria-hidden="true">↓</span>
-  </a>`
-}
-
 export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
-  const { latest, releases, portables, serverVersion } = input
-  const latestPortable = portables[0] || null
+  const { latest, releases, serverVersion } = input
   const versionLabel = shortVersion(latest?.version || '')
   const latestSize = latest ? `${mb(latest.size)} MB` : '等待构建'
   const setupHref = latest ? releaseHref(latest.version) : ''
   const setupDisabled = latest ? '' : ' is-disabled'
   const setupAria = latest ? '' : ' aria-disabled="true"'
-  const portableSize = latestPortable ? mb(latestPortable.size) : '—'
-  const portableVersion = latestPortable?.version ? shortVersion(latestPortable.version) : '当前构建'
-  const portableSha = latestPortable?.sha256 ? `${latestPortable.sha256.slice(0, 12)}…` : '—'
-  const portableDate = latestPortable?.publishedAt ? formatDate(latestPortable.publishedAt) : '—'
-  const olderPortables = portables.slice(1)
-  const archiveCount = releases.length + portables.length
+  const archiveCount = releases.length
   const note = latest?.notes ? escapeHtml(latest.notes) : ''
 
   const desktopTiles = [
@@ -775,7 +752,7 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
       box-shadow: var(--shadow);
       padding: 10px;
       display: grid;
-      grid-template-columns: minmax(0, 1.55fr) minmax(280px, 0.75fr);
+      grid-template-columns: minmax(0, 1fr);
       gap: 10px;
     }
     .package-block {
@@ -801,8 +778,8 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
       font-weight: 800;
       letter-spacing: 0.04em;
     }
-    .package-title h3, .portable-title h3 { margin: 1px 0 3px; font-size: 16px; letter-spacing: -0.02em; }
-    .package-title p, .portable-title p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+    .package-title h3 { margin: 1px 0 3px; font-size: 16px; letter-spacing: -0.02em; }
+    .package-title p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
     .package-count {
       flex: 0 0 auto;
       padding: 5px 8px;
@@ -888,59 +865,6 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
     .version-empty { padding: 26px 18px; border: 1px dashed var(--line-strong); border-radius: 11px; display: grid; gap: 5px; }
     .version-empty strong { font-size: 13px; }
     .version-empty span { color: var(--muted); font-size: 11px; line-height: 1.65; }
-    .portable-block {
-      display: flex;
-      flex-direction: column;
-      background: linear-gradient(155deg, #fbfdfc 0%, #f3f9f5 100%);
-      border-color: #e1ece6;
-    }
-    .portable-title { display: flex; gap: 12px; align-items: flex-start; }
-    .portable-size { margin: 26px 0 3px; font-size: 38px; font-weight: 800; letter-spacing: -0.06em; line-height: 1; color: var(--brand-deep); }
-    .portable-size small { margin-left: 5px; color: var(--muted); font-size: 12px; letter-spacing: 0; font-weight: 500; }
-    .portable-caption { color: var(--muted); font-size: 10.5px; line-height: 1.6; }
-    .portable-meta { margin-top: 8px; color: var(--faint); font-size: 9.5px; }
-    .portable-sha { margin-top: 4px; color: var(--faint); font-family: Consolas, "Courier New", monospace; font-size: 8.5px; overflow: hidden; text-overflow: ellipsis; }
-    .portable-archive { margin-top: 18px; padding-top: 14px; border-top: 1px solid #e2ede7; max-height: 156px; overflow-y: auto; }
-    .portable-archive-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; color: var(--muted); font-size: 9.5px; }
-    .portable-archive-head strong { color: var(--ink); font-size: 10px; }
-    .portable-history-row {
-      display: grid;
-      grid-template-columns: auto minmax(0, 1fr) auto;
-      align-items: center;
-      gap: 8px;
-      padding: 7px 8px;
-      margin-top: 5px;
-      border: 1px solid #e7efeb;
-      border-radius: 7px;
-      background: rgba(255, 255, 255, 0.72);
-      text-decoration: none;
-      transition: border-color 150ms ease, background 150ms ease;
-    }
-    .portable-history-row:hover { border-color: #cbdcd3; background: #fff; }
-    .portable-row-version { color: var(--brand-deep); font-family: Consolas, "Courier New", monospace; font-size: 9px; font-weight: 700; white-space: nowrap; }
-    .portable-row-meta { color: var(--faint); font-size: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .portable-row-download { color: var(--brand); font-size: 11px; font-weight: 700; }
-    .portable-download {
-      margin-top: auto;
-      padding-top: 24px;
-    }
-    .portable-download a {
-      height: 42px;
-      border-radius: 10px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      color: var(--brand-deep);
-      background: #fff;
-      border: 1px solid #cfe0d7;
-      text-decoration: none;
-      font-size: 11px;
-      font-weight: 700;
-      transition: background 150ms ease, color 150ms ease;
-    }
-    .portable-download a:hover { background: var(--brand-deep); border-color: var(--brand-deep); color: #fff; }
-    .portable-download a.is-disabled { pointer-events: none; opacity: 0.5; }
     .archive-note { margin-top: 14px; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 10.5px; line-height: 1.7; }
     .archive-note::before { content: ""; width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: var(--brand); opacity: 0.7; }
     .install-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
@@ -1017,8 +941,6 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
     @media (max-width: 1000px) {
       .hero { grid-template-columns: minmax(0, 1fr) minmax(0, 0.92fr); gap: 34px; }
       .version-shell { grid-template-columns: minmax(0, 1fr); }
-      .portable-block { min-height: 210px; }
-      .portable-download { padding-top: 18px; }
       .install-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     @media (max-width: 820px) {
@@ -1213,7 +1135,7 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
             <span class="kicker">RELEASE ARCHIVE</span>
             <h2 id="versions-title">每一个版本，<br />都留一条可回滚的下载路径。</h2>
           </div>
-          <p>新版不会覆盖旧包。每种安装通道独立维护版本档案，可按版本号、文件大小、发布日期和 SHA256 核对后下载，方便回滚和兼容性排查。</p>
+          <p>新版不会覆盖旧包。安装包版本独立归档，可按版本号、文件大小、发布日期和 SHA256 核对后下载，方便回滚和兼容性排查。</p>
         </div>
 
         <div class="version-shell">
@@ -1233,27 +1155,6 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
               ${setupRows}
             </div>
           </article>
-
-          <aside class="package-block portable-block" aria-label="Windows 便携版">
-            <div class="portable-title">
-              <span class="package-icon">ZIP</span>
-              <div>
-                <h3>Windows x64 便携版</h3>
-                <p>解压即用 · 不写注册表 · 适合受控环境</p>
-              </div>
-            </div>
-            <div class="portable-size">${escapeHtml(portableSize)}${latestPortable ? '<small>MB</small>' : ''}</div>
-            <div class="portable-caption">${latestPortable ? `随 ${escapeHtml(portableVersion)} 构建归档` : '尚未生成便携包'}</div>
-            <div class="portable-meta">${escapeHtml(portableDate)} · ${portables.length} 个归档</div>
-            <div class="portable-sha" title="${escapeHtml(latestPortable?.sha256 || '未提供校验值')}">SHA256 ${escapeHtml(portableSha)}</div>
-            ${olderPortables.length ? `<div class="portable-archive">
-              <div class="portable-archive-head"><strong>更早归档</strong><span>${olderPortables.length} 个版本</span></div>
-              ${olderPortables.map(portableRow).join('')}
-            </div>` : ''}
-            <div class="portable-download">
-              <a class="${latestPortable ? '' : 'is-disabled'}" href="${latestPortable ? `/download/desktop/portable?version=${encodeURIComponent(latestPortable.version)}` : '#versions'}" ${latestPortable ? '' : 'aria-disabled="true"'}>下载便携版<span aria-hidden="true">↓</span></a>
-            </div>
-          </aside>
         </div>
         <div class="archive-note">版本档案由发布目录自动扫描生成；新增平台或新版本安装包后，页面与下载入口会同步出现。</div>
       </section>

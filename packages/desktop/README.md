@@ -25,7 +25,7 @@ pnpm desktop
 %APPDATA%\EAB\desktop-config.json
 ```
 
-地址来源优先级：`EAB_DESKTOP_URL` 环境变量 > 用户配置 > 安装目录内 `resources\app\desktop-config.json`。Windows 安装包会读取自身下载来源，把服务器地址写进安装目录配置，首次启动直接进入工作台；便携版或来源识别失败时才需要手动填写。
+地址来源优先级：`EAB_DESKTOP_URL` 环境变量 > 用户配置 > 安装目录内 `resources\app\desktop-config.json`。Windows 安装包会读取自身下载来源，把服务器地址写进安装目录配置，首次启动直接进入工作台；来源识别失败时才需要手动填写。
 
 | 变量 | 作用 |
 |---|---|
@@ -33,7 +33,7 @@ pnpm desktop
 | `EAB_DESKTOP_OWNER` | 会话分区标识，默认 `default`；同一员工应固定使用同一值 |
 | `EAB_DESKTOP_COOKIE` | 仅开发态：注入 `eab_session` 做本机自动化验收，打包后忽略 |
 
-## 构建 Windows 安装包与便携包
+## 构建 Windows 安装包
 
 ```powershell
 pnpm desktop:installer
@@ -42,25 +42,34 @@ pnpm desktop:installer
 产物：
 
 - 安装包：`packages/desktop/release/EAB-Setup-<版本>-x64.exe`
-- 便携目录：`packages/desktop/release/EAB-Desktop-Windows-x64`
-- 便携压缩包：`packages/desktop/release/EAB-Desktop-Windows-x64.zip`
 - 更新清单：`packages/desktop/release/desktop-release.json`，含版本、文件名、大小、SHA256
 
 服务端下载与更新接口：
 
-- `GET /download/desktop`：说明页，提供安装包和便携版入口
-- `GET /download/desktop/windows`：优先返回 Setup EXE，安装包缺失时退回 zip
+- `GET /download/desktop`：说明页，提供安装包下载入口
+- `GET /download/desktop/windows`：返回 Setup EXE
 - `GET /download/desktop/setup`：只返回 Setup EXE，也是桌面自动更新的唯一下载入口
-- `GET /download/desktop/portable`：只返回便携 zip
 - `GET /api/desktop/update?platform=win32&arch=x64&currentVersion=...`：返回是否有更新、版本、大小、SHA256、下载地址
 - `GET /api/desktop/version`：返回当前可用桌面版本
+
+## 自动更新
+
+- 触发：启动 12 秒后检查一次，之后每 4 小时一次；`ready` 状态直接返回，不再被定时检查冲掉。
+- 下载：发现新版本立即后台下载到 `%APPDATA%\EAB\updates`，边下边算 SHA256，完成后写 `pending-update.json`；同一版本不重复自动下载。
+- 恢复：客户端重启时 `restorePendingUpdate()` 校验文件存在、大小和 SHA256，有效则恢复 `ready`，顶栏继续显示“重启安装 vX”。
+- 安装：下载完成不自动弹框；用户点顶栏胶囊或设置页“重启安装”时，由员工端页面打开 EAB 自绘确认浮层（`openUpdateReadyDialog()`），不再使用系统原生 `dialog.showMessageBox`；确认后才调用 `applyUpdate()` 进入 `installing`，不会二次确认。
+- 确认浮层：`chat.css` 的 `eab-update-*` 提供 456px 卡片、版本迁移、SHA256/大小、原地覆盖、任务中断提示、UAC 脚注和「稍后 / 立即重启并安装」；支持 Tab 焦点锁、Esc/遮罩取消、关闭后焦点恢复、背景滚动锁和 `prefers-reduced-motion`。
+- 辅助进程：`apply-update.ps1` 负责 `Start-Process -Verb RunAs`、原地覆盖、版本校验和重启。Windows GUI 进程不能直接用 `spawn('powershell.exe', { stdio: 'ignore' })`，否则 PowerShell 无控制台句柄会静默退出；改为 `wscript.exe` 执行 `apply-update.vbs`，由 `WshShell.Run` 启动隐藏 PowerShell。
+- 日志：`%APPDATA%\EAB\updates\apply-update.log` 记录 `begin / installer / currentPid / installer exit / installed / restart / ok / error`；`apply-spawn.log` 记录辅助进程启动与退出。
+- 限制：安装阶段仍需用户点一次 UAC“是”；安装包未代码签名；不做灰度、限速和断点续传；重启会中断当前 Agent 任务和终端会话，因此不做全自动静默重启。
 
 ## 安装与卸载
 
 安装器用 NSIS 3 编译，脚本在 `installer/eab-installer.nsi`，不依赖 electron-builder。
 
 - 默认安装到 `C:\Program Files\EAB`；安装向导的「选择安装位置」页可以点“浏览”改到其他目录。
-- 安装前会先结束正在运行的 `EAB.exe`，避免 Electron 文件被占用。
+- 安装前会先结束正在运行的 `EAB.exe`，避免 Electron 文件被占用；只按映像名结束，不使用 `taskkill /T`，否则会连自动更新的辅助进程一起结束。
+- 升级安装直接覆盖 `$INSTDIR`，不需要先卸载旧版本；安装器会重建快捷方式、卸载项和版本标记，`%APPDATA%\EAB` 的登录状态与服务器地址保留。
 - 安装完成后写入开始菜单 `EAB` 程序组、公共桌面快捷方式，以及 `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\EAB` 卸载项。
 - 卸载向导包含欢迎、卸载选项、确认、进度、完成五页；可在“卸载选项”页勾选同时删除 `%APPDATA%\EAB`，默认保留。
 - 安装阶段读取安装包的 `Zone.Identifier`（`HostUrl` / `ReferrerUrl`），把来源服务器 origin 写入 `resources\app\desktop-config.json`；构建时也可用 `EAB_DESKTOP_SERVER_URL` / `EAB_DESKTOP_URL` 兜底。
@@ -79,7 +88,7 @@ pnpm desktop:installer
 - 原生视口 bounds 跟随 `#web-frame-shell`，窗口缩放后自动重排；
 - 桌面模式不再请求 `/api/browser/workspace/:pageId/frame`，也不启动 JPEG 取帧定时器；
 - 主窗口和原生标签共享持久会话，登录一次两边通用；
-- 服务器驱动自动更新：启动后 12 秒检查、之后每 4 小时；发现新版本弹窗、顶栏胶囊、下载进度、SHA256 校验、`RunAs` 静默安装并重启；
+- 服务器驱动自动更新：启动后 12 秒检查、之后每 4 小时；发现新版本后台自动下载，下载完成用 EAB 自绘浮层只确认一次；`%APPDATA%\EAB\updates\pending-update.json` 持久化就绪状态，重启客户端不重复下载；SHA256 校验、`RunAs` 静默安装并自动重启；下载失败只在状态里提示，不打断当前任务；
 - 品牌图标：构建时用 rcedit 把 `eab.ico` 写入 `EAB.exe`，并释放到 `$INSTDIR\assets`；快捷方式、标题栏、任务栏、资源管理器一致；
 - 安全默认值：`sandbox: true`、`contextIsolation: true`、`nodeIntegration: false`，只允许 http/https，标签弹窗由 EAB 自己接管，其他外链交给系统浏览器。
 
@@ -88,4 +97,4 @@ pnpm desktop:installer
 - 未接入 Agent 控制桥；桌面原生页 `dp_*` 与服务端页 `bp_*` 的 pageId 尚未统一。
 - 未实现 Web 与桌面之间的免登录握手，桌面首次启动仍需在窗口内登录。
 - 安装包未做代码签名；更新安装阶段会触发一次 UAC；崩溃上报尚未接入。
-- 暂无 macOS / Linux 构建；当前只发布 Windows x64 安装包和便携包。
+- 暂无 macOS / Linux 构建；当前只发布 Windows x64 安装包。

@@ -1931,6 +1931,9 @@ export async function handleDingTalkMessage(
       tokens: { prompt: promptTokens, completion: completionTokens },
       timing: agentResult ? turnTiming.snapshot() : undefined,
       reasoning: (agentResult?.reasoning || cardState.reasoning || '').trim(),
+      // 与网页端共用同一份历史：钉钉回合也把真实思考/工具顺序落库，
+      // 网页回放直接读 timeline，不再按聚合字段重排。
+      timeline: agentResult?.timeline ?? [],
       toolCalls: agentResult?.toolCalls ?? [],
       rounds,
       clarify: agentResult?.clarify ?? null,

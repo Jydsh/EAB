@@ -238,6 +238,7 @@ export function createMemberSessionToken(
   userId: string,
   companyId: string,
   ip: string,
+  secure = false,
 ): { token: ConsoleMemberToken; cookieValue: string; cookie: string; tokenHash: string } {
   const payload: MemberSessionPayload = {
     sid: randomBytes(18).toString('base64url'),
@@ -250,7 +251,7 @@ export function createMemberSessionToken(
   return {
     token: { id: payload.sid, userId, companyId, expiresAt: payload.exp, ip },
     cookieValue: value,
-    cookie: memberSessionCookie(value),
+    cookie: memberSessionCookie(value, secure),
     tokenHash: hashToken(value),
   }
 }
@@ -295,21 +296,21 @@ export function isConsoleRequest(req: FastifyRequest, config: ServerConfig): boo
 }
 
 /** 给 cookie 用：httpOnly + SameSite=Lax，8 小时 */
-export function sessionCookie(session: ConsoleSession): string {
+export function sessionCookie(session: ConsoleSession, secure = false): string {
   return `${COOKIE}=${encodeURIComponent(session.id)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(
     SESSION_MS / 1000,
-  )}`
+  )}${secure ? '; Secure' : ''}`
 }
 
 export function clearSessionCookie(): string {
   return `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
 }
 
-/** 成员后台会话 Cookie：httpOnly + SameSite=Lax，7 天 */
-export function memberSessionCookie(value: string): string {
+/** 成员后台会话 Cookie：httpOnly + SameSite=Lax，7 天；HTTPS 下加 Secure */
+export function memberSessionCookie(value: string, secure = false): string {
   return `${MEMBER_COOKIE}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(
     MEMBER_SESSION_MS / 1000,
-  )}`
+  )}${secure ? '; Secure' : ''}`
 }
 
 export function clearMemberSessionCookie(): string {

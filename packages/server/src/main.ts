@@ -609,9 +609,10 @@ setInterval(() => {
 
 console.log('')
 const accessHost = config.host === '0.0.0.0' || config.host === '::' ? localIpv4() ?? config.host : config.host
-console.log(`  员工工作台      →  http://${accessHost}:${config.port}/chat`)
-console.log(`  管理控制台      →  http://${accessHost}:${config.adminPort}/admin   （超级管理员账号登录，不登录组织成员）`)
-console.log(`  健康检查        →  http://${accessHost}:${config.port}/api/health`)
+const scheme = config.tls ? 'https' : 'http'
+console.log(`  员工工作台      →  ${scheme}://${accessHost}:${config.port}/chat`)
+console.log(`  管理控制台      →  ${scheme}://${accessHost}:${config.adminPort}/admin   （超级管理员账号登录，不登录组织成员）`)
+console.log(`  健康检查        →  ${scheme}://${accessHost}:${config.port}/api/health`)
 if (accessHost !== config.host) {
   console.log(`  监听地址        →  ${config.host}（局域网内可用本机 IPv4 访问以上地址）`)
 }

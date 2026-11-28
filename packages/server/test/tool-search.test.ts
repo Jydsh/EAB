@@ -222,6 +222,40 @@ describe('Agent 工具按需加载', () => {
     expect(noScope.tools.length).toBe(0)
   })
 
+  it('本机终端只在桌面端下发和可搜索，网页端不暴露', () => {
+    const { deps, actor } = testEnv()
+    const webSpecs = toolSpecsForActor(deps.db, actor, { kind: 'cloud' }, '')
+    const desktopSpecs = toolSpecsForActor(deps.db, actor, { kind: 'cloud' }, '', { desktopOrigin: true })
+    expect(webSpecs.some((tool) => tool.function.name === 'terminal')).toBe(false)
+    expect(desktopSpecs.some((tool) => tool.function.name === 'terminal')).toBe(true)
+
+    const webSearch = searchToolCatalog(deps.db, actor, { kind: 'cloud' }, '本机终端 执行命令')
+    const desktopSearch = searchToolCatalog(
+      deps.db,
+      actor,
+      { kind: 'cloud' },
+      '本机终端 执行命令',
+      12,
+      { desktopOrigin: true },
+    )
+    expect(webSearch.tools.some((tool) => tool.functionName === 'terminal')).toBe(false)
+    expect(desktopSearch.tools.some((tool) => tool.functionName === 'terminal')).toBe(true)
+  })
+
+  it('网页端即使直接调用终端也会被拒绝', async () => {
+    const { deps, actor } = testEnv()
+    await expect(
+      executeTool(
+        deps,
+        actor,
+        'terminal',
+        { action: 'run', command: 'echo hi' },
+        { kind: 'cloud' },
+        { sessionId: 's1', desktopOrigin: false },
+      ),
+    ).rejects.toThrow(/只在 EAB 桌面端可用/)
+  })
+
   it('项目命令未启用时，目录和搜索都不应给出 project_exec', () => {
     const { deps, actor } = testEnv()
     const previous = process.env.EAB_PROJECT_EXEC

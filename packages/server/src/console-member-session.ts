@@ -41,7 +41,7 @@ export function createConsoleMemberSession(
   companyId: string,
   req: FastifyRequest,
 ): { session: ConsoleMemberSession; cookie: string } {
-  const token = createMemberSessionToken(userId, companyId, req.ip ?? '')
+  const token = createMemberSessionToken(userId, companyId, req.ip ?? '', req.protocol === 'https')
   const now = Date.now()
   db.prepare(
     `INSERT INTO console_member_sessions

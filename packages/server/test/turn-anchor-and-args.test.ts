@@ -37,13 +37,14 @@ describe('wantsBusinessDataAnswer', () => {
       '这个月谁加班最多',
       '报销一共多少钱',
       '统计一下这周的天窗作业条数',
+      '再查一次张辉权的个人信息和工作计划',
     ]) {
       expect(wantsBusinessDataAnswer(text), text).toBe(true)
     }
   })
 
   it('闲聊与写作不命中：不强行塞工具', () => {
-    for (const text of ['你好', '帮我写一封跟进邮件', '公司差旅报销怎么走', '谢谢你']) {
+    for (const text of ['你好', '帮我写一封跟进邮件', '公司差旅报销怎么走', '谢谢你', '帮我写一份工作计划']) {
       expect(wantsBusinessDataAnswer(text), text).toBe(false)
     }
   })

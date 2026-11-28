@@ -1,12 +1,10 @@
 #!/usr/bin/env node
 /**
- * 构建 Windows 便携版：复制 Electron 运行时 + EAB 桌面应用，压成可直接下载解压运行的 zip。
+ * 构建 Windows 桌面应用目录：复制 Electron 运行时 + EAB 桌面应用，供 NSIS 安装包直接打包。
  *
- * 不依赖 electron-builder，先保证 Windows 上有一条可验证、可下载的分发链路。
- * 后续安装包、签名、自动更新再替换这一层。
+ * 不再产出 zip 或便携目录；桌面版只通过安装包分发。
  */
-import { cp, mkdir, readFile, rm, writeFile, stat } from 'node:fs/promises'
-import { spawnSync } from 'node:child_process'
+import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { rcedit } from 'rcedit'
@@ -15,9 +13,8 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const packageRoot = path.resolve(here, '..')
 const electronDist = path.join(packageRoot, 'node_modules', 'electron', 'dist')
 const releaseRoot = path.join(packageRoot, 'release')
-const appDir = path.join(releaseRoot, 'EAB-Desktop-Windows-x64')
+const appDir = path.join(releaseRoot, 'EAB-Windows-x64-app')
 const appResources = path.join(appDir, 'resources', 'app')
-const zipPath = path.join(releaseRoot, 'EAB-Desktop-Windows-x64.zip')
 
 async function main() {
   if (!(await stat(path.join(electronDist, 'electron.exe')).catch(() => null))) {
@@ -28,7 +25,6 @@ async function main() {
   // 不再单独维护 packages/desktop/package.json 的版本，避免桌面和网页漂移。
   const pkg = JSON.parse(await readFile(path.resolve(packageRoot, '..', '..', 'package.json'), 'utf8'))
   await rm(appDir, { recursive: true, force: true })
-  await rm(zipPath, { force: true })
   await mkdir(appResources, { recursive: true })
 
   // 1. Electron 运行时（去掉默认 app，避免和我们的 resources/app 混在一起）
@@ -57,9 +53,26 @@ async function main() {
   })
 
   // 2. 应用代码（只复制运行所需文件，不带 devDependencies）
-  for (const file of ['main.mjs', 'preload.cjs', 'local-files.mjs', 'setup.html']) {
+  for (const file of ['main.mjs', 'preload.cjs', 'local-files.mjs', 'setup.html', 'terminal-host.mjs']) {
     await cp(path.join(packageRoot, file), path.join(appResources, file))
   }
+
+  // 终端宿主在独立子进程里加载 node-pty。node-pty 是带原生 .node 的运行时依赖，
+  // 不能只复制 JS；这里把 lib 与 win32-x64 预编译件一起放进 resources/app/node_modules，
+  // 让 terminal-host.mjs 的 createRequire 能在安装目录里直接找到它。
+  const nodePtySource = path.join(packageRoot, 'node_modules', 'node-pty')
+  const nodePtyTarget = path.join(appResources, 'node_modules', 'node-pty')
+  await mkdir(path.join(nodePtyTarget, 'prebuilds'), { recursive: true })
+  await cp(path.join(nodePtySource, 'package.json'), path.join(nodePtyTarget, 'package.json'))
+  await cp(path.join(nodePtySource, 'lib'), path.join(nodePtyTarget, 'lib'), {
+    recursive: true,
+    filter: (source) => !/\.test\.js(\.map)?$/.test(source),
+  })
+  await cp(path.join(nodePtySource, 'prebuilds', 'win32-x64'), path.join(nodePtyTarget, 'prebuilds', 'win32-x64'), {
+    recursive: true,
+    // 调试符号 PDB 不参与运行，去掉可少带约 23MB。
+    filter: (source) => !source.toLowerCase().endsWith('.pdb'),
+  })
   const assetSource = path.join(packageRoot, 'installer', 'assets')
   const assetTarget = path.join(appResources, 'assets')
   await mkdir(assetTarget, { recursive: true })
@@ -77,28 +90,7 @@ async function main() {
   }
   await writeFile(path.join(appResources, 'package.json'), JSON.stringify(appPackage, null, 2), 'utf8')
 
-  // 3. 压缩成单文件；解压后双击 EAB.exe 即可运行
-  const compress = spawnSync(
-    'powershell',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      `Compress-Archive -Path '${appDir.replace(/'/g, "''")}\\*' -DestinationPath '${zipPath.replace(/'/g, "''")}' -CompressionLevel Optimal -Force`,
-    ],
-    { stdio: 'inherit' },
-  )
-  if (compress.status !== 0) throw new Error('压缩便携包失败')
-
-  // 保留一份带版本号的副本，下载页的历史版本档案才能按版本下载旧便携包；
-  // 固定文件名继续作为“最新便携版”入口，兼容现有下载链接。
-  const versionedZipPath = path.join(releaseRoot, `EAB-Desktop-Windows-x64-${pkg.version}.zip`)
-  await cp(zipPath, versionedZipPath)
-
-  const zipStat = await stat(zipPath)
-  console.log(`EAB Desktop Windows: ${appDir}`)
-  console.log(`Download zip: ${zipPath} (${(zipStat.size / 1024 / 1024).toFixed(1)} MB)`)
-  console.log(`Versioned zip: ${versionedZipPath}`)
+  console.log(`EAB Desktop app: ${appDir}`)
 }
 
 main().catch((err) => {

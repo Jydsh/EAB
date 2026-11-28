@@ -97,6 +97,15 @@ export interface ServerConfig {
     readonly adminPort: boolean
     readonly allowRemoteConsole: boolean
   }
+  /**
+   * 可选 HTTPS：同时配置证书与私钥时，两个端口都以 TLS 启动。
+   * 没有证书时仍能用登录信封加密，但生产必须再套可信反向代理或证书。
+   */
+  readonly tls?: {
+    readonly certPath: string
+    readonly keyPath: string
+    readonly caPath?: string
+  }
   readonly logLevel: string
   /** 网页对话全局同时生成上限；超出排队 */
   readonly chatMaxConcurrent?: number
@@ -341,6 +350,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     })
   }
 
+  const tlsCertPath = env.EAB_TLS_CERT?.trim() ?? ''
+  const tlsKeyPath = env.EAB_TLS_KEY?.trim() ?? ''
+  if ((tlsCertPath && !tlsKeyPath) || (!tlsCertPath && tlsKeyPath)) {
+    throw new EabError(EC.VALIDATION, 'EAB_TLS_CERT 与 EAB_TLS_KEY 必须同时配置', {
+      hint: '只配一个无法启动 HTTPS；不配则继续用 HTTP + 登录信封加密。',
+    })
+  }
+  const tls = tlsCertPath && tlsKeyPath
+    ? { certPath: tlsCertPath, keyPath: tlsKeyPath, caPath: env.EAB_TLS_CA?.trim() || undefined }
+    : undefined
+
   return {
     host,
     port,
@@ -348,6 +368,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     dbPath: env.EAB_DB ?? DEFAULT_DB_PATH,
     serverRole: roleRaw,
     multiInstance,
+    tls,
     companyId: env.EAB_COMPANY_ID ?? 'c1',
     devAuth: (env.EAB_DEV_AUTH ?? '0') === '1',
     onlyOfficeUrl,

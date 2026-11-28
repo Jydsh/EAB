@@ -16,6 +16,7 @@ import { ok } from '../http.js'
 import { resolveActor, CONSOLE_OPERATOR_ID, consoleActor, findActivePerson, actorFor, type RequestActor } from '../session.js'
 import { getDocAsset, listDocAssetSummaries } from '../kb-assets.js'
 import { effectiveNetwork } from '../network-settings.js'
+import { readSecurePayload } from '../secure-login.js'
 import { resolveSecret, secretConfigured, storeSecret } from '../secrets.js'
 import {
   defaultWorkspaceQuota,
@@ -387,9 +388,10 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         })
       }
 
-      const username = String(req.body?.username ?? '').trim()
-      const password = String(req.body?.password ?? '')
-      const token = String(req.body?.token ?? '').trim()
+      const payload = readSecurePayload<{ username?: unknown; password?: unknown; token?: unknown }>(req)
+      const username = String(payload.username ?? '').trim()
+      const password = String(payload.password ?? '')
+      const token = String(payload.token ?? '').trim()
 
       // 失败计数与锁定：远程控制台只靠口令，必须有闸门，否则就是可枚举的入口。
       const guardKey = loginGuardKey(req.ip, username)
@@ -446,7 +448,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
 
       clearLoginFailures(guardKey)
       const session = createSession(byPassword ? username : 'service-token', req.ip ?? '')
-      reply.header('set-cookie', [clearMemberSessionCookie(), sessionCookie(session)])
+      reply.header('set-cookie', [clearMemberSessionCookie(), sessionCookie(session, req.protocol === 'https')])
       return ok({ user: session.user, expiresAt: new Date(session.expiresAt).toISOString() })
     },
   )
@@ -555,7 +557,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       setAdminPassword(next)
       const revoked = revokeOtherSessions(req)
       // 签名密钥已随新密码更换，旧 Cookie 全部失效；当前设备换发一张新证书继续在线。
-      reply.header('set-cookie', sessionCookie(createSession(username, req.ip ?? '')))
+      reply.header('set-cookie', sessionCookie(createSession(username, req.ip ?? ''), req.protocol === 'https'))
       appendAudit(deps.db, {
         companyId: deps.companyId,
         actorUserId: 'console-operator',

@@ -39,7 +39,11 @@ describe('后台会话运行登记', () => {
 
     const [active] = activeChatRuns('c1', 'u1')
     expect(active.reasoning).toBe('先想')
-    expect(active.text).toBe('再答')
+    // 工具开始前的正文是过程说明，收进时序思维链；工具后的正文才是最终回答。
+    expect(active.text).toBe('')
+    expect(active.timeline.find((item) => item.kind === 'progress')?.text).toBe('再答')
+    noteChatRunDelta(snapshot.runId, 'content', '最终答案')
+    expect(active.text).toBe('最终答案')
     expect(active.toolCalls[0].durationMs).toBe(1234)
     expect(activeChatRuns('c1', 'u2')).toHaveLength(0)
     finishChatRun(snapshot.runId, 'error')

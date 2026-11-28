@@ -6,6 +6,8 @@
  * 已生成的正文/工具轨迹，再接 EventSource 的增量事件。
  */
 import { publishChatEvent } from './chat-events.js'
+import type { AgentTimelineItem } from './chat-timeline.js'
+import type { ChatSubflowBranch } from './chat-subflows.js'
 
 export interface ChatRunToolTrace {
   id: string
@@ -15,6 +17,9 @@ export interface ChatRunToolTrace {
   status: 'running' | 'done' | 'error'
   summary: string
   durationMs: number
+  round?: number
+  atMs?: number
+  answerOffset?: number
 }
 
 export interface ChatRunSnapshot {
@@ -30,6 +35,10 @@ export interface ChatRunSnapshot {
   status: 'running' | 'stopped' | 'error'
   reasoning: string
   text: string
+  /** 实时恢复用的事件顺序：思考/过程说明/工具起点，工具结果仍落在 toolCalls。 */
+  timeline: AgentTimelineItem[]
+  /** 父时间线里 `agent_spawn` 动作下挂的子 Agent 分支；刷新后仍能看到子层过程。 */
+  subflows: ChatSubflowBranch[]
   toolCalls: ChatRunToolTrace[]
   error: string | null
 }
@@ -59,6 +68,8 @@ export function beginChatRun(input: {
     status: 'running',
     reasoning: '',
     text: '',
+    timeline: [],
+    subflows: [],
     toolCalls: [],
     error: null,
   }
@@ -78,8 +89,25 @@ export function noteChatRunDelta(
 ): void {
   const run = runOf(runId)
   if (!run || !text) return
-  if (kind === 'reasoning') run.snapshot.reasoning += text
-  else run.snapshot.text += text
+  if (kind === 'reasoning') {
+    run.snapshot.reasoning += text
+    const last = run.snapshot.timeline[run.snapshot.timeline.length - 1]
+    if (last?.kind === 'reasoning') {
+      last.text += text
+    } else {
+      run.snapshot.timeline.push({
+        kind: 'reasoning',
+        id: `live-reason-${run.snapshot.timeline.length + 1}`,
+        seq: run.snapshot.timeline.length + 1,
+        round: 0,
+        atMs: Math.max(0, Date.now() - run.snapshot.startedAt),
+        answerOffset: run.snapshot.text.length,
+        text,
+      })
+    }
+  } else {
+    run.snapshot.text += text
+  }
   publishChatEvent({
     type: 'delta',
     companyId: run.snapshot.companyId,
@@ -99,7 +127,33 @@ export function noteChatRunTool(
 ): void {
   const run = runOf(runId)
   if (!run) return
+  // 工具一旦开始，工具前已经流出的正文就只是过程说明。把它从最终回答里移出，
+  // 落成时序思维链的 progress 项，避免实时快照也把“我再查一次”当成答案。
+  const progressText = run.snapshot.text.trim()
+  if (progressText) {
+    run.snapshot.timeline.push({
+      kind: 'progress',
+      id: `live-progress-${run.snapshot.timeline.length + 1}`,
+      seq: run.snapshot.timeline.length + 1,
+      round: 0,
+      atMs: Math.max(0, Date.now() - run.snapshot.startedAt),
+      answerOffset: 0,
+      text: progressText,
+      label: '说明',
+    })
+    run.snapshot.text = ''
+  }
   run.snapshot.toolCalls.push({ ...event, status: 'running', summary: '', durationMs: 0 })
+  run.snapshot.timeline.push({
+    kind: 'tool',
+    id: event.id,
+    seq: run.snapshot.timeline.length + 1,
+    round: 0,
+    atMs: Math.max(0, Date.now() - run.snapshot.startedAt),
+    answerOffset: run.snapshot.text.length,
+    toolId: event.toolId,
+    name: event.name,
+  })
   publishChatEvent({
     type: 'tool',
     companyId: run.snapshot.companyId,
@@ -130,6 +184,13 @@ export function noteChatRunToolResult(
     messageId: run.snapshot.messageId,
     tool: { type: 'tool_result', ...event },
   })
+}
+
+/** 子 Agent 分支更新：只刷新快照，SSE 由 subflow 事件单独广播。 */
+export function noteChatRunSubflows(runId: string, subflows: ChatSubflowBranch[]): void {
+  const run = runOf(runId)
+  if (!run || !Array.isArray(subflows)) return
+  run.snapshot.subflows = subflows
 }
 
 /** 运行结束（成功/失败/主动停止）后从可恢复列表移除；最终消息由调用方落库广播。 */

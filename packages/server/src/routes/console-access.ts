@@ -10,7 +10,7 @@
  */
 import { timingSafeEqual } from 'node:crypto'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { EC, EabError, normalizeMobile } from '@eab/domain'
+import { EC, EabError } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
@@ -40,22 +40,12 @@ import {
   readUserRoleConsolePagePermissions,
   saveConsolePagePermissions,
 } from '../console-permissions.js'
+import { findUserByLoginAccount, type LoginUserRow } from '../login-identities.js'
+import { maskAccount } from '../national-id.js'
+import { readSecurePayload } from '../secure-login.js'
 import { CONSOLE_PAGE_KEYS, consolePageActionMetas, consolePageSections } from '../console-pages.js'
 import { readSessionUserId } from '../employee-session.js'
 import { findActivePerson, findPerson, roleCodesOf } from '../session.js'
-
-interface MemberRow {
-  id: string
-  company_id: string
-  name: string
-  employee_no: string | null
-  email: string | null
-  mobile: string | null
-  password_hash: string | null
-  status: string
-  disabled_at: number | null
-  deleted_at: number | null
-}
 
 const FAIL_LIMIT = 5
 const LOCK_MS = 10 * 60 * 1000
@@ -176,22 +166,13 @@ async function loginMemberByPassword(
   if (!account || !password) throw new EabError(EC.VALIDATION, '请输入账号和密码')
   const key = failKey(req, account)
   checkLock(deps.db, key)
-  const mobileAccount = normalizeMobile(account)
 
-  const row = deps.db
-    .prepare(
-      `SELECT id, company_id, name, employee_no, email, mobile, password_hash, status, disabled_at, deleted_at
-         FROM users
-        WHERE lower(employee_no) = lower(?) OR lower(email) = lower(?)
-           OR (mobile IS NOT NULL AND mobile <> '' AND (mobile = ? OR mobile = ?))
-        ORDER BY created_at LIMIT 1`,
-    )
-    .get(account, account, mobileAccount, account) as unknown as MemberRow | undefined
+  const row = findUserByLoginAccount(deps.db, account, deps.config.dbPath) as LoginUserRow | undefined
 
   if (!row || !row.password_hash || !verifyPassword(row.password_hash, password)) {
     recordFail(deps.db, key)
     throw new EabError(EC.AUTH_REQUIRED, '账号或密码不正确', {
-      hint: '账号是工号、邮箱或手机号；连续错 5 次会锁定 10 分钟。',
+      hint: '账号是工号、邮箱、手机号或身份证号；连续错 5 次会锁定 10 分钟。',
     })
   }
   if (row.status !== 'active' || row.disabled_at !== null || row.deleted_at !== null) {
@@ -224,7 +205,7 @@ async function loginMemberByPassword(
     result: 'success',
     ip: req.ip ?? null,
     channel: 'web',
-    detail: { account, source },
+    detail: { account: maskAccount(account), source },
   })
   return ok({ kind: 'member', ...memberPayload(deps.db, row.company_id, row.id), redirect: '/admin' })
 }
@@ -235,7 +216,7 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
    */
   function consoleEntryHref(req: FastifyRequest): string {
     const host = String(req.headers.host ?? '127.0.0.1').split(':')[0]
-    return `http://${host}:${deps.config.adminPort}/admin`
+    return `${req.protocol}://${host}:${deps.config.adminPort}/admin`
   }
 
   /**
@@ -245,18 +226,19 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
   app.post<{ Body: { account?: string; username?: string; password?: string } }>(
     '/api/console/unified-login',
     async (req, reply) => {
-      const account = String(req.body?.account ?? req.body?.username ?? '').trim()
-      const password = String(req.body?.password ?? '')
+      const payload = readSecurePayload<{ account?: unknown; username?: unknown; password?: unknown }>(req)
+      const account = String(payload.account ?? payload.username ?? '').trim()
+      const password = String(payload.password ?? '')
       if (!account || !password) throw new EabError(EC.VALIDATION, '请输入账号和密码')
 
       if (verifyAdminCredentials(deps.config, account, password)) {
         if (!effectiveNetwork(deps.config).allowRemoteConsole && !isLoopback(req.ip)) {
           throw new EabError(EC.FORBIDDEN, '平台管理员只允许在服务器本机登录', {
-            hint: '公司成员请使用工号、邮箱或手机号登录；如需远程管理，请配置 EAB_CONSOLE_ALLOW_REMOTE=1 并配合内网或隧道。',
+            hint: '公司成员请使用工号、邮箱、手机号或身份证号登录；如需远程管理，请配置 EAB_CONSOLE_ALLOW_REMOTE=1 并配合内网或隧道。',
           })
         }
         const session = createSession(account, req.ip ?? '')
-        reply.header('set-cookie', [clearMemberSessionCookie(), sessionCookie(session)])
+        reply.header('set-cookie', [clearMemberSessionCookie(), sessionCookie(session, req.protocol === 'https')])
         return ok({ kind: 'platform', user: session.user, redirect: '/admin' })
       }
 
@@ -271,8 +253,9 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
   app.post<{ Body: { account?: string; password?: string; company?: string } }>(
     '/api/console/member/login',
     async (req, reply) => {
-      const account = String(req.body?.account ?? '').trim()
-      const password = String(req.body?.password ?? '')
+      const payload = readSecurePayload<{ account?: unknown; password?: unknown }>(req)
+      const account = String(payload.account ?? '').trim()
+      const password = String(payload.password ?? '')
       return loginMemberByPassword(deps, req, reply, account, password, 'web')
     },
   )

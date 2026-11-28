@@ -138,7 +138,12 @@ FunctionEnd
 
 Section "EAB Desktop" SecMain
   ; 升级安装时先关闭正在运行的客户端，避免 Electron 文件被占用。
-  nsExec::ExecToLog 'taskkill /IM EAB.exe /F /T'
+  ; 不要用 taskkill /T：自动更新的安装脚本是 EAB 的子进程，/T 会把安装器自己一起结束，
+  ; 表现为点击“立即重启并安装”后 EAB 关闭、版本没变、也没有重新打开。
+  ; 所有 Electron 渲染/GPU 子进程的映像名同样是 EAB.exe，/IM 已经能覆盖它们。
+  nsExec::ExecToLog 'taskkill /IM EAB.exe /F'
+  Sleep 1000
+  nsExec::ExecToLog 'taskkill /IM EAB.exe /F'
   Sleep 500
 
   ; 安装器自身下载来源可能是浏览器写入的 Zone.Identifier：
@@ -157,6 +162,7 @@ Section "EAB Desktop" SecMain
   Delete "$TEMP\eab-detect-server-url.ps1"
 
   SetOutPath "$INSTDIR"
+  SetOverwrite on
   File /r "${APP_DIR}\*.*"
 
   ; 快捷方式和“应用和功能”需要一个稳定的图标路径。
@@ -206,8 +212,9 @@ Section "EAB Desktop" SecMain
 SectionEnd
 
 Section "Uninstall"
-  nsExec::ExecToLog 'taskkill /IM EAB.exe /F /T'
-  Sleep 500
+  ; 卸载器不是 EAB.exe，但仍只结束 EAB 映像，避免 /T 误伤用户自己的其他程序。
+  nsExec::ExecToLog 'taskkill /IM EAB.exe /F'
+  Sleep 1000
 
   Delete "$DESKTOP\EAB.lnk"
   Delete "$SMPROGRAMS\EAB\EAB.lnk"

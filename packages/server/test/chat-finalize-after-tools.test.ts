@@ -7,6 +7,8 @@ const state = vi.hoisted(() => ({
   toolCalls: 0,
   finalizeSawNoTools: false,
   finalizeSawPrompt: false,
+  firstText: '',
+  finalizeEmpty: false,
 }))
 
 const fakeTools = vi.hoisted(() => {
@@ -66,7 +68,7 @@ vi.mock('../src/llm.js', async (importOriginal) => {
       state.modelCalls += 1
       if (state.modelCalls === 1) {
         return {
-          text: '',
+          text: state.firstText,
           reasoning: '',
           toolCalls: [{
             id: 'call-1',
@@ -82,7 +84,7 @@ vi.mock('../src/llm.js', async (importOriginal) => {
         message.content.includes('【工具已执行完成】'),
       )
       return {
-        text: '已完成写入 a.txt，文件已保存。',
+        text: state.finalizeEmpty ? '' : '已完成写入 a.txt，文件已保存。',
         reasoning: '',
         toolCalls: [],
         promptTokens: 2,
@@ -147,6 +149,8 @@ beforeEach(() => {
   state.toolCalls = 0
   state.finalizeSawNoTools = false
   state.finalizeSawPrompt = false
+  state.firstText = ''
+  state.finalizeEmpty = false
 })
 
 describe('工具轮次耗尽后的收尾', () => {
@@ -173,5 +177,57 @@ describe('工具轮次耗尽后的收尾', () => {
     expect(state.finalizeSawPrompt).toBe(true)
     expect(result?.text).toBe('已完成写入 a.txt，文件已保存。')
     expect(emitted.join('')).toContain('已完成写入 a.txt')
+  })
+
+  it('工具前的中间过程话不会当成最终回答', async () => {
+    state.firstText = '我先检查一下文件，再换一个更精确的方式重试。'
+    const { deps, actor } = testEnv()
+    const result = await runAgentTurn({
+      deps,
+      actor,
+      modelId: 'model_test',
+      messages: [{ role: 'user', content: '把 a.txt 写好' }],
+      maxTokens: 16,
+      maxRounds: 1,
+      sessionId: 's1',
+      space: { kind: 'cloud' },
+      emit: () => {},
+    })
+
+    expect(state.modelCalls).toBe(2)
+    expect(result?.text).toBe('已完成写入 a.txt，文件已保存。')
+    expect(result?.text).not.toContain('再换一个更精确的方式')
+    const progress = result?.timeline?.find((item) => item.kind === 'progress')
+    expect(progress?.text).toBe('我先检查一下文件，再换一个更精确的方式重试。')
+    expect(result?.partial).toBe(false)
+  })
+
+  it('收尾模型也没有正文时标记为未完成', async () => {
+    state.firstText = '我先检查一下文件，再换一个更精确的方式重试。'
+    state.finalizeEmpty = true
+    const { deps, actor } = testEnv()
+    const result = await runAgentTurn({
+      deps,
+      actor,
+      modelId: 'model_test',
+      messages: [{ role: 'user', content: '把 a.txt 写好' }],
+      maxTokens: 16,
+      maxRounds: 1,
+      sessionId: 's1',
+      space: { kind: 'cloud' },
+      emit: () => {},
+    })
+
+    expect(state.modelCalls).toBe(2)
+    expect(result?.partial).toBe(true)
+    expect(result?.stopReason).toBe('max_rounds')
+    expect(result?.text).toContain('没有生成最终结论')
+    expect(result?.text).not.toContain('再换一个更精确的方式')
+
+    const run = deps.db
+      .prepare("SELECT status, error FROM agent_runs ORDER BY started_at DESC LIMIT 1")
+      .get() as { status: string; error: string | null }
+    expect(run.status).toBe('failed')
+    expect(run.error).toContain('未生成最终结论')
   })
 })

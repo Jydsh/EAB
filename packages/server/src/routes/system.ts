@@ -19,6 +19,7 @@ import { toolInflightCount, toolInflightSnapshot } from '../tool-inflight.js'
 import { requestCancelAgentRun } from '../realtime-control.js'
 import { capabilityList, ok, readVersion } from '../http.js'
 import { actorFor, listPersonas, resolveActor, roleCodesOf } from '../session.js'
+import { contactViewOf } from '../login-identities.js'
 import { callSpeech } from '../llm.js'
 import { ensureVoiceAnchor } from '../voice-anchor.js'
 import { resolveModelForPurpose } from '../model-registry.js'
@@ -367,8 +368,9 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
     const sendModeRow = deps.db
       .prepare('SELECT chat_send_mode FROM users WHERE id = ?')
       .get(person.id) as { chat_send_mode?: string | null } | undefined
+    const safePerson = { ...person, email: null, mobile: null }
     return ok({
-      person,
+      person: safePerson,
       company: { id: person.companyId, name: person.companyName },
       assistant: companyAssistantView(deps.db, person.companyId),
       roles: [...subject.roles],
@@ -377,6 +379,7 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
       capabilities: capabilityList(subject),
       passwordConfigured: passwordRow?.password_set_at != null,
       chatSendMode: chatSendModeOf(sendModeRow?.chat_send_mode),
+      contact: contactViewOf(deps.db, person.id),
     })
   })
 

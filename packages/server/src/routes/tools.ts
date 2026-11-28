@@ -25,9 +25,11 @@ import { acquireCoordinationSlot, coordinationStatus, readCapacityCount } from '
 import { beginToolInflight } from '../tool-inflight.js'
 import {
   ensureToolApproval,
+  normalizeTerminalApprovalMode,
   requiresToolApprovalForArgs,
   toolApprovalPolicy,
   toolRisk,
+  type TerminalApprovalMode,
   type ToolApprovalMode,
   type ToolApprovalPolicy,
   type ToolApprovalRequest,
@@ -77,8 +79,10 @@ import { browserNetworkSettingsView } from '../browser-network-config.js'
 import { publishAgentArtifact } from '../agent-artifacts.js'
 import {
   AGENT_PLAN_MAX_STEPS,
+  AGENT_PLAN_PHASES,
   updateAgentPlanStep,
   writeAgentPlan,
+  type AgentPlanPhase,
   type AgentPlanStepInput,
   type AgentPlanStepStatus,
 } from '../agent-plan.js'
@@ -126,7 +130,7 @@ import {
   workspaceFolderSummaries,
   type WorkspaceTextEdit,
 } from './workspace.js'
-import { generateImageToWorkspace } from './content.js'
+import { generateImageToWorkspace, analyzeVideoToWorkspace } from './content.js'
 import { countTextLines, readTextFileRange, searchWorkspaceText, type TextRangeResult, type TextSearchResult } from '../workspace-text.js'
 import { saveTextBatch } from '../batch-results.js'
 import { analyzeWorkspaceFile } from '../workspace-analyze.js'
@@ -241,6 +245,8 @@ export interface ToolExecutionContext {
    * 只有桌面页面会带 x-eab-desktop-device；浏览器工具据此把动作路由到右侧原生标签页。
    */
   desktopDeviceId?: string
+  /** 本轮是否来自 EAB 桌面端；只有桌面端才下发本机终端工具。 */
+  desktopOrigin?: boolean
   /** 当前子 Agent 的任务行；只有子 Agent 轮次才有，用于产物登记 */
   agentTaskId?: string
   /** 当前会话的团队存储；产物登记和 trace 归属都从这里取 */
@@ -253,6 +259,8 @@ export interface ToolExecutionContext {
   approval?: ToolApprovalMode
   /** 直接工具 API 在管理员审批后带回的审批 id。 */
   approvalId?: string
+  /** 当前对话保存的终端审批方式；缺省时从 chat_sessions 读取，旧会话默认 smart。 */
+  terminalApprovalMode?: TerminalApprovalMode
   /** 当前 assistant 消息 id；审批卡片用它定位聊天气泡。 */
   messageId?: string
   /** 审批待办产生时回调，聊天入口用它发布 SSE。 */
@@ -651,10 +659,41 @@ export const TOOLS: readonly ToolDef[] = [
     },
   },
   {
+    id: 'terminal',
+    name: '本机终端',
+    description:
+      '操作用户 EAB 桌面端右侧的真实 PowerShell 终端，和用户在同一个对话里看到的、正在用的 PTY 是同一个会话，不是另开后台黑框。用于跑构建、测试、git、脚本、查看目录；输出会直接显示在右侧终端。action=run 执行一条命令并等待下一条提示符（默认 120 秒，超时发 Ctrl+C）；长驻或交互程序传 detached:true 后立即返回 running，再用 send 输入、read 读输出、interrupt 发 Ctrl+C；action=open 只打开/接上当前对话终端；action=read 读最近输出；action=close 关闭当前对话终端；action=restart 重启。命令会逐条审批。仅在 EAB 桌面端可用，网页端没有这个工具。不要用它替代已经有的文件读写工具；不要在命令里伪装用户输入或绕过审批。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    concurrency: 'write',
+    approval: 'always',
+    lockKey: (_deps, actor, args) =>
+      `terminal:${actor.subject.companyId}:${actor.subject.userId}:${String(args.action ?? 'run').slice(0, 32)}`,
+    input: {
+      action: {
+        type: 'string',
+        description: 'run / open / ensure / read / send / input / interrupt / snapshot / close / restart',
+        required: true,
+      },
+      command: { type: 'string', description: 'action=run 要执行的命令；一条命令，避免多行粘贴' },
+      data: { type: 'string', description: 'action=send / input 要写入终端的按键或文字' },
+      enter: { type: 'boolean', description: 'action=send 写入后是否按 Enter，默认 true' },
+      timeoutMs: { type: 'number', description: 'action=run 等待提示符的超时，默认 120000，范围 5000–300000' },
+      detached: {
+        type: 'boolean',
+        description: 'action=run 时 true=长驻/交互程序，最多等 180ms 就返回 running；之后用 send/read/interrupt',
+      },
+      cwd: { type: 'string', description: 'action=open/ensure 时可选的启动目录' },
+      cols: { type: 'number', description: 'action=open 时可选的终端列数，默认沿用当前宽度' },
+      rows: { type: 'number', description: 'action=open 时可选的终端行数，默认沿用当前高度' },
+      tailLines: { type: 'number', description: 'action=read/snapshot 返回最近多少行，默认 80，最多 400' },
+    },
+  },
+  {
     id: 'plan.write',
     name: '写任务计划',
     description:
-      '复杂任务先写一份可跟踪的计划，最多 7 步，一步一个可验收动作。第一次调用省略 planKey 即创建；执行中要改计划时传上次返回的 planKey，系统会保留旧版本并生成新版本。单步问答、简单查询、单个小文件读写不要调用。',
+      '复杂任务先写一份可跟踪的计划，最多 7 步，一步一个可验收动作。工程/交付类任务给步骤标 phase：requirements / design / development / testing / acceptance，前端会画五阶段轨道；普通事务可以省略 phase。第一次调用省略 planKey 即创建；执行中要改计划时传上次返回的 planKey，系统会保留旧版本并生成新版本。单步问答、简单查询、单个小文件读写不要调用。',
     scope: SC.AGENT_TOOL_INVOKE,
     dangerous: false,
     concurrency: 'write',
@@ -670,7 +709,7 @@ export const TOOLS: readonly ToolDef[] = [
       },
       steps: {
         type: 'array',
-        description: `步骤数组，1–${AGENT_PLAN_MAX_STEPS} 项；每项含 title，可选 detail、owner、status`,
+        description: `步骤数组，1–${AGENT_PLAN_MAX_STEPS} 项；每项含 title，可选 detail、owner、status、phase`,
         required: true,
         minItems: 1,
         maxItems: AGENT_PLAN_MAX_STEPS,
@@ -685,6 +724,11 @@ export const TOOLS: readonly ToolDef[] = [
               type: 'string',
               description: '可选：初始状态，默认 pending',
               enum: ['pending', 'running', 'done', 'failed', 'skipped'],
+            },
+            phase: {
+              type: 'string',
+              description: '可选：任务阶段。工程/交付类任务按需求、设计、开发、测试、验收标阶段；普通事务不要强行套用',
+              enum: [...AGENT_PLAN_PHASES],
             },
           },
           required: ['title'],
@@ -1118,6 +1162,19 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       prompt: { type: 'string', description: '图片描述，写清主体、风格、构图、配色和需要的文字', required: true },
       size: { type: 'string', description: '可选尺寸，格式 宽x高，例如 1024x1024、1024x1536；不填由模型默认' },
+    },
+  },
+  {
+    id: 'content.analyze_video',
+    name: '分析视频',
+    description:
+      '分析个人云空间里的视频文件：探测时长和分辨率、抽取关键帧、转写音轨、描述画面并生成汇总报告。仅当用户明确要求“看看这个视频/视频里讲了什么/分析这段视频”且已提供视频文件时调用；支持 MP4/MOV/WebM/MKV/AVI。首版只同步分析，单文件不超过 50MB、时长超过 10 分钟只分析前 10 分钟。',
+    scope: SC.WORKSPACE_WRITE,
+    dangerous: false,
+    concurrency: 'write',
+    input: {
+      fileId: { type: 'string', description: '个人云空间里的视频文件 ID', required: true },
+      prompt: { type: 'string', description: '可选关注点，例如“重点看操作步骤和字幕”' },
     },
   },
   {
@@ -2198,6 +2255,7 @@ const TOOL_SEARCH_ALIASES: Record<string, string> = {
   'kb.search': '知识库 文档 资料 检索 搜索 制度 流程 kb rag search',
   'memory.propose': '团队学习 共享记忆 记住 规范 以后都这样 扩散 经验 沉淀 个人偏好 我的偏好 记住我的 我的格式 以后给我 我习惯 team memory learn share preference personal',
   'content.generate_image': '生成图片 画图 画一张 插图 插画 海报 配图 头像 文生图 image generate draw picture poster illustration',
+  'content.analyze_video': '分析视频 看看视频 视频里讲了什么 视频内容 抽帧 视频理解 video analyze',
   'workspace.list': '文件 列表 我的文件 云空间 workspace file list',
   'workspace.capacity': '容量 空间 剩余 配额 满了吗 capacity quota space',
   'workspace.write': '写文件 保存 新建文件 文本 整篇 write file save',
@@ -2234,11 +2292,12 @@ export function searchToolCatalog(
   space: ActiveSpace = { kind: 'cloud' },
   query: string,
   limit = 8,
+  options: { desktopOrigin?: boolean } = {},
 ): ToolSearchResult {
   const clean = query.trim()
   if (!clean) throw new EabError(EC.VALIDATION, 'query 不能为空')
   const capped = Math.min(12, Math.max(1, Number.isFinite(limit) ? Math.floor(limit) : 8))
-  const specs = toolSpecsForActor(db, actor, space, clean)
+  const specs = toolSpecsForActor(db, actor, space, clean, options)
   const builtinByFunction = new Map(TOOLS.map((tool) => [toolFunctionName(tool.id), tool]))
   const terms = toolSearchTerms(clean)
   const hits: ToolSearchHit[] = []
@@ -2309,6 +2368,8 @@ export function toolSpecsForAgent(
     allowReviewTools?: boolean
     /** 岗位卡硬 allowlist：卡里登记的工具必须直接可见，不能等能力路由命中 */
     toolIdAllowlist?: readonly string[]
+    /** 本轮是否来自 EAB 桌面端；网页端不下发本机终端。 */
+    desktopOrigin?: boolean
   } = {},
 ): ChatToolSpec[] {
   // 计划是主 Agent 的编排对象；子 Agent 的 sessionId 是隔离的 agent:* 会话，
@@ -2340,6 +2401,7 @@ export function toolSpecsForAgent(
   if (route.browser) routedIds.push(...CAPABILITY_TOOL_GROUPS.browser)
   if (route.memoryRule) routedIds.push(...CAPABILITY_TOOL_GROUPS.memoryRule)
   if (route.content) routedIds.push(...CAPABILITY_TOOL_GROUPS.content)
+  if (route.video) routedIds.push(...CAPABILITY_TOOL_GROUPS.video)
   const allowedCore = new Set([...coreNames, ...routedIds.map(toolFunctionName)])
   // 岗位卡工具是硬合同：只要卡里登记且空间/权限允许，就直接进入工具表，
   // 不要求任务的提问文本一定命中 workspace/project/office 路由关键词。
@@ -2370,7 +2432,7 @@ export function toolSpecsForAgent(
       return String(fn?.name ?? '')
     }),
   )
-  const specs = toolSpecsForActor(db, actor, space, query)
+  const specs = toolSpecsForActor(db, actor, space, query, { desktopOrigin: options.desktopOrigin })
   return specs.filter((spec) => allowedCore.has(spec.function.name) || pluginNames.has(spec.function.name))
 }
 
@@ -2470,6 +2532,7 @@ function parsePlanStepsArgument(raw: unknown): AgentPlanStepInput[] {
       detail: record.detail === undefined ? undefined : String(record.detail),
       owner: record.owner === undefined ? undefined : String(record.owner),
       status: record.status === undefined ? undefined : String(record.status) as AgentPlanStepStatus,
+      phase: record.phase === undefined ? undefined : String(record.phase) as AgentPlanPhase,
     }
   })
 }
@@ -2566,11 +2629,14 @@ export function toolSpecsForActor(
   actor: Actor,
   space: ActiveSpace = { kind: 'cloud' },
   query = '',
+  options: { desktopOrigin?: boolean } = {},
 ): ChatToolSpec[] {
   const roleAccess = readToolRoleAccessMap(db, actor.subject.companyId)
   const builtin: ChatToolSpec[] = TOOLS.filter(
     (tool) =>
       !tool.dangerous &&
+      // 本机终端只存在于 EAB 桌面客户端；网页端连“可见工具”都不应该有。
+      (tool.id !== 'terminal' || options.desktopOrigin === true) &&
       toolAllowedForRoles(roleAccess.get(tool.id), actor.subject.roles ?? []) &&
       actor.subject.scopes.has(tool.scope) &&
       toolAllowedInSpace(tool.id, space),
@@ -2634,6 +2700,25 @@ export function withActiveFileDefaults(
   return args
 }
 
+/** 终端审批方式跟着对话走；子 Agent、定时任务等没显式传入时以库内会话为准。 */
+function resolveTerminalApprovalMode(
+  db: Db,
+  sessionId: string | undefined,
+  explicit: TerminalApprovalMode | undefined,
+): TerminalApprovalMode {
+  if (explicit) return normalizeTerminalApprovalMode(explicit)
+  if (!sessionId) return 'smart'
+  try {
+    const row = db
+      .prepare('SELECT terminal_approval_mode FROM chat_sessions WHERE id = ?')
+      .get(sessionId) as { terminal_approval_mode?: string | null } | undefined
+    return normalizeTerminalApprovalMode(row?.terminal_approval_mode)
+  } catch {
+    // 老库尚未跑迁移时按默认“按需确认”，不影响其它工具。
+    return 'smart'
+  }
+}
+
 export async function executeTool(
   deps: ServerDeps,
   actor: Actor,
@@ -2655,14 +2740,23 @@ export async function executeTool(
   if (!toolAllowedInSpace(tool.id, space)) {
     throw new EabError(EC.FORBIDDEN, `工具 ${tool.id} 不属于当前文件空间`)
   }
+  if (tool.id === 'terminal' && context.desktopOrigin !== true) {
+    throw new EabError(EC.FORBIDDEN, '本机终端只在 EAB 桌面端可用，网页端不提供终端操作能力', {
+      hint: '需要执行本机命令时，请打开 EAB 桌面客户端后在桌面端对话中操作。',
+    })
+  }
 
   // 高危工具先过审批门禁，再抢并发名额和资源锁：等待审批时不能占着工具槽位，
   // 否则一个没人点的审批会把整类工具卡死。
   if (requiresToolApprovalForArgs(tool, args)) {
     const mode: ToolApprovalMode =
       context.approval ?? (process.env.NODE_ENV === 'test' ? 'bypass' : 'defer')
+    const terminalApprovalMode = tool.id === 'terminal'
+      ? resolveTerminalApprovalMode(deps.db, context.sessionId, context.terminalApprovalMode)
+      : undefined
     await ensureToolApproval(deps.db, actor.subject, tool, args, {
       mode,
+      terminalApprovalMode,
       approvalId: context.approvalId,
       toolName: tool.name,
       messageId: context.messageId,
@@ -2912,7 +3006,14 @@ export async function executeTool(
       break
     }
     case 'tool.search':
-      result = searchToolCatalog(deps.db, actor, space, String(args.query ?? ''), args.limit === undefined ? 8 : Number(args.limit))
+      result = searchToolCatalog(
+        deps.db,
+        actor,
+        space,
+        String(args.query ?? ''),
+        args.limit === undefined ? 8 : Number(args.limit),
+        { desktopOrigin: context.desktopOrigin === true },
+      )
       break
     case 'time.now':
       result = { iso: now.toISOString(), local: now.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }
@@ -3133,6 +3234,56 @@ export async function executeTool(
         privateAccess: browserPolicy.enabled,
         closed: browserResult.closed,
       }
+      break
+    }
+    case 'terminal': {
+      const desktopDeviceId = deps.desktopBridge?.resolveOnlineDevice(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!desktopDeviceId) {
+        throw new EabError(EC.CONFLICT, '桌面端终端未连接', {
+          hint: '本机终端运行在 EAB 桌面客户端里；请打开桌面端并保持登录后重试。',
+        })
+      }
+      const conversationId = String(context.sessionId || '').trim()
+      if (!conversationId) throw new EabError(EC.VALIDATION, '当前对话还没有会话标识，不能绑定终端')
+      const action = String(args.action ?? 'run').trim().toLowerCase()
+      const allowed = new Set([
+        'run', 'open', 'ensure', 'read', 'send', 'input', 'interrupt', 'ctrl-c', 'snapshot', 'close', 'restart',
+      ])
+      if (!allowed.has(action)) throw new EabError(EC.VALIDATION, `不支持的终端操作：${action}`)
+      if (action === 'run' && !String(args.command ?? '').trim()) {
+        throw new EabError(EC.VALIDATION, 'action=run 需要 command')
+      }
+      if (['send', 'input'].includes(action) && args.data === undefined) {
+        throw new EabError(EC.VALIDATION, 'action=send 需要 data')
+      }
+      const timeoutMs = Math.min(300_000, Math.max(5_000, Number(args.timeoutMs) || 120_000))
+      const tailLines = Math.min(400, Math.max(10, Number(args.tailLines) || 80))
+      const bridgeTimeout = action === 'run' && !args.detached ? timeoutMs + 15_000 : 45_000
+      const payload = await deps.desktopBridge!.terminalCall<Record<string, unknown>>(
+        actor.subject.companyId,
+        actor.person.id,
+        desktopDeviceId,
+        {
+          action,
+          sessionId: conversationId,
+          command: args.command === undefined ? undefined : String(args.command),
+          text: args.data === undefined ? undefined : String(args.data),
+          enter: args.enter !== false,
+          timeoutMs,
+          detached: args.detached === true,
+          cwd: args.cwd === undefined ? undefined : String(args.cwd),
+          cols: args.cols === undefined ? undefined : Number(args.cols),
+          rows: args.rows === undefined ? undefined : Number(args.rows),
+          // 终端读接口按字符截断；按行换算成字符预算，避免把整段滚动历史塞进模型上下文。
+          tailChars: Math.min(80_000, Math.max(2_000, tailLines * 220)),
+        },
+        bridgeTimeout,
+      )
+      result = payload
       break
     }
     case 'schedule.create':
@@ -3577,7 +3728,7 @@ export async function executeTool(
         throw new EabError(
           EC.FORBIDDEN,
           '当前项目目录在桌面端电脑上，服务端不能直接在远端执行命令',
-          { hint: '本轮桌面文件桥只开放文件读写；命令执行仍由桌面终端手动完成。' },
+          { hint: '桌面本机命令请改用 terminal 工具：它操作用户右侧同一个 PowerShell 终端，可按当前对话 cwd 执行。' },
         )
       }
       const root = projectRootForSpace(deps, actor, space)
@@ -5854,6 +6005,34 @@ export async function executeTool(
         downloadUrl: asset.downloadUrl,
         modelKey: asset.modelKey,
         note: `已生成图片「${asset.file.name}」并保存到个人云空间；下载地址 ${asset.downloadUrl}`,
+      }
+      break
+    }
+    case 'content.analyze_video': {
+      const fileId = String(args.fileId ?? '').trim()
+      if (!fileId) throw new EabError(EC.VALIDATION, 'fileId 不能为空')
+      const asset = await analyzeVideoToWorkspace(deps, actor, {
+        fileId,
+        prompt: typeof args.prompt === 'string' ? args.prompt : '',
+        channel: context.channel ?? 'agent',
+        traceId: context.traceId ?? null,
+      })
+      result = {
+        summary: asset.result.summary,
+        transcript: asset.result.transcript,
+        visualDescription: asset.result.visualDescription,
+        durationSec: asset.result.durationSec,
+        width: asset.result.width,
+        height: asset.result.height,
+        hasAudio: asset.result.hasAudio,
+        frames: asset.result.frames,
+        truncated: asset.result.truncated,
+        notes: asset.result.notes,
+        modelKeys: asset.result.modelKeys,
+        reportFileId: asset.reportFile.id,
+        reportName: asset.reportFile.name,
+        downloadUrl: asset.downloadUrl,
+        note: `已分析视频并生成报告「${asset.reportFile.name}」；下载地址 ${asset.downloadUrl}`,
       }
       break
     }

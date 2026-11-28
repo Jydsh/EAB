@@ -17,6 +17,17 @@ import { appendAudit, canonicalJson, type Db } from '@eab/storage'
 export type ToolRisk = 'read' | 'write' | 'exec' | 'irreversible'
 export type ToolApprovalPolicy = 'always' | 'never'
 export type ToolApprovalMode = 'wait' | 'defer' | 'bypass'
+/**
+ * 按对话保存的终端审批方式：
+ * - always：每次往终端执行/输入/关闭/重启都先弹审批；
+ * - smart：只拦可能改文件、联网、装软件、结束进程的命令和关闭/重启；
+ * - allow：不再弹终端审批，Agent 可直接使用同一 PTY。
+ */
+export type TerminalApprovalMode = 'always' | 'smart' | 'allow'
+
+export function normalizeTerminalApprovalMode(value: unknown): TerminalApprovalMode {
+  return value === 'always' || value === 'allow' ? value : 'smart'
+}
 
 const EXEC_TOOLS = new Set([
   'project.exec',
@@ -25,6 +36,7 @@ const EXEC_TOOLS = new Set([
   'skill.dev',
   'browser',
   'browser.use',
+  'terminal',
 ])
 
 const IRREVERSIBLE_TOOLS = new Set([
@@ -81,6 +93,8 @@ export interface ToolApprovalOutcome {
 
 export interface ToolApprovalOptions {
   readonly mode: ToolApprovalMode
+  /** 当前对话自己的终端审批方式；只作用于 terminal 工具。 */
+  readonly terminalApprovalMode?: TerminalApprovalMode
   readonly approvalId?: string
   readonly toolName?: string
   readonly messageId?: string
@@ -145,11 +159,103 @@ export function requiresToolApprovalForArgs(tool: ToolRiskInput, args: Record<st
     const action = String(args.action ?? 'snapshot').trim().toLowerCase()
     return !['list', 'snapshot', 'screenshot', 'scroll', 'activate'].includes(action)
   }
+  if (tool.id === 'terminal') {
+    // 和用户共用同一个 PTY：读输出、打开终端、看状态不打扰；
+    // 真正往终端写命令/按键以及关进程、重启才逐条审批。
+    const action = String(args.action ?? 'run').trim().toLowerCase()
+    return ['run', 'send', 'input', 'close', 'restart'].includes(action)
+  }
   return true
 }
 
 export function approvalAction(toolId: string): string {
   return `tool:${toolId}`
+}
+
+const SAFE_TERMINAL_HEADS = new Set([
+  'echo', 'write-output', 'write-host', 'get-childitem', 'gci', 'dir', 'ls',
+  'get-location', 'pwd', 'cd', 'set-location', 'sl',
+  'get-content', 'gc', 'cat', 'type', 'get-item', 'gi', 'test-path',
+  'get-command', 'where', 'where.exe', 'get-process', 'ps', 'tasklist',
+  'get-service', 'get-date', 'get-help', 'help', 'get-history', 'history',
+  'get-alias', 'whoami', 'hostname', 'ipconfig', 'netstat',
+  'select-string', 'findstr', 'measure-object', 'sort-object', 'select-object',
+  'format-table', 'format-list', 'out-string',
+])
+
+const DANGEROUS_TERMINAL_PATTERN = /(?:^|[\s;|&(])(remove-item|ri|rm|del|erase|rmdir|rd|format|diskpart|shutdown|restart-computer|stop-computer|stop-process|kill|taskkill|set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|set-itemproperty|reg\s+(?:add|delete|import)|sc(?:\.exe)?\s+(?:create|config|delete|start|stop)|start-process|invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget|bitsadmin|certutil|net\s+(?:user|localgroup|share|start|stop)|netsh|wmic|schtasks|takeown|icacls|bcdedit|vssadmin|fsutil|winget|choco|scoop|apt|brew|docker\s+(?:run|rm|rmi|stop|kill|exec|compose|build|push|pull|system|volume|network)|kubectl\s+(?:apply|create|delete|edit|patch|scale|set|rollout|exec|run)|ssh|scp|sftp|rsync|sudo|runas|powershell|pwsh|cmd(?:\.exe)?|bash|wsl|iex|invoke-expression)\b/i
+
+/**
+ * 终端命令“按需确认”的风险判断。
+ * 只放行明确的只读命令；未知命令、组合脚本、重定向、网络下载、安装/删除/改文件、
+ * 启停进程和结束会话都按风险处理。宁可多问一次，也不把未知命令自动放行。
+ */
+export function terminalCommandIsRisky(command: string): boolean {
+  const raw = String(command || '').trim()
+  if (!raw) return true
+  if (/[>`]/.test(raw)) return true
+  if (/\$\(|`/.test(raw)) return true
+  if (DANGEROUS_TERMINAL_PATTERN.test(raw)) return true
+
+  const segments = raw
+    .split(/(?:&&|\|\||[;|\n])/)
+    .map((segment) => segment.trim())
+    .filter(Boolean)
+  if (segments.length === 0) return true
+
+  for (const segment of segments) {
+    const tokens = segment.split(/\s+/)
+    const head = (tokens[0] || '').toLowerCase().replace(/^['"]|['"]$/g, '')
+    if (!head || head.startsWith('&') || head.startsWith('$')) return true
+    if (SAFE_TERMINAL_HEADS.has(head)) continue
+
+    if (head === 'git') {
+      const sub = (tokens[1] || '').toLowerCase()
+      if (['status', 'log', 'diff', 'branch', 'remote', 'show', 'rev-parse', 'version'].includes(sub)) continue
+      return true
+    }
+    if (['node', 'python', 'python3', 'npm', 'pnpm', 'yarn'].includes(head)) {
+      const versionOnly = tokens.slice(1).every((token) => ['-v', '-V', '--version'].includes(token))
+      if (versionOnly) continue
+      return true
+    }
+    if (head === 'docker') {
+      const sub = (tokens[1] || '').toLowerCase()
+      if (['ps', 'images', 'version', 'info', 'logs'].includes(sub)) continue
+      return true
+    }
+    if (head === 'kubectl') {
+      const sub = (tokens[1] || '').toLowerCase()
+      if (['get', 'describe', 'version', 'config'].includes(sub)) continue
+      return true
+    }
+    if (/^git\.exe$|^node\.exe$|^python\.exe$/.test(head)) return true
+    return true
+  }
+  return false
+}
+
+/** 当前对话的审批方式决定这次终端动作要不要弹审批。 */
+export function terminalActionNeedsApproval(
+  action: string,
+  args: Record<string, unknown>,
+  mode: TerminalApprovalMode,
+): boolean {
+  const normalized = String(action || 'run').trim().toLowerCase()
+  if (!['run', 'exec', 'send', 'input', 'close', 'restart'].includes(normalized)) return false
+  if (mode === 'allow') return false
+  if (mode === 'always') return true
+  // 按需确认：写命令按命令风险判断；向已批准的交互程序输入不再重复打扰，
+  // 但输入内容本身是删改文件/联网/装软件/结束进程时就地拦截；
+  // 关闭/重启会结束当前 PTY 和正在跑的任务，仍按风险动作询问。
+  if (normalized === 'send' || normalized === 'input') {
+    const text = String(args.text ?? args.input ?? args.data ?? '').trim()
+    if (!text) return false
+    return /[>`]|(?:^|[^\\])\$(?:\(|env:)|`/.test(text) || DANGEROUS_TERMINAL_PATTERN.test(text)
+  }
+  if (normalized === 'close' || normalized === 'restart') return true
+  const command = String(args.command ?? args.text ?? args.data ?? args.input ?? '').trim()
+  return terminalCommandIsRisky(command)
 }
 
 export function toolArgsDigest(args: Record<string, unknown>): string {
@@ -449,6 +555,10 @@ export async function ensureToolApproval(
 ): Promise<void> {
   if (!requiresToolApprovalForArgs(tool, args)) return
   if (options.mode === 'bypass') return
+  if (tool.id === 'terminal') {
+    const terminalMode = normalizeTerminalApprovalMode(options.terminalApprovalMode)
+    if (!terminalActionNeedsApproval(String(args.action ?? 'run'), args, terminalMode)) return
+  }
 
   const risk = toolRisk(tool)
   const toolName = options.toolName ?? tool.name ?? tool.id

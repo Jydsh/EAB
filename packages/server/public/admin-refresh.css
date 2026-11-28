@@ -1,0 +1,2148 @@
+/*
+ * 管理控制台视觉收敛层（2026-11-28）
+ * 只处理外壳与「概览」页：一个焦点、柔面替代描边、交互状态补过渡。
+ * 放在主题层之后加载，避免深色主题的通用卡片规则把这里的柔面覆盖回去。
+ */
+
+/* 全局：中文页面不再保留英文眉题 */
+.page-kicker {
+  display: none;
+}
+
+/* 顶栏：公司胶囊从描边改成半透明柔面，品牌深色顶栏保持不动 */
+.topbar-company .company-single {
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #edf7f3;
+  padding: 6px 13px;
+  transition: background-color .16s ease;
+}
+
+.topbar-company .company-single:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* 一级导航：保留下划线作为唯一焦点，只把悬停和过渡放软 */
+.nav-primary {
+  transition: background-color .16s ease, color .16s ease;
+}
+
+.primary-nav {
+  border-bottom-color: color-mix(in srgb, var(--line) 70%, transparent);
+}
+
+/* 概览：四张统计卡收成一条统计栏 */
+#view .overview-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0;
+  margin-bottom: 18px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+#view .overview-stats .stat {
+  padding: 18px 20px 16px;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+#view .overview-stats .stat:first-child {
+  border-left: 0;
+}
+
+#view .overview-stats .stat-label {
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+#view .overview-stats .stat-value {
+  color: var(--text);
+  font-size: 24px;
+  font-weight: 650;
+}
+
+/* 全页只留「运行中」这一处状态绿 */
+#view .overview-stats .stat:first-child .stat-value {
+  color: var(--accent);
+}
+
+#view .overview-stats .stat-unit {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+/* 概览面板：去边框，只用很浅的落影和更大的留白 */
+#view .overview-grid {
+  gap: 18px;
+}
+
+#view .overview-grid > .panel,
+#view .overview-side > .panel {
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .overview-side > .panel:last-child {
+  margin-bottom: 0;
+}
+
+#view .overview-grid .panel-head {
+  min-height: 0;
+  padding: 18px 20px 10px;
+  border-bottom: 0;
+}
+
+#view .overview-grid .panel-head h2 {
+  font-size: 15px;
+  letter-spacing: 0;
+}
+
+/* 标题和「权限说明」并排，避免小徽标单独占一行 */
+#view .overview-tasks .panel-head > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#view .overview-tasks .panel-head > div h2 {
+  margin: 0;
+}
+
+#view .overview-tasks .hint-badge {
+  margin-left: 2px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-weight: 500;
+}
+
+#view .overview-tasks .panel-head .pill {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+/* 可访问配置：外框、行线都退到很低，状态标签不再六个橙色一起抢眼 */
+#view .overview-tasks .setup-list {
+  margin: 4px 12px 14px;
+  border: 0;
+  border-radius: 0;
+  overflow: visible;
+}
+
+#view .overview-tasks .setup-row {
+  padding: 11px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 52%, transparent);
+}
+
+#view .overview-tasks .setup-row:last-child {
+  border-bottom: 0;
+}
+
+#view .overview-tasks .setup-state {
+  width: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+#view .overview-tasks .setup-state.done {
+  background: var(--brand-soft);
+  color: var(--accent);
+}
+
+#view .overview-tasks .setup-main strong {
+  color: var(--text);
+}
+
+#view .overview-tasks .setup-main span {
+  color: var(--muted);
+}
+
+#view .overview-tasks .setup-row .btn {
+  border: 0;
+  background: var(--surface-2);
+  box-shadow: none;
+  color: var(--text);
+  transition: background-color .16s ease, color .16s ease;
+}
+
+#view .overview-tasks .setup-row .btn:hover {
+  background: var(--brand-soft);
+  color: var(--accent);
+}
+
+#view .overview-tasks .setup-row .btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* 快捷入口：四张白色描边小卡变成四块软面 */
+#view .overview-side .quick-grid {
+  gap: 6px;
+  padding: 4px 12px 14px;
+}
+
+#view .overview-side .quick-link {
+  padding: 12px 32px 12px 14px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface-2);
+  transition: background-color .16s ease, transform .16s ease;
+}
+
+#view .overview-side .quick-link:hover {
+  border: 0;
+  background: var(--brand-soft);
+  box-shadow: none;
+  transform: translateY(-1px);
+}
+
+#view .overview-side .quick-link:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+#view .overview-side .quick-link span {
+  color: var(--text);
+}
+
+#view .overview-side .quick-link small {
+  color: var(--muted);
+}
+
+#view .overview-side .quick-link i {
+  color: var(--muted);
+}
+
+#view .overview-side .quick-link:hover i {
+  color: var(--accent);
+}
+
+/* 当前身份：外框和内格线都撤掉，只保留一整块柔面里的细分割 */
+#view .overview-side .kv-grid {
+  gap: 1px;
+  margin: 4px 12px 14px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+#view .overview-side .kv-grid > div {
+  padding: 13px 16px;
+  border: 0;
+  background: var(--surface);
+}
+
+#view .overview-side .kv-grid > div > span {
+  margin-bottom: 3px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+#view .overview-side .kv-grid strong {
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* ------------------------------------------------------------
+ * 管理控制台 · 组织与权限页（2026-11-28 第二轮）
+ * 成员 / 部门 / 角色共用一套：面板去掉描边、表格竖向留白、
+ * 状态标签降饱和，只保留每页一个主操作作为焦点。
+ * ------------------------------------------------------------ */
+
+/* 通用面板：所有管理页统一到柔面和极浅落影 */
+#view .panel {
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .panel-head {
+  min-height: 0;
+  padding: 17px 20px 11px;
+  border-bottom: 0;
+}
+
+#view .panel-head h2 {
+  font-size: 15px;
+  letter-spacing: 0;
+}
+
+#view .panel-head .hint,
+#view .panel-head > span.hint,
+#view .panel-head .panel-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* 次级按钮统一软底；主操作保留实心品牌绿作为唯一焦点 */
+#view .btn:not(.primary) {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--text);
+  transition: background-color .16s ease, color .16s ease;
+}
+
+#view .btn:not(.primary):hover:not(:disabled) {
+  border: 0;
+  background: var(--brand-soft);
+  color: var(--accent);
+}
+
+#view .btn.primary {
+  border: 0;
+}
+
+#view .btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* 表格：表头不再做成整块灰底，行线只留一条很浅的分隔 */
+#view table.data th {
+  background: transparent;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 62%, transparent);
+  color: var(--muted);
+  font-weight: 500;
+}
+
+#view table.data td {
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 42%, transparent);
+}
+
+#view table.data tbody tr:hover td {
+  background: var(--surface-2);
+}
+
+#view .table-summary {
+  border: 0;
+  background: var(--surface-2);
+}
+
+#view .summary-chip {
+  border: 0;
+  background: var(--surface);
+}
+
+#view .summary-chip > strong {
+  color: var(--text);
+}
+
+/* 筛选控件：去掉装饰性描边，聚焦时只改边框色，不画外圈 */
+#view .inline-field select,
+#view .inline-field input[type="search"] {
+  border-color: transparent;
+  background: var(--surface-2);
+  border-radius: 9px;
+}
+
+#view .inline-field select:focus,
+#view .inline-field input[type="search"]:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+/* 成员表：角色标签全部退成中性，只有在职状态保留柔和品牌色 */
+#view .member-table .chip.accent {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .member-table .chip {
+  border: 0;
+}
+
+#view .member-table .pill {
+  border: 0;
+}
+
+#view .member-actions .row-action {
+  height: 26px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  transition: background-color .16s ease, color .16s ease;
+}
+
+#view .member-actions .row-action:hover {
+  background: var(--brand-soft);
+  color: var(--accent);
+}
+
+#view .member-actions .row-action.primary {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+}
+
+#view .member-actions .row-action.primary:hover {
+  background: var(--brand-soft);
+  color: var(--accent);
+}
+
+#view .member-actions .row-action.icon {
+  color: var(--muted);
+}
+
+#view .member-actions .row-action:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* 部门管理：树的层级靠留白和底色，不靠一列绿色方块 */
+#view .dept-board {
+  gap: 18px;
+}
+
+#view .dept-tree {
+  gap: 3px;
+  padding: 2px 12px 14px;
+}
+
+#view .dept-tree .tree-row {
+  border: 0;
+  border-radius: 11px;
+  transition: background-color .16s ease;
+}
+
+#view .dept-tree .tree-row:hover,
+#view .dept-tree .tree-row.is-current-company {
+  background: var(--surface-2);
+}
+
+#view .dept-tree .tree-row.is-active,
+#view .dept-tree .tree-row.is-current-company.is-active {
+  background: var(--brand-soft);
+}
+
+#view .dept-tree .tree-avatar {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .dept-tree .tree-row.is-current-company .tree-avatar,
+#view .dept-tree .tree-row.is-active .tree-avatar {
+  background: var(--surface);
+  color: var(--accent);
+}
+
+#view .dept-tree .tree-row .count {
+  background: var(--surface-2);
+}
+
+#view .dept-tree .tree-row.is-active .count {
+  background: var(--surface);
+}
+
+#view .dept-detail-stats {
+  gap: 1px;
+  margin: 4px 16px 14px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+#view .dept-detail-stats > div {
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+}
+
+#view .dept-detail-stats strong {
+  color: var(--text);
+}
+
+#view .dept-detail-path {
+  margin: 0 16px 15px;
+  background: var(--surface-2);
+}
+
+#view .dept-detail-section {
+  margin: 0 16px 14px;
+}
+
+#view .dept-child {
+  border: 0;
+  background: var(--surface-2);
+  transition: background-color .16s ease;
+}
+
+#view .dept-child:hover {
+  border: 0;
+  background: var(--brand-soft);
+}
+
+#view .dept-detail-actions {
+  padding-top: 12px;
+  border-top: 0;
+}
+
+/* 角色页：左侧列表、总览 hero、流程与配置边界都退成柔面 */
+#view .role-rail {
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .role-rail-head {
+  padding: 16px 16px 10px;
+}
+
+#view .role-eyebrow {
+  display: none;
+}
+
+#view .role-rail-head h2 {
+  margin-top: 0;
+}
+
+#view .role-rail-search {
+  border-color: transparent;
+  background: var(--surface-2);
+  transition: background-color .16s ease, border-color .16s ease;
+}
+
+#view .role-rail-search:focus-within {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+#view .role-rail-item {
+  border: 0;
+  transition: background-color .16s ease;
+}
+
+#view .role-rail-item:hover {
+  background: var(--surface-2);
+}
+
+#view .role-rail-item.is-active {
+  background: var(--brand-soft);
+}
+
+#view .role-rail-avatar {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .role-rail-item.is-active .role-rail-avatar {
+  background: var(--surface);
+  color: var(--accent);
+}
+
+#view .role-rail-tag {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .role-rail-foot {
+  border-top: 0;
+  background: transparent;
+}
+
+#view .role-overview-hero {
+  padding: 24px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .role-overview-copy h2 {
+  margin-top: 0;
+  margin-bottom: 10px;
+}
+
+#view .role-overview-copy p {
+  color: var(--muted);
+}
+
+#view .role-stat-grid {
+  gap: 1px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+#view .role-stat {
+  min-height: 82px;
+  padding: 13px 14px;
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+}
+
+#view .role-stat strong {
+  color: var(--text);
+}
+
+#view .permission-flow .flow-step {
+  border: 0;
+  background: var(--surface-2);
+}
+
+#view .permission-flow .flow-step span {
+  background: var(--surface);
+  color: var(--muted);
+}
+
+#view .role-guide-panel .role-guide-grid > div {
+  border-right: 0;
+}
+
+#view .role-detail-head {
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .role-meta-chip {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+
+/* 组织与权限页补充：把提示徽标、当前标记和角色详情里的残余硬边一起收掉 */
+#view .hint-badge {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .hint-badge:hover,
+#view .hint-badge:focus-visible {
+  border: 0;
+  background: var(--brand-soft);
+  color: var(--accent);
+}
+
+#view .dept-tree .tree-current {
+  background: var(--brand-soft);
+  color: var(--accent);
+}
+
+#view .member-actions .row-action.primary {
+  font-weight: 500;
+  color: var(--muted);
+}
+
+/* 角色详情的页签：从外框容器改成一组软胶囊 */
+#view .role-detail-tabs {
+  width: auto;
+  margin-bottom: 12px;
+  padding: 0;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+}
+
+#view .role-detail-tab {
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  transition: background-color .16s ease, color .16s ease;
+}
+
+#view .role-detail-tab:hover {
+  background: var(--brand-soft);
+  color: var(--accent);
+}
+
+#view .role-detail-tab.is-active {
+  border: 0;
+  background: var(--brand-soft);
+  color: var(--accent);
+  box-shadow: none;
+}
+
+#view .role-tab-count {
+  background: var(--surface);
+  color: var(--muted);
+}
+
+#view .role-detail-tab.is-active .role-tab-count {
+  background: var(--surface);
+  color: var(--accent);
+}
+
+/* 权限分组：四个白描边盒子变成四块浅柔面 */
+#view .scope-group {
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+#view .scope-group-head {
+  color: var(--text);
+}
+
+/* 角色详情表单：输入框不画装饰描边，聚焦只改边框色 */
+#view .role-workbench-editor input:not([type="checkbox"]):not([type="radio"]),
+#view .role-workbench-editor select,
+#view .role-workbench-editor textarea {
+  border-color: transparent;
+  background: var(--surface-2);
+  transition: background-color .16s ease, border-color .16s ease;
+}
+
+#view .role-workbench-editor input:not([type="checkbox"]):not([type="radio"]):focus,
+#view .role-workbench-editor select:focus,
+#view .role-workbench-editor textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+/* 危险操作保留红色语义，不被通用软底按钮盖掉 */
+#view .btn.danger,
+#view .btn.ghost.danger-text {
+  border: 0;
+  background: color-mix(in srgb, var(--deny) 6%, var(--surface));
+  color: var(--deny);
+}
+
+#view .btn.danger:hover:not(:disabled),
+#view .btn.ghost.danger-text:hover:not(:disabled) {
+  border: 0;
+  background: var(--deny-soft);
+  color: var(--deny);
+}
+
+/* 深色下的可读性补齐：部门详情和状态标签不能继续用写死的浅色文本 */
+#view .dept-detail-section-head {
+  color: var(--text);
+}
+
+#view .dept-child-name {
+  color: var(--text);
+}
+
+#view .dept-child-meta {
+  color: var(--muted);
+}
+
+#view .dept-detail-path {
+  color: var(--muted);
+}
+
+#view .dept-tree .tree-sub {
+  color: var(--muted);
+}
+
+#view .role-detail-tab {
+  color: var(--ink-2);
+}
+
+#view .pill {
+  border: 0;
+}
+
+#view .pill.ok {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  color: var(--accent);
+}
+
+#view .pill.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+#view .pill.danger,
+#view .pill.deny {
+  background: var(--deny-soft);
+  color: var(--deny);
+}
+
+/* 权限审批：页签退成柔段，三栏容器去描边，画布节点只保留交互必需的一层边界 */
+#view .ap-tabs.is-main {
+  padding: 3px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface-2);
+  box-shadow: none;
+}
+
+#view .ap-tabs.is-main .ap-tab {
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+}
+
+#view .ap-tabs.is-main .ap-tab:hover {
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+  color: var(--text);
+}
+
+#view .ap-tabs.is-main .ap-tab.is-active {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .06);
+}
+
+#view .ap-tabs.is-main .ap-tab.is-active span {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .wf-rail,
+#view .wf-canvas,
+#view .wf-inspector {
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .wf-rail-head span,
+#view .wf-template-top strong,
+#view .wf-canvas-title strong,
+#view .wf-inspector-head strong,
+#view .wf-node-copy strong,
+#view .wf-field > span,
+#view .wf-rule strong {
+  color: var(--text);
+}
+
+#view .wf-template-meta,
+#view .wf-template-time,
+#view .wf-canvas-title small,
+#view .wf-inspector-head span,
+#view .wf-field > small,
+#view .wf-node-copy small,
+#view .wf-node-kicker,
+#view .wf-rail-foot,
+#view .wf-inspector-foot .muted,
+#view .wf-rule span,
+#view .wf-edge-target {
+  color: var(--muted);
+}
+
+#view .wf-rail-head,
+#view .wf-canvas-bar,
+#view .wf-inspector-head {
+  background: transparent;
+}
+
+#view .wf-canvas-bar,
+#view .wf-inspector-head {
+  border-bottom: 0;
+}
+
+#view .wf-rail-foot,
+#view .wf-inspector-foot {
+  border-top: 0;
+  background: transparent;
+}
+
+#view .wf-icon-btn {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .wf-icon-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .wf-template {
+  border: 0;
+  border-radius: 10px;
+}
+
+#view .wf-template:hover {
+  background: var(--surface-2);
+}
+
+#view .wf-template.is-active,
+#view .wf-template.is-active:hover {
+  background: var(--accent-soft);
+}
+
+#view .wf-template-item.is-active::before {
+  display: none;
+}
+
+#view .wf-mode-badge {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .wf-mode-badge.is-free {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .wf-canvas-hint {
+  border: 0;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .wf-canvas-hint strong {
+  color: var(--ink-2);
+}
+
+#view .wf-canvas-hint span {
+  color: var(--muted);
+}
+
+#view .wf-viewport,
+#view .wf-stage {
+  background-color: var(--surface-2);
+}
+
+#view .wf-stage {
+  background-image: radial-gradient(color-mix(in srgb, var(--text) 12%, transparent) 1px, transparent 1px);
+}
+
+#view .wf-node {
+  border: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .wf-node.is-start {
+  border-color: transparent;
+  background: var(--accent-soft);
+}
+
+#view .wf-node.is-end {
+  border-color: transparent;
+  background: var(--surface-2);
+}
+
+#view .wf-node:hover {
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  box-shadow: 0 3px 10px rgba(15, 118, 110, .08);
+}
+
+#view .wf-node.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-sm);
+}
+
+#view .wf-node.is-drop-target {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+#view .wf-node.is-drop-invalid {
+  border-color: var(--deny);
+  box-shadow: 0 0 0 2px var(--deny-soft);
+}
+
+#view .wf-node-icon {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .wf-node.is-end .wf-node-icon {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .wf-port-dot {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: var(--surface);
+}
+
+#view .wf-field > span,
+#view .wf-rule strong,
+#view .wf-preview-name {
+  color: var(--text);
+}
+
+#view .wf-input,
+#view .wf-number-unit,
+#view .wf-readonly,
+#view .wf-toggle-list,
+#view .wf-rule,
+#view .wf-edge-card,
+#view .wf-preview,
+#view .wf-preview-person,
+#view .wf-segment {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+#view .wf-input:focus {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--surface);
+  box-shadow: none;
+}
+
+#view .wf-number-unit .wf-input:focus,
+#view .wf-number-unit:focus-within {
+  background: transparent;
+  box-shadow: none;
+}
+
+#view .wf-number-unit:focus-within {
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+#view .wf-readonly,
+#view .wf-rule span,
+#view .wf-toggle,
+#view .wf-preview-role,
+#view .wf-preview-meta {
+  color: var(--muted);
+}
+
+#view .wf-segment-item.is-active {
+  border: 0;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .wf-field-count,
+#view .wf-edge-index,
+#view .wf-preview-person b {
+  border: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .ap-status.is-approved {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .ap-status.is-draft {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .wf-add-select,
+#view .wf-canvas-tools .btn {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+#view .wf-tool-btn.is-active {
+  border: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .wf-zoom-group {
+  border: 0;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .wf-zoom-group [data-wf-zoom-label] {
+  color: var(--muted);
+}
+
+#view .wf-zoom-btn {
+  border-right-color: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text);
+}
+
+#view .wf-zoom-divider {
+  background: var(--line);
+}
+
+#view .wf-zoom-btn:hover {
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+/* 审批记录与权限目录：统计条合并、列表不再套白卡、筛选与行操作降权 */
+#view .ap-records-main,
+#view .ap-detail,
+#view .ap-catalog {
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .ap-stat-row {
+  margin: 12px 14px 4px;
+  padding: 1px;
+  gap: 1px;
+  border-bottom: 0;
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+#view .ap-stat {
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+  padding: 10px 12px;
+}
+
+#view .ap-stat strong {
+  color: var(--text);
+}
+
+#view .ap-stat span,
+#view .ap-stat small {
+  color: var(--muted);
+}
+
+#view .ap-filter-row {
+  border-bottom: 0;
+  padding: 10px 14px;
+}
+
+#view .ap-filter-row .ap-tab.is-active {
+  border: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .ap-search {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .ap-search input {
+  color: var(--text);
+}
+
+#view .ap-search:focus-within {
+  border-color: transparent;
+  box-shadow: none;
+}
+
+#view .ap-table th {
+  background: var(--surface);
+  border-bottom: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--muted);
+}
+
+#view .ap-table td {
+  border-bottom-color: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--ink-2);
+}
+
+#view .ap-table tr[data-ap-record-row]:hover td {
+  background: var(--surface-2);
+}
+
+#view .ap-table tr.is-selected td {
+  background: var(--accent-soft);
+}
+
+#view .ap-table td strong {
+  color: var(--text);
+}
+
+#view .ap-table td small,
+#view .ap-time {
+  color: var(--muted);
+}
+
+#view .ap-scope-cell span {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+
+#view .ap-progress {
+  background: var(--surface-2);
+}
+
+#view .ap-table-foot,
+#view .ap-catalog-foot {
+  border-top: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+#view .ap-detail-head {
+  border-bottom: 0;
+  background: transparent;
+}
+
+#view .ap-detail-head span {
+  color: var(--muted);
+}
+
+#view .ap-detail-head strong {
+  color: var(--text);
+}
+
+#view .ap-catalog-top {
+  border-bottom: 0;
+  background: transparent;
+}
+
+#view .ap-catalog-top > div:first-child strong {
+  color: var(--text);
+}
+
+#view .ap-catalog-top > div:first-child span {
+  color: var(--muted);
+}
+
+#view .ap-filter-btn {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .ap-filter-btn:hover {
+  background: color-mix(in srgb, var(--surface-2) 70%, var(--accent-soft));
+  color: var(--accent);
+}
+
+#view .ap-filter-btn.is-active {
+  border: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .ap-catalog-group {
+  border: 0;
+  background: var(--surface-2);
+  border-radius: 12px;
+}
+
+#view .ap-catalog-group-head {
+  border-bottom: 0;
+  background: transparent;
+}
+
+#view .ap-catalog-group-head strong {
+  color: var(--text);
+}
+
+#view .ap-catalog-group-head span {
+  color: var(--muted);
+}
+
+#view .ap-catalog-row {
+  border-bottom-color: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+#view .ap-catalog-main strong {
+  color: var(--text);
+}
+
+#view .ap-catalog-main span,
+#view .ap-catalog-policy {
+  color: var(--muted);
+}
+
+#view .ap-catalog-action {
+  border: 0;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+#view .ap-catalog-action:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .ap-status.is-pending {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+#view .ap-status.is-rejected {
+  background: var(--deny-soft);
+  color: var(--deny);
+}
+
+#view .ap-status.is-expired,
+#view .ap-status.is-cancelled,
+#view .ap-status.is-draft {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .ap-filter-row .ap-tab span {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .ap-filter-row .ap-tab.is-active span {
+  background: var(--surface);
+  color: var(--accent);
+}
+
+#view .ap-stat span {
+  color: var(--ink-2);
+}
+
+#view .ap-table td .ap-mono {
+  color: var(--ink-2);
+}
+
+/* 管理后台统一底层：输入软面、指标马赛克、侧栏与标签降噪 */
+#view input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
+#view select,
+#view textarea {
+  border-color: transparent;
+  background: var(--surface-2);
+  color: var(--text);
+  box-shadow: none;
+}
+
+#view input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):focus,
+#view select:focus,
+#view textarea:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: var(--surface);
+  box-shadow: none;
+}
+
+#view .models-search,
+#view .member-search-field,
+#view .ap-search,
+#view .plugin-rail-search {
+  border: 0;
+  background: var(--surface-2);
+  box-shadow: none;
+}
+
+#view .models-search input,
+#view .ap-search input,
+#view .plugin-rail-search input,
+#view .member-search-field input {
+  border: 0;
+  background: transparent;
+}
+
+#view .kv-grid {
+  gap: 1px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+#view .kv-grid > div {
+  background: var(--surface);
+}
+
+#view .kv-grid > div > span {
+  color: var(--muted);
+}
+
+#view .kv-grid strong {
+  color: var(--text);
+}
+
+#view .kv-grid .desc {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+#view .side-item {
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+}
+
+#view .side-item.is-active {
+  border: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .side-item:hover {
+  background: var(--surface-2);
+}
+
+#view .chip {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+/* 模型接入 */
+#view .models-overview {
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+#view .models-eyebrow {
+  display: none;
+}
+
+#view .models-overview-copy strong {
+  color: var(--text);
+}
+
+#view .models-summary {
+  gap: 1px;
+  padding: 1px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+#view .models-summary-card,
+#view .models-summary-card.is-highlight {
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+}
+
+#view .models-summary-card span {
+  color: var(--muted);
+}
+
+#view .models-summary-card strong {
+  color: var(--text);
+}
+
+#view .models-summary-card small {
+  color: var(--muted);
+}
+
+#view .section-nav {
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+#view .section-nav button {
+  border: 0;
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+#view .section-nav button:hover {
+  background: color-mix(in srgb, var(--surface-2) 75%, var(--accent-soft));
+  color: var(--text);
+}
+
+#view .section-nav button.is-active {
+  border: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: none;
+}
+
+#view .section-nav button span,
+#view .section-nav button.is-active span {
+  color: var(--muted);
+}
+
+#view .models-provider-mark {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .models-provider-cell strong {
+  color: var(--text);
+}
+
+#view .models-endpoint {
+  color: var(--muted);
+}
+
+/* 工具注册表：来源和角色退成灰信息，只让可用状态带一点绿 */
+#view .tools-table .tool-source .pill,
+#view .tools-table .tool-role-chips .pill {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .tools-table .tool-status .pill.ok {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 渠道：绑定卡去描边，用底色区分已绑定 */
+#view .channel-card {
+  border: 0;
+  background: var(--surface-2);
+  box-shadow: none;
+}
+
+#view .channel-card.is-bound {
+  border: 0;
+  background: var(--accent-soft);
+  box-shadow: none;
+}
+
+#view .channel-card.is-demo {
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+
+/* 插件/技能欢迎页：去掉英文眉题和围栏式统计块 */
+#view .install-eyebrow {
+  display: none;
+}
+
+#view .plugin-welcome {
+  border: 0;
+  box-shadow: none;
+}
+
+#view .plugin-welcome-stats {
+  gap: 1px;
+  padding: 1px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+#view .plugin-welcome-stats > div {
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+}
+
+#view .plugin-welcome-stats strong {
+  color: var(--text);
+}
+
+#view .plugin-welcome-stats span {
+  color: var(--muted);
+}
+
+/* 启动动画与品牌设置：大色块降为中性柔面 */
+#view .boot-config-panel .boot-hero {
+  border: 0;
+  background: var(--surface-2);
+  box-shadow: none;
+}
+
+#view .boot-config-panel .boot-config-card {
+  border: 0;
+  background: var(--surface-2);
+}
+
+#view .boot-config-panel .boot-surface-badge {
+  border: 0;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+/* 第二轮收敛：密钥、行内状态、插件左栏与提示徽标 */
+#view .hint-badge {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .side-item.is-active {
+  box-shadow: none;
+}
+
+#view .models-secret-cell .pill {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .models-secret-state {
+  color: var(--muted);
+}
+
+#view .model-action-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  box-shadow: none;
+}
+
+#view .model-action-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+#view .model-action-btn.is-danger {
+  color: var(--deny);
+}
+
+#view .tools-table .tool-role-cell > .pill {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .tools-table .tool-status .pill.ok {
+  height: auto;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+#view .tools-table .tool-status .pill.ok::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 1px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+#view .plugin-welcome {
+  background: transparent;
+}
+
+#view .plugin-rail-metrics {
+  gap: 1px;
+  padding: 1px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+#view .plugin-rail-metrics > div {
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+}
+
+#view .plugin-rail-metrics strong {
+  color: var(--text);
+}
+
+#view .plugin-rail-metrics span {
+  color: var(--muted);
+}
+
+#view .plugin-rail-actions .btn.primary,
+#view .skill-rail-actions .btn.primary {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+#view .plugin-rail-avatar {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+/* 第三轮：侧栏、页签、统计、渠道与在线文档 */
+.side-item {
+  border: 0;
+  box-shadow: none;
+}
+
+.side-item.is-active {
+  border: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: none;
+}
+
+.side-item:hover {
+  background: var(--surface-2);
+}
+
+.hint-badge {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+#view .segmented {
+  gap: 3px;
+  padding: 3px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+#view .segmented button.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: none;
+}
+
+#view .stats:not(.overview-stats) {
+  gap: 1px;
+  padding: 1px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+#view .stats:not(.overview-stats) .stat {
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+  box-shadow: none;
+}
+
+#view .stats:not(.overview-stats) .stat-label {
+  color: var(--muted);
+}
+
+#view .stats:not(.overview-stats) .stat-value {
+  color: var(--text);
+}
+
+#view .audit-table .pill.ok {
+  height: auto;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+#view .audit-table .pill.ok::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 1px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* 渠道页签与绑定卡 */
+#view .channel-tabs {
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+#view .channel-tab {
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+#view .channel-tab.is-active {
+  background: var(--accent-soft);
+  box-shadow: none;
+}
+
+#view .channel-tab em,
+#view .channel-tab em.ok,
+#view .channel-tab.is-active em {
+  background: var(--surface);
+  color: var(--muted);
+}
+
+#view .channel-card.is-bound {
+  background: var(--surface-2);
+}
+
+/* 在线文档：状态条和右侧清单降为柔面，去掉英文眉题 */
+#view .oo-status {
+  border: 0;
+  background: var(--surface-2);
+}
+
+#view .oo-state-pill {
+  border: 0;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+#view .oo-guide {
+  border: 0;
+  background: var(--surface-2);
+  box-shadow: none;
+}
+
+#view .oo-guide-kicker {
+  display: none;
+}
+
+#view .oo-step span {
+  color: var(--muted);
+}
+
+/* 插件/技能左栏同样去掉围栏与英文杂讯 */
+.plugin-rail-metrics {
+  gap: 1px;
+  padding: 1px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.plugin-rail-metrics > div {
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+}
+
+.plugin-rail-metrics strong {
+  color: var(--text);
+}
+
+.plugin-rail-metrics span {
+  color: var(--muted);
+}
+
+.plugin-rail-actions .btn.primary,
+.skill-rail-actions .btn.primary {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+.plugin-rail-avatar {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+/* 第四轮：蓝链、勾选、知识库状态、系统内层卡片 */
+#view a,
+#view .link-btn {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+#view .link-btn.danger-link {
+  color: var(--deny);
+}
+
+#view input[type="checkbox"],
+#view input[type="radio"] {
+  accent-color: var(--accent);
+}
+
+#view .panel-actions {
+  border-top: 0;
+  box-shadow: none;
+}
+
+#kb-new {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+.side .side-item.is-active {
+  border: 0;
+  box-shadow: none;
+}
+
+#view .kb-vector-bar {
+  border: 0;
+  background: var(--surface-2);
+}
+
+#view .kb-vector-bar.is-on {
+  background: var(--surface-2);
+}
+
+#view .kb-vector-copy strong {
+  color: var(--text);
+}
+
+#view .kb-vector-copy span,
+#view .kb-vector-stats span {
+  color: var(--muted);
+}
+
+#view .kb-vector-stats strong {
+  color: var(--text);
+}
+
+#view .db-driver {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+
+#view .db-driver.is-ok {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+
+#view .db-driver.is-ok span {
+  color: var(--muted);
+}
+
+#view .db-driver.is-ok::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+#view .db-driver.is-warn {
+  border: 0;
+  background: color-mix(in srgb, var(--warn) 9%, var(--surface));
+}
+
+#view .db-driver.is-warn span {
+  color: var(--warn);
+}
+
+#view .panel > table.data .pill.ok,
+#view .agent-cards-table .pill.ok {
+  height: auto;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+#view .panel > table.data .pill.ok::before,
+#view .agent-cards-table .pill.ok::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 1px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+#view .plugin-welcome-actions .btn.danger-text {
+  background: transparent;
+  color: var(--deny);
+}
+
+/* 运行与准入：开关行和内层端口字段去卡片边框 */
+#view .net-access {
+  border: 0;
+  background: var(--surface-2);
+  box-shadow: none;
+}
+
+#view .net-listen-card {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+#view .net-field {
+  border: 0;
+  background: var(--surface-2);
+}
+
+#view .net-field-tag {
+  border: 0;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+#view .net-listen-badge {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+/* 品牌与存储：去掉内层描边，只保留分区底色 */
+#view .branding-card {
+  border: 0;
+  background: var(--surface-2);
+}
+
+#view .branding-preview {
+  border: 0;
+  background: var(--surface);
+}
+
+#view .storage-row {
+  border: 0;
+  background: var(--surface-2);
+}
+
+#view [data-storage-save] {
+  border: 0;
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+/* 启动动画：开关卡去边框 */
+#view .boot-config-panel .boot-switch {
+  border: 0;
+  background: var(--surface);
+  box-shadow: none;
+}
+
+/* 第五轮：页外页签、分页、渠道绑定态、知识库状态点 */
+.segmented {
+  border: 0;
+  background: var(--surface-2);
+  box-shadow: none;
+}
+
+.segmented button {
+  background: transparent;
+  box-shadow: none;
+}
+
+.segmented button.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: none;
+}
+
+#view .db-group-count {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+#view .channel-card.is-bound .btn.primary {
+  background: var(--surface);
+  color: var(--text);
+}
+
+#view .kb-page-btn.is-active {
+  border: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#view .kb-vector-bar.is-on .kb-vector-copy strong::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: 1px;
+}
+
+/* 第六轮：网络字段左侧色条、启动开关、存储次级按钮 */
+#view .net-field-label::before {
+  display: none;
+}
+
+#view .boot-hero .boot-switch,
+#view .boot-config-panel .boot-switch {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+#view .storage-edit .btn:not([data-storage-save]) {
+  color: var(--text);
+}
+
+/* 第七轮：表格外框、在线文档表单、数据分组计数 */
+#view .table-scroll {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+#view .oo-form.db-form {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+#view .db-group-count {
+  height: auto;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--muted);
+}
+
+/* 第八轮：深色模式下的硬编码底色与标签 */
+[data-theme="dark"] #view .db-group-empty td,
+[data-theme="dark"] #view .db-service-row td {
+  background: transparent;
+}
+
+[data-theme="dark"] #view .db-group-row td {
+  background: var(--surface-2);
+}
+
+[data-theme="dark"] #view .oo-status-copy strong,
+[data-theme="dark"] #view .oo-guide h3,
+[data-theme="dark"] #view .oo-step strong {
+  color: var(--text);
+}
+
+[data-theme="dark"] #view .oo-status-copy p,
+[data-theme="dark"] #view .oo-step p {
+  color: var(--muted);
+}
+
+[data-theme="dark"] #view .branding-card-head strong,
+[data-theme="dark"] #view .storage-label,
+[data-theme="dark"] #view .storage-current strong {
+  color: var(--text);
+}
+
+[data-theme="dark"] #view .storage-current .desc {
+  color: var(--muted);
+}
+
+[data-theme="dark"] #view .channel-tab.is-active,
+[data-theme="dark"] #view .channel-tab.active,
+[data-theme="dark"] .segmented button.active {
+  color: var(--text);
+}
+
+[data-theme="dark"] #view .pill.ok,
+[data-theme="dark"] #view .pill.warn,
+[data-theme="dark"] #view .pill.danger {
+  color: var(--text);
+}
+
+/* 第九轮：深色数据分组与页签子元素兜底 */
+[data-theme="dark"] #view .db-group-label {
+  color: var(--text);
+}
+
+[data-theme="dark"] #view .db-group-count {
+  color: var(--muted);
+}
+
+[data-theme="dark"] #view .segmented button.active,
+[data-theme="dark"] #view .segmented button.active *,
+[data-theme="dark"] #view .channel-tab.is-active,
+[data-theme="dark"] #view .channel-tab.is-active * {
+  color: var(--text);
+}

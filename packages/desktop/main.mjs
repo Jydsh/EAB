@@ -1,6 +1,7 @@
 import { app, BrowserWindow, WebContentsView, ipcMain, session, shell, Menu, clipboard, dialog } from 'electron'
-import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
+import readline from 'node:readline'
 import { finished } from 'node:stream/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -90,35 +91,148 @@ function desktopInfo() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* 本机终端：只在桌面宿主里存在，用 Windows PowerShell 子进程承载。 */
-/* Web 形态没有这组 IPC，聊天页也不会渲染终端入口。 */
+/* 本机终端：node-pty + 真实 PTY。PTY 宿主单独跑在 Electron 的 Node 子进程里， */
+/* xterm 只负责显示和键盘；提示符、补全、历史、Ctrl+C 都由 shell 自己处理。 */
 /* -------------------------------------------------------------------------- */
 
 const terminalSessions = new Map()
+const terminalByConversation = new Map()
+const terminalHostPending = new Map()
+let terminalHost = null
+let terminalHostSeq = 0
 let terminalSeq = 0
+/** 每个对话一个终端；切走不杀进程，超过上限只回收最久未用的那个。 */
+const TERMINAL_RETAIN_LIMIT = 4
+const TERMINAL_HISTORY_LIMIT = 256 * 1024
+const TERMINAL_OUTPUT_LIMIT = 64 * 1024
+const TERMINAL_PROMPT_PATTERN = /(?:^|\n)PS ([^\r\n]*?)> ?$/
 
-function terminalSend(channel, payload) {
-  if (!mainWindow || mainWindow.isDestroyed()) return
-  mainWindow.webContents.send(channel, payload)
+function trimTerminalText(text, limit) {
+  const value = String(text || '')
+  if (value.length <= limit) return value
+  const cut = value.slice(value.length - limit)
+  const newline = cut.indexOf('\n')
+  return newline >= 0 ? cut.slice(newline + 1) : cut
+}
+
+/** 去掉 ANSI 颜色、光标和 EAB 自己的 OSC 提示符，只留模型能读的纯文本。 */
+function stripTerminalAnsi(text) {
+  return String(text || '')
+    .replace(/\x1b\]633;EAB;[^\x1b]*(?:\x1b\\|\x07)/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[@-_]/g, '')
+    .replace(/\r/g, '')
+}
+
+function terminalSessionForConversation(conversationId) {
+  const key = String(conversationId || '')
+  if (!key) return null
+  const id = terminalByConversation.get(key)
+  return id ? terminalSessions.get(id) || null : null
+}
+
+function touchTerminalSession(session) {
+  if (session) session.lastActiveAt = Date.now()
+}
+
+function trimTerminalSessions(keepId = '') {
+  if (terminalSessions.size <= TERMINAL_RETAIN_LIMIT) return
+  const candidates = [...terminalSessions.values()]
+    .filter((session) => session.id !== keepId)
+    .sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0))
+  for (const session of candidates) {
+    if (terminalSessions.size <= TERMINAL_RETAIN_LIMIT) break
+    closeTerminalSession(session.id)
+  }
+}
+
+function terminalProbeStage(stage, extra = {}) {
+  if (!TERMINAL_PROBE) return
+  try {
+    appendFileSync(
+      path.join(here, '../../.eab-dev/terminal-main-stages.log'),
+      `${JSON.stringify({ stage, at: Date.now(), ...extra })}\n`,
+      'utf8',
+    )
+  } catch {
+    // 探针日志失败不影响主流程。
+  }
+}
+
+function terminalHostDiagnostic(text) {
+  if (app.isPackaged) return
+  try {
+    appendFileSync(path.join(here, '../../.eab-dev/terminal-host.log'), `${String(text || '')}\n`, 'utf8')
+  } catch {
+    // 诊断日志失败不影响终端。
+  }
+}
+
+function findExecutableOnPath(name) {
+  const extensions = String(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD')
+    .split(';')
+    .filter(Boolean)
+  const candidates = name.includes('.') ? [name] : extensions.map((ext) => `${name}${ext}`)
+  for (const directory of String(process.env.PATH || '').split(';')) {
+    const base = directory.trim()
+    if (!base) continue
+    for (const candidate of candidates) {
+      const full = path.join(base, candidate)
+      try {
+        if (existsSync(full) && statSync(full).isFile()) return full
+      } catch {
+        // 单个 PATH 目录不可访问时继续找。
+      }
+    }
+  }
+  return ''
+}
+
+function isRealPowerShellPath(candidate) {
+  const value = String(candidate || '')
+  if (!value) return false
+  // 豆包/沙箱运行时也会往 PATH 注入 pwsh 包装器，它不是用户终端里的 PowerShell。
+  if (/\\sandbox_runtime\\/i.test(value) || /\\Doubao\\User Data\\/i.test(value)) return false
+  return existsSync(value)
 }
 
 function terminalShellSpec() {
   if (process.platform === 'win32') {
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files'
+    const localAppData = process.env.LOCALAPPDATA || ''
+    const pwshCandidates = [
+      path.join(programFiles, 'PowerShell', '7', 'pwsh.exe'),
+      path.join(programFiles, 'PowerShell', '7-preview', 'pwsh.exe'),
+      localAppData ? path.join(localAppData, 'Microsoft', 'WindowsApps', 'pwsh.exe') : '',
+    ]
+    const pathPwsh = findExecutableOnPath('pwsh.exe')
+    const pwsh = pwshCandidates.find((candidate) => isRealPowerShellPath(candidate)) ||
+      (isRealPowerShellPath(pathPwsh) ? pathPwsh : '')
+    const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const fallback = existsSync(powershell) ? powershell : findExecutableOnPath('powershell.exe')
+    const usePwsh = Boolean(pwsh)
+    if (!usePwsh && !fallback) return { ok: false, error: '没有找到 PowerShell 7 或 Windows PowerShell 5.1' }
     const init = [
       '[Console]::InputEncoding=[System.Text.Encoding]::UTF8',
       '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8',
       '$OutputEncoding=[System.Text.Encoding]::UTF8',
       "$ProgressPreference='SilentlyContinue'",
-      "if ($PSVersionTable.PSVersion.Major -ge 7) { $PSStyle.OutputRendering='PlainText' }",
-      'function prompt { "PS> " }',
+      'if (Get-Variable PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering="Ansi" }',
+      '$__eabBasePrompt = $function:prompt',
+      // 统一用稳定提示符，主进程靠输出末尾的 “PS <目录>> ” 判断命令结束；
+      // 不覆盖成用户自定义 prompt，否则没法可靠识别命令是否跑完。
+      'function global:prompt { "PS $($PWD.Path)> " }',
     ].join('; ')
     return {
-      file: 'powershell.exe',
-      args: ['-NoLogo', '-NoProfile', '-NoExit', '-Command', init],
-      label: 'PowerShell',
+      ok: true,
+      file: usePwsh ? pwsh : fallback,
+      args: ['-NoLogo', '-NoExit', '-Command', init],
+      label: usePwsh ? 'PowerShell 7' : 'Windows PowerShell',
     }
   }
   return {
+    ok: true,
     file: process.env.SHELL || '/bin/sh',
     args: ['-i'],
     label: path.basename(process.env.SHELL || 'sh'),
@@ -137,148 +251,639 @@ function resolveTerminalCwd(raw) {
   return app.getPath('home') || os.homedir()
 }
 
+function clampTerminalSize(cols, rows) {
+  return {
+    cols: Math.min(500, Math.max(20, Number(cols) || 80)),
+    rows: Math.min(200, Math.max(5, Number(rows) || 24)),
+  }
+}
+
+function terminalSend(channel, payload) {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  mainWindow.webContents.send(channel, payload)
+}
+
+function terminalRunOutput(run) {
+  const text = stripTerminalAnsi(run?.raw || '')
+  return text.length > TERMINAL_OUTPUT_LIMIT ? text.slice(text.length - TERMINAL_OUTPUT_LIMIT) : text
+}
+
+function finishTerminalRun(session, exitCode, cwd, extra = {}) {
+  const run = session?.activeRun
+  if (!run) return
+  session.activeRun = null
+  if (run.timer) clearTimeout(run.timer)
+  if (run.interruptTimer) clearTimeout(run.interruptTimer)
+  const output = terminalRunOutput(run)
+  const result = {
+    command: run.command,
+    output,
+    exitCode: Number(exitCode) || 0,
+    cwd: String(cwd || session.cwd || ''),
+    durationMs: Math.max(0, Date.now() - run.startedAt),
+    truncated: output.length >= TERMINAL_OUTPUT_LIMIT,
+    interrupted: Boolean(run.interrupted),
+    timedOut: Boolean(run.timedOut),
+    ...extra,
+  }
+  session.lastResult = result
+  session.busy = false
+  touchTerminalSession(session)
+  run.resolve(result)
+}
+
+function handleTerminalPrompt(session, match) {
+  const cwd = String(match?.[1] || '').trim()
+  if (cwd) session.cwd = cwd
+  session.lastPromptAt = Date.now()
+  touchTerminalSession(session)
+  // 提示符里的 cwd 是真实终端的当前目录；同步给前端保存到对话快照。
+  terminalSend('eab:terminal-meta', {
+    id: session.id,
+    conversationId: session.conversationId || '',
+    cwd: session.cwd || '',
+    shell: session.shell || '',
+    pid: session.pid || 0,
+    running: Boolean(session.activeRun),
+  })
+  // PowerShell 提示符返回时没有可靠的退出码；命令自身报错会留在输出里，交给 Agent 判断。
+  if (session.activeRun) finishTerminalRun(session, 0, cwd)
+}
+
+function scanTerminalPrompts(session, text) {
+  if (!text || !session.activeRun) return
+  // WinPTY 下 OSC/ESC 会被过滤，只发普通文本；看“命令输出之后又出现提示符”就算结束。
+  const tail = stripTerminalAnsi(String(session.activeRun.raw || '').slice(-400)).trimEnd()
+  TERMINAL_PROMPT_PATTERN.lastIndex = 0
+  const match = TERMINAL_PROMPT_PATTERN.exec(tail)
+  if (!match) return
+  if (process.env.EAB_TERMINAL_DEBUG === '1') {
+    try {
+      appendFileSync(
+        path.join(here, '..', '..', '.eab-dev', 'terminal-prompt-debug.log'),
+        `${JSON.stringify({ at: Date.now(), id: session.id, match: match[0], tail })}\n`,
+      )
+    } catch {
+      // 调试日志失败不影响终端。
+    }
+  }
+  handleTerminalPrompt(session, match)
+}
+
 function flushTerminalOutput(session) {
   if (!session || !session.pending) return
   const text = session.pending
   session.pending = ''
   session.flushTimer = null
-  terminalSend('eab:terminal-data', {
-    id: session.id,
-    stream: 'stdout',
-    data: text,
-  })
+  if (text) terminalSend('eab:terminal-data', { id: session.id, data: text })
 }
 
-function queueTerminalOutput(session, text, stream = 'stdout') {
-  if (!text) return
-  if (stream === 'stderr') {
-    // stderr 直接发，避免和 stdout 合并后丢失颜色语义。
-    terminalSend('eab:terminal-data', { id: session.id, stream: 'stderr', data: String(text) })
-    return
+function queueTerminalOutput(session, text) {
+  if (!text || session.closed) return
+  touchTerminalSession(session)
+  session.history = trimTerminalText(`${session.history || ''}${text}`, TERMINAL_HISTORY_LIMIT)
+  if (session.activeRun) {
+    session.activeRun.raw = trimTerminalText(`${session.activeRun.raw || ''}${text}`, TERMINAL_HISTORY_LIMIT)
   }
+  scanTerminalPrompts(session, text)
   session.pending += String(text)
-  if (session.pending.length > 32_000) {
+  if (session.pending.length > 64_000) {
     if (session.flushTimer) clearTimeout(session.flushTimer)
     flushTerminalOutput(session)
     return
   }
   if (session.flushTimer) return
-  session.flushTimer = setTimeout(() => flushTerminalOutput(session), 16)
+  session.flushTimer = setTimeout(() => flushTerminalOutput(session), 12)
 }
 
-function createTerminalSession(options = {}) {
+function clearTerminalHostPending(error) {
+  for (const [key, pending] of terminalHostPending) {
+    clearTimeout(pending.timer)
+    terminalHostPending.delete(key)
+    pending.reject(new Error(error))
+  }
+}
+
+function handleTerminalHostLine(line) {
+  const text = String(line || '').trim()
+  if (!text) return
+  let message
+  try {
+    message = JSON.parse(text)
+  } catch {
+    terminalHostDiagnostic(`bad line: ${text.slice(0, 300)}`)
+    return
+  }
+  if (message.req) {
+    const pending = terminalHostPending.get(String(message.req))
+    if (!pending) return
+    clearTimeout(pending.timer)
+    terminalHostPending.delete(String(message.req))
+    pending.resolve(message)
+    return
+  }
+  const id = String(message.id || '')
+  if (message.event === 'data') {
+    const session = terminalSessions.get(id)
+    if (session) queueTerminalOutput(session, message.data)
+    return
+  }
+  if (message.event === 'exit') {
+    const session = terminalSessions.get(id)
+    if (!session) return
+    session.exited = true
+    if (session.flushTimer) clearTimeout(session.flushTimer)
+    flushTerminalOutput(session)
+    if (session.activeRun) {
+      finishTerminalRun(session, message.code === undefined ? 1 : message.code, session.cwd, {
+        exited: true,
+        signal: message.signal === undefined ? null : message.signal,
+      })
+    }
+    if (session.conversationId && terminalByConversation.get(session.conversationId) === id) {
+      terminalByConversation.delete(session.conversationId)
+    }
+    terminalSessions.delete(id)
+    if (session.closed) return
+    terminalSend('eab:terminal-exit', {
+      id,
+      code: message.code === undefined ? null : message.code,
+      signal: message.signal === undefined ? null : message.signal,
+      error: '',
+    })
+  }
+}
+
+function ensureTerminalHost() {
+  if (terminalHost && !terminalHost.killed) return terminalHost
+  const helper = path.join(here, 'terminal-host.mjs')
+  if (!existsSync(helper)) throw new Error(`终端宿主文件不存在：${helper}`)
+  const child = spawn(process.execPath, [helper], {
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      TERM: 'xterm-256color',
+      COLORTERM: 'truecolor',
+      TERM_PROGRAM: 'EAB',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+  terminalHost = child
+  const lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
+  lines.on('line', handleTerminalHostLine)
+  child.stderr?.on('data', (data) => terminalHostDiagnostic(String(data || '')))
+  child.on('error', (error) => {
+    terminalHostDiagnostic(`host error: ${error?.message || error}`)
+    clearTerminalHostPending(`终端宿主启动失败：${error?.message || error}`)
+  })
+  child.on('exit', (code, signal) => {
+    terminalHostDiagnostic(`host exit code=${code} signal=${signal}`)
+    terminalHost = null
+    for (const [id, session] of terminalSessions) {
+      session.closed = true
+      if (session.activeRun) {
+        finishTerminalRun(session, 1, session.cwd, { exited: true, error: '终端宿主已退出' })
+      }
+      if (session.conversationId && terminalByConversation.get(session.conversationId) === id) {
+        terminalByConversation.delete(session.conversationId)
+      }
+      terminalSessions.delete(id)
+      terminalSend('eab:terminal-exit', {
+        id,
+        code: null,
+        signal: null,
+        error: '终端宿主已退出',
+      })
+    }
+    clearTerminalHostPending('终端宿主已退出')
+  })
+  terminalHostDiagnostic(`host started pid=${child.pid || 0}`)
+  return child
+}
+
+function sendTerminalHost(payload) {
+  const child = ensureTerminalHost()
+  if (!child?.stdin?.writable) throw new Error('终端宿主不可写')
+  child.stdin.write(`${JSON.stringify(payload)}\n`)
+}
+
+function terminalHostRequest(op, payload = {}, timeoutMs = 12_000) {
+  terminalHostSeq += 1
+  const req = `term_req_${Date.now().toString(36)}_${terminalHostSeq}`
+  return new Promise((resolve, reject) => {
+    let child
+    try {
+      child = ensureTerminalHost()
+    } catch (error) {
+      reject(error)
+      return
+    }
+    const timer = setTimeout(() => {
+      terminalHostPending.delete(req)
+      reject(new Error(`终端宿主响应超时：${op}`))
+    }, timeoutMs)
+    timer.unref?.()
+    terminalHostPending.set(req, { resolve, reject, timer })
+    try {
+      child.stdin.write(`${JSON.stringify({ req, op, ...payload })}\n`)
+    } catch (error) {
+      clearTimeout(timer)
+      terminalHostPending.delete(req)
+      reject(error)
+    }
+  })
+}
+
+function terminalSessionView(session) {
+  return {
+    ok: true,
+    id: session.id,
+    shell: session.shell,
+    cwd: session.cwd,
+    pid: session.pid,
+    backend: session.backend,
+    cols: session.cols,
+    rows: session.rows,
+    conversationId: session.conversationId || '',
+    busy: Boolean(session.activeRun),
+    history: session.history || '',
+    lastResult: session.lastResult || null,
+  }
+}
+
+async function createTerminalSession(options = {}) {
+  const conversationId = String(options.conversationId || '').trim()
+  const resumeId = String(options.resumeId || '').trim()
+  const resumed = resumeId ? terminalSessions.get(resumeId) : null
+  if (resumed && !resumed.closed && !resumed.exited) {
+    if (conversationId) {
+      resumed.conversationId = conversationId
+      terminalByConversation.set(conversationId, resumed.id)
+    }
+    touchTerminalSession(resumed)
+    return terminalSessionView(resumed)
+  }
+  const existingForConversation = terminalSessionForConversation(conversationId)
+  if (existingForConversation) {
+    touchTerminalSession(existingForConversation)
+    return terminalSessionView(existingForConversation)
+  }
+  terminalProbeStage('create-start', { cwd: options.cwd, cols: options.cols, rows: options.rows })
   const shell = terminalShellSpec()
+  terminalProbeStage('shell-resolved', { shell })
+  if (!shell.ok) return { ok: false, error: shell.error }
   const cwd = resolveTerminalCwd(options.cwd)
+  const size = clampTerminalSize(options.cols, options.rows)
   terminalSeq += 1
   const id = `term_${Date.now().toString(36)}_${terminalSeq}`
-  let child
+  let result
   try {
-    child = spawn(shell.file, shell.args, {
+    result = await terminalHostRequest('create', {
+      id,
+      file: shell.file,
+      args: shell.args,
       cwd,
-      env: { ...process.env, EAB_TERMINAL: '1' },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
+      cols: size.cols,
+      rows: size.rows,
     })
   } catch (error) {
+    terminalProbeStage('create-error', { error: String(error?.message || error) })
     return { ok: false, error: String(error?.message || error) }
   }
+  if (!result?.ok) return { ok: false, error: String(result?.error || '终端启动失败') }
   const session = {
     id,
-    child,
+    pid: Number(result.pid) || 0,
     shell: shell.label,
-    cwd,
+    cwd: String(result.cwd || cwd),
+    backend: String(result.backend || ''),
+    cols: Number(result.cols) || size.cols,
+    rows: Number(result.rows) || size.rows,
+    conversationId,
     pending: '',
+    history: '',
+    activeRun: null,
+    lastResult: null,
+    /** 用户在提示符里敲了一半、还没回车的字符数：Agent 执行前按等量退格清掉，避免拼进命令。 */
+    pendingInput: '',
     flushTimer: null,
     closed: false,
     exited: false,
-    exitCode: null,
+    createdAt: Date.now(),
+    lastActiveAt: Date.now(),
   }
   terminalSessions.set(id, session)
-  child.stdout?.setEncoding('utf8')
-  child.stderr?.setEncoding('utf8')
-  child.stdout?.on('data', (data) => queueTerminalOutput(session, data, 'stdout'))
-  child.stderr?.on('data', (data) => queueTerminalOutput(session, data, 'stderr'))
-  child.on('error', (error) => {
-    if (session.exited) return
-    session.exited = true
-    terminalSessions.delete(id)
-    terminalSend('eab:terminal-exit', {
-      id,
-      code: null,
-      signal: null,
-      error: String(error?.message || error),
-    })
-  })
-  child.on('exit', (code, signal) => {
-    if (session.exited) return
-    session.exited = true
-    session.exitCode = code
-    if (session.flushTimer) clearTimeout(session.flushTimer)
-    flushTerminalOutput(session)
-    terminalSessions.delete(id)
-    if (session.closed) return
-    terminalSend('eab:terminal-exit', { id, code, signal, error: '' })
-  })
-  child.stdin?.on('error', () => {
-    // 进程刚退出时写入会 EPIPE，交给 exit 事件统一提示，避免刷屏。
-  })
-  return {
-    ok: true,
-    id,
-    shell: shell.label,
-    cwd,
-    pid: child.pid || 0,
-  }
+  if (conversationId) terminalByConversation.set(conversationId, id)
+  trimTerminalSessions(id)
+  terminalProbeStage('create-return', { id, backend: session.backend, pid: session.pid })
+  return terminalSessionView(session)
 }
 
-function writeTerminalInput(id, data) {
+function writeTerminalInput(id, data, options = {}) {
   const session = terminalSessions.get(String(id || ''))
-  if (!session || session.closed) return false
+  if (!session || session.closed || session.exited) return false
   const text = String(data || '')
   if (!text) return true
+  touchTerminalSession(session)
+  if (options.user) {
+    // 只记用户键盘输入：回车/退格会改变提示符上的已有内容，其它控制键不影响行缓冲。
+    let pending = String(session.pendingInput || '')
+    for (const char of text) {
+      if (char === '\r' || char === '\n') pending = ''
+      else if (char === '\x7f' || char === '\b') pending = pending.slice(0, -1)
+      else if (char >= ' ' && char !== '\x1b') pending += char
+    }
+    session.pendingInput = pending.slice(-500)
+  }
   try {
-    session.child.stdin.write(text, 'utf8')
+    sendTerminalHost({ op: 'input', id: session.id, data: text })
     return true
   } catch {
     return false
   }
 }
 
+function resizeTerminalSession(id, cols, rows) {
+  const session = terminalSessions.get(String(id || ''))
+  if (!session || session.closed || session.exited) return false
+  const size = clampTerminalSize(cols, rows)
+  session.cols = size.cols
+  session.rows = size.rows
+  touchTerminalSession(session)
+  try {
+    sendTerminalHost({ op: 'resize', id: session.id, cols: size.cols, rows: size.rows })
+    return { ok: true, cols: size.cols, rows: size.rows }
+  } catch {
+    return { ok: false }
+  }
+}
+
+function adoptTerminalSession(id, conversationId) {
+  const session = terminalSessions.get(String(id || ''))
+  const target = String(conversationId || '').trim()
+  if (!session || session.closed || session.exited) return { ok: false, error: '终端会话不存在' }
+  if (!target) return { ok: false, error: '会话标识为空' }
+  const previous = String(session.conversationId || '')
+  if (previous && terminalByConversation.get(previous) === session.id) {
+    terminalByConversation.delete(previous)
+  }
+  session.conversationId = target
+  terminalByConversation.set(target, session.id)
+  touchTerminalSession(session)
+  return terminalSessionView(session)
+}
+
+function terminalResultSnapshot(session, extra = {}) {
+  const run = session?.activeRun
+  const output = run ? terminalRunOutput(run) : String(session?.lastResult?.output || '')
+  return {
+    id: String(session?.id || ''),
+    conversationId: String(session?.conversationId || ''),
+    shell: String(session?.shell || ''),
+    cwd: String(session?.cwd || ''),
+    running: Boolean(run),
+    busy: Boolean(run),
+    output,
+    exitCode: run ? null : (session?.lastResult?.exitCode ?? null),
+    lastCommand: run ? String(run.command || '') : String(session?.lastResult?.command || ''),
+    startedAt: run?.startedAt || null,
+    ...extra,
+  }
+}
+
+async function ensureTerminalForConversation(options = {}) {
+  const conversationId = String(options.conversationId || '').trim()
+  if (!conversationId) return { ok: false, error: '缺少当前对话标识' }
+  const existing = terminalSessionForConversation(conversationId)
+  if (existing) {
+    touchTerminalSession(existing)
+    return terminalSessionView(existing)
+  }
+  const created = await createTerminalSession({
+    conversationId,
+    cwd: options.cwd,
+    cols: options.cols,
+    rows: options.rows,
+  })
+  return created
+}
+
+async function runTerminalCommand(options = {}) {
+  const conversationId = String(options.conversationId || '').trim()
+  const command = String(options.command || '')
+  if (!command.trim()) return { ok: false, error: '命令不能为空' }
+  if (!conversationId) return { ok: false, error: '缺少当前对话标识' }
+  let session = terminalSessionForConversation(conversationId)
+  if (!session) {
+    const created = await ensureTerminalForConversation({
+      conversationId,
+      cwd: options.cwd,
+      cols: options.cols,
+      rows: options.rows,
+    })
+    if (!created?.ok) return created
+    session = terminalSessionForConversation(conversationId)
+  }
+  if (!session || session.closed || session.exited) return { ok: false, error: '终端会话不可用' }
+  terminalSend('eab:terminal-agent-open', {
+    id: session.id,
+    conversationId,
+    shell: session.shell,
+    cwd: session.cwd,
+    agent: true,
+  })
+  if (session.activeRun) {
+    return {
+      ok: false,
+      error: '终端正在执行另一条命令',
+      code: 'conflict',
+      result: terminalResultSnapshot(session),
+    }
+  }
+  let resolveDone = () => undefined
+  const done = new Promise((resolve) => { resolveDone = resolve })
+  const run = {
+    command,
+    startedAt: Date.now(),
+    raw: '',
+    resolve: resolveDone,
+    timer: null,
+    interruptTimer: null,
+    interrupted: false,
+    timedOut: false,
+  }
+  session.activeRun = run
+  session.busy = true
+  touchTerminalSession(session)
+  // 用户可能已在提示符里敲了半行（还没回车）：先按等量退格清掉，再发命令。
+  // 不用 Ctrl+U，WinPTY 下它会被当成可打印字符拼进命令（实测变成“^Uecho”）。
+  const pendingInput = String(session.pendingInput || '')
+  const clearPending = pendingInput ? '\x7f'.repeat(Math.min(pendingInput.length, 500)) : ''
+  session.pendingInput = ''
+  if (!writeTerminalInput(session.id, `${clearPending}${command}\r`)) {
+    session.activeRun = null
+    session.busy = false
+    return { ok: false, error: '无法写入终端' }
+  }
+
+  if (options.detached) {
+    const winner = await Promise.race([
+      done,
+      new Promise((resolve) => setTimeout(() => resolve(null), 180)),
+    ])
+    if (winner) {
+      return { ok: true, result: { ...winner, running: false } }
+    }
+    return {
+      ok: true,
+      result: terminalResultSnapshot(session, {
+        hint: '命令已发送但仍在运行；用 action=send 处理交互提示，用 action=read 读输出，用 action=interrupt 中断。',
+      }),
+    }
+  }
+
+  const timeoutMs = Math.min(300_000, Math.max(5_000, Number(options.timeoutMs) || 120_000))
+  const timedOut = new Promise((resolve) => {
+    run.timer = setTimeout(() => {
+      run.timedOut = true
+      try {
+        writeTerminalInput(session.id, '\x03')
+      } catch {
+        // 终端已退出时忽略。
+      }
+      resolve({
+        ...terminalResultSnapshot(session, {
+          timedOut: true,
+          exitCode: 130,
+          hint: '命令超过等待时间，已发送 Ctrl+C；进程可能仍在清理，可用 action=read 继续观察。',
+        }),
+        timedOut: true,
+      })
+    }, timeoutMs)
+  })
+  const result = await Promise.race([done, timedOut])
+  if (result?.timedOut) {
+    session.lastResult = result
+    return { ok: true, result }
+  }
+  return { ok: true, result }
+}
+
+function readTerminalSession(options = {}) {
+  const conversationId = String(options.conversationId || '').trim()
+  const session = terminalSessionForConversation(conversationId)
+  if (!session) {
+    return { ok: false, error: '当前对话还没有打开终端' }
+  }
+  const snapshot = terminalResultSnapshot(session)
+  const tailChars = Math.min(TERMINAL_OUTPUT_LIMIT, Math.max(1_000, Number(options.tailChars) || 12_000))
+  const screen = stripTerminalAnsi(session.history || '')
+  return {
+    ok: true,
+    result: {
+      ...snapshot,
+      screen: screen.length > tailChars ? screen.slice(screen.length - tailChars) : screen,
+      output: snapshot.output.length > tailChars ? snapshot.output.slice(snapshot.output.length - tailChars) : snapshot.output,
+      truncated: screen.length > tailChars,
+    },
+  }
+}
+
+function sendTerminalInput(options = {}) {
+  const conversationId = String(options.conversationId || '').trim()
+  const session = terminalSessionForConversation(conversationId)
+  if (!session) return { ok: false, error: '当前对话还没有打开终端' }
+  const text = String(options.text || '')
+  const enter = Boolean(options.enter)
+  if (!text && !enter) return { ok: false, error: '输入内容为空' }
+  if (!writeTerminalInput(session.id, `${text}${enter ? '\r' : ''}`)) {
+    return { ok: false, error: '终端不可写' }
+  }
+  return { ok: true, result: terminalResultSnapshot(session, { sent: true }) }
+}
+
+function interruptTerminalSession(options = {}) {
+  const conversationId = String(options.conversationId || '').trim()
+  const session = terminalSessionForConversation(conversationId)
+  if (!session) return { ok: false, error: '当前对话还没有打开终端' }
+  if (!writeTerminalInput(session.id, '\x03')) return { ok: false, error: '终端不可写' }
+  const run = session.activeRun
+  if (run) {
+    run.interrupted = true
+    if (run.interruptTimer) clearTimeout(run.interruptTimer)
+    run.interruptTimer = setTimeout(() => {
+      if (session.activeRun === run) {
+        finishTerminalRun(session, 130, session.cwd, { interrupted: true, timedOut: false })
+      }
+    }, 1_200)
+  }
+  return { ok: true, result: terminalResultSnapshot(session, { interrupted: Boolean(run) }) }
+}
+
+async function openTerminalForConversation(options = {}) {
+  const created = await ensureTerminalForConversation(options)
+  if (!created?.ok) return created
+  terminalSend('eab:terminal-agent-open', {
+    id: created.id,
+    conversationId: created.conversationId,
+    shell: created.shell,
+    cwd: created.cwd,
+  })
+  return created
+}
+
+
+
 function closeTerminalSession(id) {
   const key = String(id || '')
   const session = terminalSessions.get(key)
   if (!session) return { ok: true, alreadyClosed: true }
   session.closed = true
+  const conversationId = String(session.conversationId || '')
+  if (conversationId && terminalByConversation.get(conversationId) === key) {
+    terminalByConversation.delete(conversationId)
+  }
   terminalSessions.delete(key)
-  if (session.flushTimer) clearTimeout(session.flushTimer)
-  const pid = Number(session.child.pid) || 0
-  try {
-    session.child.stdin?.end()
-  } catch {
-    // 忽略
+  if (session.flushTimer) {
+    clearTimeout(session.flushTimer)
+    session.flushTimer = null
+  }
+  if (session.activeRun) {
+    // 关闭终端时把正在等待的 Agent 命令收尾，避免桥任务一直挂到超时。
+    finishTerminalRun(session, 130, session.cwd, {
+      interrupted: true,
+      error: '终端已被关闭',
+    })
   }
   try {
-    session.child.kill()
+    sendTerminalHost({ op: 'close', id: key })
   } catch {
-    // 忽略
-  }
-  // Windows 下 PowerShell 可能有子进程，按进程树结束，避免留下后台命令。
-  if (process.platform === 'win32' && pid > 0) {
-    try {
-      const killer = spawn('taskkill.exe', ['/pid', String(pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-      })
-      killer.unref()
-    } catch {
-      // 忽略
-    }
+    // 宿主没启动时忽略。
   }
   return { ok: true }
 }
 
 function destroyAllTerminals() {
   for (const id of [...terminalSessions.keys()]) closeTerminalSession(id)
+}
+
+function stopTerminalHost() {
+  const child = terminalHost
+  terminalHost = null
+  if (!child) return
+  try {
+    if (child.stdin?.writable) child.stdin.write(`${JSON.stringify({ op: 'shutdown' })}\n`)
+  } catch {
+    // 忽略。
+  }
+  setTimeout(() => {
+    try {
+      if (!child.killed) child.kill()
+    } catch {
+      // 忽略。
+    }
+  }, 80).unref?.()
 }
 
 
@@ -335,6 +940,29 @@ async function bridgeRequest(pathname, options = {}) {
   }
 }
 
+async function postDesktopJobResult(job, result) {
+  await bridgeRequest(`api/desktop/bridge/jobs/${encodeURIComponent(job.id)}/result`, {
+    method: 'POST',
+    timeoutMs: 15_000,
+    body: result,
+  })
+}
+
+function terminalJobError(error, hint = '') {
+  const code = String(error?.code || '').trim()
+  const status = ['not_found', 'forbidden', 'validation', 'conflict'].includes(code)
+    ? code
+    : 'internal'
+  return {
+    ok: false,
+    error: {
+      status,
+      message: String(error?.message || error || '桌面终端执行失败'),
+      hint: String(error?.hint || hint || ''),
+    },
+  }
+}
+
 async function runDesktopBridgeLoop() {
   while (bridgeRunning) {
     try {
@@ -366,14 +994,19 @@ async function runDesktopBridgeLoop() {
       const job = jobData?.job ?? jobData
       if (!bridgeRunning) break
       if (!job?.id) continue
+      if (job.kind === 'terminal') {
+        // 终端命令可能跑几十秒，不能占住浏览器/文件任务的轮询；单独并发执行并异步回传。
+        void executeTerminalBridgeJob(job)
+          .then((result) => postDesktopJobResult(job, result))
+          .catch((error) => {
+            console.warn('[terminal-job] result failed', error?.message || error)
+          })
+        continue
+      }
       const result = job.kind === 'browser'
         ? await executeNativeBrowserJob(job)
         : ensureLocalProjectFs().execute(job)
-      await bridgeRequest(`api/desktop/bridge/jobs/${encodeURIComponent(job.id)}/result`, {
-        method: 'POST',
-        timeoutMs: 15_000,
-        body: result,
-      })
+      await postDesktopJobResult(job, result)
     } catch (error) {
       if (!bridgeRunning) break
       console.warn('[bridge] error', error?.code || error?.message || error)
@@ -1333,6 +1966,76 @@ async function executeNativeBrowserJob(job) {
   }
 }
 
+async function executeTerminalBridgeJob(job) {
+  const args = job?.args && typeof job.args === 'object' ? job.args : {}
+  const action = String(args.action || 'read').trim().toLowerCase()
+  const conversationId = String(args.sessionId || args.conversationId || activeChatSessionId || '').trim()
+  const cwd = String(args.cwd || '').trim()
+  const cols = Number(args.cols) || 0
+  const rows = Number(args.rows) || 0
+  try {
+    if (!conversationId) {
+      throw Object.assign(new Error('缺少当前对话标识，终端不能跨对话执行'), { code: 'validation' })
+    }
+    if (action === 'open' || action === 'ensure') {
+      const opened = await openTerminalForConversation({ conversationId, cwd, cols, rows })
+      if (!opened?.ok) throw Object.assign(new Error(String(opened?.error || '终端启动失败')), { code: 'internal' })
+      return { ok: true, result: opened }
+    }
+    if (action === 'run' || action === 'exec') {
+      await openTerminalForConversation({ conversationId, cwd, cols, rows })
+      const ran = await runTerminalCommand({
+        conversationId,
+        command: String(args.command || ''),
+        timeoutMs: args.timeoutMs,
+        detached: Boolean(args.detached),
+      })
+      if (!ran?.ok) {
+        throw Object.assign(new Error(String(ran?.error || '终端命令执行失败')), {
+          code: ran?.code || 'conflict',
+          result: ran?.result,
+        })
+      }
+      return { ok: true, result: ran.result }
+    }
+    if (action === 'send' || action === 'input') {
+      const sent = sendTerminalInput({
+        conversationId,
+        text: String(args.text ?? args.input ?? ''),
+        enter: Boolean(args.enter),
+      })
+      if (!sent?.ok) throw Object.assign(new Error(String(sent?.error || '终端写入失败')), { code: 'validation' })
+      return { ok: true, result: sent.result }
+    }
+    if (action === 'read' || action === 'snapshot') {
+      const read = readTerminalSession({ conversationId, tailChars: args.tailChars })
+      if (!read?.ok) throw Object.assign(new Error(String(read?.error || '终端读取失败')), { code: 'not_found' })
+      return { ok: true, result: read.result }
+    }
+    if (action === 'interrupt' || action === 'ctrl-c') {
+      const interrupted = interruptTerminalSession({ conversationId })
+      if (!interrupted?.ok) throw Object.assign(new Error(String(interrupted?.error || '终端中断失败')), { code: 'validation' })
+      return { ok: true, result: interrupted.result }
+    }
+    if (action === 'close') {
+      const session = terminalSessionForConversation(conversationId)
+      if (session) closeTerminalSession(session.id)
+      return { ok: true, result: { closed: Boolean(session), conversationId } }
+    }
+    if (action === 'restart') {
+      const session = terminalSessionForConversation(conversationId)
+      const previousCwd = session?.cwd || cwd
+      if (session) closeTerminalSession(session.id)
+      const opened = await openTerminalForConversation({ conversationId, cwd: previousCwd, cols, rows })
+      if (!opened?.ok) throw Object.assign(new Error(String(opened?.error || '终端重启失败')), { code: 'internal' })
+      return { ok: true, result: opened }
+    }
+    throw Object.assign(new Error(`不支持的终端操作：${action}`), { code: 'validation' })
+  } catch (error) {
+    return terminalJobError(error, '确认 EAB 桌面端在线，并允许 Agent 操作当前对话的终端。')
+  }
+}
+
 async function applyDesktopSessionCookie() {
   // 仅用于本机自动化验收：显式传 EAB_DESKTOP_COOKIE 时注入当前员工会话。
   // 打包后的正式应用不走这个分支，正常由用户在窗口内登录。
@@ -1359,9 +2062,9 @@ const UPDATE_STARTUP_DELAY_MS = 12 * 1000
 let updateTimer = null
 let updateStartupTimer = null
 let updateChecking = false
-let updateDialogOpen = false
-let updatePromptedFor = ''
+let updateAutoDownloadedFor = ''
 let updateDownloading = false
+let updateApplyTimer = null
 let updateState = {
   status: 'idle',
   current: app.getVersion(),
@@ -1466,31 +2169,118 @@ async function fetchUpdateInfo() {
   }
 }
 
-async function showUpdatePrompt(info) {
-  if (updateDialogOpen || !mainWindow || mainWindow.isDestroyed()) return
-  updateDialogOpen = true
+function updatesDir() {
+  return path.join(app.getPath('userData'), 'updates')
+}
+
+function pendingUpdatePath() {
+  return path.join(updatesDir(), 'pending-update.json')
+}
+
+function readPendingUpdate() {
+  const file = pendingUpdatePath()
+  if (!existsSync(file)) return null
   try {
-    const result = await dialog.showMessageBox(mainWindow, {
-      type: 'info',
-      title: 'EAB 有新版本',
-      message: `发现 EAB 桌面版 v${info.version}`,
-      detail: [
-        `当前版本：v${app.getVersion()} → 新版本：v${info.version}`,
-        info.publishedAt ? `发布时间：${info.publishedAt}` : '',
-        info.size ? `安装包大小：${(info.size / 1024 / 1024).toFixed(1)} MB` : '',
-        '',
-        '更新来自当前登录的 EAB 服务器；下载完成后会校验 SHA256，再启动安装程序。',
-        info.notes ? `\n${info.notes}` : '',
-      ].filter(Boolean).join('\n'),
-      buttons: ['下载并安装', '稍后'],
-      defaultId: 0,
-      cancelId: 1,
-      noLink: true,
-    })
-    if (result.response === 0) void downloadUpdate(info)
-  } finally {
-    updateDialogOpen = false
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    try {
+      rmSync(file, { force: true })
+    } catch {
+      // 忽略
+    }
+    return null
   }
+}
+
+function removePendingUpdate(pending) {
+  try {
+    rmSync(pendingUpdatePath(), { force: true })
+  } catch {
+    // 忽略
+  }
+  const raw = String(pending?.file || '')
+  if (!raw) return
+  const resolved = path.resolve(raw)
+  if (path.dirname(resolved) !== path.resolve(updatesDir())) return
+  try {
+    rmSync(resolved, { force: true })
+  } catch {
+    // 忽略
+  }
+}
+
+function writePendingUpdate(info, file, sha256, size) {
+  mkdirSync(updatesDir(), { recursive: true })
+  writeFileSync(
+    pendingUpdatePath(),
+    JSON.stringify(
+      {
+        version: info.version,
+        file,
+        sha256,
+        size,
+        publishedAt: info.publishedAt || '',
+        savedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  )
+}
+
+function restorePendingUpdate() {
+  const pending = readPendingUpdate()
+  if (!pending) return updateState
+  const current = app.getVersion()
+  const version = String(pending.version || '')
+  const file = String(pending.file || '')
+  if (!version || !file || compareVersions(version, current) <= 0) {
+    removePendingUpdate(pending)
+    return updateState
+  }
+  if (!existsSync(file)) {
+    removePendingUpdate(pending)
+    return updateState
+  }
+  let size = 0
+  try {
+    size = statSync(file).size
+  } catch {
+    removePendingUpdate(pending)
+    return updateState
+  }
+  if (pending.size && size !== Number(pending.size)) {
+    removePendingUpdate(pending)
+    return updateState
+  }
+  const digest = crypto.createHash('sha256').update(readFileSync(file)).digest('hex')
+  if (pending.sha256 && digest !== String(pending.sha256).toLowerCase()) {
+    removePendingUpdate(pending)
+    return updateState
+  }
+  return sendUpdateState({
+    status: 'ready',
+    current,
+    latest: version,
+    version,
+    installedFile: file,
+    size,
+    received: size,
+    total: size,
+    progress: 1,
+    error: '',
+  })
+}
+
+async function autoDownloadUpdate(info) {
+  if (!info?.version) return updateState
+  if (updateAutoDownloadedFor === info.version) return updateState
+  updateAutoDownloadedFor = info.version
+  const state = await downloadUpdate(info, { silent: true })
+  if (state?.status === 'error') updateAutoDownloadedFor = ''
+  return state
 }
 
 async function checkForUpdates(options = {}) {
@@ -1499,6 +2289,8 @@ async function checkForUpdates(options = {}) {
     return sendUpdateState({ status: 'unconfigured', current: app.getVersion(), error: '' })
   }
   if (updateChecking || updateDownloading) return updateState
+  if (updateState.status === 'installing') return updateState
+  if (updateState.status === 'ready') return updateState
   updateChecking = true
   sendUpdateState({ status: 'checking', current: app.getVersion(), error: '' })
   try {
@@ -1518,9 +2310,8 @@ async function checkForUpdates(options = {}) {
         mandatory: info.mandatory,
         error: '',
       })
-      if (interactive || updatePromptedFor !== info.version) {
-        updatePromptedFor = info.version
-        void showUpdatePrompt(info)
+      if (updateAutoDownloadedFor !== info.version) {
+        void autoDownloadUpdate(state)
       }
       return state
     }
@@ -1566,13 +2357,18 @@ function safeUpdateFileName(info) {
   return name.toLowerCase().endsWith('.exe') ? name : `EAB-Setup-${info.version}-x64.exe`
 }
 
-async function downloadUpdate(info) {
+async function downloadUpdate(info, options = {}) {
   if (updateDownloading || !info?.version) return updateState
+  const silent = Boolean(options.silent)
   updateDownloading = true
-  const updatesDir = path.join(app.getPath('userData'), 'updates')
-  const target = path.join(updatesDir, safeUpdateFileName(info))
+  const dir = updatesDir()
+  const target = path.join(dir, safeUpdateFileName(info))
   const part = `${target}.part`
-  mkdirSync(updatesDir, { recursive: true })
+  const previous = readPendingUpdate()
+  if (previous && path.resolve(String(previous.file || '')) !== path.resolve(target)) {
+    removePendingUpdate(previous)
+  }
+  mkdirSync(dir, { recursive: true })
   rmSync(part, { force: true })
   setTaskbarProgress(2)
   sendUpdateState({
@@ -1618,8 +2414,9 @@ async function downloadUpdate(info) {
       throw new Error('更新包 SHA256 校验失败，已删除下载文件')
     }
     renameSync(part, target)
+    writePendingUpdate(info, target, digest, received)
     setTaskbarProgress(-1)
-    const state = sendUpdateState({
+    return sendUpdateState({
       status: 'ready',
       version: info.version,
       latest: info.version,
@@ -1629,18 +2426,6 @@ async function downloadUpdate(info) {
       progress: 1,
       error: '',
     })
-    const result = await dialog.showMessageBox(mainWindow, {
-      type: 'info',
-      title: 'EAB 更新已下载',
-      message: `EAB v${info.version} 已下载完成`,
-      detail: '点击“立即重启并安装”后，EAB 会关闭，安装程序静默升级，完成后自动重新打开。安装过程可能出现 Windows 管理员权限提示。',
-      buttons: ['立即重启并安装', '稍后'],
-      defaultId: 0,
-      cancelId: 1,
-      noLink: true,
-    })
-    if (result.response === 0) applyUpdate(target)
-    return state
   } catch (error) {
     setTaskbarProgress(-1)
     if (stream) {
@@ -1653,54 +2438,145 @@ async function downloadUpdate(info) {
     rmSync(part, { force: true })
     const message = String(error?.message || error)
     const state = sendUpdateState({ status: 'error', error: message })
-    await dialog.showMessageBox(mainWindow, {
-      type: 'warning',
-      title: '更新下载失败',
-      message: 'EAB 桌面版更新没有完成',
-      detail: message,
-      buttons: ['知道了'],
-      noLink: true,
-    })
+    if (!silent) {
+      await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        title: '更新下载失败',
+        message: 'EAB 桌面版更新没有完成',
+        detail: message,
+        buttons: ['知道了'],
+        noLink: true,
+      })
+    }
     return state
   } finally {
     updateDownloading = false
   }
 }
 
-function applyUpdate(installerPath) {
+async function applyUpdate(installerPath) {
   if (!installerPath || !existsSync(installerPath)) return { started: false, error: '更新安装包不存在' }
+  if (updateState.status === 'installing') return { started: false, error: '更新正在安装' }
+  // 安装确认由员工端页面自绘浮层负责；主进程只执行已经确认的安装请求。
+  // 这样不再弹系统原生 messageBox，更新提示和 EAB 的视觉语言保持一致。
+  sendUpdateState({ status: 'installing', version: updateState.latest, error: '' })
   const scriptPath = path.join(app.getPath('userData'), 'updates', 'apply-update.ps1')
   const script = `param([string]$Installer)
 $ErrorActionPreference = 'Stop'
 $log = Join-Path $PSScriptRoot 'apply-update.log'
+function Write-UpdateLog([string]$Message) {
+  "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Message" | Add-Content -Path $log -Encoding utf8
+}
 try {
+  "=== begin $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Set-Content -Path $log -Encoding utf8
+  Write-UpdateLog "installer=$Installer"
+  Write-UpdateLog "currentPid=$PID"
   # 安装器需要管理员权限；当前 EAB 以普通用户运行时，RunAs 会触发一次 UAC 确认。
+  # 安装器是 in-place 升级，不会先卸载旧版本；安装器内部用 taskkill /IM EAB.exe /F 关闭客户端。
+  $expectedVersion = ''
+  try { $expectedVersion = (Get-Item -LiteralPath $Installer).VersionInfo.FileVersion } catch {}
   $process = Start-Process -FilePath $Installer -ArgumentList '/S' -Verb RunAs -Wait -PassThru
-  if ($process.ExitCode -ne 0) {
-    "installer exit $($process.ExitCode)" | Out-File -FilePath $log -Encoding utf8
-    exit $process.ExitCode
+  $exitCode = $null
+  if ($null -ne $process) { $exitCode = $process.ExitCode }
+  Write-UpdateLog "installer exit $exitCode"
+  if ($null -ne $exitCode -and $exitCode -ne 0) {
+    throw "installer exit $exitCode"
   }
-  $installDir = (Get-ItemProperty -Path 'HKLM:\\Software\\EAB' -Name InstallDir).InstallDir
-  Start-Process -FilePath (Join-Path $installDir 'EAB.exe')
-  "ok" | Out-File -FilePath $log -Encoding utf8
+  $installDir = ''
+  try {
+    $installDir = (Get-ItemProperty -Path 'HKLM:\\Software\\EAB' -Name InstallDir).InstallDir
+  } catch {
+    Write-UpdateLog "read HKLM install dir failed: $($_.Exception.Message)"
+  }
+  if (-not $installDir) { $installDir = Join-Path $env:ProgramFiles 'EAB' }
+  $exe = Join-Path $installDir 'EAB.exe'
+  if (-not (Test-Path -LiteralPath $exe)) { throw "installed exe not found: $exe" }
+  $installedVersion = ''
+  for ($i = 0; $i -lt 60; $i++) {
+    try {
+      $installedVersion = (Get-ItemProperty -Path 'HKLM:\\Software\\EAB' -Name Version).Version
+    } catch {}
+    if (-not $installedVersion) {
+      try { $installedVersion = (Get-Content -LiteralPath (Join-Path $installDir '.eab-install') -Raw).Trim() } catch {}
+    }
+    if ($expectedVersion -and $installedVersion -eq $expectedVersion) { break }
+    if (-not $expectedVersion) { break }
+    Start-Sleep -Seconds 1
+  }
+  Write-UpdateLog "installed=$installedVersion expected=$expectedVersion"
+  if ($expectedVersion -and $installedVersion -ne $expectedVersion) {
+    throw "installed version mismatch: $installedVersion (expected $expectedVersion)"
+  }
+  Write-UpdateLog "restart=$exe"
+  Start-Sleep -Milliseconds 1200
+  Start-Process -FilePath $exe
+  Write-UpdateLog 'ok'
 } catch {
-  ($_.Exception.Message) | Out-File -FilePath $log -Encoding utf8
+  Write-UpdateLog "error: $($_.Exception.Message)"
   exit 1
 }
 `
   mkdirSync(path.dirname(scriptPath), { recursive: true })
   writeFileSync(scriptPath, script, 'utf8')
+  const systemRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
+  const powershellPath = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const wscriptPath = path.join(systemRoot, 'System32', 'wscript.exe')
+  const bootstrapPath = path.join(path.dirname(scriptPath), 'apply-update.vbs')
+  // Windows PowerShell 在完全无控制台句柄时（Node 的 stdio:'ignore'）会静默退出，
+  // 所以先用 wscript 这个 GUI 宿主起一个隐藏控制台，再由它启动 PowerShell。
+  const bootstrap = `Dim cmd
+cmd = Chr(34) & "${powershellPath}" & Chr(34) & " -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " & Chr(34) & "${scriptPath}" & Chr(34) & " -Installer " & Chr(34) & "${installerPath}" & Chr(34)
+CreateObject("WScript.Shell").Run cmd, 0, False
+`
+  writeFileSync(bootstrapPath, bootstrap.replace(/\n/g, '\r\n'), 'utf8')
+  const spawnLogPath = path.join(path.dirname(scriptPath), 'apply-spawn.log')
+  const logSpawn = (message) => {
+    try {
+      appendFileSync(spawnLogPath, `${new Date().toISOString()} ${message}\n`, 'utf8')
+    } catch {
+      // 诊断日志写不进去时不影响更新主流程
+    }
+  }
+  logSpawn(`begin wscript=${wscriptPath} installer=${installerPath}`)
   try {
-    const child = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath, '-Installer', installerPath],
-      { detached: true, stdio: 'ignore', windowsHide: true },
-    )
+    const child = spawn(wscriptPath, [bootstrapPath], { detached: true, stdio: 'ignore', windowsHide: true })
+    logSpawn(`spawned pid=${child.pid ?? ''}`)
+    child.on('error', (error) => {
+      logSpawn(`error ${error?.message || error}`)
+      if (updateApplyTimer) clearTimeout(updateApplyTimer)
+      updateApplyTimer = null
+      sendUpdateState({
+        status: 'ready',
+        version: updateState.latest,
+        error: `安装辅助进程启动失败：${String(error?.message || error)}`,
+      })
+    })
+    child.on('exit', (code, signal) => {
+      logSpawn(`exit code=${code ?? ''} signal=${signal ?? ''}`)
+    })
     child.unref()
   } catch (error) {
+    logSpawn(`throw ${error?.message || error}`)
+    sendUpdateState({
+      status: 'ready',
+      version: updateState.latest,
+      error: `安装辅助进程启动失败：${String(error?.message || error)}`,
+    })
     return { started: false, error: String(error?.message || error) }
   }
-  setTimeout(() => app.quit(), 700)
+  // 不在这里主动 app.quit()：安装器会在取得管理员权限后自己结束 EAB.exe。
+  // 如果用户取消 UAC，客户端应保持打开并留下 apply-update.log，而不是先关掉再什么都不发生。
+  if (updateApplyTimer) clearTimeout(updateApplyTimer)
+  updateApplyTimer = setTimeout(() => {
+    updateApplyTimer = null
+    // 安装器开始后几乎立刻结束 EAB 主进程；能走到这里通常说明 UAC 被取消或脚本没启动。
+    sendUpdateState({
+      status: 'error',
+      version: updateState.latest,
+      error: '安装没有开始，可能取消了 Windows 管理员权限；请重新点击安装',
+    })
+  }, 120_000)
+  updateApplyTimer.unref?.()
   return { started: true }
 }
 
@@ -1780,12 +2656,12 @@ async function createWindow() {
     return { action: 'deny' }
   })
   mainWindow.once('ready-to-show', () => mainWindow.show())
-  // 主页面刷新时不要销毁右侧标签页：标签页本体在 Electron 主进程里，
+  // 主页面刷新时不要销毁右侧标签页和终端：标签页本体在 Electron 主进程里，
   // 刷新只重建聊天页面。这里先隐藏，等新页面通过 eab:browser-tabs 取回并重新绑定。
   mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
     if (isMainFrame && !isInPlace) {
       hideAllViews()
-      destroyAllTerminals()
+      // 终端 PTY 保留在宿主进程里，刷新后按对话快照 resume，不杀进程。
     }
   })
   mainWindow.webContents.on('render-process-gone', () => {
@@ -1800,6 +2676,7 @@ async function createWindow() {
     handleWindowBrowserShortcut(event, input)
   })
   await loadChatPage()
+  restorePendingUpdate()
   scheduleUpdateChecks()
   restartDesktopBridge()
   mainWindow.on('closed', () => {
@@ -1823,9 +2700,26 @@ ipcMain.handle('eab:save-server', async (_event, rawUrl) => {
   const url = normalizeChatUrl(rawUrl)
   const changed = url !== chatUrl
   chatUrl = url
-  updatePromptedFor = ''
+  updateAutoDownloadedFor = ''
   saveConfiguredChatUrl(url)
-  if (changed) clearPersistedBrowserTabs()
+  if (changed) {
+    clearPersistedBrowserTabs()
+    const pending = readPendingUpdate()
+    if (pending) removePendingUpdate(pending)
+    if (updateState.status === 'ready' || updateState.status === 'available') {
+      sendUpdateState({
+        status: 'idle',
+        current: app.getVersion(),
+        latest: '',
+        version: '',
+        installedFile: '',
+        progress: 0,
+        received: 0,
+        total: 0,
+        error: '',
+      })
+    }
+  }
   // Chromium 的可信来源开关必须在进程启动前写入。
   // 如果用户是在首次配置页把服务从 HTTPS 改成内网 HTTP，先把配置落盘再重启一次，
   // 否则当前进程没有 mediaDevices，语音按钮会一直是灰的。
@@ -1858,23 +2752,41 @@ ipcMain.handle('eab:get-server', () => ({ serverUrl: chatUrl }))
  */
 ipcMain.handle('eab:desktop-info', () => desktopInfo())
 
-ipcMain.handle('eab:terminal-create', (_event, options) => createTerminalSession({
-  cwd: options?.cwd,
-  cols: options?.cols,
-  rows: options?.rows,
-}))
+ipcMain.handle('eab:terminal-create', async (_event, options) => {
+  terminalProbeStage('ipc-create')
+  const result = await createTerminalSession({
+    cwd: options?.cwd,
+    cols: options?.cols,
+    rows: options?.rows,
+    conversationId: options?.conversationId,
+    resumeId: options?.resumeId,
+  })
+  terminalProbeStage('ipc-create-return', { ok: result?.ok, id: result?.id, error: result?.error })
+  return result
+})
+
+ipcMain.handle('eab:terminal-adopt', (_event, id, conversationId) =>
+  adoptTerminalSession(String(id || ''), String(conversationId || '')),
+)
 
 ipcMain.on('eab:terminal-input', (_event, id, data) => {
-  writeTerminalInput(id, data)
+  writeTerminalInput(id, data, { user: true })
 })
+
+ipcMain.on('eab:terminal-resize', (_event, id, cols, rows) => {
+  resizeTerminalSession(id, cols, rows)
+})
+
+ipcMain.handle('eab:terminal-clipboard-read', () => clipboard.readText())
 
 ipcMain.handle('eab:terminal-close', (_event, id) => closeTerminalSession(id))
 
-ipcMain.handle('eab:terminal-restart', (_event, id) => {
+ipcMain.handle('eab:terminal-restart', async (_event, id) => {
   const previous = terminalSessions.get(String(id || ''))
   const cwd = previous?.cwd || ''
+  const conversationId = previous?.conversationId || ''
   closeTerminalSession(id)
-  return createTerminalSession({ cwd })
+  return createTerminalSession({ cwd, conversationId })
 })
 
 ipcMain.handle('eab:terminal-copy', (_event, text) => {
@@ -1964,6 +2876,7 @@ ipcMain.handle('eab:reveal-path', async (_event, targetPath) => {
   return { ok: true }
 })
 
+ipcMain.handle('eab:update-state-get', () => updateState)
 ipcMain.handle('eab:update-check', () => checkForUpdates({ interactive: true }))
 ipcMain.handle('eab:update-download', async () => {
   if (updateState.status === 'ready') return updateState
@@ -2115,6 +3028,19 @@ ipcMain.handle('eab:diagnostics', () => {
 
 app.whenReady().then(async () => {
   if (TERMINAL_PROBE) {
+    const probeFile = path.join(here, '../../.eab-dev/terminal-probe-result.json')
+    const writeProbe = (value) => {
+      try {
+        writeFileSync(probeFile, JSON.stringify(value, null, 2), 'utf8')
+      } catch {
+        // 探针写盘失败不影响退出。
+      }
+    }
+    const watchdog = setTimeout(() => {
+      writeProbe({ ok: false, stage: 'timeout' })
+      app.quit()
+    }, 20_000)
+    watchdog.unref?.()
     // 终端自检：隐藏窗口加载 preload，通过真实 IPC 启动 PowerShell、写入命令并读取输出。
     mainWindow = new BrowserWindow({
       show: false,
@@ -2123,23 +3049,59 @@ app.whenReady().then(async () => {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        backgroundThrottling: false,
       },
     })
+    writeProbe({ stage: 'window-created' })
     await mainWindow.loadURL('data:text/html;charset=utf-8,<body>terminal probe</body>')
+    writeProbe({ stage: 'loaded' })
     const setup = await mainWindow.webContents.executeJavaScript(`
       window.__term = { data: [], exit: [] };
       window.eabDesktop.onTerminalData((p) => window.__term.data.push(p));
       window.eabDesktop.onTerminalExit((p) => window.__term.exit.push(p));
-      true
+      typeof window.eabDesktop.terminalCreate
     `)
-    const created = await mainWindow.webContents.executeJavaScript(
-      `window.eabDesktop.terminalCreate({ cwd: ${JSON.stringify(path.resolve(here, '../..'))} })`,
-    )
+    writeProbe({ stage: 'preload-ready', setup })
+    const quick = await mainWindow.webContents.executeJavaScript(`
+      Promise.race([
+        Promise.all([window.eabDesktop.getServerInfo(), window.eabDesktop.diagnostics()]),
+        new Promise((resolve) => setTimeout(() => resolve('timeout'), 2000)),
+      ])
+    `)
+    writeProbe({ stage: 'quick-invoke', quick })
+    let created
+    try {
+      created = await mainWindow.webContents.executeJavaScript(`
+        Promise.resolve(window.eabDesktop.terminalCreate({ cwd: ${JSON.stringify(path.resolve(here, '../..'))} }))
+          .then((value) => ({ kind: 'resolved', value }))
+          .catch((error) => ({ kind: 'rejected', error: String(error?.stack || error) }))
+      `)
+    } catch (error) {
+      writeProbe({ stage: 'create-threw', error: String(error?.stack || error) })
+      clearTimeout(watchdog)
+      app.quit()
+      return
+    }
+    writeProbe({ stage: 'created', created })
+    if (created?.kind !== 'resolved') {
+      clearTimeout(watchdog)
+      app.quit()
+      return
+    }
+    created = created.value
     await new Promise((resolve) => setTimeout(resolve, 900))
     await mainWindow.webContents.executeJavaScript(
       `window.eabDesktop.terminalInput(${JSON.stringify(created.id)}, ${JSON.stringify('echo 中文终端测试\r\n')})`,
     )
     await new Promise((resolve) => setTimeout(resolve, 700))
+    await mainWindow.webContents.executeJavaScript(
+      `window.eabDesktop.terminalInput(${JSON.stringify(created.id)}, ${JSON.stringify('cd D:\\\r')})`,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    await mainWindow.webContents.executeJavaScript(
+      `window.eabDesktop.terminalInput(${JSON.stringify(created.id)}, ${JSON.stringify('$PWD.Path\r')})`,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 500))
     const beforeExit = await mainWindow.webContents.executeJavaScript('window.__term')
     await mainWindow.webContents.executeJavaScript(
       `window.eabDesktop.terminalInput(${JSON.stringify(created.id)}, ${JSON.stringify('exit\r\n')})`,
@@ -2150,21 +3112,27 @@ app.whenReady().then(async () => {
       `window.eabDesktop.terminalCopy(${JSON.stringify('EAB terminal copy probe')})`,
     )
     const text = (afterExit.data || []).map((item) => item.data || '').join('')
-    console.log(JSON.stringify({
+    const result = {
       ok: Boolean(
         created.ok &&
           text.includes('中文终端测试') &&
+          text.includes('D:\\') &&
           (afterExit.exit || []).length > 0 &&
           copied.ok,
       ),
+      stage: 'done',
       setup,
       created,
       text,
       hasChinese: text.includes('中文终端测试'),
+      hasDriveSwitch: text.includes('D:\\'),
       exit: afterExit.exit,
       copy: copied,
-    }))
-    app.quit()
+    }
+    clearTimeout(watchdog)
+    writeProbe(result)
+    console.log(JSON.stringify(result))
+    setTimeout(() => app.quit(), 200)
     return
   }
   if (PROBE) {
@@ -2188,6 +3156,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   destroyAllTerminals()
+  stopTerminalHost()
 })
 
 app.on('window-all-closed', () => {

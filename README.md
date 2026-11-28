@@ -4,8 +4,8 @@ EAB 是一套面向**单公司本地部署**的企业智能体基座：一个进
 
 - 员工入口：`http://127.0.0.1:8787/chat`
 - 管理控制台：`http://127.0.0.1:8788/admin`
-- 当前版本：`2026.11.27`
-- 本版发布说明：[`docs/releases/v2026.11.27.md`](docs/releases/v2026.11.27.md)
+- 当前版本：`2026.11.28`
+- 本版发布说明：[`docs/releases/v2026.11.28.md`](docs/releases/v2026.11.28.md)
 
 > 单公司边界：一个实例只服务一家公司。钉钉、飞书、企业微信、模型供应商、知识库、插件都在控制台里配置。
 
@@ -49,7 +49,7 @@ node scripts/eab.mjs server
 
 本地项目要求 EAB 服务与桌面在同一台电脑：服务端按真实路径访问磁盘。需要让 Agent 跑 `npm install`、构建或测试时，给服务进程设置 `EAB_PROJECT_EXEC=1`（本地直跑）或 `EAB_PROJECT_EXEC=strict`（Docker/bwrap 沙箱）后重启；默认只能改文件，不能执行命令。敏感文件（`.env`、私钥、云凭据等）默认拒绝读写，项目路径必须位于登记的真实目录内。方案与一期范围见 [`docs/local-space-plan.md`](docs/local-space-plan.md)。
 
-构建 Windows 安装包（同时生成便携包）：
+构建 Windows 安装包：
 
 ```powershell
 pnpm desktop:installer
@@ -58,15 +58,11 @@ pnpm desktop:installer
 产物：
 
 - 安装包：`packages/desktop/release/EAB-Setup-<版本>-x64.exe`（版本与网页共用项目根 `package.json`，即 `/api/health` 显示的同一个版本）
-- 便携目录：`packages/desktop/release/EAB-Desktop-Windows-x64`
-- 便携压缩包：`packages/desktop/release/EAB-Desktop-Windows-x64.zip`（最新构建），同时保留 `EAB-Desktop-Windows-x64-<版本>.zip` 历史副本
 - 服务端下载页：`http://<你的 EAB 地址>/download/desktop`
-- 安装包下载：`http://<你的 EAB 地址>/download/desktop/windows`（优先返回 EXE）
+- 安装包下载：`http://<你的 EAB 地址>/download/desktop/windows`
 - 历史版本安装包：`http://<你的 EAB 地址>/download/desktop/setup?version=<版本号>`（版本档案里的每个历史包都能独立下载）
-- 便携版下载：`http://<你的 EAB 地址>/download/desktop/portable`
-- 历史版本便携包：`http://<你的 EAB 地址>/download/desktop/portable?version=<版本号>`（版本档案里每个便携归档都能独立下载）
 
-安装向导默认安装到 `C:\Program Files\EAB`，在「选择安装位置」页可以点“浏览”改到其他目录；安装完成后可从开始菜单或桌面快捷方式启动。安装时会把下载来源服务器写入 `<安装目录>\resources\app\desktop-config.json`，首次启动直接进入该服务器的工作台；只有便携版或无法识别下载来源时才需要手动填写地址。卸载入口在 Windows「设置 > 应用 > 已安装的应用」，卸载向导会询问是否同时删除 `%APPDATA%\EAB` 里的登录状态和服务地址，默认保留。
+安装向导默认安装到 `C:\Program Files\EAB`，在「选择安装位置」页可以点“浏览”改到其他目录；安装完成后可从开始菜单或桌面快捷方式启动。安装时会把下载来源服务器写入 `<安装目录>\resources\app\desktop-config.json`，首次启动直接进入该服务器的工作台；只有无法识别下载来源时才需要手动填写地址。卸载入口在 Windows「设置 > 应用 > 已安装的应用」，卸载向导会询问是否同时删除 `%APPDATA%\EAB` 里的登录状态和服务地址，默认保留。
 
 桌面安装包和 `desktop-release.json` 会同步到数据目录：`EAB_DESKTOP_RELEASE_DIR` > `EAB_HOME/desktop-release` > `.eab-dev/desktop-release`。服务端优先从数据目录读，`eab update` 整包替换 `packages` 也不会丢包；数据目录没有包时可用 `EAB_DESKTOP_RELEASE_URL` 指向 GitHub Release 下载目录回源，默认 `https://github.com/Jydsh/EAB/releases/latest/download`。Docker 部署请把该目录挂载到 `/data/desktop-release`。
 
@@ -342,8 +338,8 @@ powershell -File .eab-dev\start-searxng.ps1
 
 EAB 的版本来自 GitHub Release：
 
-- Release tag：`v2026.11.27`
-- Release 资产：源码 zip（`EAB-2026.11.27.zip`）、Windows 安装包、便携 zip 和 `desktop-release.json`。
+- Release tag：`v2026.11.28`
+- Release 资产：源码 zip（`EAB-2026.11.28.zip`）、Windows 安装包和 `desktop-release.json`。
 
 ### 两种更新方式
 
@@ -419,7 +415,7 @@ pnpm dev                  # 等价于 eab start
 1. 改根 `package.json` 的 `version`；
 2. 更新 `README.md` 版本与源码包名；
 3. 提交并打 tag：`git tag v2026.11.23 && git push origin v2026.11.23`；
-4. GitHub Actions 只构建源码 zip 并创建/更新 Release；Windows 桌面客户端单独用 `pnpm desktop:build` 构建，由服务端下载页分发；
+4. GitHub Actions 构建源码 zip 并创建/更新 Release；Windows 桌面客户端用 `pnpm desktop:installer` 构建，把 `EAB-Setup-<版本>-x64.exe` 和 `desktop-release.json` 上传到同一个 Release，同时由服务端下载页分发；
 5. 控制台/CLI 的版本检查读取该 Release。
 
 ---

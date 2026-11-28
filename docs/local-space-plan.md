@@ -41,7 +41,7 @@
 - 审批：`list/snapshot/screenshot/scroll/activate` 免审批；`open/navigate/click/type/back/forward/reload/close` 记 `tool:browser` 并逐次审批。
 - 验收：真实桌面端完成刷新保留标签、重启恢复 3 个标签、Agent `snapshot` 读取 example.com、`click` 跳到 IANA、`type` 写入百度搜索框且不提交、`open` 新标签并同步前端标签栏、`screenshot` 在云空间生成 44 KB PNG、`close` 关闭标签后前端剩 3 个、`reload` 重新读出 IANA 页面、`back/forward` 调用成功（单页历史未产生位移）；`typecheck`、26 个项目/提示用例、13 个审批用例通过。
 - 未验收：真实长页滚动位移、多页历史下的 `back/forward` 跳转；失效 URL 可能恢复成空白标签。
-- 桌面端本地项目读取修复（2026-11-26）：旧安装包 `preload.cjs` 缺 `getDesktopInfo/pickDirectory/bindProject`，`main.mjs` 缺 `local-files`，导致新建项目弹窗一直停在“正在读取桌面设备…”。根因是桌面包过旧，不是 Windows 权限。构建脚本 `build-win-portable.mjs` 又漏拷 `main.mjs` 启动即 import 的 `local-files.mjs`，已补齐。修复后安装版能读取设备、点击“添加本地文件夹”可打开 Windows 原生目录对话框、`bindProject/unbindProject` 可用；新建的便携包和 Setup 均已重建，版本仍 `2026.11.24`，同版本旧客户端需手动重装。
+- 桌面端本地项目读取修复（2026-11-26）：旧安装包 `preload.cjs` 缺 `getDesktopInfo/pickDirectory/bindProject`，`main.mjs` 缺 `local-files`，导致新建项目弹窗一直停在“正在读取桌面设备…”。根因是桌面包过旧，不是 Windows 权限。构建脚本 `build-win-app.mjs` 又漏拷 `main.mjs` 启动即 import 的 `local-files.mjs`，已补齐。修复后安装版能读取设备、点击“添加本地文件夹”可打开 Windows 原生目录对话框、`bindProject/unbindProject` 可用；安装包已重建，版本仍 `2026.11.24`，同版本旧客户端需手动重装。
 - 豆包式桌面侧栏第一轮（2026-11-26）：顶部固定导航改为「新工作任务 / 新对话 / 工作台 / 定时任务 / 插件·技能·伙伴 / 云空间 / 更多」，中部滚动区直接显示项目及项目会话，再显示「最近」独立会话；底部收成紧凑账号 + 设置。云空间不再常驻侧栏文件列表，点击顶部「云空间」打开右侧面板；原上下拖拽条、配额角标、项目/新建项目标题和新建按钮从侧栏 DOM 移除。新增 `#schedule-modal` 展示员工端 `GET /api/schedules` 并支持暂停/恢复/刷新；新增「更多」浮层承载新建项目、打开云空间、管理后台（按权限显隐）和设置。会话行统一加线性图标，任务用方框笔图标。详见总体架构 23.3.7.7。
 
 ### 0.2 第二轮：入口即时性、顶部信息卡与网页远程项目（2026-11-26）

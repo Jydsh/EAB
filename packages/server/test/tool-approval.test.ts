@@ -6,6 +6,8 @@ import {
   ensureToolApproval,
   requiresToolApproval,
   requiresToolApprovalForArgs,
+  terminalActionNeedsApproval,
+  terminalCommandIsRisky,
   toolApprovalPolicy,
   toolArgsDigest,
   toolRisk,
@@ -56,6 +58,61 @@ describe('工具风险分级', () => {
     expect(requiresToolApprovalForArgs({ id: 'browser', risk: 'exec' }, { action: 'list' })).toBe(false)
     expect(requiresToolApprovalForArgs({ id: 'browser', risk: 'exec' }, { action: 'click' })).toBe(true)
     expect(requiresToolApprovalForArgs({ id: 'browser', risk: 'exec' }, { action: 'type' })).toBe(true)
+  })
+})
+
+describe('终端审批方式', () => {
+  it('按需确认只放行明确的只读命令', () => {
+    expect(terminalCommandIsRisky('echo EAB终端测试')).toBe(false)
+    expect(terminalCommandIsRisky('Get-ChildItem | Select-Object Name')).toBe(false)
+    expect(terminalCommandIsRisky('git status')).toBe(false)
+    expect(terminalCommandIsRisky('node --version')).toBe(false)
+    expect(terminalCommandIsRisky('cd D:\\AI kaifa\\EAB')).toBe(false)
+
+    expect(terminalCommandIsRisky('Remove-Item .\\tmp.txt')).toBe(true)
+    expect(terminalCommandIsRisky('echo hi > note.txt')).toBe(true)
+    expect(terminalCommandIsRisky('git push origin main')).toBe(true)
+    expect(terminalCommandIsRisky('Invoke-WebRequest https://example.com')).toBe(true)
+    expect(terminalCommandIsRisky('node app.js')).toBe(true)
+    expect(terminalCommandIsRisky('echo safe; Remove-Item .\\x')).toBe(true)
+    expect(terminalCommandIsRisky('')).toBe(true)
+  })
+
+  it('三档分别决定终端动作是否弹审批', () => {
+    const runEcho = { action: 'run', command: 'echo ok' }
+    const runDelete = { action: 'run', command: 'Remove-Item .\\x' }
+    expect(terminalActionNeedsApproval('run', runEcho, 'always')).toBe(true)
+    expect(terminalActionNeedsApproval('run', runEcho, 'smart')).toBe(false)
+    expect(terminalActionNeedsApproval('run', runDelete, 'smart')).toBe(true)
+    expect(terminalActionNeedsApproval('run', runDelete, 'allow')).toBe(false)
+    expect(terminalActionNeedsApproval('read', runEcho, 'always')).toBe(false)
+    expect(terminalActionNeedsApproval('send', { text: 'y' }, 'always')).toBe(true)
+    expect(terminalActionNeedsApproval('send', { text: 'y' }, 'smart')).toBe(false)
+    expect(terminalActionNeedsApproval('send', { text: 'Remove-Item .\\x', enter: true }, 'smart')).toBe(true)
+    expect(terminalActionNeedsApproval('close', {}, 'smart')).toBe(true)
+    expect(terminalActionNeedsApproval('close', {}, 'allow')).toBe(false)
+  })
+
+  it('ensureToolApproval 会按对话模式跳过安全命令', async () => {
+    const db = testDb()
+    const tool = { id: 'terminal', name: '本机终端', risk: 'exec', approval: 'always' } as const
+    const safe = await ensureToolApproval(db, subject, tool, { action: 'run', command: 'echo ok' }, {
+      mode: 'defer',
+      terminalApprovalMode: 'smart',
+    }).catch((error) => error)
+    expect(safe).toBeUndefined()
+
+    const risky = await ensureToolApproval(db, subject, tool, { action: 'run', command: 'Remove-Item .\\x' }, {
+      mode: 'defer',
+      terminalApprovalMode: 'smart',
+    }).catch((error) => error)
+    expect(risky.code).toBe(EC.APPROVAL_REQUIRED)
+
+    const allowed = await ensureToolApproval(db, subject, tool, { action: 'run', command: 'Remove-Item .\\x' }, {
+      mode: 'defer',
+      terminalApprovalMode: 'allow',
+    }).catch((error) => error)
+    expect(allowed).toBeUndefined()
   })
 })
 

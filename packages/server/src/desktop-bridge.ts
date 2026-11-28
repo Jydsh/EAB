@@ -22,12 +22,12 @@ export type DesktopFileOp =
   | 'edit'
   | 'delete'
 
-export type DesktopJobOp = DesktopFileOp | 'browser'
+export type DesktopJobOp = DesktopFileOp | 'browser' | 'terminal'
 
 export interface DesktopFileJob {
   id: string
-  /** file=本地项目文件；browser=桌面右侧浏览器 */
-  kind?: 'file' | 'browser'
+  /** file=本地项目文件；browser=桌面右侧浏览器；terminal=桌面本机终端 */
+  kind?: 'file' | 'browser' | 'terminal'
   op: DesktopJobOp
   projectId: string
   args: Record<string, unknown>
@@ -293,18 +293,22 @@ export class DesktopBridgeHub {
     projectId: string,
     args: Record<string, unknown>,
     timeoutMs = DEFAULT_JOB_TIMEOUT_MS,
-    kind: 'file' | 'browser' = op === 'browser' ? 'browser' : 'file',
+    kind: 'file' | 'browser' | 'terminal' = op === 'browser' ? 'browser' : op === 'terminal' ? 'terminal' : 'file',
   ): Promise<T> {
     if (!this.isOnline(companyId, userId, deviceId)) {
       throw new EabError(
         EC.CONFLICT,
         kind === 'browser'
           ? '桌面端浏览器服务未连接，请保持安装 EAB 桌面端的电脑开机并打开应用'
-          : '桌面端文件服务未连接，请保持安装 EAB 桌面端的电脑开机并打开应用',
+          : kind === 'terminal'
+            ? '桌面端终端服务未连接，请保持安装 EAB 桌面端的电脑开机并打开应用'
+            : '桌面端文件服务未连接，请保持安装 EAB 桌面端的电脑开机并打开应用',
         {
           hint: kind === 'browser'
             ? '右侧浏览器运行在桌面客户端电脑上；桌面端连接后重试。'
-            : '项目的本地路径在桌面客户端电脑上，服务端无法直接访问；桌面端连接后重试。',
+            : kind === 'terminal'
+              ? 'Agent 终端运行在桌面客户端电脑上；桌面端连接后重试。'
+              : '项目的本地路径在桌面客户端电脑上，服务端无法直接访问；桌面端连接后重试。',
         },
       )
     }
@@ -324,7 +328,9 @@ export class DesktopBridgeHub {
           EC.CONFLICT,
           kind === 'browser'
             ? '桌面端浏览器操作超时，请确认电脑没有休眠且 EAB 仍在运行'
-            : '桌面端执行文件操作超时，请确认电脑没有休眠且 EAB 仍在运行',
+            : kind === 'terminal'
+              ? '桌面端终端操作超时，请确认命令没有等待输入且 EAB 仍在运行'
+              : '桌面端执行文件操作超时，请确认电脑没有休眠且 EAB 仍在运行',
         ))
       }, Math.max(5000, timeoutMs))
       this.inflight.set(job.id, {
@@ -364,7 +370,18 @@ export class DesktopBridgeHub {
     return this.call<T>(companyId, userId, deviceId, 'browser', '', args, timeoutMs, 'browser')
   }
 
-  /** 桌面端回传执行结果；任务 id 与设备必须完全匹配，防止串任务。 */
+  /** Agent 终端工具专用入口；任务不带项目 id，桌面端按当前对话的 PTY 执行。 */
+  terminalCall<T = unknown>(
+    companyId: string,
+    userId: string,
+    deviceId: string,
+    args: Record<string, unknown>,
+    timeoutMs = 130_000,
+  ): Promise<T> {
+    return this.call<T>(companyId, userId, deviceId, 'terminal', '', args, timeoutMs, 'terminal')
+  }
+
+
   complete(
     companyId: string,
     userId: string,

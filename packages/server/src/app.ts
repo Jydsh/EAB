@@ -314,10 +314,18 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   initChatEventBridge(getBackendRuntime()?.pubsub ?? null)
   // 「停止生成 / 取消 Agent 任务树」跨实例转发，同样只在接了 Redis 时生效。
   initRealtimeControl(getBackendRuntime()?.pubsub ?? null, deps.db)
+  const httpsOptions = deps.config.tls
+    ? {
+        cert: readFileSync(deps.config.tls.certPath),
+        key: readFileSync(deps.config.tls.keyPath),
+        ...(deps.config.tls.caPath ? { ca: readFileSync(deps.config.tls.caPath) } : {}),
+      }
+    : undefined
   const app = Fastify({
     logger: { level: deps.config.logLevel },
     // OnlyOffice 内容/回调令牌约 300+ 字符，Fastify 默认 100 会在进入路由前返回 414。
     routerOptions: { maxParamLength: MAX_ROUTE_PARAM_LENGTH },
+    ...(httpsOptions ? { https: httpsOptions } : {}),
   })
   // 知识库文件上传走流式 multipart；单文件 50MB、单次 20 个，总量在路由里再按 200MB 兜底。
   app.register(multipart, {
@@ -399,6 +407,15 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     app.get('/app.css', async (_req, reply) => servePublic('app.css', reply))
     // 知识库上传/流水线专用样式，只在控制台文档区使用。
     app.get('/kb-pipeline.css', async (_req, reply) => servePublic('kb-pipeline.css', reply))
+    /** xterm.js 终端渲染资源：只放行终端需要的这几个文件。 */
+    const xtermAssets = new Set(['xterm.js', 'xterm.css', 'addon-fit.js', 'LICENSE', 'addon-fit.LICENSE'])
+    app.get<{ Params: { file: string } }>('/vendor/xterm/:file', async (req, reply) => {
+      const file = req.params.file
+      if (!xtermAssets.has(file)) {
+        return reply.code(404).send({ ok: false, code: 'EAB_NOT_FOUND', message: 'unknown xterm asset' })
+      }
+      return servePublic(`vendor/xterm/${file}`, reply, 'private, max-age=3600, must-revalidate')
+    })
     /** PDF 降级预览的 PDF.js 资源；只放行预览需要的文件。 */
     app.get<{ Params: { '*': string } }>('/vendor/pdfjs/*', async (req, reply) =>
       servePdfjsAsset(req.params['*'], reply),
@@ -456,6 +473,8 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     app.get('/admin.html', adminPage)
     app.get('/app.js', async (_req, reply) => servePublic('app.js', reply))
     app.get('/app.css', async (_req, reply) => servePublic('app.css', reply))
+    // 控制台概览专用的视觉收敛层，最后加载，避免被主题层通用卡片规则覆盖。
+    app.get('/admin-refresh.css', async (_req, reply) => servePublic('admin-refresh.css', reply))
     app.get('/kb-pipeline.css', async (_req, reply) => servePublic('kb-pipeline.css', reply))
     app.get('/theme.css', async (_req, reply) => servePublic('theme.css', reply))
     app.get('/theme.js', async (_req, reply) => servePublic('theme.js', reply))

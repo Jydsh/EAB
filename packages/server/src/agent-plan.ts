@@ -7,11 +7,22 @@ export const AGENT_PLAN_MAX_STEPS = 7
 export type AgentPlanStatus = 'running' | 'succeeded' | 'failed' | 'cancelled'
 export type AgentPlanStepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
 
+/** 任务阶段只描述“这一步属于哪一段”，不替代步骤状态。 */
+export const AGENT_PLAN_PHASES = [
+  'requirements',
+  'design',
+  'development',
+  'testing',
+  'acceptance',
+] as const
+export type AgentPlanPhase = typeof AGENT_PLAN_PHASES[number]
+
 export interface AgentPlanStepInput {
   readonly title: string
   readonly detail?: string
   readonly owner?: string
   readonly status?: AgentPlanStepStatus
+  readonly phase?: AgentPlanPhase | null
 }
 
 export interface AgentPlanStepView {
@@ -21,6 +32,7 @@ export interface AgentPlanStepView {
   readonly detail: string
   readonly owner: string
   readonly status: AgentPlanStepStatus
+  readonly phase: AgentPlanPhase | ''
   readonly note: string
   readonly runId: string | null
   readonly updatedAt: number
@@ -71,6 +83,7 @@ interface PlanStepRow {
   detail: string
   owner: string
   status: AgentPlanStepStatus
+  phase: string
   note: string
   run_id: string | null
   updated_at: number
@@ -105,6 +118,26 @@ function allowedStatus(value: unknown): AgentPlanStepStatus {
   return value === 'running' || value === 'done' || value === 'failed' || value === 'skipped'
     ? value
     : 'pending'
+}
+
+/** 兼容模型直接写中文阶段名；无法识别时留空，不用推测伪造阶段。 */
+function allowedPhase(value: unknown): AgentPlanPhase | '' {
+  const text = String(value ?? '').trim()
+  if (!text) return ''
+  if ((AGENT_PLAN_PHASES as ReadonlyArray<string>).includes(text)) return text as AgentPlanPhase
+  const aliases: Record<string, AgentPlanPhase> = {
+    需求: 'requirements',
+    需求梳理: 'requirements',
+    设计: 'design',
+    方案设计: 'design',
+    开发: 'development',
+    开发实现: 'development',
+    测试: 'testing',
+    测试验证: 'testing',
+    验收: 'acceptance',
+    验收交付: 'acceptance',
+  }
+  return aliases[text] ?? ''
 }
 
 function derivePlanStatus(steps: ReadonlyArray<{ status: AgentPlanStepStatus }>): AgentPlanStatus {
@@ -147,6 +180,7 @@ function planFromRow(db: Db, row: PlanRow): AgentPlanView {
       detail: step.detail,
       owner: step.owner,
       status: step.status,
+      phase: allowedPhase(step.phase),
       note: step.note,
       runId: step.run_id,
       updatedAt: step.updated_at,
@@ -198,6 +232,7 @@ export function writeAgentPlan(db: Db, input: WriteAgentPlanInput): AgentPlanVie
       detail: trimText(step.detail, 300),
       owner: trimText(step.owner, 40),
       status: allowedStatus(step.status),
+      phase: allowedPhase(step.phase),
     }
   })
   if (steps.length === 0) throw new EabError(EC.VALIDATION, '计划至少要一步')
@@ -239,8 +274,8 @@ export function writeAgentPlan(db: Db, input: WriteAgentPlanInput): AgentPlanVie
     )
     const insertStep = db.prepare(
       `INSERT INTO agent_plan_steps
-        (id, plan_id, seq, title, detail, owner, status, note, run_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+        (id, plan_id, seq, title, detail, owner, status, phase, note, run_id, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
     )
     steps.forEach((step, index) => {
       insertStep.run(
@@ -251,6 +286,7 @@ export function writeAgentPlan(db: Db, input: WriteAgentPlanInput): AgentPlanVie
         step.detail,
         step.owner,
         step.status,
+        step.phase,
         input.traceId ?? null,
         now,
       )

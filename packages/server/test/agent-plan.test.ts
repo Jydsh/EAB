@@ -84,17 +84,17 @@ describe('Agent Plan 对象与版本化', () => {
       traceId: 'run-1',
       title: '核对加班并出表',
       steps: [
-        { title: '确认统计口径', detail: '查《加班管理办法》', owner: 'researcher' },
-        { title: '查询加班明细' },
-        { title: '核对总额并出表' },
+        { title: '确认统计口径', detail: '查《加班管理办法》', owner: 'researcher', phase: 'requirements' },
+        { title: '查询加班明细', phase: 'development' },
+        { title: '核对总额并出表', phase: 'acceptance' },
       ],
     })
     expect(created.version).toBe(1)
     expect(created.status).toBe('running')
-    expect(created.steps.map((step) => [step.seq, step.status])).toEqual([
-      [1, 'pending'],
-      [2, 'pending'],
-      [3, 'pending'],
+    expect(created.steps.map((step) => [step.seq, step.status, step.phase])).toEqual([
+      [1, 'pending', 'requirements'],
+      [2, 'pending', 'development'],
+      [3, 'pending', 'acceptance'],
     ])
     expect(created.versions.map((version) => version.version)).toEqual([1])
 
@@ -169,15 +169,16 @@ describe('Agent Plan 对象与版本化', () => {
       {
         title: '发布前检查',
         steps: [
-          { title: '跑类型检查', owner: 'builder' },
-          { title: '跑回归测试' },
+          { title: '跑类型检查', owner: 'builder', phase: 'testing' },
+          { title: '跑回归测试', phase: '测试验证' },
         ],
       },
       { kind: 'cloud' },
       { sessionId: 's1', traceId: 'run-tool' },
-    )) as { planKey: string; version: number; steps: Array<{ title: string }> }
+    )) as { planKey: string; version: number; steps: Array<{ title: string; phase: string }> }
     expect(direct.version).toBe(1)
     expect(direct.steps.map((step) => step.title)).toEqual(['跑类型检查', '跑回归测试'])
+    expect(direct.steps.map((step) => step.phase)).toEqual(['testing', 'testing'])
 
     const fromString = (await executeTool(
       deps,

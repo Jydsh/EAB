@@ -9,7 +9,7 @@
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { hardenRuntimePath } from './runtime-permissions.js'
 
 type SecretFile = Record<string, string>
@@ -68,6 +68,23 @@ export function resolveSecret(
   const current = readFile(file)[ref]
   if (current) return current
   return readFile(backupPath(file))[ref] ?? ''
+}
+
+/**
+ * 取一个长期稳定密钥；不存在时生成并写入 secrets.json。
+ * 用于身份证号摘要等需要在重启后继续可匹配的服务端侧密钥。
+ */
+export function ensureSecret(
+  dbPath: string,
+  ref: string,
+  bytes = 32,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const existing = resolveSecret(dbPath, ref, env)
+  if (existing) return existing
+  const value = randomBytes(bytes).toString('base64url')
+  storeSecret(dbPath, ref, value, 'EAB')
+  return value
 }
 
 /** 写入密钥并返回引用名；ref 为空时自动生成。 */

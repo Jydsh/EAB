@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { splitStreamRelease } from '../src/routes/chat.js'
+import { splitStreamRelease, promptContextFor, toolResultBudgetForChat, dedupeToolSpecs } from '../src/routes/chat.js'
 
 describe('chat stream release', () => {
   it('把批量回放的长正文切成稳定的小段', () => {
@@ -49,5 +49,81 @@ describe('chat stream release', () => {
     expect(source).toContain("finalText.trim() !== rawAnswer.trim()")
     expect(source).toContain("finalText.trim() !== revealed.trim()")
     expect(source).toContain('answer.innerHTML = \'\'')
+  })
+
+  it('工具完成后的收尾模型调用也接流式事件，不再静默到整段生成完', () => {
+    const source = readFileSync(new URL('../src/routes/chat.ts', import.meta.url), 'utf8')
+    const finalize = source.slice(
+      source.indexOf('const finalizeOptions: ModelStreamOptions'),
+      source.indexOf('const callFinalize'),
+    )
+    expect(finalize).toContain('onEvent: (event) =>')
+    expect(finalize).toContain("emit({ type: 'content', text: event.text })")
+    expect(source).toContain('if (!finalizeContentStreamed) await releaseContentProgressively')
+  })
+
+  it('动作结束等待正文时，任务卡显示动态等待态和已等待秒数', () => {
+    const source = readFileSync(new URL('../public/chat.js', import.meta.url), 'utf8')
+    const preview = source.slice(
+      source.indexOf('function runCollapsedPreview('),
+      source.indexOf('function runCollapsedPreviewHtml('),
+    )
+    expect(preview).toContain("label: '正在整理结果'")
+    expect(preview).toContain("kind: 'answer-wait'")
+    expect(source).toContain('data-run-wait-since')
+    expect(source).toContain('currentPreview.dataset.runWaitSince = nextPreview.dataset.runWaitSince')
+    expect(source).toContain('.run-collapsed[data-run-preview-kind="answer-wait"]')
+    expect(source).toContain('data-run-live-answer')
+    expect(source).toContain("detail.textContent = `已等待 ${formatRunDuration(waited)}`")
+  })
+
+  it('工具结束到模型首字之间下发阶段，界面显示可计时的模型处理中', () => {
+    const server = readFileSync(new URL('../src/routes/chat.ts', import.meta.url), 'utf8')
+    const client = readFileSync(new URL('../public/chat.js', import.meta.url), 'utf8')
+    expect(server).toContain("type: 'phase'")
+    expect(server).toContain("phase: 'model_call'")
+    expect(server).toContain("phase: 'finalize'")
+    expect(server).toContain("emitSse('phase'")
+    expect(client).toContain('run-live-phase')
+    expect(client).toContain('data-run-phase-since')
+    expect(client).toContain('turn.phase(data.phase, data.text)')
+    expect(client).toContain("text: event.status === 'done' ? '工具已返回 · 正在继续思考'")
+    expect(server).toContain('当前模型未返回 · 正在切换备用模型')
+  })
+
+  it('轮次之间的空白正文不提前清掉阶段行', () => {
+    const client = readFileSync(new URL('../public/chat.js', import.meta.url), 'utf8')
+    const content = client.slice(client.indexOf('content(text) {'), client.indexOf('tool(event) {'))
+    expect(content).toContain("if (!text.trim()) {")
+    expect(content).toContain('rawAnswer += text')
+    const reasoning = client.slice(client.indexOf('reasoning(text) {'), client.indexOf('plan(nextPlan)'))
+    expect(reasoning).toContain("if (!text.trim()) {")
+  })
+
+  it('数据回合的思考不再截断，完整进入时序思维链', () => {
+    const server = readFileSync(new URL('../src/routes/chat.ts', import.meta.url), 'utf8')
+    expect(server).not.toContain('REASONING_DISPLAY_LIMIT')
+    expect(server).toContain("publishEvent({ type: 'reasoning', text: accepted.text })")
+  })
+
+  it('数据回合把 prompt 压到 56K 以内，并下调单条工具结果注入上限', () => {
+    expect(promptContextFor(128_000, true)).toBe(56_000)
+    expect(promptContextFor(32_000, true)).toBe(32_000)
+    expect(promptContextFor(16_000, true)).toBe(16_000)
+    expect(promptContextFor(128_000, false)).toBe(128_000)
+    expect(toolResultBudgetForChat(128_000, 4_096, true)).toBe(16_000)
+    expect(toolResultBudgetForChat(128_000, 4_096, false)).toBe(32_000)
+    const server = readFileSync(new URL('../src/routes/chat.ts', import.meta.url), 'utf8')
+    expect(server).toContain('[eab] 模型上下文')
+    expect(server).toContain('dedupeToolSpecs(allTools)')
+    expect(server).toContain('dedupeToolSpecs(tools)')
+  })
+
+  it('同一函数名的重复工具 schema 只保留一份', () => {
+    const spec = (name: string, description: string) => ({ type: 'function' as const, function: { name, description } })
+    expect(dedupeToolSpecs([spec('a', 'first'), spec('a', 'second'), spec('b', 'third')])).toEqual([
+      spec('a', 'first'),
+      spec('b', 'third'),
+    ])
   })
 })
