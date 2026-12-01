@@ -6,7 +6,17 @@ import path from 'node:path'
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { ServerDeps } from '../deps.js'
 import { ok, readVersion } from '../http.js'
-import { defaultHomeDir } from '../settings.js'
+import {
+  desktopReleaseDownloadUrl,
+  desktopReleaseRoot,
+  findDesktopRelease,
+  latestDesktopRelease as latestUploadedRelease,
+  listDesktopReleaseFiles,
+  onDesktopReleaseChanged,
+  resolveDesktopStoredPath,
+  type DesktopReleaseFile,
+  type DesktopReleaseRecord,
+} from '../desktop-releases.js'
 import { desktopDownloadPage, type DownloadPageRelease } from './desktop-download-page.js'
 
 const SETUP_RE = /^EAB-Setup-([\w.-]+)-x64\.exe$/i
@@ -25,6 +35,7 @@ interface DesktopArtifact {
 
 interface DesktopRelease {
   artifact: DesktopArtifact | null
+  id?: string
   fileName: string
   version: string
   sha256: string
@@ -32,6 +43,7 @@ interface DesktopRelease {
   publishedAt: string
   notes: string
   remoteUrl: string
+  downloadUrl?: string
   platform: string
   arch: string
 }
@@ -65,9 +77,7 @@ function compareVersions(left: string, right: string): number {
 }
 
 function desktopReleaseDir(): string {
-  const explicit = (process.env.EAB_DESKTOP_RELEASE_DIR || '').trim()
-  if (explicit) return path.resolve(explicit)
-  return path.join(defaultHomeDir(), 'desktop-release')
+  return desktopReleaseRoot()
 }
 
 function releaseDirs(): string[] {
@@ -207,6 +217,59 @@ function localRelease(): DesktopRelease | null {
   return listSetupReleases()[0] || null
 }
 
+function uploadedToRelease(release: DesktopReleaseRecord): DesktopRelease | null {
+  try {
+    const file = resolveDesktopStoredPath(release.storedPath)
+    if (!existsSync(file)) return null
+    return {
+      artifact: {
+        file,
+        name: release.fileName,
+        size: release.size,
+        contentType: release.contentType,
+      },
+      id: release.id,
+      fileName: release.fileName,
+      version: release.version,
+      sha256: release.sha256,
+      size: release.size,
+      publishedAt: new Date(release.createdAt).toISOString(),
+      notes: release.notes,
+      remoteUrl: '',
+      downloadUrl: desktopReleaseDownloadUrl(release.id),
+      platform: release.platform,
+      arch: release.arch,
+    }
+  } catch {
+    return null
+  }
+}
+
+function uploadedReleases(deps: ServerDeps): DesktopReleaseFile[] {
+  return listDesktopReleaseFiles(deps.db).filter((release) => {
+    try {
+      return existsSync(resolveDesktopStoredPath(release.storedPath))
+    } catch {
+      return false
+    }
+  })
+}
+
+function uploadedReleaseByVersion(deps: ServerDeps, version: string): DesktopRelease | null {
+  const target = String(version || '').trim().replace(/^v/i, '')
+  if (!target) return null
+  const release = uploadedReleases(deps).find(
+    (item) => item.platform === 'win32' && item.arch === 'x64' && item.version === target,
+  )
+  return release ? uploadedToRelease(release) : null
+}
+
+function uploadedCatalog(deps: ServerDeps): DesktopRelease[] {
+  return uploadedReleases(deps)
+    .map(uploadedToRelease)
+    .filter((release): release is DesktopRelease => Boolean(release))
+}
+
 function localReleaseByVersion(version: string): DesktopRelease | null {
   const target = String(version || '').trim().replace(/^v/i, '')
   if (!target) return null
@@ -234,7 +297,12 @@ async function remoteRelease(): Promise<DesktopRelease | null> {
   }
 }
 
-async function desktopRelease(): Promise<DesktopRelease | null> {
+async function desktopRelease(deps: ServerDeps): Promise<DesktopRelease | null> {
+  const uploaded = latestUploadedRelease(deps.db, 'win32', 'x64', 'stable')
+  if (uploaded) {
+    const release = uploadedToRelease(uploaded)
+    if (release) return release
+  }
   const local = localRelease()
   if (local) return local
   return remoteRelease()
@@ -293,19 +361,29 @@ async function materializeRelease(release: DesktopRelease): Promise<DesktopArtif
 
 function toPageRelease(release: DesktopRelease): DownloadPageRelease {
   return {
+    id: release.id,
     version: release.version,
     fileName: release.fileName,
     size: release.size,
     sha256: release.sha256,
     publishedAt: release.publishedAt,
     notes: release.notes,
+    platform: release.platform,
+    arch: release.arch,
+    downloadUrl: release.downloadUrl,
   }
 }
 
-function pageHtml(release: DesktopRelease | null, releases: DesktopRelease[], serverVersion: string): string {
+function pageHtml(
+  release: DesktopRelease | null,
+  releases: DesktopRelease[],
+  serverVersion: string,
+  artifacts: DesktopRelease[] = [],
+): string {
   return desktopDownloadPage({
     latest: release ? toPageRelease(release) : null,
     releases: releases.map(toPageRelease),
+    artifacts: artifacts.map(toPageRelease),
     serverVersion,
   })
 }
@@ -349,21 +427,26 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] || char)
 }
 
-export function registerDesktopDownloadRoutes(app: FastifyInstance, _deps: ServerDeps): void {
+export function registerDesktopDownloadRoutes(app: FastifyInstance, deps: ServerDeps): void {
   app.get('/download/desktop', async (_req, reply) => {
     reply.header('cache-control', 'no-store')
-    const release = await desktopRelease()
-    const local = listSetupReleases()
-    const catalog = local.length ? local : release ? [release] : []
+    const release = await desktopRelease(deps)
+    const uploaded = uploadedCatalog(deps)
+    const legacy = listSetupReleases().filter(
+      (item) => !uploaded.some((upload) => upload.version === item.version && upload.platform === 'win32'),
+    )
+    const catalog = [...uploaded, ...legacy].sort(
+      (left, right) => compareVersions(right.version, left.version) || left.platform.localeCompare(right.platform),
+    )
     return reply
       .type('text/html; charset=utf-8')
-      .send(pageHtml(release, catalog, readVersion()))
+      .send(pageHtml(release, catalog, readVersion(), uploaded))
   })
 
   // 桌面端版本清单：更新源固定在当前 EAB 服务器，远端清单只用于服务器没有本地包时回源。
   app.get('/api/desktop/update', async (req, reply) => {
     reply.header('cache-control', 'no-store')
-    const release = await desktopRelease()
+    const release = await desktopRelease(deps)
     if (!release) {
       return reply.code(404).send({
         ok: false,
@@ -395,7 +478,7 @@ export function registerDesktopDownloadRoutes(app: FastifyInstance, _deps: Serve
 
   app.get('/api/desktop/version', async (_req, reply) => {
     reply.header('cache-control', 'no-store')
-    const release = await desktopRelease()
+    const release = await desktopRelease(deps)
     return ok({
       version: release?.version || '',
       fileName: release?.fileName || '',
@@ -405,20 +488,71 @@ export function registerDesktopDownloadRoutes(app: FastifyInstance, _deps: Serve
     })
   })
 
+  // 公开下载页订阅后台变更：上传、启停、删除后即时刷新，避免公开页与后台配置脱节。
+  app.get('/api/desktop/stream', async (req, reply) => {
+    reply.hijack()
+    reply.raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    reply.raw.write('retry: 2000\n\n')
+    let closed = false
+    let cleanup = () => {}
+    const write = (chunk: string) => {
+      if (closed) return
+      try {
+        reply.raw.write(chunk)
+      } catch {
+        cleanup()
+      }
+    }
+    const heartbeat = setInterval(() => write(': ping\n\n'), 20_000)
+    const unsubscribe = onDesktopReleaseChanged((reason) => {
+      write(`event: change\ndata: ${JSON.stringify({ reason })}\n\n`)
+    })
+    cleanup = () => {
+      if (closed) return
+      closed = true
+      clearInterval(heartbeat)
+      unsubscribe()
+      try {
+        reply.raw.end()
+      } catch {
+        // 客户端已断开
+      }
+    }
+    req.raw.once('close', cleanup)
+    reply.raw.once('close', cleanup)
+    return reply
+  })
+
   // 主下载入口：版本清单和实际下载必须指向同一个安装包，避免更新 SHA256 与实际文件不一致。
   app.get('/download/desktop/windows', async (_req, reply) => {
-    const release = await desktopRelease()
+    const release = await desktopRelease(deps)
     if (release) return sendRelease(reply, release)
     return sendMissing(reply)
+  })
+
+  app.get('/download/desktop/artifact/:id', async (req, reply) => {
+    const id = String((req.params as { id?: string }).id || '').trim()
+    const record = findDesktopRelease(deps.db, id)
+    if (!record || !record.enabled) return sendMissing(reply, '安装包不存在', '该安装包可能已被删除或停用。')
+    const release = uploadedToRelease(record)
+    if (!release) return sendMissing(reply, '安装包文件不存在', '记录存在但文件已丢失，请在管理后台重新上传。')
+    return sendRelease(reply, release)
   })
 
   app.get('/download/desktop/setup', async (req, reply) => {
     const query = (req.query || {}) as Record<string, unknown>
     const requested = String(query.version || '').trim().replace(/^v/i, '')
     if (requested) {
+      const uploaded = uploadedReleaseByVersion(deps, requested)
+      if (uploaded) return sendRelease(reply, uploaded)
       const local = localReleaseByVersion(requested)
       if (local) return sendRelease(reply, local)
-      const latest = await desktopRelease()
+      const latest = await desktopRelease(deps)
       if (latest && latest.version === requested) return sendRelease(reply, latest)
       return sendMissing(
         reply,
@@ -426,7 +560,7 @@ export function registerDesktopDownloadRoutes(app: FastifyInstance, _deps: Serve
         `发布目录中没有 <code>EAB-Setup-${escapeHtml(requested)}-x64.exe</code>，该版本可能已被移除，请从版本档案选择其他版本。`,
       )
     }
-    const release = await desktopRelease()
+    const release = await desktopRelease(deps)
     if (!release) return sendMissing(reply)
     return sendRelease(reply, release)
   })

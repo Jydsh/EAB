@@ -4,6 +4,7 @@ import {
   publishChatEvent,
   subscribeChatEvents,
   type ChatLiveEventPayload,
+  type ChatSessionEvent,
 } from '../src/chat-events.js'
 import { PUBSUB_INSTANCE_ID, RedisPubSub, type PubSubBackend, type PubSubClientLike } from '../src/backends/pubsub.js'
 
@@ -42,6 +43,15 @@ const sample: ChatLiveEventPayload = {
   text: '你好',
 }
 
+const sessionEvent: ChatSessionEvent = {
+  type: 'session',
+  companyId: 'c1',
+  userId: 'u1',
+  sessionId: 's1',
+  action: 'deleted',
+  occurredAt: Date.now(),
+}
+
 afterEach(() => initChatEventBridge(null))
 
 describe('对话事件跨实例广播', () => {
@@ -69,6 +79,18 @@ describe('对话事件跨实例广播', () => {
     bridge.deliverForTest('chat', JSON.stringify(sample))
     expect(received).toHaveLength(1)
     expect(received[0]?.type).toBe('delta')
+    off()
+  })
+
+  it('会话列表事件也走跨实例广播，不会被白名单丢掉', () => {
+    const bridge = new FakePubSub()
+    initChatEventBridge(bridge)
+    const received: ChatLiveEventPayload[] = []
+    const off = subscribeChatEvents((event) => received.push(event))
+
+    bridge.deliverForTest('chat', JSON.stringify(sessionEvent))
+    expect(received).toHaveLength(1)
+    expect(received[0]).toMatchObject({ type: 'session', action: 'deleted', sessionId: 's1' })
     off()
   })
 

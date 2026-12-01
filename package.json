@@ -1,6 +1,6 @@
 {
   "name": "eab",
-  "version": "2026.11.28",
+  "version": "2026.12.01",
   "private": true,
   "type": "module",
   "description": "EAB 企业智能体基座（Enterprise Agent Base）",
@@ -14,6 +14,7 @@
   },
   "scripts": {
     "typecheck": "node --max-old-space-size=4096 node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+    "build:plugin-sandbox-runner": "node scripts/build-plugin-sandbox-runner.mjs",
     "test": "vitest run --minWorkers=1 --maxWorkers=1",
     "test:watch": "vitest",
     "eval:agent": "tsx scripts/eval-agent.ts",

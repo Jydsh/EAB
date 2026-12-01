@@ -136,6 +136,7 @@ export class DesktopBridgeHub {
     deviceId: string
     online: boolean
     name: string
+    platform: string
     lastSeenAt: number
   } {
     const key = bridgeKey(companyId, userId, normalizeDeviceId(deviceId))
@@ -145,8 +146,35 @@ export class DesktopBridgeHub {
       deviceId: String(deviceId),
       online,
       name: device?.name ?? '',
+      platform: device?.platform ?? '',
       lastSeenAt: device?.lastSeenAt ?? 0,
     }
+  }
+
+  /**
+   * 列出同公司、同员工当前在线的桌面设备。
+   * 设备注册表本身就是权限边界：跨账号的设备不会出现在结果里。
+   */
+  listOnlineDevices(companyId: string, userId: string): Array<{
+    deviceId: string
+    name: string
+    platform: string
+    lastSeenAt: number
+  }> {
+    const now = Date.now()
+    const devices: Array<{ deviceId: string; name: string; platform: string; lastSeenAt: number }> = []
+    for (const device of this.devices.values()) {
+      if (device.companyId !== companyId || device.userId !== userId) continue
+      if (now - device.lastSeenAt >= DEVICE_ONLINE_WINDOW_MS) continue
+      devices.push({
+        deviceId: device.deviceId,
+        name: device.name,
+        platform: device.platform,
+        lastSeenAt: device.lastSeenAt,
+      })
+    }
+    // 最近心跳优先，便于处理“刚打开桌面端”的场景；同名设备再按 id 稳定排序。
+    return devices.sort((a, b) => b.lastSeenAt - a.lastSeenAt || a.deviceId.localeCompare(b.deviceId))
   }
 
   isOnline(companyId: string, userId: string, deviceId: string | null | undefined): boolean {

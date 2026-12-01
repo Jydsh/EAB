@@ -1,16 +1,21 @@
 export interface DownloadPageRelease {
+  id?: string
   version: string
   fileName: string
   size: number
   sha256: string
   publishedAt: string
   notes: string
+  platform?: string
+  arch?: string
+  downloadUrl?: string
 }
 
 export interface DesktopDownloadPageInput {
   latest: DownloadPageRelease | null
   releases: DownloadPageRelease[]
   serverVersion: string
+  artifacts?: DownloadPageRelease[]
 }
 
 /** 下载页与工作台共用同一枚 EAB 品牌方块，避免浏览器标签落回默认圆点图标。 */
@@ -48,6 +53,20 @@ function formatDate(value: string): string {
 
 function releaseHref(version: string): string {
   return `/download/desktop/setup?version=${encodeURIComponent(version)}`
+}
+
+function releaseHrefFor(release: DownloadPageRelease): string {
+  return release.downloadUrl || releaseHref(release.version)
+}
+
+function releasePlatformLabel(release: DownloadPageRelease): string {
+  if (release.platform === 'darwin') return `macOS · ${release.arch || 'x64'}`
+  if (release.platform === 'linux') return `Linux · ${release.arch || 'x64'}`
+  if (release.platform === 'win32') return `Windows · ${release.arch || 'x64'}`
+  if (release.platform === 'android') return 'Android'
+  if (release.platform === 'ios') return 'iOS · arm64'
+  if (release.platform === 'harmonyos') return 'HarmonyOS · arm64'
+  return `Windows · x64`
 }
 
 function osIcon(kind: string): string {
@@ -88,7 +107,7 @@ function platformTile(tile: PlatformTile): string {
     tile.state === 'available' && tile.action
       ? `<a class="tile-action" href="${tile.action}">下载<span aria-hidden="true">↓</span></a>`
       : `<span class="tile-action is-soon">${tile.state === 'building' ? '构建中' : '预留通道'}</span>`
-  return `<article class="platform-tile is-${tile.state}" data-platform="${escapeHtml(tile.id)}">
+  return `<article class="platform-tile is-${tile.state}" data-platform="${escapeHtml(tile.id)}" tabindex="0" role="button" aria-label="选择 ${escapeHtml(tile.title)} 下载通道">
     <div class="tile-top">
       <span class="os-mark">${osIcon(tile.icon)}</span>
       <span class="tile-badges">
@@ -105,13 +124,13 @@ function platformTile(tile: PlatformTile): string {
   </article>`
 }
 
-function versionRow(release: DownloadPageRelease, index: number): string {
-  const isLatest = index === 0
-  return `<div class="version-row">
+function versionRow(release: DownloadPageRelease, isLatest: boolean): string {
+  return `<div class="version-row${isLatest ? ' is-latest' : ''}" data-release-platform="${escapeHtml(String(release.platform || ''))}" data-release-arch="${escapeHtml(release.arch || '')}" data-note="${escapeHtml(String(release.notes || ''))}">
     <div class="version-primary">
       <div class="version-title">
         <span class="version-number">${escapeHtml(shortVersion(release.version))}</span>
         ${isLatest ? '<span class="latest-chip">最新</span>' : '<span class="history-chip">历史</span>'}
+        <span class="pill">${escapeHtml(releasePlatformLabel(release))}</span>
       </div>
       <div class="file-name" title="${escapeHtml(release.fileName)}">${escapeHtml(release.fileName)}</div>
     </div>
@@ -123,22 +142,48 @@ function versionRow(release: DownloadPageRelease, index: number): string {
       <span>SHA256</span>
       <code>${escapeHtml(shortSha(release.sha256))}</code>
     </div>
-    <a class="row-download" href="${releaseHref(release.version)}" aria-label="下载 ${escapeHtml(shortVersion(release.version))} Windows 安装包">
+    <a class="row-download" href="${escapeHtml(releaseHrefFor(release))}" aria-label="下载 ${escapeHtml(shortVersion(release.version))} ${escapeHtml(releasePlatformLabel(release))} 安装包">
       下载<span aria-hidden="true">↓</span>
     </a>
   </div>`
 }
 
 export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
-  const { latest, releases, serverVersion } = input
+  const { latest, releases, serverVersion, artifacts = [] } = input
   const versionLabel = shortVersion(latest?.version || '')
   const latestSize = latest ? `${mb(latest.size)} MB` : '等待构建'
   const setupHref = latest ? releaseHref(latest.version) : ''
   const setupDisabled = latest ? '' : ' is-disabled'
   const setupAria = latest ? '' : ' aria-disabled="true"'
   const archiveCount = releases.length
-  const note = latest?.notes ? escapeHtml(latest.notes) : ''
-
+  const latestArtifact = (platform: string, arch: string) =>
+    artifacts.find((item) => item.platform === platform && item.arch === arch) || null
+  const platformTileFor = (
+    id: string,
+    title: string,
+    meta: string,
+    icon: string,
+    platform: string,
+    arch: string,
+    fallbackState: PlatformTile['state'],
+    fallbackLabel: string,
+    fallbackDetail: string,
+  ): PlatformTile => {
+    const artifact = latestArtifact(platform, arch)
+    return {
+      id,
+      group: 'desktop',
+      title,
+      meta,
+      icon,
+      state: artifact ? 'available' : fallbackState,
+      stateLabel: artifact ? '可下载' : fallbackLabel,
+      detail: artifact
+        ? `${shortVersion(artifact.version)} · ${mb(artifact.size)} MB`
+        : fallbackDetail,
+      action: artifact?.downloadUrl,
+    }
+  }
   const desktopTiles = [
     {
       id: 'windows-x64',
@@ -148,90 +193,101 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
       icon: 'windows',
       state: 'available',
       stateLabel: '可下载',
-      detail: releases.length ? `${releases.length} 个版本` : '等待首个构建',
-      action: latest ? setupHref : '#versions',
+      detail: latest ? `${shortVersion(latest.version)} · ${latestSize}` : '等待首个构建',
+      action: latest?.downloadUrl || (latest ? setupHref : '#versions'),
     },
-    {
-      id: 'windows-arm64',
-      group: 'desktop',
-      title: 'Windows ARM64',
-      meta: 'Windows 11 on ARM · arm64 · .exe',
-      icon: 'windows',
-      state: 'building',
-      stateLabel: '构建中',
-      detail: '原生通道预留',
-    },
-    {
-      id: 'macos-arm64',
-      group: 'desktop',
-      title: 'macOS · Apple Silicon',
-      meta: 'macOS 14+ · arm64 · .dmg',
-      icon: 'macos',
-      state: 'planned',
-      stateLabel: '规划中',
-      detail: '版本位已预留',
-    },
-    {
-      id: 'macos-intel',
-      group: 'desktop',
-      title: 'macOS · Intel',
-      meta: 'macOS 12+ · x64 · .dmg',
-      icon: 'macos',
-      state: 'planned',
-      stateLabel: '规划中',
-      detail: '版本位已预留',
-    },
-    {
-      id: 'linux-x64',
-      group: 'desktop',
-      title: 'Linux x64',
-      meta: 'Ubuntu / Debian · x64 · .deb / AppImage',
-      icon: 'linux',
-      state: 'planned',
-      stateLabel: '规划中',
-      detail: '版本位已预留',
-    },
+    platformTileFor(
+      'windows-arm64',
+      'Windows ARM64',
+      'Windows 11 on ARM · arm64 · .exe',
+      'windows',
+      'win32',
+      'arm64',
+      'building',
+      '构建中',
+      '原生通道预留',
+    ),
+    platformTileFor(
+      'macos-arm64',
+      'macOS · Apple Silicon',
+      'macOS 14+ · arm64 · .dmg',
+      'macos',
+      'darwin',
+      'arm64',
+      'planned',
+      '规划中',
+      '版本位已预留',
+    ),
+    platformTileFor(
+      'macos-intel',
+      'macOS · Intel',
+      'macOS 12+ · x64 · .dmg',
+      'macos',
+      'darwin',
+      'x64',
+      'planned',
+      '规划中',
+      '版本位已预留',
+    ),
+    platformTileFor(
+      'linux-x64',
+      'Linux x64',
+      'Ubuntu / Debian · x64 · .deb / AppImage',
+      'linux',
+      'linux',
+      'x64',
+      'planned',
+      '规划中',
+      '版本位已预留',
+    ),
   ] satisfies PlatformTile[]
 
+  const mobileTileFor = (
+    id: string,
+    title: string,
+    meta: string,
+    icon: string,
+    platform: string,
+    arch: string,
+  ): PlatformTile => ({
+    ...platformTileFor(id, title, meta, icon, platform, arch, 'planned', '规划中', '上传后在这里出现'),
+    group: 'mobile',
+  })
   const mobileTiles = [
-    {
-      id: 'android',
-      group: 'mobile',
-      title: 'Android',
-      meta: 'Android 8+ · arm64 / x64 · .apk',
-      icon: 'android',
-      state: 'planned',
-      stateLabel: '规划中',
-      detail: '移动端版本位已预留',
-    },
-    {
-      id: 'ios',
-      group: 'mobile',
-      title: 'iOS / iPadOS',
-      meta: 'iOS 15+ · arm64 · TestFlight / .ipa',
-      icon: 'ios',
-      state: 'planned',
-      stateLabel: '规划中',
-      detail: '移动端版本位已预留',
-    },
-    {
-      id: 'harmony',
-      group: 'mobile',
-      title: 'HarmonyOS NEXT',
-      meta: 'HarmonyOS 5+ · arm64 · .hap',
-      icon: 'harmony',
-      state: 'planned',
-      stateLabel: '规划中',
-      detail: '移动端版本位已预留',
-    },
+    mobileTileFor(
+      'android',
+      'Android',
+      'Android 8+ · universal · .apk',
+      'android',
+      'android',
+      'universal',
+    ),
+    mobileTileFor(
+      'ios',
+      'iOS / iPadOS',
+      'iOS 15+ · arm64 · .ipa',
+      'ios',
+      'ios',
+      'arm64',
+    ),
+    mobileTileFor(
+      'harmony',
+      'HarmonyOS NEXT',
+      'HarmonyOS 5+ · arm64 · .hap',
+      'harmony',
+      'harmonyos',
+      'arm64',
+    ),
   ] satisfies PlatformTile[]
 
-  const setupRows = releases.length
-    ? releases.map(versionRow).join('')
-    : `<div class="version-empty">
-        <strong>暂时没有可下载的 Windows 安装包</strong>
-        <span>发布目录里还没有 EAB-Setup-*-x64.exe，构建完成后版本档案会自动出现。</span>
-      </div>`
+  const latestByTarget = new Set<string>()
+  const setupRows = releases.map((release) => {
+    const key = `${release.platform}:${release.arch || ''}`
+    const isLatest = !latestByTarget.has(key)
+    latestByTarget.add(key)
+    return versionRow(release, isLatest)
+  }).join('')
+  const mobileAvailable = mobileTiles.filter((tile) => tile.state === 'available').length
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -676,8 +732,10 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
       flex-direction: column;
       position: relative;
       overflow: hidden;
+      cursor: pointer;
       transition: transform 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
     }
+    .platform-tile:focus-visible { outline: none; box-shadow: 0 0 0 2px rgba(11, 114, 83, 0.34); }
     .platform-tile:hover { transform: translateY(-3px); border-color: var(--line-strong); box-shadow: 0 18px 38px rgba(18, 48, 35, 0.07); }
     .platform-tile.is-available {
       background: linear-gradient(155deg, #ffffff 0%, #eef8f2 100%);
@@ -811,7 +869,8 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
       background: #fbfdfc;
       transition: border-color 150ms ease, background 150ms ease;
     }
-    .version-row:first-child { background: linear-gradient(90deg, #f4faf7, #fbfdfc); border-color: #d9e9e1; }
+    .version-row.is-latest { background: linear-gradient(90deg, #f4faf7, #fbfdfc); border-color: #d9e9e1; }
+    .version-row[hidden] { display: none; }
     .version-row:hover { border-color: #cadbd2; background: #fff; }
     .version-title { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
     .version-number { font-family: Consolas, "Courier New", monospace; font-size: 13px; font-weight: 700; letter-spacing: -0.02em; }
@@ -863,6 +922,7 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
     }
     .row-download:hover { background: var(--brand-deep); border-color: var(--brand-deep); color: #fff; }
     .version-empty { padding: 26px 18px; border: 1px dashed var(--line-strong); border-radius: 11px; display: grid; gap: 5px; }
+    .version-empty[hidden] { display: none; }
     .version-empty strong { font-size: 13px; }
     .version-empty span { color: var(--muted); font-size: 11px; line-height: 1.65; }
     .archive-note { margin-top: 14px; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 10.5px; line-height: 1.7; }
@@ -1099,7 +1159,7 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
       </section>
 
       <div class="stats" aria-label="下载概况">
-        <div class="stat"><strong>${releases.length || 0}</strong><span>个 Windows 安装版本</span></div>
+        <div class="stat"><strong>${releases.length || 0}</strong><span>个安装版本</span></div>
         <div class="stat"><strong>${archiveCount}</strong><span>个可回溯的安装包归档</span></div>
         <div class="stat"><strong>8</strong><span>个桌面与移动平台位</span></div>
         <div class="stat"><strong>SHA256</strong><span>每个包独立校验值</span></div>
@@ -1109,9 +1169,9 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
         <div class="section-head">
           <div>
             <span class="kicker">PLATFORM MATRIX</span>
-            <h2 id="platforms-title">先把 Windows 做好，<br />再把同一套体验铺到更多设备。</h2>
+            <h2 id="platforms-title">桌面端与移动端统一分发，<br />共用一个下载入口。</h2>
           </div>
-          <p>打开页面时会读取当前电脑的系统与架构，并高亮对应的安装通道。尚未发布的桌面端和手机端平台已经预留版本位与文件类型，后续发布不需要重做下载页。</p>
+          <p>打开页面时会读取当前电脑的系统与架构，并高亮对应的安装通道。桌面端与移动端平台共享同一套版本档案，后续发布不需要重做下载页。</p>
         </div>
 
         <div class="platform-group">
@@ -1122,7 +1182,7 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
         </div>
 
         <div class="platform-group">
-          <div class="group-head"><strong>移动端</strong><span>手机与平板 · 版本位预留</span></div>
+          <div class="group-head"><strong>移动端</strong><span>手机与平板 · ${mobileAvailable ? `${mobileAvailable} 个可下载` : '上传后自动出现'}</span></div>
           <div class="platform-grid">
             ${mobileTiles.map(platformTile).join('')}
           </div>
@@ -1142,21 +1202,25 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
           <article class="package-block">
             <div class="package-head">
               <div class="package-title">
-                <span class="package-icon">EXE</span>
+                <span class="package-icon" id="package-icon">EXE</span>
                 <div>
-                  <h3>Windows x64 安装包</h3>
-                  <p>安装向导 · 默认安装到 C:\\Program Files\\EAB · 自动更新</p>
+                  <h3 id="package-title">Windows x64 安装包</h3>
+                  <p id="package-desc">安装向导 · 默认安装路径 · 自动更新</p>
                 </div>
               </div>
-              <span class="package-count">${releases.length} 个版本</span>
+              <span class="package-count" id="package-count">${releases.length} 个版本</span>
             </div>
-            ${note ? `<div class="release-note"><strong>最新构建说明：</strong>${note}</div>` : ''}
-            <div class="version-list">
+            <div class="release-note" id="package-note" hidden><strong>最新构建说明：</strong><span id="package-note-text"></span></div>
+            <div class="version-list" id="version-list">
               ${setupRows}
+              <div class="version-empty" id="version-filter-empty" hidden>
+                <strong>还没有安装包</strong>
+                <span>在管理后台上传这个平台的安装包后，版本档案会自动出现在这里。</span>
+              </div>
             </div>
           </article>
         </div>
-        <div class="archive-note">版本档案由发布目录自动扫描生成；新增平台或新版本安装包后，页面与下载入口会同步出现。</div>
+        <div class="archive-note">版本档案由发布目录自动扫描生成；点击上方平台卡片，可切换到对应平台与架构的版本目录。</div>
       </section>
 
       <section class="section" id="install" aria-labelledby="install-title">
@@ -1222,16 +1286,82 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
       const detectTitle = document.getElementById('detectTitle');
       const detectDetail = document.getElementById('detectDetail');
       const detectTag = document.getElementById('detectTag');
-      const tiles = Array.from(document.querySelectorAll('[data-platform]'));
+      const tiles = Array.from(document.querySelectorAll('.platform-tile[data-platform]'));
       if (!primary || !primaryLabel || !primarySub || !detectTitle || !detectDetail || !detectTag) return;
 
       const windowsHref = primary.dataset.windowsHref || '';
       const windowsLabel = primary.dataset.windowsLabel || '下载 Windows 安装包';
       const windowsSub = primary.dataset.windowsSub || '';
+      const archiveRows = Array.from(document.querySelectorAll('.version-row'));
+      const packageIcon = document.getElementById('package-icon');
+      const packageTitle = document.getElementById('package-title');
+      const packageDesc = document.getElementById('package-desc');
+      const packageCount = document.getElementById('package-count');
+      const packageNote = document.getElementById('package-note');
+      const packageNoteText = document.getElementById('package-note-text');
+      const filterEmpty = document.getElementById('version-filter-empty');
+      const archiveMeta = {
+        'windows-x64': { platform: 'win32', arch: 'x64', icon: 'EXE', name: 'Windows x64', desc: '安装向导 · 默认安装路径 · 自动更新' },
+        'windows-arm64': { platform: 'win32', arch: 'arm64', icon: 'EXE', name: 'Windows ARM64', desc: 'Windows on ARM · 原生 ARM64 安装包' },
+        'macos-arm64': { platform: 'darwin', arch: 'arm64', icon: 'DMG', name: 'macOS Apple Silicon', desc: 'Apple Silicon 原生包 · 拖入 Applications 安装' },
+        'macos-intel': { platform: 'darwin', arch: 'x64', icon: 'DMG', name: 'macOS Intel', desc: 'Intel Mac 原生包 · 拖入 Applications 安装' },
+        'linux-x64': { platform: 'linux', arch: 'x64', icon: 'DEB', name: 'Linux x64', desc: 'AppImage / DEB / RPM · x64 安装包' },
+        android: { platform: 'android', arch: 'universal', icon: 'APK', name: 'Android', desc: 'Universal APK · Android 8+' },
+        ios: { platform: 'ios', arch: 'arm64', icon: 'IPA', name: 'iOS / iPadOS', desc: 'ARM64 · IPA 安装包' },
+        harmony: { platform: 'harmonyos', arch: 'arm64', icon: 'HAP', name: 'HarmonyOS NEXT', desc: 'ARM64 · HAP 安装包' },
+      };
+
+      const syncArchive = (id) => {
+        const meta = archiveMeta[id];
+        if (!meta) return;
+        packageIcon.textContent = meta.icon;
+        packageTitle.textContent = meta.name + ' 安装包';
+        packageDesc.textContent = meta.desc;
+        const matched = archiveRows.filter((row) =>
+          row.dataset.releasePlatform === meta.platform && row.dataset.releaseArch === meta.arch
+        );
+        archiveRows.forEach((row) => { row.hidden = !matched.includes(row); });
+        packageCount.textContent = matched.length + ' 个版本';
+        if (matched.length === 0) {
+          if (filterEmpty) {
+            filterEmpty.hidden = false;
+            filterEmpty.querySelector('strong').textContent = '还没有 ' + meta.name + ' 安装包';
+            filterEmpty.querySelector('span').textContent = '在管理后台上传 ' + meta.name + ' 安装包后，版本档案会自动出现在这里。';
+          }
+        } else if (filterEmpty) {
+          filterEmpty.hidden = true;
+        }
+        const note = matched[0]?.dataset.note || '';
+        if (packageNote && packageNoteText) {
+          packageNote.hidden = !note;
+          packageNoteText.textContent = note;
+        }
+      };
+
+      let userPicked = false;
 
       const selectTile = (id) => {
         tiles.forEach((tile) => tile.classList.toggle('is-detected', tile.dataset.platform === id));
+        syncArchive(id);
       };
+
+      // 自动识别是异步的；用户一旦手动选了平台，就不再让迟到的识别结果覆盖。
+      const autoSelect = (id) => {
+        if (!userPicked) selectTile(id);
+      };
+
+      tiles.forEach((tile) => {
+        tile.addEventListener('click', () => {
+          userPicked = true;
+          selectTile(tile.dataset.platform);
+        });
+        tile.addEventListener('keydown', (event) => {
+          if (event.key !== 'Enter' && event.key !== ' ') return;
+          event.preventDefault();
+          userPicked = true;
+          selectTile(tile.dataset.platform);
+        });
+      });
 
       const setCopy = (title, detail, tag) => {
         detectTitle.textContent = title;
@@ -1251,12 +1381,22 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
       };
 
       const setPlanMode = (title, detail, tag, tileId) => {
-        selectTile(tileId);
-        setCopy(title, detail, tag);
-        primary.href = '#platforms';
-        primary.classList.add('is-plan');
-        primaryLabel.textContent = '查看平台支持计划';
-        primarySub.textContent = '当前系统版本位已预留';
+        autoSelect(tileId);
+        const tile = document.querySelector('[data-platform="' + tileId + '"]');
+        const href = tile?.querySelector('a.tile-action')?.getAttribute('href') || '';
+        const sub = tile?.querySelector('.tile-detail')?.textContent || '';
+        setCopy(title, href ? tag + ' 安装包已可下载。' : detail, tag);
+        if (href) {
+          primary.href = href;
+          primary.classList.remove('is-plan');
+          primaryLabel.textContent = '下载 ' + tag + ' 版';
+          primarySub.textContent = sub || '最新安装包';
+        } else {
+          primary.href = '#platforms';
+          primary.classList.add('is-plan');
+          primaryLabel.textContent = '查看平台支持计划';
+          primarySub.textContent = '当前系统版本位已预留';
+        }
         if (secondary && windowsHref) {
           secondary.href = windowsHref;
           secondary.textContent = '下载 Windows x64 版';
@@ -1290,11 +1430,11 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
 
         if (isWindows) {
           if (isARM) {
-            selectTile('windows-arm64');
+            autoSelect('windows-arm64');
             setCopy('检测到 Windows · ARM64', '原生 ARM64 安装包正在构建，当前可先使用 x64 兼容安装包运行。', 'Windows · ARM64');
             setWindowsDownload('x64 兼容 · ' + windowsSub);
           } else {
-            selectTile('windows-x64');
+            autoSelect('windows-x64');
             setCopy('检测到 Windows · ' + archLabel, '已匹配 Windows x64 安装包，可直接下载或回滚历史版本。', 'Windows · ' + archLabel);
             setWindowsDownload(windowsSub);
           }
@@ -1321,11 +1461,25 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
           setPlanMode('检测到 Linux · ' + archLabel, 'Linux 客户端正在规划中，当前可先下载 Windows x64 版用于其他设备。', 'Linux · ' + archLabel, 'linux-x64');
           return;
         }
-        selectTile('windows-x64');
+        autoSelect('windows-x64');
         setCopy('未识别当前系统', '已展示当前可用的 Windows x64 安装包；你也可以查看已经预留的其他平台通道。', '未知设备');
       };
 
       detect();
+    })();
+  </script>
+  <script>
+    (() => {
+      // 后台每次上传、启停、删除都会推送到这里；公开页无需手动刷新。
+      if (!window.EventSource) return;
+      const source = new EventSource('/api/desktop/stream');
+      let syncing = false;
+      source.addEventListener('change', () => {
+        if (syncing) return;
+        syncing = true;
+        source.close();
+        window.location.reload();
+      });
     })();
   </script>
   <script>
@@ -1341,7 +1495,7 @@ export function desktopDownloadPage(input: DesktopDownloadPageInput): string {
       const apply = (brand) => {
         if (!brand) return;
         const dataUrl = typeof brand.iconDataUrl === 'string' && brand.iconDataUrl.startsWith('data:image/') ? brand.iconDataUrl : '';
-        const match = /^data:(image\/[^;]+)/i.exec(dataUrl);
+        const match = /^data:(image\\/[^;]+)/i.exec(dataUrl);
         icon.type = dataUrl ? (match ? match[1] : 'image/png') : 'image/svg+xml';
         icon.href = dataUrl || textIcon(brand.logoText);
       };

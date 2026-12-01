@@ -4,13 +4,14 @@
  * 让桌面端在它自己的电脑上校验目录，再把真实路径登记回来。
  */
 import type { FastifyInstance } from 'fastify'
+import { hostname } from 'node:os'
 import { EC, EabError, SC } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor } from '../session.js'
 import { assertDesktopOrigin } from '../desktop-bridge.js'
-import { describeDesktopRoot, listProjectEntries } from '../project-files.js'
+import { describeDesktopRoot, listProjectEntries, readProjectText } from '../project-files.js'
 import {
   createLocalProject,
   deleteLocalProject,
@@ -18,6 +19,27 @@ import {
   listLocalProjects,
   updateLocalProject,
 } from '../local-project.js'
+
+/**
+ * 服务端与项目绑定的桌面端在同一台电脑时，网页预览直接读本地磁盘。
+ * 这避免了“网页端看自己电脑的文件”还要绕桌面桥排队，任务执行中尤其容易等满 30 秒。
+ * 只有设备名与当前主机名一致时才走这条快路径，避免远程服务端误读同名路径。
+ */
+function canReadProjectOnServer(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  project: { deviceId: string | null; rootRealPath: string },
+): boolean {
+  if (!project.deviceId) return true
+  if (!project.rootRealPath) return false
+  try {
+    const device = deps.desktopBridge?.status(companyId, userId, project.deviceId)
+    return Boolean(device?.name && device.name.trim().toLowerCase() === hostname().toLowerCase())
+  } catch {
+    return false
+  }
+}
 
 function projectPublicView(project: ReturnType<typeof listLocalProjects>[number], online: boolean) {
   return {
@@ -158,6 +180,31 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       ip: req.ip,
     })
     return ok({ deleted: true })
+  })
+
+  app.get<{
+    Params: { id: string }
+    Querystring: { path?: string; offset?: string; limit?: string }
+  }>('/api/local-projects/:id/file', async (req) => {
+    const { actor, companyId, userId } = ownerOf(req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_READ)
+    const project = getLocalProject(deps.db, companyId, userId, req.params.id)
+    if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
+    const rawPath = String(req.query.path ?? '').trim()
+    if (!rawPath) throw new EabError(EC.VALIDATION, '缺少文件路径')
+    const content = await readProjectText(deps, project, companyId, userId, rawPath, {
+      offset: req.query.offset === undefined ? 1 : Number(req.query.offset),
+      limit: req.query.limit === undefined ? 2000 : Number(req.query.limit),
+      preferLocalDisk: canReadProjectOnServer(deps, companyId, userId, project),
+    })
+    return ok({
+      project: {
+        id: project.id,
+        name: project.name,
+        rootPath: project.rootPath,
+      },
+      ...content,
+    })
   })
 
   app.get<{

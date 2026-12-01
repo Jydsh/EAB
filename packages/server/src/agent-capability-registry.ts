@@ -356,6 +356,7 @@ export function resolveAgentTaskPolicy(
   role: string | undefined,
   requestedBudget?: TaskBudget,
   now: number = Date.now(),
+  options: { enforceTokenBudget?: boolean } = {},
 ): AgentTaskPolicy {
   const agentKey = String(role ?? '').trim() || 'worker'
   const card = cards.find((item) => item.kind !== 'a2a' && item.agentKey === agentKey)
@@ -371,7 +372,9 @@ export function resolveAgentTaskPolicy(
     if (requested === undefined) return cardLimit
     return Math.min(cardLimit, requested)
   }
-  const maxTokens = tighter(card.limits.maxTokens, requestedBudget?.maxTokens)
+  const maxTokens = options.enforceTokenBudget === false
+    ? undefined
+    : tighter(card.limits.maxTokens, requestedBudget?.maxTokens)
   const maxDurationMs = tighter(card.limits.timeoutMs, requestedBudget?.maxDurationMs)
   const maxRounds = tighter(card.limits.maxRounds, requestedBudget?.maxRounds)
   const budget: TaskBudget = {}

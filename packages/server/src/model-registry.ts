@@ -82,6 +82,10 @@ export interface ModelCapabilityRecord {
   readonly maxOutputTokens: number | null
   readonly contextCompression: boolean
   readonly embeddingDim: number | null
+  /** 输入单价（微元 / 百万 token）；0 表示未配置，不参与成本拦截 */
+  readonly inputPriceMicrosPerMillion: number
+  /** 输出单价（微元 / 百万 token）；0 表示未配置，不参与成本拦截 */
+  readonly outputPriceMicrosPerMillion: number
   readonly config: Record<string, unknown>
   readonly thinking: ThinkingConfig | null
 }
@@ -179,6 +183,8 @@ interface ModelRow {
   max_output_tokens: number | null
   context_compression: number | null
   embedding_dim: number | null
+  input_price_micros_per_million: number | null
+  output_price_micros_per_million: number | null
   config_json: string | null
 }
 
@@ -186,7 +192,8 @@ const MODEL_SELECT = `
   SELECT m.id, m.name, m.model_key, m.provider_id, m.priority, m.tags,
          m.capabilities, m.endpoint_kind, m.input_modalities, m.output_modalities,
          m.max_context, m.max_output_tokens, m.context_compression,
-         m.embedding_dim, m.config_json,
+         m.embedding_dim, m.input_price_micros_per_million, m.output_price_micros_per_million,
+         m.config_json,
          p.kind AS provider_kind, p.name AS provider_name
     FROM models m
     JOIN model_providers p ON p.id = m.provider_id
@@ -213,6 +220,8 @@ function toRecord(row: ModelRow): ModelCapabilityRecord {
     maxOutputTokens: row.max_output_tokens === null ? null : Number(row.max_output_tokens),
     contextCompression: row.context_compression === null || Number(row.context_compression) !== 0,
     embeddingDim: row.embedding_dim === null ? null : Number(row.embedding_dim),
+    inputPriceMicrosPerMillion: Number(row.input_price_micros_per_million ?? 0) || 0,
+    outputPriceMicrosPerMillion: Number(row.output_price_micros_per_million ?? 0) || 0,
     config,
     thinking: thinkingConfigOf(config),
   }

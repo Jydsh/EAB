@@ -871,19 +871,14 @@ const A2UI_STATUS = {
   // 官方“机器人更新卡片”文档：PROCESSING=处理中（创建时用），INPUTTING=输入中（流式内容产出）。
   processing: 'PROCESSING',
   inputting: 'INPUTTING',
-  confirming: 'CONFIRMING',
   // 官方 JSON 卡文档的终态枚举名是 FINISH（不是 FINISHED）。
   finished: 'FINISH',
   failed: 'FAILED',
 } as const
 
-/** 活跃帧的 flowStatus：都已存在卡片，不能再退回创建态的 PROCESSING。 */
+/** 活跃帧的 flowStatus：都表示卡片仍在进行中。 */
 function isActiveFlowStatus(status: string): boolean {
-  return (
-    status === A2UI_STATUS.processing ||
-    status === A2UI_STATUS.inputting ||
-    status === A2UI_STATUS.confirming
-  )
+  return status === A2UI_STATUS.processing || status === A2UI_STATUS.inputting
 }
 
 // 钉钉一次 A2UI update 最多接受 100 条 a2uiMessages，超出统一报 param.invalid。
@@ -2989,8 +2984,9 @@ export class DingTalkAICardStream {
     try {
       this.compactUpdates = false
       this.skipComponentUpdates = false
-      // 题组翻页是等待用户确认，不推进到终态，但也不能继续用创建态 PROCESSING。
-      await this.putUpdate(state, A2UI_STATUS.confirming, true, null)
+      // 题组翻页仍在等待用户作答：保持 PROCESSING，只换数据与组件，不推进终态。
+      // 真机上 CONFIRMING 不在该接口接受的枚举内，会让整次更新失败并回退成文字。
+      await this.putUpdate(state, A2UI_STATUS.processing, true, null)
       return true
     } catch (error) {
       this.logger.warn?.('[eab] 钉钉题组翻页更新失败：', (error as Error).message)
@@ -3133,12 +3129,12 @@ export class DingTalkAICardStream {
       try {
         /**
          * 带澄清选项的卡片不能收口成 FINISH：用户点击后还要在同一张卡上继续。
-         * 钉钉的已完成卡片不接受回退到 PROCESSING，真机上会表现为“原卡保留 +
-         * 另发一条新卡”。这里保持和处理中一样的状态，只把 spinner 关掉并渲染选项，
+         * 钉钉真机上，已完成卡片不接受回退，也不接受 CONFIRMING 这类中间枚举；
+         * 这里沿用此前验证过的 PROCESSING，只把 spinner 关掉并渲染选项，
          * 下一轮回调直接对同一个 outTrackId 继续 update。
          */
         if (finalState.clarify) {
-          await this.putUpdate(cloneRichState(finalState), A2UI_STATUS.confirming, false, null)
+          await this.putUpdate(cloneRichState(finalState), A2UI_STATUS.processing, false, null)
           rememberClarifyCard(this.cardInstanceId, finalState.clarify)
           if (summary) {
             try {

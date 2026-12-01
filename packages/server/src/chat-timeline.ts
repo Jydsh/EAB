@@ -42,7 +42,34 @@ export interface AgentTimelineToolItem {
   name: string
 }
 
-export type AgentTimelineItem = AgentTimelineReasoningItem | AgentTimelineProgressItem | AgentTimelineToolItem
+/**
+ * 引导式澄清节点：提问不是一段正文，也不是独立消息，而是本回合时序里的一个
+ * “等待用户作答”的动作。选项卡片挂在该节点下，用户提交后节点状态改为 answered。
+ */
+export interface AgentTimelineClarifyItem {
+  kind: 'clarify'
+  id: string
+  seq: number
+  round: number
+  atMs: number
+  answerOffset: number
+  text: string
+  label?: string
+  /** pending=等用户作答；answered=已提交；cancelled=用户退出或回合中断。 */
+  state: 'pending' | 'answered' | 'cancelled'
+  /** 多题卡中的题号；单题缺省为 1。 */
+  step?: number
+  /** 本次题组总题数；单题为 1。 */
+  total?: number
+  /** guide=引导分步向导；quiz=测验/题组。 */
+  mode?: 'guide' | 'quiz'
+}
+
+export type AgentTimelineItem =
+  | AgentTimelineReasoningItem
+  | AgentTimelineProgressItem
+  | AgentTimelineToolItem
+  | AgentTimelineClarifyItem
 
 export interface AgentTimelineReasoningInput {
   /** 未标注时默认 reasoning；工具前的过程话传 progress。 */

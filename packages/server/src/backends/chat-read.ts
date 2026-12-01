@@ -42,7 +42,8 @@ export class SqliteChatReadSource implements ChatReadSource {
   async list(query: ChatSessionListQuery): Promise<ChatSessionListPage> {
     const rows = this.db
       .prepare(
-        `SELECT id, title, source, space_kind, space_id, project_mode, created_at, updated_at, last_message_at, last_read_at,
+        `SELECT id, title, source, space_kind, space_id, project_mode, environment, device_id,
+                created_at, updated_at, last_message_at, last_read_at, pinned_at,
                 EXISTS(
                   SELECT 1 FROM chat_messages m
                    WHERE m.session_id = chat_sessions.id
@@ -51,7 +52,8 @@ export class SqliteChatReadSource implements ChatReadSource {
                 ) AS unread
            FROM chat_sessions
           WHERE company_id = ? AND user_id = ? AND deleted_at IS NULL
-          ORDER BY COALESCE(last_message_at, updated_at) DESC, created_at DESC LIMIT ?`,
+          ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC,
+                   COALESCE(last_message_at, updated_at) DESC, created_at DESC LIMIT ?`,
       )
       .all(query.companyId, query.userId, query.limit) as unknown as Array<Record<string, unknown>>
     return { sessions: rows, source: this.id }

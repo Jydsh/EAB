@@ -77,6 +77,8 @@ export interface ChatSubflowEvent {
     | 'report'
     | 'question'
     | 'guidance'
+    | 'parent_reasoning'
+    | 'parent_reply'
     | 'done'
   childId?: string
   key?: string
@@ -124,6 +126,9 @@ function statusOf(event: ChatSubflowEvent): ChatSubflowStatus {
     case 'assign':
     case 'spawn':
       return 'running'
+    case 'parent_reasoning':
+    case 'parent_reply':
+      return 'waiting'
     default:
       return 'running'
   }
@@ -315,6 +320,16 @@ export function applySubflowEvent(
   if (event.action === 'guidance') {
     appendAnswer(branch, event, atMs, '回应', false)
     appendStatus(branch, '继续处理任务中', atMs, 'running')
+    return branch
+  }
+  // 父子对话是双向的：子 Agent 提问后，父 Agent 的思考与答复也要留在
+  // 这个分支里，而不是只存在于一次内部唤醒轮或 agent_task 的 prompt 中。
+  if (event.action === 'parent_reasoning') {
+    appendAnswer(branch, event, atMs, '父思考', true)
+    return branch
+  }
+  if (event.action === 'parent_reply') {
+    appendAnswer(branch, event, atMs, '父回答', false)
     return branch
   }
   if (event.action === 'report') {

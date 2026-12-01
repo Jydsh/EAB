@@ -1038,18 +1038,22 @@ function stopDesktopBridge() {
 }
 
 function normalizeChatUrl(raw) {
-  const text = String(raw || '').trim()
+  let text = String(raw || '').trim()
   if (!text) throw new Error('请填写 EAB 服务地址')
+  // 允许直接填 IP:端口 或域名，默认按 http 处理；桌面端主要跑在内网。
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)) text = `http://${text}`
   let parsed
   try {
     parsed = new URL(text)
   } catch {
-    throw new Error('地址格式不正确，需要以 http:// 或 https:// 开头')
+    throw new Error('地址格式不正确，请填写例如 http://192.168.1.13:8787/chat')
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('只支持 http/https 地址')
   }
-  if (parsed.username || parsed.password) throw new Error('地址不能包含账号密码')
+  if (parsed.username || parsed.password) {
+    throw new Error('地址不能包含账号密码')
+  }
   if (parsed.pathname === '/' || parsed.pathname === '') {
     parsed.pathname = '/chat'
   }
@@ -1058,6 +1062,134 @@ function normalizeChatUrl(raw) {
   }
   return parsed.href
 }
+
+/** 把 Chromium / fetch 的底层错误翻译成用户能照着排查的一句话。 */
+function describeConnectionFailure(raw) {
+  const cause = raw?.cause
+  const text = [
+    raw?.message,
+    raw?.code,
+    cause?.message,
+    cause?.code,
+    cause?.errno,
+  ].filter(Boolean).join(' ').trim()
+  if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(text)) {
+    return '目标端口拒绝连接。EAB 服务可能没有启动，或地址里的端口不正确。'
+  }
+  if (/ERR_NAME_NOT_RESOLVED|ENOTFOUND/i.test(text)) {
+    return '找不到这个主机名。请检查服务器 IP、域名或当前网络。'
+  }
+  if (/ERR_INTERNET_DISCONNECTED|ENETUNREACH|EHOSTUNREACH/i.test(text)) {
+    return '当前电脑没有连上网络，或无法到达这个内网地址。'
+  }
+  if (/ERR_TIMED_OUT|ETIMEDOUT|abort/i.test(text)) {
+    return '连接超时。请确认服务器在线，以及防火墙是否允许这个端口。'
+  }
+  if (/ERR_CERT|CERT_|certificate/i.test(text)) {
+    return 'HTTPS 证书校验失败。请检查证书域名、有效期，或改用管理员提供的正确地址。'
+  }
+  // Chromium 的原始文案通常以 ERR_XXX (-102) 开头，保留后半句更有用。
+  return text.replace(/^ERR_[A-Z0-9_]+(?:\s*\(-?\d+\))?\s*/i, '') || '无法连接到 EAB 服务'
+}
+
+/**
+ * 桌面端只探测公开健康检查，不登录、不读取业务数据。
+ * 用于设置页给出“服务可达 / 版本号”，避免用户保存一个完全不通的地址。
+ */
+async function probeDesktopServer(rawUrl) {
+  let normalized = ''
+  try {
+    normalized = normalizeChatUrl(rawUrl)
+  } catch (error) {
+    return { ok: false, reachable: false, url: '', error: error.message, code: 'INVALID_URL' }
+  }
+  let healthUrl
+  try {
+    const parsed = new URL(normalized)
+    const basePath = parsed.pathname.replace(/\/chat(?:\.html)?$/i, '')
+    healthUrl = new URL(`${basePath || ''}/api/health`, parsed.origin)
+  } catch {
+    return { ok: false, reachable: false, url: normalized, error: '地址格式不正确', code: 'INVALID_URL' }
+  }
+  const startedAt = Date.now()
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 4500)
+  timer.unref?.()
+  try {
+    const response = await fetch(healthUrl, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      signal: controller.signal,
+      cache: 'no-store',
+    })
+    const latencyMs = Date.now() - startedAt
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    const detail = payload?.data && typeof payload.data === 'object' ? payload.data : payload
+    if (!response.ok) {
+      return {
+        ok: false,
+        reachable: true,
+        status: response.status,
+        latencyMs,
+        url: normalized,
+        error: `服务返回 HTTP ${response.status}，健康检查接口不可用。`,
+        code: 'HTTP_STATUS',
+      }
+    }
+    // 健康检查在两个入口都会返回 200；用端口字段识别“管理端口被当成员工工作台”。
+    try {
+      const parsed = new URL(normalized)
+      const actualPort = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80))
+      const chatPort = Number(detail?.chatPort)
+      const adminPort = Number(detail?.adminPort)
+      if (Number.isFinite(chatPort) && Number.isFinite(adminPort) && actualPort === adminPort && actualPort !== chatPort) {
+        const suggested = new URL(normalized)
+        suggested.port = String(chatPort)
+        return {
+          ok: false,
+          reachable: true,
+          status: response.status,
+          latencyMs,
+          url: normalized,
+          version: String(detail?.version || ''),
+          code: 'WRONG_ENTRY',
+          suggestedUrl: suggested.toString(),
+          error: `当前地址是管理控制台端口（${adminPort}），员工工作台在 ${suggested.toString()}。请改用员工对话端口。`,
+        }
+      }
+    } catch {
+      // 端口字段缺失或 URL 异常时按健康检查通过处理。
+    }
+    return {
+      ok: true,
+      reachable: true,
+      status: response.status,
+      latencyMs,
+      url: normalized,
+      version: String(detail?.version || ''),
+      code: '',
+      error: '',
+    }
+  } catch (error) {
+    const code = String(error?.cause?.code || error?.code || '')
+    return {
+      ok: false,
+      reachable: false,
+      url: normalized,
+      latencyMs: Date.now() - startedAt,
+      error: describeConnectionFailure(error),
+      code,
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 
 function readConfiguredChatUrl() {
   const fromEnv = String(process.env.EAB_DESKTOP_URL || '').trim()
@@ -2609,21 +2741,112 @@ function destroyAllViews() {
   browserViews.clear()
 }
 
+async function loadSetupPage(options = {}) {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  const state = ['first-run', 'settings', 'error'].includes(options.state) ? options.state : 'first-run'
+  await mainWindow.loadFile(path.join(here, 'setup.html'), {
+    query: {
+      state,
+      target: String(options.target || chatUrl || ''),
+      reason: String(options.reason || ''),
+      message: String(options.message || ''),
+      returnable: options.returnable === false ? '0' : '1',
+    },
+  })
+}
+
+async function readLoadedPageText(maxChars = 2000) {
+  if (!mainWindow || mainWindow.isDestroyed()) return ''
+  try {
+    const text = await mainWindow.webContents.executeJavaScript(
+      `(() => String(document.body ? document.body.innerText : '').slice(0, ${Number(maxChars) || 2000}))()`,
+      true,
+    )
+    return String(text || '')
+  } catch {
+    return ''
+  }
+}
+
+/** 页面能打开、但服务返回 404/403/500 等错误页时，同样回到可操作的连接配置页。 */
+function describeWorkspaceEntryFailure(status, body) {
+  const text = String(body || '')
+  if (/管理控制台端口|管理端口/.test(text)) {
+    return {
+      reason: 'wrong-entry',
+      message: '当前地址是 EAB 管理控制台端口，只提供管理后台，不提供员工工作台。请向管理员确认员工对话端口的地址后再修改。',
+    }
+  }
+  if (/员工对话端口/.test(text)) {
+    return {
+      reason: 'wrong-entry',
+      message: '当前地址是员工对话端口，不能打开管理控制台。请填写员工工作台地址。',
+    }
+  }
+  if (/EAB_NOT_FOUND/.test(text)) {
+    return {
+      reason: 'wrong-entry',
+      message: `这个地址没有提供员工工作台页面（HTTP ${status}）。请确认端口和路径是否对应员工端入口。`,
+    }
+  }
+  if (status === 401 || status === 403) {
+    return {
+      reason: 'auth-error',
+      message: `服务端拒绝访问（HTTP ${status}）。请确认地址正确，并重新登录后再试。`,
+    }
+  }
+  if (status >= 500) {
+    return {
+      reason: 'server-error',
+      message: `EAB 服务返回 HTTP ${status}，服务可能正在启动或后端异常，请稍后重试。`,
+    }
+  }
+  return {
+    reason: 'wrong-entry',
+    message: `EAB 服务返回 HTTP ${status}，没有提供可用的员工工作台页面。`,
+  }
+}
+
 async function loadChatPage() {
   if (!mainWindow || mainWindow.isDestroyed()) return
   if (!chatUrl) {
-    await mainWindow.loadFile(path.join(here, 'setup.html'))
+    await loadSetupPage({ state: 'first-run', returnable: false })
     return
   }
   destroyAllViews()
-  await mainWindow.loadURL(chatUrl).catch((err) => {
-    const message = String(err?.message || err)
-    return mainWindow.loadURL(
-      `data:text/html;charset=utf-8,${encodeURIComponent(
-        `<body style="font-family:system-ui;padding:40px;color:#333"><h2>连接 EAB 服务失败</h2><p>当前地址：${chatUrl}</p><p>请确认服务已启动、网络可达，然后在桌面窗口里重新配置服务器。</p><pre>${message}</pre></body>`,
-      )}`,
-    )
-  })
+  let httpStatus = 0
+  const onNavigate = (_event, _url, responseCode) => {
+    const code = Number(responseCode)
+    if (Number.isFinite(code) && code > 0) httpStatus = code
+  }
+  mainWindow.webContents.on('did-navigate', onNavigate)
+  try {
+    await mainWindow.loadURL(chatUrl)
+  } catch (err) {
+    const message = describeConnectionFailure(err)
+    await loadSetupPage({
+      state: 'error',
+      target: chatUrl,
+      message,
+      returnable: false,
+    })
+    return
+  } finally {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.removeListener('did-navigate', onNavigate)
+    }
+  }
+  if (httpStatus >= 400) {
+    const body = await readLoadedPageText()
+    const failure = describeWorkspaceEntryFailure(httpStatus, body)
+    await loadSetupPage({
+      state: 'error',
+      target: chatUrl,
+      reason: failure.reason,
+      message: failure.message,
+      returnable: false,
+    })
+  }
 }
 
 async function createWindow() {
@@ -2740,11 +2963,23 @@ ipcMain.handle('eab:save-server', async (_event, rawUrl) => {
 ipcMain.handle('eab:open-server-settings', async () => {
   if (!mainWindow || mainWindow.isDestroyed()) return { opened: false }
   destroyAllViews()
-  await mainWindow.loadFile(path.join(here, 'setup.html'))
+  await loadSetupPage({
+    state: 'settings',
+    target: chatUrl,
+    returnable: Boolean(chatUrl),
+  })
   return { opened: true }
 })
 
-ipcMain.handle('eab:get-server', () => ({ serverUrl: chatUrl }))
+ipcMain.handle('eab:return-to-chat', async () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return { returned: false }
+  await loadChatPage()
+  return { returned: true }
+})
+
+ipcMain.handle('eab:test-server', async (_event, rawUrl) => probeDesktopServer(rawUrl))
+
+ipcMain.handle('eab:get-server', () => ({ serverUrl: chatUrl, returnable: Boolean(chatUrl) }))
 
 /**
  * 本地项目目录选择：文件夹选择框在桌面客户端所在机器弹出，

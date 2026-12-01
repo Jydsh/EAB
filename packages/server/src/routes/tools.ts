@@ -40,9 +40,13 @@ import {
   completeToolOperation,
   failToolOperation,
   resolveToolOperationKey,
+  type ToolOperationEffect,
 } from '../tool-idempotency.js'
 import { retrieveExternalKb } from '../kb-external.js'
 import { getDocAsset } from '../kb-assets.js'
+import { classifyRuntimeError } from '../error-classifier.js'
+import { breakerKey, runtimeBreaker } from '../breaker-registry.js'
+import { endSpan, startSpan } from '../runtime-trace.js'
 import { executePluginTool, pluginToolCatalogFor, pluginToolSpecsFor, pluginToolSpecsForQuery, prefersPersonalPluginTools, resolvePluginToolByCatalogId, invalidatePluginToolSpecsEverywhere } from '../plugin-tools.js'
 import { mcpToolSpecsFor, resolveMcpToolForActor } from '../mcp-registry.js'
 import { hasUsableA2APeers, delegateA2ATask, cancelA2ADelegation } from '../a2a-registry.js'
@@ -233,6 +237,10 @@ export interface ToolExecutionContext {
   turnId?: string
   /** 当前 Agent run 的 trace id；A2A 远端任务沿用它回写映射 */
   traceId?: string
+  /** 运行时 span 归属的根 trace id；子 Agent 的 runId 不同于根 traceId */
+  runtimeTraceId?: string
+  /** 当前 Agent 回合的父 span id；工具 span 挂到 turn/agent span 下 */
+  traceParentId?: string
   /** 调用方显式提供的幂等键，优先于 turnId */
   idempotencyKey?: string
   /**
@@ -249,6 +257,8 @@ export interface ToolExecutionContext {
   desktopOrigin?: boolean
   /** 当前子 Agent 的任务行；只有子 Agent 轮次才有，用于产物登记 */
   agentTaskId?: string
+  /** 当前主 Agent 正在执行的 WorkTask；计划写入和产物登记都挂到它上面。 */
+  workTaskId?: string
   /** 当前会话的团队存储；产物登记和 trace 归属都从这里取 */
   agentTeam?: AgentTeamStore
   /**
@@ -709,7 +719,7 @@ export const TOOLS: readonly ToolDef[] = [
       },
       steps: {
         type: 'array',
-        description: `步骤数组，1–${AGENT_PLAN_MAX_STEPS} 项；每项含 title，可选 detail、owner、status、phase`,
+        description: `步骤数组，1–${AGENT_PLAN_MAX_STEPS} 项；每项含 title，可选 detail、owner、status、phase、acceptance`,
         required: true,
         minItems: 1,
         maxItems: AGENT_PLAN_MAX_STEPS,
@@ -729,6 +739,10 @@ export const TOOLS: readonly ToolDef[] = [
               type: 'string',
               description: '可选：任务阶段。工程/交付类任务按需求、设计、开发、测试、验收标阶段；普通事务不要强行套用',
               enum: [...AGENT_PLAN_PHASES],
+            },
+            acceptance: {
+              type: 'string',
+              description: '可选：这一步的验收标准，写成可观察/可核对的结果；工作任务会逐条核对。',
             },
           },
           required: ['title'],
@@ -778,7 +792,7 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       tasks: {
         type: 'string',
-        description: 'JSON 数组字符串；每项必填 prompt（目标/输入/约束/验收，≤150 字），可选 key、role（producer/critic/researcher/builder/worker）、title、parentKey、acceptance、pinned、modelId、retries、budget（{maxTokens,maxDurationMs,maxRounds}，只能收紧岗位卡上限）',
+        description: 'JSON 数组字符串；每项必填 prompt（目标/输入/约束/验收，≤150 字），可选 key、role（producer/critic/researcher/builder/worker）、title、parentKey、acceptance、pinned、modelId、retries、budget（一般省略；仅在用户明确要求收紧时填 {maxTokens,maxDurationMs,maxRounds}，服务端会抬到最小安全线）',
         required: true,
       },
       background: {
@@ -2533,6 +2547,7 @@ function parsePlanStepsArgument(raw: unknown): AgentPlanStepInput[] {
       owner: record.owner === undefined ? undefined : String(record.owner),
       status: record.status === undefined ? undefined : String(record.status) as AgentPlanStepStatus,
       phase: record.phase === undefined ? undefined : String(record.phase) as AgentPlanPhase,
+      acceptance: record.acceptance === undefined ? undefined : String(record.acceptance),
     }
   })
 }
@@ -2746,17 +2761,26 @@ export async function executeTool(
     })
   }
 
+  // 连续瞬时失败先把同类调用挡住，避免每轮都重新撞同一个坏依赖。
+  // 写工具在 open 期间同样 fail-closed；冷却结束后只放一个半开探针。
+  const toolKey = breakerKey.tool(tool.id, actor.subject.companyId)
+  const breakerDecision = runtimeBreaker.canAttempt(toolKey)
+  if (!breakerDecision.allowed) {
+    throw new EabError(EC.RATE_LIMITED, `工具「${tool.name}」连续失败，正在熔断冷却`, {
+      details: { toolId: tool.id, retryAfterMs: breakerDecision.retryAfterMs },
+      hint: '稍后会自动放行一个探针；现在请换用其他工具或先缩小任务范围。',
+    })
+  }
+
   // 高危工具先过审批门禁，再抢并发名额和资源锁：等待审批时不能占着工具槽位，
   // 否则一个没人点的审批会把整类工具卡死。
-  if (requiresToolApprovalForArgs(tool, args)) {
-    const mode: ToolApprovalMode =
-      context.approval ?? (process.env.NODE_ENV === 'test' ? 'bypass' : 'defer')
-    const terminalApprovalMode = tool.id === 'terminal'
-      ? resolveTerminalApprovalMode(deps.db, context.sessionId, context.terminalApprovalMode)
-      : undefined
+  const approvalMode: ToolApprovalMode =
+    context.approval ?? (process.env.NODE_ENV === 'test' ? 'bypass' : 'defer')
+  const operationApprovalMode = resolveTerminalApprovalMode(deps.db, context.sessionId, context.terminalApprovalMode)
+  if (requiresToolApprovalForArgs(tool, args) || operationApprovalMode === 'always') {
     await ensureToolApproval(deps.db, actor.subject, tool, args, {
-      mode,
-      terminalApprovalMode,
+      mode: approvalMode,
+      terminalApprovalMode: operationApprovalMode,
       approvalId: context.approvalId,
       toolName: tool.name,
       messageId: context.messageId,
@@ -2788,6 +2812,7 @@ export async function executeTool(
     }
   } catch (error) {
     recordToolRun(tool.id, Date.now() - startedAt, 'failed', 0)
+    runtimeBreaker.noteFailure(toolKey, 'resource')
     if (error instanceof SemaphoreTimeoutError) {
       throw new EabError(EC.RATE_LIMITED, '工具并发已满，等待超时，请稍后重试', {
         details: { toolId: tool.id, timeoutMs: error.timeoutMs },
@@ -2839,6 +2864,11 @@ export async function executeTool(
         idempotencyKey: context.idempotencyKey,
       })
     : null
+  const effectScope: ToolOperationEffect = tool.id.startsWith('a2a.') || tool.id.startsWith('web.') || tool.id === 'browser'
+    ? 'external'
+    : tool.concurrency === 'write' || tool.concurrency === 'exclusive'
+      ? 'write'
+      : 'read'
   let operationId: string | null = null
   if (operationKey) {
     let start: ReturnType<typeof beginToolOperation>
@@ -2849,6 +2879,7 @@ export async function executeTool(
         userId: actor.subject.userId,
         toolId: tool.id,
         key: operationKey,
+        effectScope,
       })
     } catch (error) {
       // 幂等表写入失败时不能把资源锁/工具名额留在手里。
@@ -2860,15 +2891,27 @@ export async function executeTool(
     if (start.kind === 'replay') {
       release?.()
       toolRelease?.()
+      runtimeBreaker.noteSuccess(toolKey)
       recordToolRun(tool.id, Date.now() - startedAt, 'replay', lockWaitMs)
       return start.result
     }
     if (start.kind === 'busy') {
       release?.()
       toolRelease?.()
+      runtimeBreaker.noteFailure(toolKey, 'resource')
       recordToolRun(tool.id, Date.now() - startedAt, 'failed', lockWaitMs)
       throw new EabError(EC.CONFLICT, '同一操作正在执行，请稍后重试', {
         details: { toolId: tool.id, retryAfterMs: start.retryAfterMs },
+      })
+    }
+    if (start.kind === 'reconcile') {
+      release?.()
+      toolRelease?.()
+      runtimeBreaker.noteFailure(toolKey, 'unknown_side_effect')
+      recordToolRun(tool.id, Date.now() - startedAt, 'failed', lockWaitMs)
+      throw new EabError(EC.CONFLICT, start.message, {
+        hint: '先让用户核对外部系统或工作区里的实际结果；确认未生效后才能换一个幂等键重试。',
+        details: { toolId: tool.id, needsReconcile: true, operationId: start.id },
       })
     }
     operationId = start.id
@@ -2887,6 +2930,20 @@ export async function executeTool(
   }
 
   let toolStatus: 'ok' | 'failed' = 'ok'
+  let toolErrorClass: string | null = null
+  const toolTraceId = context.runtimeTraceId ?? context.traceId
+  const toolSpanId = toolTraceId
+    ? startSpan(deps.db, {
+        traceId: toolTraceId,
+        parentSpanId: context.traceParentId ?? null,
+        runId: context.traceId ?? null,
+        kind: 'tool',
+        name: tool.name,
+        toolId: tool.id,
+        effectScope,
+        attrs: { channel: context.channel ?? null, lockWaitMs },
+      })
+    : null
   let webAudit: { toolId: WebToolId; detail: Record<string, unknown> } | null = null
   try {
     let result: unknown
@@ -2952,6 +3009,7 @@ export async function executeTool(
         traceId: context.traceId ?? null,
         planKey: args.planKey === undefined ? null : String(args.planKey),
         title: args.title === undefined ? null : String(args.title),
+        taskId: context.workTaskId ?? null,
         steps: parsePlanStepsArgument(args.steps),
       })
       break
@@ -6202,18 +6260,31 @@ export async function executeTool(
       auditWebTool(deps, actor, webAudit.toolId, webAudit.detail, 'success', startedAt, context)
     }
     if (operationId) completeToolOperation(deps.db, operationId, result)
+    runtimeBreaker.noteSuccess(toolKey)
     return result
   } catch (error) {
     toolStatus = 'failed'
+    const errorClass = classifyRuntimeError(error, { kind: 'tool', effect: effectScope })
+    toolErrorClass = errorClass.category
+    runtimeBreaker.noteFailure(toolKey, errorClass.category)
     if (webAudit) {
       auditWebTool(deps, actor, webAudit.toolId, webAudit.detail, 'failure', startedAt, context, error)
     }
-    if (operationId) failToolOperation(deps.db, operationId, error)
+    if (operationId) {
+      failToolOperation(deps.db, operationId, error, Date.now(), {
+        unknownSideEffect: errorClass.category === 'unknown_side_effect',
+        effectScope,
+      })
+    }
     throw error
   } finally {
     release?.()
     toolRelease?.()
     recordToolRun(tool.id, Date.now() - startedAt, toolStatus, lockWaitMs)
+    endSpan(deps.db, toolSpanId, {
+      status: toolStatus === 'ok' ? 'ok' : 'error',
+      errorClass: toolErrorClass,
+    })
   }
 }
 

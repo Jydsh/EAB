@@ -34,7 +34,7 @@ import { startRetention } from './retention.js'
 import { pruneWorkspaceRecycle, workspaceRootFor } from './workspace-recycle.js'
 import { sweepOrphanAgentRuns, sweepSuspendedRuns } from './agent-runtime.js'
 import { recoverInterruptedAgentTasks } from './agent-team.js'
-import { startRestartTaskWakeRecovery } from './routes/chat.js'
+import { resumeInterruptedChatRuns, startRestartTaskWakeRecovery } from './routes/chat.js'
 import { startScheduleWorker } from './schedule.js'
 import { startOrgSyncScheduler } from './org-sync-scheduler.js'
 import { startMemoryMaintenance } from './memory-maintenance.js'
@@ -45,6 +45,7 @@ import { reloadPluginHosts } from './plugin-host.js'
 import { setPluginModelVisibilityResolver, setPluginModelsChangedListener, startPluginModelCatalogSync } from './plugin-models.js'
 import { setPluginRoot } from './plugins.js'
 import { startPluginToolSpecsCacheInvalidation } from './plugin-tools.js'
+import { pluginSandboxCapacitySummary } from './plugin-sandbox-capacity.js'
 import { checkForUpdate } from './update.js'
 import { acquireProcessLock, type ProcessLock } from './process-lock.js'
 import { applyNetworkToConfig, type NetworkTarget } from './network-settings.js'
@@ -136,6 +137,7 @@ try {
 } catch (error) {
   console.warn(`[eab] 插件工具缓存失效订阅失败：${(error as Error).message}`)
 }
+console.log(`[eab:boot] ${pluginSandboxCapacitySummary()}`)
 
 /**
  * 僵尸 Agent 运行记录：
@@ -501,6 +503,20 @@ await Promise.all([
   apps.console.listen({ host: config.host, port: config.adminPort }),
 ])
 console.log('[eab:boot] 监听完成')
+
+/**
+ * R2：监听完成后再续跑中断的网页回合。
+ * 不阻塞端口就绪；续跑结果直接写 chat_messages，用户刷新/重连即可看到。
+ */
+if (!config.multiInstance) {
+  setTimeout(() => {
+    void resumeInterruptedChatRuns(deps).then((count) => {
+      if (count > 0) console.log(`[eab] 已从检查点续跑 ${count} 个中断的网页回合`)
+    }).catch((error) => {
+      console.warn(`[eab] 续跑中断回合失败：${(error as Error).message}`)
+    })
+  }, 3_000)
+}
 
 /**
  * 渠道长连接必须在插件宿主加载之前启动。

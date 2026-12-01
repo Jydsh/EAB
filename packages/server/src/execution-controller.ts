@@ -8,7 +8,7 @@
  * 不调用模型裁判，也不根据内容猜“该不该停”；所有判断都是计数和时钟。
  */
 
-export type ExecutionStopReason = 'rounds' | 'duration' | 'tool_calls' | 'reasoning' | 'tokens'
+export type ExecutionStopReason = 'rounds' | 'duration' | 'tool_calls' | 'reasoning' | 'tokens' | 'cost' | 'no_progress'
 
 export interface ExecutionStop {
   readonly reason: ExecutionStopReason
@@ -47,6 +47,8 @@ const REASON_TEXT: Record<ExecutionStopReason, string> = {
   tool_calls: '达到本回合工具调用次数上限',
   reasoning: '达到本轮思考字数上限',
   tokens: '达到本任务 token 上限',
+  cost: '达到本回合成本上限',
+  no_progress: '长时间没有新的进展',
 }
 
 export function createExecutionController(config: ExecutionBudgetConfig) {

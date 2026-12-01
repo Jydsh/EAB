@@ -225,6 +225,14 @@ const state = {
   skillGovernanceOpen: false,
   skillSearch: '',
   skillPersonalSearch: '',
+  /** 系统 → 并发与队列：链路状态筛选、当前详情与请求序号 */
+  traceStatus: '',
+  traceId: '',
+  traceDetail: null,
+  traceRequestSeq: 0,
+  /** 桌面分发：当前平台列表、列表 / 卡片布局 */
+  desktopReleaseTab: 'windows-x64',
+  desktopReleaseLayout: 'list',
 }
 
 const PAGES = {
@@ -249,6 +257,7 @@ const PAGES = {
   system: { title: '系统', sub: '运行状态与系统更新', render: () => loadSys() },
   extra: { title: '插件管理', sub: '安装、启停、页面与工具', render: () => loadPlugins() },
   skills: { title: '技能管理', sub: '安装、启停、风险扫描与隔离记录', render: () => loadSkillsPage() },
+  desktopReleases: { title: '桌面分发', sub: '安装包上传、启停、版本与下载入口', render: () => loadDesktopReleases() },
 }
 
 
@@ -12006,6 +12015,16 @@ async function openModelModal(model, providers, roles) {
       </section>
       <section class="models-form-section">
         <div class="models-form-section-head">
+          <strong>成本与计费</strong>
+          ${fieldInfo('按供应商实际报价填写，用于回合成本估算与额度拦截；留空按 0 处理，只记账不拦截。')}
+        </div>
+        <div class="form-cols">
+          <label class="field"><span>输入单价 <em>元 / 百万 token</em> ${fieldInfo('prompt token 单价；例如每百万 token 3 元填 3。')}</span><input id="m-price-input" type="number" min="0" step="0.0001" value="${model ? Number(model.inputPriceMicrosPerMillion || 0) / 1_000_000 : ''}" placeholder="留空按 0" /></label>
+          <label class="field"><span>输出单价 <em>元 / 百万 token</em> ${fieldInfo('completion token 单价；例如每百万 token 6 元填 6。')}</span><input id="m-price-output" type="number" min="0" step="0.0001" value="${model ? Number(model.outputPriceMicrosPerMillion || 0) / 1_000_000 : ''}" placeholder="留空按 0" /></label>
+        </div>
+      </section>
+      <section class="models-form-section">
+        <div class="models-form-section-head">
           <strong>思考选项</strong>
           ${fieldInfo('开放后，员工可在对话输入框旁切换档位；每行对应模型真实支持的 reasoning_effort 或输出预算，不是提示词。')}
         </div>
@@ -12388,6 +12407,8 @@ async function openModelModal(model, providers, roles) {
       maxContext: overlay.querySelector('#m-context').value ? Number(overlay.querySelector('#m-context').value) : null,
       maxOutputTokens: overlay.querySelector('#m-output').value ? Number(overlay.querySelector('#m-output').value) : null,
       contextCompression: overlay.querySelector('#m-compress').checked,
+      inputPriceMicrosPerMillion: Math.round(Number(overlay.querySelector('#m-price-input').value || 0) * 1_000_000),
+      outputPriceMicrosPerMillion: Math.round(Number(overlay.querySelector('#m-price-output').value || 0) * 1_000_000),
       config,
       roles: [...overlay.querySelectorAll('[data-mrole]:checked')].map((el) => el.dataset.mrole),
     }
@@ -13282,6 +13303,12 @@ async function loadModels() {
       if (!value) return '—'
       return value >= 1024 ? `${Number((value / 1024).toFixed(1))}K` : String(value)
     }
+    const formatModelPrice = (model) => {
+      const input = Number(model.inputPriceMicrosPerMillion || 0) / 1_000_000
+      const output = Number(model.outputPriceMicrosPerMillion || 0) / 1_000_000
+      if (!input && !output) return '未配置单价'
+      return `¥${input.toFixed(2)} / ¥${output.toFixed(2)} 每百万 token`
+    }
     const modelRowHtml = (model) => {
       const caps = modelCapabilitySummary(model.tags)
       const type = modelTypeOf(model.tags)
@@ -13314,6 +13341,7 @@ async function loadModels() {
           <div class="models-model-cell">
             <strong>${esc(model.name)}${readonly ? '<span class="models-source-tag">插件</span>' : ''}${thinkTag}</strong>
             <span class="mono models-model-key">${esc(model.modelKey)}</span>
+            ${readonly ? '' : `<span class="desc">${formatModelPrice(model)}</span>`}
           </div>
         </td>
         <td class="col-model-provider">
@@ -14333,6 +14361,179 @@ function bindBootConfigPanel() {
   }
 }
 
+const TRACE_STATUS = {
+  ok: { label: '成功', pill: 'ok' },
+  error: { label: '失败', pill: 'warn' },
+  running: { label: '运行中', pill: 'warn' },
+  cancelled: { label: '已取消', pill: '' },
+}
+
+const TRACE_KIND = {
+  turn: '回合',
+  agent: '子 Agent',
+  model: '模型',
+  tool: '工具',
+  plugin: '插件',
+  approval: '审批',
+}
+
+function traceStatusHtml(status) {
+  const meta = TRACE_STATUS[status] ?? { label: status || '未知', pill: '' }
+  return `<span class="pill ${meta.pill}">${esc(meta.label)}</span>`
+}
+
+function traceTimeText(ms) {
+  const value = Number(ms)
+  if (!Number.isFinite(value) || value <= 0) return '—'
+  return new Date(value).toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+function traceMsText(ms) {
+  const value = Number(ms)
+  if (!Number.isFinite(value) || value < 0) return '—'
+  if (value >= 1000) return `${(value / 1000).toFixed(value >= 10000 ? 1 : 2)}s`
+  return `${Math.round(value)}ms`
+}
+
+function traceCostText(micros) {
+  const value = Number(micros)
+  if (!Number.isFinite(value) || value <= 0) return '—'
+  return `¥${(value / 1000000).toFixed(4)}`
+}
+
+function traceListHtml(rows) {
+  if (!rows.length) {
+    return `<div class="trace-empty">近 7 天还没有链路记录。发一条消息后，这里会自动出现回合、模型、工具和子 Agent 的耗时树。</div>`
+  }
+  return `<div class="table-scroll">
+    <table class="data trace-table">
+      <thead><tr><th>时间 / 来源</th><th>状态</th><th>耗时</th><th>调用构成</th><th>Token</th><th>成本</th><th>错误</th></tr></thead>
+      <tbody>
+        ${rows.map((row) => {
+          const selected = row.id === state.traceId
+          return `<tr class="${selected ? 'is-selected' : ''}">
+            <td>
+              <button class="link-btn mono" type="button" data-trace-id="${esc(row.id)}">${esc(traceTimeText(row.startedAt))}</button>
+              <div class="desc">${esc(row.source || 'chat')} · 根 run ${esc(String(row.rootRunId || '').slice(0, 8))}</div>
+            </td>
+            <td>${traceStatusHtml(row.status)}</td>
+            <td>${row.status === 'running' ? '进行中' : traceMsText(row.durationMs ?? 0)}</td>
+            <td>${fmtNum(row.modelCalls ?? 0)} / ${fmtNum(row.toolCalls ?? 0)} / ${fmtNum(row.pluginCalls ?? 0)} / ${fmtNum(row.subagents ?? 0)}
+              <div class="desc">模型 / 工具 / 插件 / 子 Agent</div>
+            </td>
+            <td>${fmtNum((row.inputTokens ?? 0) + (row.outputTokens ?? 0))}<div class="desc">${fmtNum(row.inputTokens ?? 0)} 入 · ${fmtNum(row.outputTokens ?? 0)} 出</div></td>
+            <td>${esc(traceCostText(row.costMicros ?? 0))}</td>
+            <td>${row.errorClass ? `<span class="pill warn">${esc(row.errorClass)}</span>` : '—'}</td>
+          </tr>`
+        }).join('')}
+      </tbody>
+    </table>
+  </div>`
+}
+
+function traceSpanRows(detail) {
+  const traceStart = Number(detail.trace.startedAt) || 0
+  const spans = detail.spans ?? []
+  const byId = new Map(spans.map((span) => [span.id, span]))
+  const depthOf = (span, seen = new Set()) => {
+    if (!span.parentSpanId || seen.has(span.id)) return 0
+    const parent = byId.get(span.parentSpanId)
+    if (!parent) return 0
+    seen.add(span.id)
+    return Math.min(8, 1 + depthOf(parent, seen))
+  }
+  const endOf = (span) => Number(span.endedAt) || Number(span.startedAt) + Math.max(0, Number(span.durationMs) || 0) || Number(span.startedAt)
+  const totalEnd = Math.max(
+    traceStart + 1,
+    ...spans.map((span) => endOf(span)),
+    traceStart + (Number(detail.trace.durationMs) || 0),
+  )
+  const total = Math.max(1, totalEnd - traceStart)
+  return spans.map((span) => {
+    const left = Math.max(0, Math.min(97, ((Number(span.startedAt) - traceStart) / total) * 100))
+    const width = Math.max(2, Math.min(100 - left, ((endOf(span) - Number(span.startedAt)) / total) * 100))
+    return { ...span, depth: depthOf(span), left, width }
+  })
+}
+
+function traceDetailHtml(detail) {
+  const trace = detail.trace
+  const rows = traceSpanRows(detail)
+  const failureCounts = {}
+  for (const span of detail.spans ?? []) {
+    if (span.errorClass) failureCounts[span.errorClass] = (failureCounts[span.errorClass] ?? 0) + 1
+  }
+  const failureRows = Object.entries(failureCounts)
+  return `<div class="trace-detail-head">
+    <div>
+      <strong class="mono">${esc(trace.id)}</strong>
+      <div class="desc">根 run ${esc(trace.rootRunId)}${trace.sessionId ? ` · 会话 ${esc(String(trace.sessionId).slice(0, 12))}` : ''}</div>
+    </div>
+    <div class="panel-actions">${traceStatusHtml(trace.status)}<span class="pill">${esc(trace.source || 'chat')}</span></div>
+  </div>
+  <div class="kv-grid trace-kv">
+    <div><span>开始</span><strong>${esc(traceTimeText(trace.startedAt))}</strong></div>
+    <div><span>耗时</span><strong>${trace.status === 'running' ? '进行中' : traceMsText(trace.durationMs ?? 0)}</strong></div>
+    <div><span>调用</span><strong>${fmtNum(trace.modelCalls ?? 0)} 模型 · ${fmtNum(trace.toolCalls ?? 0)} 工具 · ${fmtNum(trace.pluginCalls ?? 0)} 插件 · ${fmtNum(trace.subagents ?? 0)} 子 Agent</strong></div>
+    <div><span>用量</span><strong>${fmtNum((trace.inputTokens ?? 0) + (trace.outputTokens ?? 0))} tokens</strong><span class="desc">${fmtNum(trace.inputTokens ?? 0)} 入 · ${fmtNum(trace.outputTokens ?? 0)} 出 · ${esc(traceCostText(trace.costMicros ?? 0))}</span></div>
+  </div>
+  ${failureRows.length ? `<div class="trace-failure-line">失败分类 ${failureRows.map(([key, value]) => `<span class="pill warn">${esc(key)} ${fmtNum(value)}</span>`).join('')}</div>` : ''}
+  <div class="trace-tree">
+    <div class="trace-tree-head"><span>Span 时间线</span><span class="desc">条宽按耗时，起点按相对时间；后台子 Agent 晚完成也会出现在这里。</span></div>
+    ${rows.length ? rows.map((span) => {
+      const kind = TRACE_KIND[span.kind] ?? span.kind
+      const identifiers = [span.modelId, span.toolId, span.effectScope].filter(Boolean).join(' · ')
+      return `<div class="trace-span-row">
+        <div class="trace-span-name" style="padding-left:${span.depth * 18}px">
+          <span class="trace-kind trace-kind-${esc(span.kind)}">${esc(kind)}</span>
+          <strong>${esc(span.name || span.modelId || span.toolId || '未命名')}</strong>
+          <div class="desc">${identifiers ? esc(identifiers) : traceStatusHtml(span.status)}</div>
+        </div>
+        <div class="trace-span-track" title="${esc(traceTimeText(span.startedAt))} · ${esc(traceMsText(span.durationMs ?? 0))}">
+          <span class="trace-span-bar trace-kind-bg-${esc(span.kind)}${span.status === 'error' ? ' is-error' : ''}" style="left:${span.left.toFixed(2)}%;width:${span.width.toFixed(2)}%"></span>
+        </div>
+        <div class="trace-span-meta">
+          <strong>${esc(traceMsText(span.durationMs ?? 0))}</strong>
+          <span class="desc">${span.ttftMs != null ? `首字 ${esc(traceMsText(span.ttftMs))}` : esc(TRACE_STATUS[span.status]?.label || span.status)}</span>
+          ${span.errorClass ? `<span class="pill warn">${esc(span.errorClass)}</span>` : ''}
+        </div>
+      </div>`
+    }).join('') : '<div class="trace-empty">这条链路还没有 span。</div>'}
+  </div>`
+}
+
+async function openTraceDetail(traceId) {
+  const host = $('#trace-detail')
+  if (!host || !traceId) return
+  const seq = (state.traceRequestSeq ?? 0) + 1
+  state.traceRequestSeq = seq
+  state.traceId = traceId
+  document.querySelectorAll('[data-trace-id]').forEach((button) => {
+    button.closest('tr')?.classList.toggle('is-selected', button.dataset.traceId === traceId)
+  })
+  host.innerHTML = '<div class="trace-empty">正在读取链路明细…</div>'
+  try {
+    const detail = await api(`/api/console/runtime/traces/${encodeURIComponent(traceId)}`)
+    if (seq !== state.traceRequestSeq || !host.isConnected) return
+    state.traceDetail = detail
+    host.innerHTML = traceDetailHtml(detail)
+  } catch (err) {
+    if (seq !== state.traceRequestSeq || !host.isConnected) return
+    state.traceDetail = null
+    host.innerHTML = stateBlockHtml({
+      tone: 'error',
+      title: '链路明细读取失败',
+      body: err?.message || '请稍后刷新重试',
+    })
+  }
+}
+
 async function loadSys() {
   const view = $('#view')
   renderLoading(view, '正在读取系统状态')
@@ -14353,6 +14554,18 @@ async function loadSys() {
     const update = await optional('系统更新', '/api/console/update')
     const concurrency = await optional('并发与队列', '/api/console/concurrency')
     const toolMetrics = await optional('工具指标', '/api/console/tool-metrics?days=7')
+    const traceMetrics = await optional('链路统计', '/api/console/runtime/trace-metrics?days=7')
+    const traceStatus = ['ok', 'error', 'running', 'cancelled'].includes(state.traceStatus) ? state.traceStatus : ''
+    const traceList = await optional(
+      '链路列表',
+      `/api/console/runtime/traces?limit=30${traceStatus ? `&status=${encodeURIComponent(traceStatus)}` : ''}`,
+    )
+    const traceRows = Array.isArray(traceList?.items) ? traceList.items : []
+    if (state.traceId && !traceRows.some((row) => row.id === state.traceId)) {
+      state.traceId = ''
+      state.traceDetail = null
+    }
+    const traceDetail = state.traceDetail?.trace?.id === state.traceId ? state.traceDetail : null
     const agentRuns = await optional('Agent 运行', '/api/console/agent-runs?limit=50')
     const mcp = await optional('MCP 工具', '/api/console/mcp')
     const a2a = await optional('A2A 任务', '/api/console/a2a')
@@ -14555,6 +14768,32 @@ async function loadSys() {
           </table>
         </div>
         <div class="desc" style="margin-top:8px">共 ${fmtNum(toolMetrics?.totalCalls ?? 0)} 次工具调用；出现「p95 集中在少数工具且明显偏大」时，才对那几个工具做两段式改造，不必整体重构回合循环。</div>
+        <div class="panel-head" style="margin-top:22px">
+          <div class="panel-title-line"><h2>链路追踪</h2>${hintBadge('链路说明', '一条根回合就是一条 trace：turn 下面挂模型、工具、插件、子 Agent 和审批 span；这里只显示结构与耗时，不复制正文、参数和工具结果。')}${hintBadge('统计口径', `近 ${traceMetrics?.windowDays ?? 7} 天、最多 2 万 span；TTFT 只统计模型首字，P50 / P95 为分位耗时。`) }</div>
+          <div class="panel-actions">
+            <span class="pill ${(traceMetrics?.failed ?? 0) > 0 ? 'warn' : 'ok'}">${(traceMetrics?.failed ?? 0) > 0 ? `失败 ${fmtNum(traceMetrics.failed)} 条` : '近期无失败链路'}</span>
+            <select id="trace-status-filter" class="trace-filter" aria-label="按状态筛选链路">
+              <option value="" ${traceStatus === '' ? 'selected' : ''}>全部状态</option>
+              <option value="error" ${traceStatus === 'error' ? 'selected' : ''}>失败</option>
+              <option value="running" ${traceStatus === 'running' ? 'selected' : ''}>运行中</option>
+              <option value="ok" ${traceStatus === 'ok' ? 'selected' : ''}>成功</option>
+              <option value="cancelled" ${traceStatus === 'cancelled' ? 'selected' : ''}>已取消</option>
+            </select>
+            <button class="btn sm ghost" type="button" id="trace-refresh">刷新</button>
+          </div>
+        </div>
+        <div class="kv-grid kv-2 trace-kv">
+          <div><span>链路</span><strong>${fmtNum(traceMetrics?.traces ?? 0)}<span class="desc" style="display:block;font-weight:400">运行中 ${fmtNum(traceMetrics?.running ?? 0)} · 失败 ${fmtNum(traceMetrics?.failed ?? 0)}</span></strong></div>
+          <div><span>调用构成</span><strong>${fmtNum(traceMetrics?.modelCalls ?? 0)} / ${fmtNum(traceMetrics?.toolCalls ?? 0)} / ${fmtNum(traceMetrics?.pluginCalls ?? 0)} / ${fmtNum(traceMetrics?.subagents ?? 0)}<span class="desc" style="display:block;font-weight:400">模型 / 工具 / 插件 / 子 Agent</span></strong></div>
+          <div><span>模型首字</span><strong>${traceMsText(traceMetrics?.ttftP50Ms ?? 0)} / ${traceMsText(traceMetrics?.ttftP95Ms ?? 0)}<span class="desc" style="display:block;font-weight:400">P50 / P95</span></strong></div>
+          <div><span>模型耗时</span><strong>${traceMsText(traceMetrics?.modelP50Ms ?? 0)} / ${traceMsText(traceMetrics?.modelP95Ms ?? 0)}<span class="desc" style="display:block;font-weight:400">P50 / P95</span></strong></div>
+          <div><span>工具耗时</span><strong>${traceMsText(traceMetrics?.toolP50Ms ?? 0)} / ${traceMsText(traceMetrics?.toolP95Ms ?? 0)}<span class="desc" style="display:block;font-weight:400">P50 / P95</span></strong></div>
+          <div><span>失败分类</span><div class="trace-failure-line">${Object.entries(traceMetrics?.failuresByClass ?? {}).length
+            ? Object.entries(traceMetrics.failuresByClass ?? {}).sort((a, b) => b[1] - a[1]).map(([key, value]) => `<span class="pill warn">${esc(key)} ${fmtNum(value)}</span>`).join('')
+            : '<span class="desc">近 7 天没有失败 span</span>'}</div></div>
+        </div>
+        <div id="trace-list" style="margin-top:14px">${traceListHtml(traceRows)}</div>
+        <div id="trace-detail" class="trace-detail">${traceDetail ? traceDetailHtml(traceDetail) : '<div class="trace-empty">点一条链路查看 span 时间线。</div>'}</div>
       </section>
       <section class="panel" data-section-panel="agents">
         <div class="panel-head">
@@ -15083,6 +15322,28 @@ async function loadSys() {
     const toolMetricsRefresh = $('#tool-metrics-refresh')
     if (toolMetricsRefresh) {
       toolMetricsRefresh.addEventListener('click', () => PAGES.system.render())
+    }
+    const traceStatusFilter = $('#trace-status-filter')
+    if (traceStatusFilter) {
+      traceStatusFilter.addEventListener('change', () => {
+        state.traceStatus = String(traceStatusFilter.value || '')
+        state.traceId = ''
+        state.traceDetail = null
+        state.traceRequestSeq = (state.traceRequestSeq ?? 0) + 1
+        PAGES.system.render()
+      })
+    }
+    const traceRefresh = $('#trace-refresh')
+    if (traceRefresh) {
+      traceRefresh.addEventListener('click', () => PAGES.system.render())
+    }
+    view.querySelectorAll('[data-trace-id]').forEach((button) => {
+      button.addEventListener('click', () => {
+        void openTraceDetail(button.dataset.traceId ?? '')
+      })
+    })
+    if (!traceDetail && traceRows[0] && activeSystemSection === 'concurrency') {
+      void openTraceDetail(traceRows[0].id)
     }
     const agentsRefresh = $('#agents-refresh')
     if (agentsRefresh) {
@@ -17635,12 +17896,21 @@ async function deleteCompany(company) {
 
 const QUOTA_SCOPE_LABEL = { company: '公司', dept: '部门', user: '成员' }
 
+function fmtCostMicros(micros) {
+  const yuan = Number(micros || 0) / 1_000_000
+  return `¥${yuan.toFixed(yuan > 0 && yuan < 0.01 ? 4 : 2)}`
+}
+
 function quotaUsageCell(usage, quota) {
   const reqLimit = quota?.requests ?? null
   const tokenLimit = quota?.tokens ?? null
+  const costLimit = quota?.costMicros ?? null
+  const dailyCostLimit = quota?.dailyCostMicros ?? null
   const ratios = []
   if (reqLimit) ratios.push(usage.requests / reqLimit)
   if (tokenLimit) ratios.push(usage.totalTokens / tokenLimit)
+  if (costLimit) ratios.push((usage.costMicros || 0) / costLimit)
+  if (dailyCostLimit) ratios.push((usage.dayCostMicros || 0) / dailyCostLimit)
   if (ratios.length === 0) {
     return { text: '', pct: 0, cls: 'none', pill: '' }
   }
@@ -17660,8 +17930,10 @@ function quotaLimitText(quota) {
   if (!quota) return '<span class="muted">未设上限</span>'
   const req = quota.requests === null ? '请求不限' : `请求 ${fmtNum(quota.requests)} 次/月`
   const tokens = quota.tokens === null ? 'token 不限' : `token ${fmtNum(quota.tokens)}/月`
+  const cost = quota.costMicros === null ? '成本不限' : `成本 ${fmtCostMicros(quota.costMicros)}/月`
+  const daily = quota.dailyCostMicros === null ? '' : `<div class="quota-limit-line">日成本 ${fmtCostMicros(quota.dailyCostMicros)}</div>`
   const mode = quota.mode === 'soft' ? '<span class="chip">软限制</span>' : '<span class="chip accent">硬限制</span>'
-  return `<div class="quota-limit-line">${req}</div><div class="quota-limit-line">${tokens} ${mode}</div>`
+  return `<div class="quota-limit-line">${req}</div><div class="quota-limit-line">${tokens}</div><div class="quota-limit-line">${cost} ${mode}</div>${daily}`
 }
 
 function quotaBar(cell) {
@@ -17714,27 +17986,33 @@ async function loadQuota(month = state.quotaMonth || '') {
         <div class="stats">
           <div class="stat"><div class="stat-label">本月请求</div><div class="stat-value">${fmtNum(totals.requests)}</div></div>
           <div class="stat"><div class="stat-label">本月 token</div><div class="stat-value">${fmtNum(totals.totalTokens)}<span class="stat-unit">prompt ${fmtNum(totals.promptTokens)}</span></div></div>
+          <div class="stat"><div class="stat-label">本月成本</div><div class="stat-value">${fmtCostMicros(totals.costMicros)}<span class="stat-unit">今日 ${fmtCostMicros(data.company.dayCostMicros)}</span></div></div>
           <div class="stat"><div class="stat-label">已设额度</div><div class="stat-value">${fmtNum(
             data.departments.filter((item) => item.quota).length + (data.company.quota ? 1 : 0) + data.members.filter((item) => item.quota).length,
           )}<span class="stat-unit">条</span></div></div>
-          <div class="stat"><div class="stat-label">公司上限</div><div class="stat-value">${data.company.quota ? `${fmtNum(data.company.quota.requests ?? 0)}<span class="stat-unit">次/月</span>` : '不限'}</div></div>
+          <div class="stat"><div class="stat-label">公司上限</div><div class="stat-value">${data.company.quota
+            ? data.company.quota.costMicros !== null
+              ? `${fmtCostMicros(data.company.quota.costMicros)}<span class="stat-unit">/月 · 日 ${data.company.quota.dailyCostMicros === null ? '不限' : fmtCostMicros(data.company.quota.dailyCostMicros)}</span>`
+              : `${fmtNum(data.company.quota.requests ?? 0)}<span class="stat-unit">次/月</span>`
+            : '不限'}</div></div>
         </div>
       </section>`
 
     let table = ''
     if (scope === 'company') {
-      const usage = data.company.usage
+      const usage = { ...data.company.usage, dayCostMicros: data.company.dayCostMicros }
       const cell = quotaUsageCell(usage, data.company.quota)
       table = `
         <section class="panel">
           <div class="panel-head"><div class="panel-title-line"><h2>公司月度额度</h2>${hintBadge('额度规则', '所有成员共享同一个上限；达到上限后本月新的对话请求会被拦截。')}</div>
             <button class="btn sm ghost" type="button" data-quota-edit="company" data-scope-id="${esc(data.company.id)}" data-scope-name="${esc(data.company.name)}">设置额度</button></div>
           <div class="table-wrap"><table class="data quota-table">
-            <thead><tr><th>范围</th><th class="num">请求</th><th class="num">token</th><th>上限</th><th>使用率</th></tr></thead>
+            <thead><tr><th>范围</th><th class="num">请求</th><th class="num">token</th><th class="num">成本</th><th>上限</th><th>使用率</th></tr></thead>
             <tbody><tr>
               <td><strong>${esc(data.company.name)}</strong><div class="desc">全公司</div></td>
               <td class="num">${fmtNum(usage.requests)}</td>
               <td class="num">${fmtNum(usage.totalTokens)}</td>
+              <td class="num">${fmtCostMicros(usage.costMicros)}</td>
               <td>${quotaLimitText(data.company.quota)}</td>
               <td>${quotaUsageCellHtml(cell)}</td>
             </tr></tbody>
@@ -17749,6 +18027,7 @@ async function loadQuota(month = state.quotaMonth || '') {
             <td class="num">${fmtNum(dept.members)}</td>
             <td class="num">${fmtNum(dept.usage.requests)}</td>
             <td class="num">${fmtNum(dept.usage.totalTokens)}</td>
+            <td class="num">${fmtCostMicros(dept.usage.costMicros)}</td>
             <td>${quotaLimitText(dept.quota)}</td>
             <td>${quotaUsageCellHtml(cell)}</td>
             <td><div class="row-actions">
@@ -17762,8 +18041,8 @@ async function loadQuota(month = state.quotaMonth || '') {
         <section class="panel">
           <div class="panel-head"><div class="panel-title-line"><h2>部门额度</h2>${hintBadge('额度规则', '部门额度覆盖整棵子树，下级的用量也算在这里。')}</div></div>
           <div class="table-wrap"><table class="data quota-table wide">
-            <thead><tr><th>部门</th><th class="num">成员</th><th class="num">请求</th><th class="num">token</th><th>上限</th><th>使用率</th><th>操作</th></tr></thead>
-            <tbody>${rows || '<tr><td colspan="7" class="empty">还没有部门</td></tr>'}</tbody>
+            <thead><tr><th>部门</th><th class="num">成员</th><th class="num">请求</th><th class="num">token</th><th class="num">成本</th><th>上限</th><th>使用率</th><th>操作</th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="8" class="empty">还没有部门</td></tr>'}</tbody>
           </table></div>
         </section>`
     } else {
@@ -17776,6 +18055,7 @@ async function loadQuota(month = state.quotaMonth || '') {
             <td><span class="pill ${member.status === 'active' ? 'ok' : 'warn'}">${esc(STATUS_LABEL[member.status] || member.status)}</span></td>
             <td class="num">${fmtNum(member.usage.requests)}</td>
             <td class="num">${fmtNum(member.usage.totalTokens)}</td>
+            <td class="num">${fmtCostMicros(member.usage.costMicros)}</td>
             <td>${quotaLimitText(member.quota)}</td>
             <td>${quotaUsageCellHtml(cell)}</td>
             <td><div class="row-actions">
@@ -17789,8 +18069,8 @@ async function loadQuota(month = state.quotaMonth || '') {
         <section class="panel">
           <div class="panel-head"><div class="panel-title-line"><h2>成员额度</h2>${hintBadge('额度规则', '成员额度优先级最高：个人用完即拦，不影响同部门其他人。')}</div></div>
           <div class="table-wrap"><table class="data quota-table wide">
-            <thead><tr><th>成员</th><th>部门</th><th>状态</th><th class="num">请求</th><th class="num">token</th><th>上限</th><th>使用率</th><th>操作</th></tr></thead>
-            <tbody>${rows || '<tr><td colspan="8" class="empty">还没有成员</td></tr>'}</tbody>
+            <thead><tr><th>成员</th><th>部门</th><th>状态</th><th class="num">请求</th><th class="num">token</th><th class="num">成本</th><th>上限</th><th>使用率</th><th>操作</th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="9" class="empty">还没有成员</td></tr>'}</tbody>
           </table></div>
         </section>`
     }
@@ -17846,6 +18126,8 @@ function openQuotaEdit(row) {
     <div class="field-stack">
       <label class="field"><span>每月请求上限（留空 = 不限）</span><input id="q-requests" type="number" min="0" step="1" value="${quota?.requests ?? ''}" placeholder="例如 2000" /></label>
       <label class="field"><span>每月 token 上限（留空 = 不限）</span><input id="q-tokens" type="number" min="0" step="1" value="${quota?.tokens ?? ''}" placeholder="例如 500000" /></label>
+      <label class="field"><span>每月成本上限 <em>元</em>（留空 = 不限）</span><input id="q-cost" type="number" min="0" step="0.01" value="${quota?.costMicros === null || quota?.costMicros === undefined ? '' : Number(quota.costMicros) / 1_000_000}" placeholder="例如 300" /></label>
+      ${row.scopeType === 'company' ? `<label class="field"><span>每日成本上限 <em>元</em>（留空 = 不限）</span><input id="q-daily-cost" type="number" min="0" step="0.01" value="${quota?.dailyCostMicros === null || quota?.dailyCostMicros === undefined ? '' : Number(quota.dailyCostMicros) / 1_000_000}" placeholder="例如 30" /></label>` : ''}
       <label class="field"><span>超限处理</span><select id="q-mode">
         <option value="hard"${quota?.mode !== 'soft' ? ' selected' : ''}>硬限制：用尽即拒绝对话</option>
         <option value="soft"${quota?.mode === 'soft' ? ' selected' : ''}>软限制：只记录不拦截</option>
@@ -17863,18 +18145,27 @@ function openQuotaEdit(row) {
   overlay.querySelector('#q-save').addEventListener('click', async () => {
     const requestsRaw = overlay.querySelector('#q-requests').value.trim()
     const tokensRaw = overlay.querySelector('#q-tokens').value.trim()
+    const costRaw = overlay.querySelector('#q-cost').value.trim()
+    const dailyCostRaw = overlay.querySelector('#q-daily-cost')?.value.trim() ?? ''
     const mode = overlay.querySelector('#q-mode').value
     const stateEl = overlay.querySelector('#q-state')
     const requests = requestsRaw === '' ? null : Number(requestsRaw)
     const tokens = tokensRaw === '' ? null : Number(tokensRaw)
-    if (requests === null && tokens === null) {
+    const costMicros = costRaw === '' ? null : Math.round(Number(costRaw) * 1_000_000)
+    const dailyCostMicros = dailyCostRaw === '' ? null : Math.round(Number(dailyCostRaw) * 1_000_000)
+    if (requests === null && tokens === null && costMicros === null && dailyCostMicros === null) {
       stateEl.className = 'modal-state bad'
-      stateEl.textContent = '请求数和 token 至少要设一个上限'
+      stateEl.textContent = '请求数、token、月度成本或日成本至少要设一个上限'
       return
     }
-    if ((requests !== null && (!Number.isInteger(requests) || requests < 0)) || (tokens !== null && (!Number.isInteger(tokens) || tokens < 0))) {
+    if (
+      (requests !== null && (!Number.isInteger(requests) || requests < 0))
+      || (tokens !== null && (!Number.isInteger(tokens) || tokens < 0))
+      || (costMicros !== null && (!Number.isInteger(costMicros) || costMicros < 0))
+      || (dailyCostMicros !== null && (!Number.isInteger(dailyCostMicros) || dailyCostMicros < 0))
+    ) {
       stateEl.className = 'modal-state bad'
-      stateEl.textContent = '上限需要是 0 或正整数'
+      stateEl.textContent = '上限需要是 0 或正数'
       return
     }
     stateEl.className = 'modal-state'
@@ -17883,6 +18174,8 @@ function openQuotaEdit(row) {
       await apiSend('PUT', `/api/console/quotas/${row.scopeType}/${encodeURIComponent(row.scopeId)}`, {
         monthlyRequests: requests,
         monthlyTokens: tokens,
+        monthlyCostMicros: costMicros,
+        dailyCostMicros,
         mode,
         enabled: true,
       })
@@ -23668,6 +23961,102 @@ function personalPluginRailItem(plugin, selected) {
   </button>`
 }
 
+const PLUGIN_FILE_SCOPE_LABEL = {
+  plugin: '插件目录',
+  data: '数据目录',
+  temp: '临时目录',
+}
+
+const PLUGIN_NETWORK_LABEL = {
+  none: '禁止',
+  outbound: '允许公网',
+  private: '仅内网',
+  any: '公网 + 内网',
+}
+
+function pluginNetworkLabel(mode) {
+  if (!mode) return '未声明'
+  return PLUGIN_NETWORK_LABEL[mode] || `未知（${mode}）`
+}
+
+function pluginCapabilityChips(plugin) {
+  const capabilities = plugin.capabilities
+  if (!capabilities || capabilities.declared !== true) {
+    return '<span class="muted" title="清单没有声明 capabilities；当前仍继承服务进程的文件、网络和子进程权限，下一步 strict 沙箱会默认拒绝">未声明 · 当前继承服务权限</span>'
+  }
+  const chips = [`<span class="chip">网络 · ${pluginNetworkLabel(capabilities.network)}</span>`]
+  const read = (capabilities.fileRead || []).map((scope) => PLUGIN_FILE_SCOPE_LABEL[scope] || scope)
+  const write = (capabilities.fileWrite || []).map((scope) => PLUGIN_FILE_SCOPE_LABEL[scope] || scope)
+  chips.push(`<span class="chip">读 · ${read.length ? read.join(' / ') : '禁止'}</span>`)
+  chips.push(`<span class="chip">写 · ${write.length ? write.join(' / ') : '禁止'}</span>`)
+  chips.push(`<span class="chip">子进程 · ${capabilities.childProcess ? '允许' : '禁止'}</span>`)
+  const database = capabilities.database
+  if (database?.declared) {
+    const tables = Array.isArray(database.read) ? database.read.length : 0
+    chips.push(`<span class="chip" title="${tables ? esc(database.read.join(' / ')) : '未声明任何读表'}">数据库 · 读 ${tables} 张${Array.isArray(database.write) && database.write.length ? ' · 可写设置' : ' · 只读'}</span>`)
+  }
+  return chips.join('')
+}
+
+function pluginPolicyPreviewChips(plugin, host) {
+  const capabilities = plugin.capabilities
+  if (!capabilities || capabilities.declared !== true) return ''
+  const policy = host?.policy
+  if (!policy) return '<span class="muted">等待 host 加载后计算允许根</span>'
+  const forced = host?.osSandbox === 'windows-appcontainer'
+  const scopes = (list) => (list || []).map((scope) => PLUGIN_FILE_SCOPE_LABEL[scope] || scope).join(' / ')
+  const readText = scopes(policy.readScopes) || '禁止'
+  const writeText = scopes(policy.writeScopes) || '禁止'
+  const rootText = (list) => (list || []).join('\n')
+  const chips = [
+    `<span class="chip accent" title="${forced ? 'AppContainer 令牌 + ACL：读/写/网络在操作系统层拒绝，不是只记录' : '当前只记录本应拒绝的访问，不改变执行结果'}">${forced ? '已强制' : '只观测不拦截'}</span>`,
+    `<span class="chip" title="${esc(rootText(policy.readRoots))}">读根 · ${esc(readText)}</span>`,
+    `<span class="chip" title="${esc(rootText(policy.writeRoots))}">写根 · ${esc(writeText)}</span>`,
+    `<span class="chip">网络 · ${pluginNetworkLabel(policy.network)}</span>`,
+    `<span class="chip">子进程 · ${policy.childProcess ? '允许' : '禁止'}</span>`,
+  ]
+  const observation = host?.policyObservation
+  if (!observation) {
+    chips.push(`<span class="chip">${host?.toolExecution === 'inline' ? '主进程内联 · 未预检' : host?.toolExecution === 'none' ? '无 host 入口' : '尚未执行工具'}</span>`)
+    return chips.join('')
+  }
+  const accessLabel = { read: '读', write: '写', network: '网络', 'child-process': '子进程' }
+  const shortTarget = (value) => {
+    const text = String(value || '')
+    return text.length > 56 ? `…${text.slice(-55)}` : text
+  }
+  chips.push(`<span class="chip">调用 ${observation.calls}</span>`)
+  chips.push(`<span class="chip">检查 ${observation.checks}</span>`)
+  chips.push(`<span class="chip${observation.wouldDeny > 0 ? ' danger' : ''}" title="${esc(observation.truncated ? '只保留最近 12 条本应拒绝事件' : '')}">本应拒绝 ${observation.wouldDeny}</span>`)
+  for (const item of (observation.events || []).slice(0, 2)) {
+    chips.push(`<span class="chip danger" title="${esc(item.target)}">${esc(accessLabel[item.access] || item.access)} · ${esc(shortTarget(item.target))}</span>`)
+  }
+  return chips.join('')
+}
+
+function pluginOsBoundaryChips(host) {
+  if (!host || host.toolExecution !== 'process') return ''
+  if (host.osSandbox === 'windows-appcontainer') {
+    return [
+      `<span class="chip accent" title="AppContainer 受限令牌 + ACL：读/写/网络在操作系统层拒绝，不是只记录">Windows AppContainer</span>`,
+      `<span class="chip" title="插件包先复制到只读 staging 再启动 worker；文件只允许清单声明的根">文件 ${host.fileBoundary === 'plugin-data-temp' ? 'plugin / data / temp' : host.fileBoundary}</span>`,
+      `<span class="chip">网络 ${pluginNetworkLabel(host.policy?.network)}</span>`,
+      `<span class="chip">${host.sandboxMemoryMb ?? 0} MB</span>`,
+      `<span class="chip">CPU ${host.sandboxCpuSeconds ?? 0}s</span>`,
+      `<span class="chip">${host.sandboxProcessLimit ?? 0} 进程</span>`,
+    ].join('')
+  }
+  if (host.osSandbox === 'windows-job') {
+    return [
+      `<span class="chip" title="Windows Job Object 只管内存、CPU 时间和进程数，不是文件/网络沙箱">Windows Job</span>`,
+      `<span class="chip">${host.sandboxMemoryMb ?? 0} MB</span>`,
+      `<span class="chip">CPU ${host.sandboxCpuSeconds ?? 0}s</span>`,
+      `<span class="chip">${host.sandboxProcessLimit ?? 0} 进程</span>`,
+    ].join('')
+  }
+  return ''
+}
+
 function pluginOverviewBody(data, plugin, host) {
   const dsh = plugin.dsh
   const pages = plugin.pages.length
@@ -23688,7 +24077,9 @@ function pluginOverviewBody(data, plugin, host) {
       <div><span>host 入口</span><strong class="mono">${esc(dsh?.hostEntry || '—（纯 client 插件）')}</strong></div>
       <div><span>client 入口</span><strong class="mono">${esc(dsh?.clientEntry || '—')}</strong></div>
       <div><span>bundle patch</span><strong class="mono">${esc(dsh?.bundlePatch || '—')}</strong></div>
-      <div><span>host 运行</span><strong>${host ? (host.error ? `异常：${esc(host.error)}` : `已运行 · ${host.routes.length} 条通道`) : '未加载'}</strong></div>`
+      <div><span>host 运行</span><strong>${host ? (host.error ? `异常：${esc(host.error)}` : `已运行 · ${host.routes.length} 条通道`) : '未加载'}</strong></div>
+      <div><span>工具执行</span><strong title="${host ? (host.toolExecution === 'process' ? '工具 execute 在独立子进程运行，同一实例空闲时复用 worker；崩溃或超时不会拖垮主服务' : host.toolExecution === 'inline' ? '已通过 EAB_PLUGIN_TOOL_SANDBOX=off 退回主进程' : '插件没有 host 入口') : ''}">${host ? (host.toolExecution === 'process' ? '子进程隔离' : host.toolExecution === 'inline' ? '主进程内联' : '无 host 入口') : '未加载'}</strong></div>
+      ${host?.toolExecution === 'process' ? `<div><span>worker 池</span><strong title="${host.sandboxCapacity?.mode === 'fixed' ? '固定容量' : '自动容量'}：${host.sandboxCapacity?.vcpu ?? 0} vCPU / ${Math.round(((host.sandboxCapacity?.totalMemoryMb ?? 0) / 1024) * 10) / 10}GB → 全局 ${host.sandboxCapacity?.maxWorkers ?? 0} 个、单实例 ${host.sandboxCapacity?.maxInstanceWorkers ?? 0} 个；超出上限的调用会先排队，不继续起新进程">${host.sandboxWorkers?.idle ?? 0} 空闲 · ${host.sandboxWorkers?.busy ?? 0} 执行 · ${host.sandboxWorkers?.queued ?? 0} 排队</strong></div>` : ''}`
     : `<div><span>清单格式</span><strong>EAB plugin.json</strong></div>
       <div><span>声明权限</span><strong class="caps-inline">${plugin.scopes.length ? plugin.scopes.map((scope) => `<span class="chip" title="${esc(scope)}">${esc(scope)}</span>`).join('') : '<span class="muted">未声明</span>'}</strong></div>`
   const source = plugin.install
@@ -23697,6 +24088,8 @@ function pluginOverviewBody(data, plugin, host) {
   const installAt = plugin.install
     ? `${esc(fmtPluginTime(plugin.install.installedAt))} · ${esc(plugin.install.installedBy || '未知操作人')}`
     : '—'
+  const policyPreview = pluginPolicyPreviewChips(plugin, host)
+  const osBoundary = pluginOsBoundaryChips(host)
 
   return `<div class="plugin-overview">
     <div class="plugin-block">
@@ -23707,6 +24100,9 @@ function pluginOverviewBody(data, plugin, host) {
         ${protocol}
       </div>
       ${plugin.format === 'dsh' ? `<div class="plugin-inject-row"><span>client.inject</span><div>${injects}</div></div>` : ''}
+      ${osBoundary ? `<div class="plugin-inject-row"><span>OS 边界</span><div>${osBoundary}</div></div>` : ''}
+      <div class="plugin-inject-row"><span>运行能力</span><div>${pluginCapabilityChips(plugin)}</div></div>
+      ${policyPreview ? `<div class="plugin-inject-row"><span>策略边界</span><div>${policyPreview}</div></div>` : ''}
     </div>
     <div class="plugin-block">
       <h3>安装与来源</h3>
@@ -23906,6 +24302,7 @@ function personalPluginDetailHtml(plugin) {
           <div><span>贡献页面</span><strong>${plugin.pages} 页</strong></div>
         </div>
         <div class="plugin-personal-desc"><span>说明</span><strong>${esc(plugin.description || '未填写')}</strong></div>
+        <div class="plugin-inject-row"><span>运行能力</span><div>${pluginCapabilityChips(plugin)}</div></div>
         ${plugin.scopes?.length ? `<div class="plugin-inject-row"><span>声明权限</span><div>${plugin.scopes.map((scope) => `<span class="chip" title="${esc(scope)}">${esc(scope)}</span>`).join('')}</div></div>` : ''}
       </div>
     </div>
@@ -25276,6 +25673,540 @@ async function loadSkillsPage() {
   }
 }
 
+/* ---------------- 桌面分发 ---------------- */
+
+const DESKTOP_RELEASE_TARGETS = [
+  { id: 'windows-x64', label: 'Windows x64', platform: 'win32', arch: 'x64', accept: '.exe,.msi' },
+  { id: 'windows-arm64', label: 'Windows ARM64', platform: 'win32', arch: 'arm64', accept: '.exe,.msi' },
+  { id: 'macos-arm64', label: 'macOS · Apple Silicon', platform: 'darwin', arch: 'arm64', accept: '.dmg,.zip' },
+  { id: 'macos-intel', label: 'macOS · Intel', platform: 'darwin', arch: 'x64', accept: '.dmg,.zip' },
+  { id: 'linux-x64', label: 'Linux x64', platform: 'linux', arch: 'x64', accept: '.AppImage,.deb,.rpm,.tar.gz,.tgz,.zip' },
+  { id: 'android', label: 'Android', platform: 'android', arch: 'universal', accept: '.apk' },
+  { id: 'ios', label: 'iOS / iPadOS', platform: 'ios', arch: 'arm64', accept: '.ipa' },
+  { id: 'harmony', label: 'HarmonyOS NEXT', platform: 'harmonyos', arch: 'arm64', accept: '.hap,.app' },
+]
+
+const DESKTOP_RELEASE_ACCEPT = '.exe,.msi,.dmg,.zip,.AppImage,.deb,.rpm,.tar.gz,.tgz,.apk,.ipa,.hap,.app'
+
+function desktopReleaseTargetById(id) {
+  return DESKTOP_RELEASE_TARGETS.find((target) => target.id === id) || null
+}
+
+function desktopReleaseTargetFor(platform, arch) {
+  return DESKTOP_RELEASE_TARGETS.find((target) => target.platform === platform && target.arch === arch) || null
+}
+
+function desktopReleaseVersionFromName(name) {
+  const match = String(name || '').match(/(?:^|[^0-9])v?([0-9]{4}[._-][0-9]{1,2}[._-][0-9]{1,2})/)
+  return match ? match[1].replace(/[_-]/g, '.') : ''
+}
+
+function desktopReleaseArchFromName(name) {
+  const lower = String(name || '').toLowerCase()
+  if (/arm64|aarch64|apple.?silicon/.test(lower)) return 'arm64'
+  if (/x64|x86_64|amd64|intel/.test(lower)) return 'x64'
+  if (/universal/.test(lower)) return 'universal'
+  return ''
+}
+
+function desktopReleasePlatformFromName(name) {
+  const lower = String(name || '').toLowerCase()
+  if (/\.exe$|\.msi$|windows|win32/.test(lower)) return 'win32'
+  if (/\.dmg$|macos|darwin/.test(lower)) return 'darwin'
+  if (/\.appimage$|\.deb$|\.rpm$|\.tgz$|linux/.test(lower) || lower.endsWith('.tar.gz')) return 'linux'
+  if (lower.endsWith('.apk')) return 'android'
+  if (lower.endsWith('.ipa')) return 'ios'
+  if (/\.(hap|app)$/.test(lower)) return 'harmonyos'
+  if (/\.zip$/.test(lower)) {
+    if (/mac|darwin/.test(lower)) return 'darwin'
+    if (/linux/.test(lower)) return 'linux'
+    if (/win/.test(lower)) return 'win32'
+  }
+  return ''
+}
+
+function desktopReleaseArchFromPe(bytes, view) {
+  if (bytes.length < 64 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) return ''
+  const peOffset = view.getUint32(0x3c, true)
+  if (peOffset + 6 > bytes.length) return ''
+  if (view.getUint32(peOffset, true) !== 0x00004550) return ''
+  const machine = view.getUint16(peOffset + 4, true)
+  if (machine === 0x8664) return 'x64'
+  if (machine === 0xaa64) return 'arm64'
+  return 'unsupported'
+}
+
+function desktopReleaseArchFromElf(bytes, view) {
+  if (bytes.length < 20 || bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) return ''
+  const little = bytes[5] === 1
+  const machine = view.getUint16(0x12, little)
+  if (machine === 0x3e) return 'x64'
+  if (machine === 0xb7) return 'arm64'
+  return 'unsupported'
+}
+
+function desktopReleaseArchFromMachO(bytes, view) {
+  if (bytes.length < 8) return { platform: '', arch: '' }
+  const magic = view.getUint32(0, false)
+  const fat = magic === 0xcafebabe
+  const little = magic === 0xfeedfacf || magic === 0xfeedface
+  const big = magic === 0xcffaedfe || magic === 0xcefaedfe
+  if (!fat && !little && !big) return { platform: '', arch: '' }
+  if (fat) {
+    const count = Math.min(view.getUint32(4, false), 8)
+    const arches = new Set()
+    for (let index = 0; index < count; index += 1) {
+      const offset = 8 + index * 20
+      if (offset + 4 > bytes.length) break
+      const cpu = view.getUint32(offset, false)
+      if (cpu === 0x01000007) arches.add('x64')
+      if (cpu === 0x0100000c) arches.add('arm64')
+    }
+    if (arches.has('x64') && arches.has('arm64')) return { platform: 'darwin', arch: 'universal' }
+    return { platform: 'darwin', arch: [...arches][0] || '' }
+  }
+  const cpu = view.getUint32(4, little)
+  if (cpu === 0x01000007) return { platform: 'darwin', arch: 'x64' }
+  if (cpu === 0x0100000c) return { platform: 'darwin', arch: 'arm64' }
+  return { platform: 'darwin', arch: '' }
+}
+
+async function detectDesktopReleaseFile(file) {
+  const name = file?.name || ''
+  const version = desktopReleaseVersionFromName(name)
+  const namePlatform = desktopReleasePlatformFromName(name)
+  const nameArch = desktopReleaseArchFromName(name)
+  let platform = ''
+  let arch = ''
+  try {
+    const prefix = new Uint8Array(await file.slice(0, 4096).arrayBuffer())
+    const view = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength)
+    const peArch = desktopReleaseArchFromPe(prefix, view)
+    const elfArch = desktopReleaseArchFromElf(prefix, view)
+    const mach = desktopReleaseArchFromMachO(prefix, view)
+    if (peArch) {
+      platform = 'win32'
+      arch = peArch === 'unsupported' ? '' : peArch
+    } else if (elfArch) {
+      platform = 'linux'
+      arch = elfArch === 'unsupported' ? '' : elfArch
+    } else if (mach.platform) {
+      platform = mach.platform
+      arch = mach.arch === 'unsupported' ? '' : mach.arch
+    } else if (
+      prefix.length >= 8 &&
+      prefix[0] === 0xd0 && prefix[1] === 0xcf && prefix[2] === 0x11 && prefix[3] === 0xe0
+    ) {
+      platform = 'win32'
+      arch = 'x64'
+    }
+  } catch {
+    /* 文件读取失败时回退到文件名识别 */
+  }
+  const lower = name.toLowerCase()
+  if (!platform) platform = namePlatform
+  if (!platform && (lower.endsWith('.exe') || lower.endsWith('.msi'))) platform = 'win32'
+  if (!platform && lower.endsWith('.dmg')) platform = 'darwin'
+  if (!platform && (lower.endsWith('.appimage') || lower.endsWith('.deb') || lower.endsWith('.rpm'))) platform = 'linux'
+  if (!platform && lower.endsWith('.apk')) platform = 'android'
+  if (!platform && lower.endsWith('.ipa')) platform = 'ios'
+  if (!platform && /\.(hap|app)$/.test(lower)) platform = 'harmonyos'
+  if (platform === 'android') arch = 'universal'
+  else if (platform === 'ios' || platform === 'harmonyos') arch = 'arm64'
+  if (!arch) arch = nameArch
+  if (!arch && platform === 'win32') arch = 'x64'
+  if (!arch && platform === 'linux') arch = 'x64'
+  const target = desktopReleaseTargetFor(platform, arch)
+  const platformText = platform === 'win32'
+    ? 'Windows'
+    : platform === 'darwin'
+      ? 'macOS'
+      : platform === 'linux'
+        ? 'Linux'
+        : platform === 'android'
+          ? 'Android'
+          : platform === 'ios'
+            ? 'iOS'
+            : platform === 'harmonyos'
+              ? 'HarmonyOS'
+              : '未知平台'
+  const archText = arch === 'arm64' ? 'ARM64' : arch === 'x64' ? 'x64' : arch === 'universal' ? 'Universal' : arch || '未知架构'
+  let reason = ''
+  if (!version) reason = '文件名里没有版本号'
+  else if (!platform) reason = '无法判断是 Windows、macOS、Linux、Android、iOS 还是 HarmonyOS'
+  else if (!arch) reason = '无法判断架构'
+  else if (!target) reason = arch === 'universal' ? '当前平台不支持这个 Universal 组合' : '当前下载页没有这个平台与架构的承接位'
+  return {
+    version,
+    platform,
+    arch,
+    targetId: target?.id || '',
+    label: target?.label || `${platformText} · ${archText}`,
+    supported: Boolean(target && version),
+    reason,
+  }
+}
+
+function desktopReleaseBytes(bytes) {
+  const value = Number(bytes || 0)
+  if (value >= 1024 * 1024 * 1024) return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`
+  if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} KB`
+  return `${value} B`
+}
+
+function desktopPlatformLabel(item) {
+  const target = DESKTOP_RELEASE_TARGETS.find(
+    (entry) => entry.platform === item.platform && entry.arch === item.arch,
+  )
+  return target?.label || `${item.platform || '未知'} · ${item.arch || '—'}`
+}
+
+function desktopReleaseActions(item) {
+  const downloadIcon = '<svg class="desktop-release-download-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5m0 0 2.8-2.8m-2.8 2.8L5.2 7.2M3 13h10"/></svg>'
+  const downloadLabel = `<span>下载</span>`
+  return `<div class="desktop-release-actions">
+    ${item.enabled
+      ? `<a class="btn sm ghost desktop-release-download" href="${esc(item.downloadUrl)}" target="_blank" rel="noopener">${downloadIcon}${downloadLabel}</a>`
+      : `<button class="btn sm ghost desktop-release-download is-disabled" type="button" disabled>${downloadIcon}${downloadLabel}</button>`}
+    <button class="btn sm ghost" type="button" data-desktop-toggle="${esc(item.id)}" data-desktop-enabled="${item.enabled ? '1' : '0'}">${item.enabled ? '停用' : '启用'}</button>
+    <button class="btn sm ghost danger-text" type="button" data-desktop-delete="${esc(item.id)}" data-desktop-name="${esc(item.fileName)}">删除</button>
+  </div>`
+}
+
+function desktopReleaseRows(items) {
+  return items.map((item) => `<tr>
+    <td><span class="desktop-release-version">v${esc(item.version)}</span>${item.notes ? `<div class="desc">${esc(item.notes)}</div>` : ''}</td>
+    <td class="mono desktop-release-file" title="${esc(item.fileName)}">${esc(item.fileName)}</td>
+    <td><span class="mono">${esc(desktopReleaseBytes(item.size))}</span><div class="desc mono" title="${esc(item.sha256 || '')}">${esc((item.sha256 || '').slice(0, 12))}${item.sha256 ? '…' : ''}</div></td>
+    <td><span class="pill ${item.enabled ? 'ok' : 'warn'}">${item.enabled ? '分发中' : '已停用'}</span></td>
+    <td><span class="mono">${esc(fmtDateTime(item.createdAt))}</span></td>
+    <td>${desktopReleaseActions(item)}</td>
+  </tr>`).join('')
+}
+
+function desktopReleaseCards(items) {
+  return items.map((item) => `<article class="desktop-release-card">
+    <header>
+      <span class="desktop-release-version">v${esc(item.version)}</span>
+      <span class="pill ${item.enabled ? 'ok' : 'warn'}">${item.enabled ? '分发中' : '已停用'}</span>
+    </header>
+    <div class="desktop-release-card-file" title="${esc(item.fileName)}">${esc(item.fileName)}</div>
+    <div class="desktop-release-card-meta">
+      <span>${esc(desktopReleaseBytes(item.size))}</span>
+      <span class="mono" title="${esc(item.sha256 || '')}">SHA ${esc((item.sha256 || '').slice(0, 10))}${item.sha256 ? '…' : ''}</span>
+    </div>
+    <div class="desktop-release-card-date">${esc(fmtDateTime(item.createdAt))}</div>
+    ${item.notes ? `<p class="desktop-release-card-notes">${esc(item.notes)}</p>` : ''}
+    ${desktopReleaseActions(item)}
+  </article>`).join('')
+}
+
+function desktopReleaseEmpty(label) {
+  return `<div class="desktop-release-empty">
+    <div class="desktop-release-empty-mark">＋</div>
+    <strong>还没有 ${esc(label)} 安装包</strong>
+    <span>拖入安装包后自动出现在这里</span>
+  </div>`
+}
+
+function desktopReleaseProgress(value) {
+  const pct = Math.max(0, Math.min(100, Math.round(value)))
+  const bar = $('#dr-progress-bar')
+  const label = $('#dr-progress-label')
+  const box = $('#dr-progress')
+  if (box) box.hidden = false
+  if (bar) bar.style.width = `${pct}%`
+  if (label) label.textContent = pct >= 100 ? '上传完成，正在校验并写入分发目录…' : `上传中 ${pct}%`
+}
+
+function uploadDesktopRelease(file, meta, onProgress) {
+  return new Promise((resolve, reject) => {
+    const params = new URLSearchParams()
+    for (const [key, value] of Object.entries(meta)) {
+      if (value !== undefined && value !== null && String(value).trim()) params.set(key, String(value).trim())
+    }
+    if (state.company) params.set('company', state.company)
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `/api/console/desktop-releases?${params.toString()}`)
+    xhr.setRequestHeader('accept', 'application/json')
+    xhr.setRequestHeader('x-eab-console', '1')
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress((event.loaded / event.total) * 100)
+    }
+    xhr.onerror = () => reject(new Error('网络中断，安装包上传失败'))
+    xhr.onload = () => {
+      let body = null
+      try { body = JSON.parse(xhr.responseText) } catch { body = null }
+      if (xhr.status === 401) {
+        redirectToConsoleLogin()
+        return
+      }
+      if (xhr.status < 200 || xhr.status >= 300 || !body || body.ok === false) {
+        reject(new Error((body && body.error && body.error.message) || `上传失败（HTTP ${xhr.status}）`))
+        return
+      }
+      resolve(body.data)
+    }
+    const form = new FormData()
+    form.append('file', file)
+    xhr.send(form)
+  })
+}
+
+async function loadDesktopReleases() {
+  const view = $('#view')
+  renderLoading(view)
+  setSide('', true)
+  setPageActions('')
+  try {
+    const data = await api('/api/console/desktop-releases')
+    const items = data.items || []
+    const limits = data.limits || {}
+    const targets = Array.isArray(limits.targets) && limits.targets.length ? limits.targets : DESKTOP_RELEASE_TARGETS
+    try {
+      const savedLayout = localStorage.getItem('eab.desktopReleaseLayout')
+      if (savedLayout === 'cards' || savedLayout === 'list') state.desktopReleaseLayout = savedLayout
+    } catch { /* localStorage 不可用时保持内存状态 */ }
+    if (state.desktopReleaseLayout !== 'cards') state.desktopReleaseLayout = 'list'
+
+    const activeTarget =
+      targets.find((target) => target.id === state.desktopReleaseTab) ||
+      targets.find((target) => items.some((item) => item.platform === target.platform && item.arch === target.arch)) ||
+      targets[0]
+    state.desktopReleaseTab = activeTarget.id
+    const itemsForTarget = (target) =>
+      items.filter((item) => item.platform === target.platform && item.arch === target.arch)
+
+    setPageActions('')
+
+    view.innerHTML = `
+      <div class="stats desktop-release-stats">
+        <div class="stat"><div class="stat-value">${items.length}</div><div class="stat-label">安装包</div></div>
+        <div class="stat"><div class="stat-value">${Number(data.enabledCount || 0)}</div><div class="stat-label">启用中</div></div>
+        <div class="stat"><div class="stat-value">${esc(desktopReleaseBytes(data.totalBytes))}</div><div class="stat-label">占用空间</div></div>
+      </div>
+
+      <section class="panel desktop-release-upload-panel">
+        <div class="panel-head">
+          <div class="panel-title-line"><h2>上传安装包</h2></div>
+        </div>
+        <form id="dr-form" class="desktop-release-form">
+          <label class="desktop-release-dropzone" id="dr-dropzone" for="dr-file">
+            <input name="file" id="dr-file" type="file" accept="${esc(DESKTOP_RELEASE_ACCEPT)}" hidden />
+            <span class="desktop-release-dropzone-icon" aria-hidden="true">↑</span>
+            <span class="desktop-release-dropzone-text">
+              <strong id="dr-file-name">选择或拖入安装包</strong>
+              <em id="dr-file-meta">Windows · macOS · Linux · Android · iOS · HarmonyOS</em>
+            </span>
+            <span class="btn sm ghost desktop-release-pick" aria-hidden="true">选择文件</span>
+          </label>
+          <div class="desktop-release-detect" id="dr-detect"></div>
+          <label class="desktop-release-notes-field"><span>备注（可选）</span><input name="notes" id="dr-notes" maxlength="500" autocomplete="off" /></label>
+          <div class="desktop-release-submit">
+            <button class="btn primary" type="submit" id="dr-submit" disabled>上传并发布</button>
+            <div class="desktop-release-progress" id="dr-progress" hidden><div><span id="dr-progress-label">上传中 0%</span><strong id="dr-progress-value"></strong></div><div class="desktop-release-progress-track"><i id="dr-progress-bar"></i></div></div>
+          </div>
+          <div class="desktop-release-result" id="dr-result"></div>
+        </form>
+      </section>
+
+      <section class="panel desktop-release-library" id="dr-library">
+        <div class="panel-head">
+          <div class="panel-title-line"><h2>安装包</h2><span class="desktop-release-count" id="dr-list-count"></span></div>
+          <div class="panel-actions">
+            <div class="desktop-release-layout-switch" role="group" aria-label="安装包布局">
+              <button type="button" data-desktop-layout="list">列表</button>
+              <button type="button" data-desktop-layout="cards">卡片</button>
+            </div>
+          </div>
+        </div>
+        <div class="desktop-release-tabs" id="dr-tabs">
+          ${targets.map((target) => `<button class="desktop-release-tab${target.id === activeTarget.id ? ' is-active' : ''}" type="button" data-desktop-tab="${esc(target.id)}"><span>${esc(target.label)}</span><em>${itemsForTarget(target).length}</em></button>`).join('')}
+        </div>
+        <div class="desktop-release-list-body" id="dr-list-body"></div>
+      </section>`
+
+    const fileInput = $('#dr-file')
+    const detectBox = $('#dr-detect')
+    const submitButton = $('#dr-submit')
+    const dropzone = $('#dr-dropzone')
+    let selectedFile = null
+    let detectedFile = null
+    let detectSeq = 0
+
+    const renderLibrary = () => {
+      const active = targets.find((target) => target.id === state.desktopReleaseTab) || targets[0]
+      const activeItems = itemsForTarget(active)
+      const layout = state.desktopReleaseLayout === 'cards' ? 'cards' : 'list'
+      $('#dr-list-count').textContent = `${activeItems.length} 个`
+      $('#dr-list-body').innerHTML = activeItems.length
+        ? layout === 'cards'
+          ? `<div class="desktop-release-cards">${desktopReleaseCards(activeItems)}</div>`
+          : `<div class="table-scroll"><table class="data desktop-release-table">
+              <thead><tr><th>版本</th><th>文件</th><th>大小 / SHA256</th><th>状态</th><th>上传时间</th><th>操作</th></tr></thead>
+              <tbody>${desktopReleaseRows(activeItems)}</tbody>
+            </table></div>`
+        : desktopReleaseEmpty(active.label)
+      for (const button of document.querySelectorAll('[data-desktop-tab]')) {
+        button.classList.toggle('is-active', button.dataset.desktopTab === active.id)
+      }
+      for (const button of document.querySelectorAll('[data-desktop-layout]')) {
+        button.classList.toggle('is-active', button.dataset.desktopLayout === layout)
+      }
+    }
+    renderLibrary()
+
+    const setDetectMessage = (kind, html) => {
+      if (!detectBox) return
+      detectBox.className = `desktop-release-detect${kind ? ` is-${kind}` : ''}`
+      detectBox.innerHTML = html
+    }
+
+    const pickFile = async (file) => {
+      if (!file) return
+      detectSeq += 1
+      const seq = detectSeq
+      selectedFile = file
+      detectedFile = null
+      submitButton.disabled = true
+      if ($('#dr-file-name')) $('#dr-file-name').textContent = file.name
+      if ($('#dr-file-meta')) $('#dr-file-meta').textContent = `${desktopReleaseBytes(file.size)} · 正在识别`
+      setDetectMessage('pending', '<span class="desktop-release-spinner" aria-hidden="true"></span><span>正在识别安装包…</span>')
+      let info
+      try {
+        info = await detectDesktopReleaseFile(file)
+      } catch {
+        info = { supported: false, version: '', reason: '读取安装包文件头失败，请换一个文件重试' }
+      }
+      if (seq !== detectSeq) return
+      detectedFile = info
+      if (info.supported) {
+        if ($('#dr-file-meta')) $('#dr-file-meta').textContent = `${desktopReleaseBytes(file.size)} · ${info.label}`
+        setDetectMessage('ok', `<span class="pill ok">${esc(info.label)}</span><span class="desktop-release-detect-version">v${esc(info.version)}</span><span class="desktop-release-detect-note">自动识别完成</span>`)
+        submitButton.disabled = false
+      } else {
+        if ($('#dr-file-meta')) $('#dr-file-meta').textContent = `${desktopReleaseBytes(file.size)} · 未识别`
+        setDetectMessage('error', `<strong>无法自动识别</strong><span>${esc(info.reason || '请检查文件名是否包含版本号和架构')}</span>`)
+      }
+    }
+
+    fileInput?.addEventListener('change', () => {
+      pickFile(fileInput.files && fileInput.files[0])
+    })
+    for (const name of ['dragenter', 'dragover']) {
+      dropzone?.addEventListener(name, (event) => {
+        event.preventDefault()
+        dropzone.classList.add('is-over')
+      })
+    }
+    for (const name of ['dragleave', 'dragend']) {
+      dropzone?.addEventListener(name, () => dropzone.classList.remove('is-over'))
+    }
+    dropzone?.addEventListener('drop', (event) => {
+      event.preventDefault()
+      dropzone.classList.remove('is-over')
+      const file = event.dataTransfer?.files?.[0]
+      if (file) pickFile(file)
+    })
+
+    $('#dr-library')?.addEventListener('click', async (event) => {
+      const layoutButton = event.target.closest('[data-desktop-layout]')
+      if (layoutButton) {
+        state.desktopReleaseLayout = layoutButton.dataset.desktopLayout === 'cards' ? 'cards' : 'list'
+        try { localStorage.setItem('eab.desktopReleaseLayout', state.desktopReleaseLayout) } catch { /* ignore */ }
+        renderLibrary()
+        return
+      }
+      const tabButton = event.target.closest('[data-desktop-tab]')
+      if (tabButton) {
+        state.desktopReleaseTab = tabButton.dataset.desktopTab
+        renderLibrary()
+        return
+      }
+      const toggleButton = event.target.closest('[data-desktop-toggle]')
+      if (toggleButton) {
+        const enabled = toggleButton.dataset.desktopEnabled === '1'
+        toggleButton.disabled = true
+        try {
+          await apiSend('PATCH', `/api/console/desktop-releases/${encodeURIComponent(toggleButton.dataset.desktopToggle)}`, { enabled: !enabled })
+          await loadDesktopReleases()
+          showTopToast(enabled ? '安装包已停用' : '安装包已启用')
+        } catch (err) {
+          alert(err.message)
+          toggleButton.disabled = false
+        }
+        return
+      }
+      const deleteButton = event.target.closest('[data-desktop-delete]')
+      if (deleteButton) {
+        const confirmed = await confirmCard({
+          title: '删除安装包？',
+          message: deleteButton.dataset.desktopName || '该安装包',
+          detail: '记录和文件会一起移除，公开下载页会自动同步。',
+          confirmText: '删除安装包',
+          cancelText: '取消',
+          tone: 'danger',
+        })
+        if (!confirmed) return
+        deleteButton.disabled = true
+        try {
+          await apiSend('DELETE', `/api/console/desktop-releases/${encodeURIComponent(deleteButton.dataset.desktopDelete)}`)
+          await loadDesktopReleases()
+        } catch (err) {
+          alert(err.message)
+          deleteButton.disabled = false
+        }
+      }
+    })
+
+    $('#dr-form')?.addEventListener('submit', async (event) => {
+      event.preventDefault()
+      const form = event.currentTarget
+      const result = $('#dr-result')
+      if (!selectedFile) {
+        result.innerHTML = '<div class="banner danger"><strong>请选择安装包</strong></div>'
+        return
+      }
+      if (!detectedFile) {
+        await pickFile(selectedFile)
+        if (!detectedFile) return
+      }
+      if (!detectedFile.supported) {
+        result.innerHTML = `<div class="banner danger"><strong>无法自动识别</strong><span>${esc(detectedFile.reason || '请检查文件名是否包含版本号和架构')}</span></div>`
+        return
+      }
+      const target = desktopReleaseTargetById(detectedFile.targetId)
+      if (!target) {
+        result.innerHTML = '<div class="banner danger"><strong>没有对应下载位</strong></div>'
+        return
+      }
+      submitButton.disabled = true
+      submitButton.textContent = '上传中…'
+      result.innerHTML = ''
+      desktopReleaseProgress(0)
+      try {
+        const uploaded = await uploadDesktopRelease(selectedFile, {
+          notes: form.notes.value,
+        }, desktopReleaseProgress)
+        const uploadedTarget = desktopReleaseTargetFor(uploaded.release.platform, uploaded.release.arch)
+        state.desktopReleaseTab = uploadedTarget?.id || target.id
+        await loadDesktopReleases()
+        showTopToast(`安装包已发布：${desktopPlatformLabel(uploaded.release)} · v${uploaded.release.version} · ${desktopReleaseBytes(uploaded.release.size)}`)
+      } catch (err) {
+        desktopReleaseProgress(100)
+        const label = $('#dr-progress-label'); if (label) label.textContent = '上传失败'
+        result.innerHTML = `<div class="banner danger"><strong>上传失败</strong><span>${esc(err.message)}</span></div>`
+        submitButton.disabled = false
+        submitButton.textContent = '上传并发布'
+      }
+    })
+  } catch (err) {
+    renderNavRail()
+    renderDenied(view, err)
+  }
+}
+
 /* ---------------- 导航 ---------------- */
 
 
@@ -25286,7 +26217,7 @@ async function loadSkillsPage() {
  */
 const SYSTEM_SECTIONS = [
   { key: 'runtime', label: '运行与准入', meta: '服务状态 · 安全边界' },
-  { key: 'concurrency', label: '并发与队列', meta: '对话 · 模型 · 工具 · 插件' },
+  { key: 'concurrency', label: '并发与队列', meta: '对话 · 模型 · 工具 · 插件 · 链路' },
   { key: 'agents', label: 'Agent 管理', meta: '容量 · 运行树 · 工具轨迹' },
   { key: 'jobs', label: '后台作业', meta: '排队 · 进度 · 结果' },
   { key: 'boot', label: '启动动画', meta: '片头 · 片源 · 公司覆盖' },
@@ -25313,7 +26244,7 @@ const DOMAINS = [
   { id: 'org', label: '组织与权限', kicker: 'ORGANIZATION & ACCESS', pages: ['org', 'departments', 'roles', 'approvalPolicies', 'access'] },
   { id: 'knowledge', label: '知识与模型', kicker: 'KNOWLEDGE & MODELS', pages: ['kb', 'models', 'tools'] },
   { id: 'platform', label: '连接与平台', kicker: 'PLATFORMS', pages: ['channels', 'databases', 'documents', 'company'] },
-  { id: 'features', label: '功能管理', kicker: 'CAPABILITIES', pages: ['extra', 'skills'] },
+  { id: 'features', label: '功能管理', kicker: 'CAPABILITIES', pages: ['extra', 'skills', 'desktopReleases'] },
   { id: 'ops', label: '运营与审计', kicker: 'OPERATIONS', pages: ['usage', 'quota', 'audit', 'tasks', 'approvals'] },
   { id: 'system', label: '系统', kicker: 'SYSTEM', pages: ['system'] },
 ]

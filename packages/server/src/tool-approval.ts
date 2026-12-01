@@ -18,10 +18,10 @@ export type ToolRisk = 'read' | 'write' | 'exec' | 'irreversible'
 export type ToolApprovalPolicy = 'always' | 'never'
 export type ToolApprovalMode = 'wait' | 'defer' | 'bypass'
 /**
- * 按对话保存的终端审批方式：
- * - always：每次往终端执行/输入/关闭/重启都先弹审批；
- * - smart：只拦可能改文件、联网、装软件、结束进程的命令和关闭/重启；
- * - allow：不再弹终端审批，Agent 可直接使用同一 PTY。
+ * 按对话保存的操作审批方式：
+ * - always：终端动作、文件写入（含项目内编辑）等有副作用的操作先弹审批；
+ * - smart：只拦可能改文件、联网、装软件、结束进程等风险动作；
+ * - allow：放开日常读写、联网与终端，不可逆动作仍走人工确认。
  */
 export type TerminalApprovalMode = 'always' | 'smart' | 'allow'
 
@@ -553,14 +553,28 @@ export async function ensureToolApproval(
   args: Record<string, unknown>,
   options: ToolApprovalOptions,
 ): Promise<void> {
-  if (!requiresToolApprovalForArgs(tool, args)) return
   if (options.mode === 'bypass') return
-  if (tool.id === 'terminal') {
-    const terminalMode = normalizeTerminalApprovalMode(options.terminalApprovalMode)
-    if (!terminalActionNeedsApproval(String(args.action ?? 'run'), args, terminalMode)) return
+  const operationMode = normalizeTerminalApprovalMode(options.terminalApprovalMode)
+  const risk = toolRisk(tool)
+  const policyNeedsApproval = requiresToolApprovalForArgs(tool, args)
+
+  if (operationMode === 'allow') {
+    // “全部允许”放开日常读写、联网与终端，但不可逆动作仍走人工确认，
+    // 与豆包“高风险安全确认不随授权档位关闭”的口径一致。
+    if (risk !== 'irreversible') return
+  } else if (operationMode === 'always') {
+    if (tool.id === 'terminal') {
+      if (!terminalActionNeedsApproval(String(args.action ?? 'run'), args, operationMode)) return
+    } else if (risk === 'read') {
+      return
+    } else if (tool.id === 'browser' || tool.id === 'browser.use') {
+      if (!policyNeedsApproval) return
+    }
+  } else {
+    if (!policyNeedsApproval) return
+    if (tool.id === 'terminal' && !terminalActionNeedsApproval(String(args.action ?? 'run'), args, operationMode)) return
   }
 
-  const risk = toolRisk(tool)
   const toolName = options.toolName ?? tool.name ?? tool.id
   const argsHash = toolArgsDigest(args)
   const action = approvalAction(tool.id)
@@ -658,4 +672,52 @@ export function auditToolApprovalDecision(
     input.traceId,
     'console',
   )
+}
+
+/**
+ * 恢复网页里待处理的审批卡：只按当前用户和会话过滤，不返回别人的待办。
+ * 审批参数摘要来自创建时的 payload，和卡片第一次出现时一致。
+ */
+export function listPendingToolApprovalsForSession(
+  db: Db,
+  subject: ToolApprovalSubject,
+  sessionId: string,
+  now = Date.now(),
+): ToolApprovalRequest[] {
+  if (!sessionId) return []
+  const marker = `%"sessionId":"${sessionId}"%`
+  const rows = db.prepare(
+    `SELECT id, payload_json, expires_at
+       FROM approvals
+      WHERE company_id = ? AND requester_user_id = ?
+        AND status = 'pending' AND payload_json LIKE ?
+        AND (expires_at IS NULL OR expires_at > ?)
+      ORDER BY created_at ASC`,
+  ).all(subject.companyId, subject.userId, marker, now) as unknown as Array<{
+    id: string
+    payload_json: string | null
+    expires_at: number | null
+  }>
+  return rows.flatMap((row) => {
+    try {
+      const payload = JSON.parse(String(row.payload_json ?? '{}')) as Record<string, unknown>
+      const toolId = String(payload.toolId ?? '')
+      if (!toolId) return []
+      return [{
+        approvalId: row.id,
+        toolId,
+        toolName: String(payload.toolName ?? toolId),
+        risk: (String(payload.risk ?? 'write') as ToolRisk),
+        argsSummary: String(payload.argsSummary ?? ''),
+        expiresAt: Number(row.expires_at ?? payload.expiresAt ?? 0),
+        messageId: payload.messageId ? String(payload.messageId) : undefined,
+        sessionId,
+        runId: payload.runId ? String(payload.runId) : undefined,
+        turnId: payload.turnId ? String(payload.turnId) : undefined,
+        channel: payload.channel ? String(payload.channel) : undefined,
+      }]
+    } catch {
+      return []
+    }
+  })
 }

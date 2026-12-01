@@ -15,6 +15,10 @@ export type QuotaScopeType = 'company' | 'dept' | 'user'
 export interface QuotaLimits {
   readonly requests: number | null
   readonly tokens: number | null
+  /** 月度成本上限（微元）；null 表示不限 */
+  readonly costMicros: number | null
+  /** 公司日成本上限（微元）；null 表示不限 */
+  readonly dailyCostMicros: number | null
   readonly mode: 'hard' | 'soft'
   readonly enabled: boolean
 }
@@ -24,6 +28,7 @@ export interface UsageTotals {
   readonly promptTokens: number
   readonly completionTokens: number
   readonly totalTokens: number
+  readonly costMicros: number
 }
 
 export interface UserUsageRow {
@@ -33,9 +38,10 @@ export interface UserUsageRow {
   readonly promptTokens: number
   readonly completionTokens: number
   readonly totalTokens: number
+  readonly costMicros: number
 }
 
-const ZERO: UsageTotals = { requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+const ZERO: UsageTotals = { requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, costMicros: 0 }
 
 /** 当前月份（UTC，YYYY-MM），与 usage_daily.day 的口径一致 */
 export function monthNow(now = new Date()): string {
@@ -46,6 +52,19 @@ export function isMonth(value: string): boolean {
   return /^\d{4}-\d{2}$/.test(value)
 }
 
+/** 当前 UTC 日（YYYY-MM-DD），与 usage_daily.day 一致。 */
+export function dayNow(now = new Date()): string {
+  return now.toISOString().slice(0, 10)
+}
+
+/** 公司某天的已落库成本；日成本额度只对 company scope 生效。 */
+export function companyDayCostMicros(db: Db, companyId: string, day = dayNow()): number {
+  const row = db
+    .prepare('SELECT COALESCE(SUM(cost_micros), 0) AS cost FROM usage_daily WHERE company_id = ? AND day = ?')
+    .get(companyId, day) as { cost: number } | undefined
+  return Math.max(0, Number(row?.cost ?? 0))
+}
+
 export function isQuotaScopeType(value: string): value is QuotaScopeType {
   return value === 'company' || value === 'dept' || value === 'user'
 }
@@ -54,7 +73,8 @@ function rawUserUsageRows(db: Db, companyId: string, month: string): UserUsageRo
   const rows = db
     .prepare(
       `SELECT u.user_id, us.dept_path, SUM(u.requests) AS requests,
-              SUM(u.prompt_tokens) AS prompt_tokens, SUM(u.completion_tokens) AS completion_tokens
+              SUM(u.prompt_tokens) AS prompt_tokens, SUM(u.completion_tokens) AS completion_tokens,
+              SUM(u.cost_micros) AS cost_micros
          FROM usage_daily u
          LEFT JOIN users us ON us.id = u.user_id
         WHERE u.company_id = ? AND u.day LIKE ?
@@ -66,6 +86,7 @@ function rawUserUsageRows(db: Db, companyId: string, month: string): UserUsageRo
     requests: number
     prompt_tokens: number
     completion_tokens: number
+    cost_micros: number
   }>
   return rows.map((row) => {
     const promptTokens = Number(row.prompt_tokens ?? 0)
@@ -77,6 +98,7 @@ function rawUserUsageRows(db: Db, companyId: string, month: string): UserUsageRo
       promptTokens,
       completionTokens,
       totalTokens: promptTokens + completionTokens,
+      costMicros: Number(row.cost_micros ?? 0),
     }
   })
 }
@@ -92,8 +114,9 @@ function sumRows(rows: UserUsageRow[]): UsageTotals {
       requests: state.requests + row.requests,
       promptTokens: state.promptTokens + row.promptTokens,
       completionTokens: state.completionTokens + row.completionTokens,
+      costMicros: state.costMicros + row.costMicros,
     }),
-    { requests: 0, promptTokens: 0, completionTokens: 0 },
+    { requests: 0, promptTokens: 0, completionTokens: 0, costMicros: 0 },
   )
   return { ...acc, totalTokens: acc.promptTokens + acc.completionTokens }
 }
@@ -128,6 +151,24 @@ export function scopeUsage(
   return sumRows(rows.filter((row) => (row.deptPath || '').startsWith(prefix)))
 }
 
+function readQuotaRow(row: {
+  monthly_requests: number | null
+  monthly_tokens: number | null
+  monthly_cost_micros: number | null
+  daily_cost_micros: number | null
+  mode: string
+  enabled: number
+}): QuotaLimits {
+  return {
+    requests: row.monthly_requests === null ? null : Number(row.monthly_requests),
+    tokens: row.monthly_tokens === null ? null : Number(row.monthly_tokens),
+    costMicros: row.monthly_cost_micros === null ? null : Number(row.monthly_cost_micros),
+    dailyCostMicros: row.daily_cost_micros === null ? null : Number(row.daily_cost_micros),
+    mode: row.mode === 'soft' ? 'soft' : 'hard',
+    enabled: Number(row.enabled) === 1,
+  }
+}
+
 export function loadQuota(
   db: Db,
   companyId: string,
@@ -136,26 +177,29 @@ export function loadQuota(
 ): QuotaLimits | null {
   const row = db
     .prepare(
-      `SELECT monthly_requests, monthly_tokens, mode, enabled
+      `SELECT monthly_requests, monthly_tokens, monthly_cost_micros, daily_cost_micros,
+              mode, enabled
          FROM usage_quotas
         WHERE company_id = ? AND scope_type = ? AND scope_id = ?`,
     )
     .get(companyId, scopeType, scopeId) as
-    | { monthly_requests: number | null; monthly_tokens: number | null; mode: string; enabled: number }
+    | {
+        monthly_requests: number | null
+        monthly_tokens: number | null
+        monthly_cost_micros: number | null
+        daily_cost_micros: number | null
+        mode: string
+        enabled: number
+      }
     | undefined
-  if (!row) return null
-  return {
-    requests: row.monthly_requests === null ? null : Number(row.monthly_requests),
-    tokens: row.monthly_tokens === null ? null : Number(row.monthly_tokens),
-    mode: row.mode === 'soft' ? 'soft' : 'hard',
-    enabled: Number(row.enabled) === 1,
-  }
+  return row ? readQuotaRow(row) : null
 }
 
 export function loadCompanyQuotas(db: Db, companyId: string): Map<string, QuotaLimits> {
   const rows = db
     .prepare(
-      `SELECT scope_type, scope_id, monthly_requests, monthly_tokens, mode, enabled
+      `SELECT scope_type, scope_id, monthly_requests, monthly_tokens,
+              monthly_cost_micros, daily_cost_micros, mode, enabled
          FROM usage_quotas WHERE company_id = ?`,
     )
     .all(companyId) as unknown as Array<{
@@ -163,17 +207,14 @@ export function loadCompanyQuotas(db: Db, companyId: string): Map<string, QuotaL
     scope_id: string
     monthly_requests: number | null
     monthly_tokens: number | null
+    monthly_cost_micros: number | null
+    daily_cost_micros: number | null
     mode: string
     enabled: number
   }>
   const map = new Map<string, QuotaLimits>()
   for (const row of rows) {
-    map.set(`${row.scope_type}:${row.scope_id}`, {
-      requests: row.monthly_requests === null ? null : Number(row.monthly_requests),
-      tokens: row.monthly_tokens === null ? null : Number(row.monthly_tokens),
-      mode: row.mode === 'soft' ? 'soft' : 'hard',
-      enabled: Number(row.enabled) === 1,
-    })
+    map.set(`${row.scope_type}:${row.scope_id}`, readQuotaRow(row))
   }
   return map
 }
@@ -182,6 +223,12 @@ const SCOPE_LABEL: Record<QuotaScopeType, string> = {
   company: '公司',
   dept: '部门',
   user: '成员',
+}
+
+/** 成本展示统一用元；普通金额保留两位，不足一分时保留四位，账本本身仍存微元整数。 */
+export function formatCostMicros(micros: number): string {
+  const yuan = (Number(micros) || 0) / 1_000_000
+  return `¥${yuan.toFixed(yuan > 0 && yuan < 0.01 ? 4 : 2)}`
 }
 
 /**
@@ -235,7 +282,7 @@ export function assertChatQuota(
   for (const check of checks) {
     const quota = loadQuota(db, input.companyId, check.scopeType, check.scopeId)
     if (!quota || !quota.enabled || quota.mode !== 'hard') continue
-    if (quota.requests === null && quota.tokens === null) continue
+    if (quota.requests === null && quota.tokens === null && quota.costMicros === null) continue
     const used = scopeUsage(db, {
       companyId: input.companyId,
       month,
@@ -277,6 +324,46 @@ export function assertChatQuota(
           },
         },
       )
+    }
+    if (quota.costMicros !== null && used.costMicros >= quota.costMicros) {
+      throw new EabError(
+        EC.QUOTA_EXCEEDED,
+        `${label}本月成本额度已用完（${formatCostMicros(used.costMicros)}/${formatCostMicros(quota.costMicros)}）`,
+        {
+          hint: '联系管理员在控制台「运营与审计 → 额度」里调整月度成本上限，或下个月再试',
+          details: {
+            scopeType: check.scopeType,
+            scopeId: check.scopeId,
+            month,
+            metric: 'cost',
+            used: used.costMicros,
+            limit: quota.costMicros,
+          },
+        },
+      )
+    }
+    /** 日成本只对全公司设置；成员/部门沿用月度成本，不另设日上限。 */
+    if (check.scopeType === 'company' && quota.dailyCostMicros !== null) {
+      const day = dayNow()
+      const dayCost = companyDayCostMicros(db, input.companyId, day)
+      if (dayCost >= quota.dailyCostMicros) {
+        throw new EabError(
+          EC.QUOTA_EXCEEDED,
+          `公司今日成本额度已用完（${formatCostMicros(dayCost)}/${formatCostMicros(quota.dailyCostMicros)}）`,
+          {
+            hint: '今日调用成本已达到上限；请在控制台调整日成本上限，或明天再试',
+            details: {
+              scopeType: 'company',
+              scopeId: check.scopeId,
+              month,
+              day,
+              metric: 'daily_cost',
+              used: dayCost,
+              limit: quota.dailyCostMicros,
+            },
+          },
+        )
+      }
     }
   }
 }

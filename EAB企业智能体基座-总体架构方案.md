@@ -341,7 +341,7 @@ EAB = 1 个主控进程（eabd）+ N 个执行进程（eab-worker）+ 1 套 Web 
 
 **worker 生命周期**：懒启动 → 预热 → 空闲 5 分钟回收 → 崩溃重启（连续 3 次失败进入 `broken` 状态并告警，不再自动重试，等人工介入）。每个 worker 有 CPU/内存/单次调用超时/每分钟调用数四项配额。
 
-> **当前实现（2026-11-24）**：没有独立的 `eab-worker` 包。长任务与后台恢复由主控进程内的 `job-queue.ts`、`agent-runtime.ts` 和运行租约承担；插件页面用 iframe 沙箱，插件工具经主服务统一鉴权调用。上面这张“独立 worker 进程 + 每插件一进程”的图是设计目标，不是当前代码事实；插件进程隔离仍未完成。
+> **当前实现（2026-11-29）**：仍然没有独立的 `eab-worker` 包，长任务与后台恢复由主控进程内的 `job-queue.ts`、`agent-runtime.ts` 和运行租约承担。但插件工具的 `execute()` 已经进入常驻子进程 worker（`plugin-sandbox-runner.ts`），带崩溃/超时隔离、热重载代际、worker 池和 Windows Job Object 的进程树内存/CPU/进程数限额；插件路由、模型 adapter 和页面仍在主进程。上面“独立 worker 包 + 每插件一进程”的完整形态仍是设计目标，不能把当前实现说成完整的文件/网络沙箱。
 
 ### 3.3 一次对话的端到端路径（12 步，每个模块的落点）
 
@@ -599,6 +599,51 @@ EAB 原有两条互不相通的浏览器路径：Web 形态是服务端 Playwrig
 - 原生页仍只允许 http/https，拒绝 `file:` / `javascript:` / `data:` 和带账号密码 URL；`window.open` 不再一律拒绝，而是转为受控新标签，所有新页同样走 URL 校验。
 - 已登录页面、内网页面的正文读取是否要额外确认，目前未定；当前策略是“用户已经打开并显示在右侧的页面，Agent 可读”，行为类动作仍逐次审批。
 - 仍需补的边界：子 Agent 是否继承 `desktopDeviceId`、关闭 `EAB_BROWSER_ENABLED` 时桌面路径是否单独放行、失效 URL 恢复成空白标签后的清理策略。
+
+### 5.6 桌面安装包后台分发（2026-11-30）
+
+**问题**：服务器部署时如果只从 GitHub Release 拉安装包，内网/隔离环境经常拿不到包，`/download/desktop` 就只能显示“尚未构建”。桌面安装包本质是产品级制品，与公司数据无关，不应按公司重复存储。
+
+**模型**：新增 `desktop_releases` 表，记录 `id/platform/arch/version/channel`、文件元数据（`file_name/stored_path/content_type/size/sha256`）、备注、启停、创建人和时间。后台上传开放下载页已经承接的 8 个目标：Windows x64、Windows ARM64、macOS Apple Silicon、macOS Intel、Linux x64、Android、iOS / iPadOS、HarmonyOS NEXT；`win32 + universal` 等没有下载位的组合会被接口拒绝。数据表保留 `channel` 字段，但后台统一写 `stable`，不再向管理员暴露 stable/beta 两个通道。同一 `platform + arch + version + channel` 是唯一槽位，重复上传即覆盖旧包并清理旧文件。Android 按 universal APK 一个通道分发，iOS / HarmonyOS 固定 arm64；当前只做安装包分发，移动端 App 壳本身仍按第 12.5 节路线推进。
+
+**自动识别**：上传不再让管理员选择平台、架构和版本。服务端先读取安装包前 4KB 文件头，按 PE / ELF / Mach-O 识别真实平台与架构；文件头不足以判断时，再回退到文件名中的平台关键字、`x64` / `arm64` / `Intel` / `Apple Silicon` 和 `v2026.11.30` / `2026-11-30` 版本号。这样 NSIS 32 位壳的 x64 安装包也能按文件名落到 Windows x64，而不是被 PE 头误判为不支持的架构。识别失败时返回可修正的提示，不会静默落到错误平台。
+
+**存储**：文件和数据库同属一个持久化数据目录，部署只需挂载一处：
+
+```
+EAB_HOME/desktop-release/
+  uploads/<releaseId>/<fileName>
+  EAB-Setup-<version>-x64.exe        # 历史构建扫描兼容
+  desktop-release.json               # 历史清单兼容
+```
+
+**接口**：
+- `GET /api/console/desktop-releases`：后台列表，返回 8 个平台目标、目标计数和总占用空间。
+- `POST /api/console/desktop-releases?notes=`：multipart 单文件流式上传。页面先用浏览器读取前 4KB 文件头预检并即时展示识别结果；服务端收到文件后再按同一套 PE / ELF / Mach-O + 文件名规则识别平台、架构和版本，先写 `.part`、边写边算 SHA256、完成后原子重命名，不依赖 query 元数据。前台与链路层不设置安装包上限，按磁盘可用空间直接写 `uploads/<releaseId>/<fileName>`。
+- `PATCH /api/console/desktop-releases/:id`：启停或改备注。
+- `DELETE /api/console/desktop-releases/:id`：删记录与文件。
+- `GET /api/desktop/stream`：公开下载页的 SSE 订阅，后台变更后推送 `change` 事件。
+- `GET /download/desktop/artifact/:id`：公开下载入口，只允许启用状态的包。
+- 上传、启停、删除均写 `desktop.release.*` 审计。
+
+**分发优先级**：
+1. 后台已上传且启用的 Windows x64 stable 最新包；
+2. `EAB_DESKTOP_RELEASE_DIR` / 数据目录中的历史 `EAB-Setup-<version>-x64.exe`；
+3. GitHub Release 远程清单兜底（仅服务器完全没有本地包时）。
+
+`/api/desktop/update` 与 `/download/desktop/setup` 必须返回同一个包和同一份 SHA256；公开下载页的 8 个平台 tile 按上传产物动态变为“可下载”，没有产物的平台继续显示“规划中”或“构建中”。管理后台“功能管理 → 桌面分发”改成“上传区 + 平台分列表”：顶部三个统计卡（安装包、启用中、占用空间），上传区是一个拖拽/选择文件的落点，选中文件后即时显示“Windows x64 · v2026.11.28 · 自动识别完成”；下方按 Windows x64、Windows ARM64、macOS Apple Silicon、macOS Intel、Linux x64、Android、iOS / iPadOS、HarmonyOS NEXT 分成八个独立 tab，每个 tab 有自己的列表，并支持“列表 / 卡片”两种布局切换，布局偏好写入 `localStorage`。页面权限上，平台管理员默认全量可见；为避免新增页面在已有管理员导航里消失，迁移 `0116_desktop_release_page_access.sql` 把已具备“技能管理”可见权限的成员和角色回填为“桌面分发”可见，其余账号仍由角色管理显式授权。
+
+**后台布局（2026-11-30）**：桌面分发页采用紧凑三段结构——顶部三个统计卡、中部上传面板、底部安装包列表。上传面板内部为双列：左侧拖拽/选择安装包，右侧备注与“上传并发布”，把安装包列表整体上移到首屏；页面右上角不再提供“公开下载页”和“刷新”按钮，公开页入口仍保留在下载中心本身。窄屏（≤900px）自动回落为单列，拖拽区、备注和按钮纵向排列。
+
+**公开页版本档案跟随平台选择**：版本档案区不再固定展示 Windows x64 全部历史，而是由上方平台卡片的点击或键盘选择驱动。每个版本行带 `data-release-platform` / `data-release-arch`，平台卡片选中后只显示同平台、同架构的行，并同步切换包块图标、标题、描述、版本数量和空状态；每个 `platform:arch` 分组各自计算“最新”，避免多平台共用一个全局最新标记。用户手动选择后，迟到的异步设备识别结果不会覆盖选择；首次进入仍按当前设备自动高亮对应平台。
+
+**实时联动与反馈**：后台上传、启停、删除后调用 `notifyDesktopReleaseChanged()`，公开下载页通过 `EventSource('/api/desktop/stream')` 订阅 SSE，收到 `change` 事件立即重新加载，避免“后台 0 个、公开页还有旧包”的脱节。删除确认使用统一 `confirmCard` 弹窗（安装包名、不可逆说明、危险色确认按钮），删除成功后由全局反馈机制在页面顶部弹出“安装包已删除”，约 3–4 秒自动消失；上传、启停也统一走顶部提示，不再使用页面内 `.banner` 横幅。
+
+**边界**：
+- 当前只做客户端安装包分发（Windows / macOS / Linux / Android / iOS / HarmonyOS），不负责移动端 App 壳本身的构建；移动端 App 仍按第 12.5 节路线推进。
+- 上传是产品级全局制品，不按 `company_id` 隔离；多公司共用同一份分发目录。
+- 前台和接口不设置单包上限；上传按文件流直写磁盘，实际容量由服务器磁盘决定。上传前只做扩展名、文件头和平台/架构承接位校验，不做代码签名或病毒扫描。
+- 远程 GitHub 回源仍保留兜底，上传后不会自动禁用远程；如果要求完全离线，可后续加“禁用远程回源”开关。
 
 ---
 
@@ -1916,7 +1961,9 @@ turn 装配时：
 
 **要点**：审批凭据是**一次性、绑定具体调用**的，不能"批一次以后都放行"（除非策略明确写"本会话内同类工具免审"，这是可配的，但默认关闭）。
 
-### 11.8 流式与容错（ADR-09 落地）
+### 11.8 流式、容错与 Runtime 稳定性（ADR-09 落地）
+
+#### 11.8.1 流式事件与错误归因
 
 **SSE 事件类型**：
 
@@ -1939,6 +1986,336 @@ turn 装配时：
 | `client_cancel` | 客户端断开或用户点停止 | `cancelled`，保留已生成部分 |
 
 **重试与降级**：同 provider 重试 1 次（网络类错误）→ 换备用 provider（配置了 fallback chain）→ 全部失败给用户"模型服务暂不可用"。首 token 超时默认 30s，整体超时默认 120s（可配）。
+
+#### 11.8.2 Runtime 稳定性与熔断（2026-11-29 评审）
+
+**结论**：Runtime 的稳定性不取决于“有没有 while 循环”，而取决于四件事：预算是否确定、错误是否可分类、状态是否可恢复、停止是否有原因。外部资料里的“五层 + 五保险丝”适合当上线前检查清单，但不能直接当分层架构：五层不正交，且漏了策略、状态与预算三个横向约束。
+
+**分层修正**：采用“5 个能力面 + 2 个横切面”，不再把可观测、权限、状态各自塞进某一层。
+
+| 面 | 负责 | 不负责 |
+|---|---|---|
+| 模型网关 | 选模、用途路由、首 Token、故障转移、模型健康、Token/费用计量 | 业务语义、工具权限 |
+| 能力注册 | 工具/插件/技能 schema、scope、风险、审批、超时、幂等声明、沙箱声明 | 排队、重试编排 |
+| 上下文与记忆 | 上下文装配、预算、压缩、摘要、检索、引用与记忆注入 | 长期存储的具体实现 |
+| 执行编排 | 会话锁、队列、并发、轮次/步数、父子 Agent、取消传播 | 单个工具的内部实现 |
+| 可观测 | 事件、指标、trace、运行树、审计查询 | 业务决策 |
+| 策略与身份（横切） | PDP、审批、租户/数据分区、沙箱策略、配额 | 模型调用细节 |
+| 状态与恢复（横切） | turn/step/tool 账本、checkpoint、幂等、对账、恢复决策 | UI 展示 |
+
+**六条保险丝**：把“轮次”和“预算”拆开，把“心跳”和“进展”拆开。只做五条会把成本、恢复和人工中断混在一起。
+
+| 编号 | 保险丝 | 触发 | 动作 | 明确禁止 |
+|---|---|---|---|---|
+| F1 | 轮次/步数 | `maxRounds`、`maxSteps`、`maxToolCalls`；连续无进展轮次 | 停止并返回结构化停止原因 | 只数轮次、不看是否产生新进展 |
+| F2 | 预算 | Token、金额、墙钟、首 Token、单工具超时 | 调用前拦截；到线停止并保留部分结果 | 先调用、事后才算账 |
+| F3 | 上下文 | 模型窗口预检 | 压缩、裁剪、摘要、检索；仍放不下才结构化失败 | 固定 120K 一刀切 |
+| F4 | 错误/熔断 | 分类后的连续失败 | 退避、熔断、半开探针、换模型/换工具/降级 | 把参数错误和网络超时混算；熔断后永不恢复 |
+| F5 | 状态/幂等 | checkpoint、工具账本、恢复请求 | exactly-once（有幂等键）或 at-most-once（无幂等键）+ 对账 | 恢复后盲目重放写操作 |
+| F6 | 进展/中断 | `lastProgressAt`、审批挂起、用户取消 | 提示、挂起、取消、恢复 | 只用一个 10 分钟静默阈值判断所有场景 |
+
+**RuntimePolicy 是唯一预算事实源**。每个回合装配一次，按“显式任务预算 > 岗位卡 > 意图档 > 系统默认”合并，取更紧的值；写入 `turn.meta.runtimePolicy`，前端停止时直接展示原因。
+
+```ts
+interface RuntimePolicy {
+  profile: 'chat' | 'research' | 'project' | 'agent'
+  maxRounds: number
+  maxSteps: number
+  maxToolCalls: number
+  maxDurationMs: number
+  maxTokens: number
+  maxCost?: number
+  firstTokenMs: number
+  noProgressMs: number
+  context: {
+    maxContextTokens: number
+    maxOutputTokens: number
+    reserveTokens: number
+  }
+  breaker: {
+    failureThreshold: number
+    openMs: number
+    halfOpenProbes: number
+  }
+}
+```
+
+硬规则：
+
+1. **轮次与工具次数同倍率**。不能出现“工程回合 2000 轮、工具调用仍硬顶 48 次”的错配；工程任务要么提高工具次数，要么把大任务切片交给子 Agent。
+2. **父回合也要有 Token 预算**。当前预算主要落在子 Agent 岗位卡，父回合只受轮次/时长/工具次数约束，长对话仍可能持续烧 Token。
+3. **所有停止都带原因**。`rounds / duration / tool_calls / tokens / cost / no_progress / context / cancelled / breaker_open` 必须能落到 turn 元数据，并给出“下一步怎么做”。
+
+**错误分类先于重试**。同一套计数不能同时处理 429、参数错误和权限拒绝。
+
+| 类别 | 例子 | 策略 |
+|---|---|---|
+| `transient` | 连接超时、429、5xx、流中断 | 指数退避 + 换模型/换通道；计入熔断 |
+| `fixable` | schema 不匹配、参数缺失、前置条件不满足 | 只允许一次修复；要求模型改参数或换工具，禁止原样重试 |
+| `permanent` | 401/403/404、校验失败、策略拒绝 | 不重试；返回结构化 code/hint，不计入熔断 |
+| `resource` | 资源锁冲突、队列满、并发名额不足 | 有界等待后重试；超时给可行动提示 |
+| `cancelled` | 用户停止、父 Agent 取消、整体 deadline | 直接取消；不计入熔断 |
+| `unknown_side_effect` | 写文件/发消息/外部 API 超时，结果未知 | 不自动重放；按幂等键对账，标 `needs_reconcile` |
+
+**熔断器按 key 分治**：`model:{company}:{provider}:{model}`、`tool:{company}:{toolId}`、`plugin:{company}:{pluginId}`。三态为 `closed → open → half_open`：连续 3 次 `transient` 失败打开 60 秒；半开只放 1 个探针，成功关闭，失败按 60→300 秒指数退避；`permanent` 和 `cancelled` 不打开熔断。写工具在 `open` 状态直接 fail-closed，不允许自动重试。A2A 已有“连续 3 次网络/协议失败熔断 60 秒”的实现，可作为内置工具熔断的参考，但不能只覆盖 A2A。
+
+**上下文按模型窗口预检**，不再用固定阈值：
+
+```
+available = model.contextWindow
+          - policy.maxOutputTokens
+          - estimatedToolSchemaTokens
+          - policy.context.reserveTokens
+```
+
+估算超过 `available` 时按顺序处理：丢旧工具轮次并生成摘要 → 压缩最近 8 条之外的历史 → 缩小单条工具结果 → 用 `batch_read` / 检索代替全文 → 仍然放不下才返回 `EAB_CONTEXT_EXCEEDED`，并在错误里给出各段 Token 明细。数据回合 56K、单条工具结果 16K 保留为**默认分配**，不是硬编码上限。
+
+**Checkpoint 要能回答“恢复后会不会重复写”**。只存消息和正文不够，至少要有四类账本：
+
+| 账本 | 关键字段 | 用途 |
+|---|---|---|
+| `turn` | status、policy、budget_used、last_progress_at、checkpoint_seq | 回合级恢复与停止原因 |
+| `turn_step` | seq、kind、status、started/ended、input_hash、output_ref | 定位最后完成到哪一步 |
+| `tool_operation` | idempotency_key、status、effect_scope、committed_at | 判断副作用是否已发生 |
+| `approval` | approval_id、tool_call_id、status、expires_at | 审批中断后恢复 |
+
+Checkpoint 每一步都写，不只轮末；只存游标和引用，大结果落批次/对象存储，不把全文塞进 24K JSON。恢复决策：
+
+1. `awaiting_approval`：保留审批，恢复后继续等，不重新发起工具。
+2. `tool_running` + 只读工具：可按幂等键重放。
+3. `tool_running` + 写/外部副作用：先查 `tool_operation`；已提交就复用结果，未知就标 `needs_reconcile`，不自动重放。
+4. `streaming` 且无 pending：标 `interrupted`，前端提示“中断，是否重试”，不伪装成正常完成。
+5. 网页根回合：启动时扫描非终态 turn；不能像现在一样只把 `agent_runs` 标成 `cancelled` 就结束。钉钉入站已有启动恢复，网页根回合要补齐。
+
+**进展心跳与进程心跳分开**：
+
+| 时钟 | 默认 | 作用 |
+|---|---|---|
+| 进程 liveness | 30 秒 | 证明 run 所属进程还活着；用于启动清扫，不用于判断任务是否卡住 |
+| 首 Token | 45–90 秒 | 模型调用迟迟不吐第一个 Token 时提示/切换 |
+| 无进展 | 交互 90–120 秒；后台 5–10 分钟 | 没有新 Token、工具事件、计划步骤时提示或中止 |
+| 总 deadline | 普通 3 分钟；工程 30 分钟 | 回合级硬上限 |
+| 单工具 | 内置 30 秒；插件 60 秒 | 工具执行硬上限；与模型时钟分开 |
+
+`lastProgressAt` 在首 Token、工具开始/结束、计划步骤完成、子 Agent 事件时更新。SSE 增加 `turn.status` 的 `waiting_model / waiting_tool / recovering` 语义，让用户看到“在等什么”，而不是只有一个总计时。审批挂起不计入无进展超时，审批有自己的 TTL。
+
+**当前实现盘点（R1 前基线，2026-11-29）**：
+
+| 保险丝 | 现状 | 差距 |
+|---|---|---|
+| F1 轮次/步数 | `execution-controller.ts` 有轮次、时长、工具次数、思考字数预算；普通回合 4 轮，工程意图 24–2000 轮，子 Agent 30–120 轮 | 阈值分散；工程轮次与 48 次工具调用错配；连续无进展只覆盖工程验收场景 |
+| F2 预算 | 有回合时长和工具次数；子 Agent 岗位卡有 `maxTokens` | 父回合没有 Token/金额预算；没有调用前成本拦截 |
+| F3 上下文 | `compactMessagesForModelCall` 每轮压缩；数据回合 56K、单工具结果 16K | 没有按模型窗口做调用前硬校验；固定数字不是模型自适应 |
+| F4 错误/熔断 | 模型失败切备用；工具失败最多 50 次修复续跑；重复拒绝/重复读会强制停；A2A 有 3 次/60 秒熔断 | 没有统一错误分类、退避、半开；内置工具没有同等熔断；50 次偏松 |
+| F5 状态/幂等 | `agent-runtime.ts` 有 24K 检查点、suspended、后台作业恢复；`tool-idempotency.ts` 有 24 小时结果复用、5 分钟 running TTL | 只在轮末存；不含 pending tool/approval；根网页回合不自动续跑；幂等只对标记 `idempotent` 的工具生效 |
+| F6 进展/中断 | 30 秒 run 心跳、启动清扫僵尸 run、worker 空闲 120 秒、回合 180 秒/30 分钟、工具 30 秒/插件 60 秒 | 心跳只证明进程活着，不证明任务有进展；没有首 Token/无进展看门狗 |
+
+**文档与实现的三处落差，必须在后续迭代中收口**：
+
+1. §11.1 写了 `assembling / streaming / tool_pending / awaiting_approval` 的 Turn 状态机；代码里主要能看到 `agent_runs` 的 `running/suspended/succeeded/failed/cancelled`，加上 SSE 阶段。目标状态机还没有独立的 turn 状态表。
+2. `chat-runs.ts` 的运行快照是内存态。页面刷新、重连能补，进程重启后不能恢复；历史消息在库里，但“正在跑的那一回合”会丢。
+3. 插件“进程外隔离”已经覆盖工具 `execute()`（常驻 worker + Windows Job Object），但只做到进程、内存、CPU 和进程数边界；插件路由、模型 adapter、页面仍与主进程同生共死，文件/网络边界仍未完成，不能对外宣称完整插件沙箱。
+
+**落地顺序（单人 + AI 可执行）**：
+
+**R1：不改表，先补确定性和可见性**
+
+1. 新建 `runtime-policy.ts`：解析、合并、持久化 `RuntimePolicy`；父回合接入 `maxTotalTokens`。
+2. 新建 `error-classifier.ts` 和 `breaker-registry.ts`：先覆盖模型和内置工具，复用 A2A 的 3 次/60 秒逻辑，补半开。
+3. 新建 `progress-watchdog.ts`：`lastProgressAt` + 三档时钟 + SSE `turn.status`。
+4. 把“连续无进展”从工程验收推广到所有工具：同一工具 + 同一参数 + 同一结果连续 3 次，停止并换思路。
+
+验收：同一工具连续 3 次瞬时失败后熔断 60 秒；模型 429 自动切换且不出现两段半截回答；90–120 秒无进展能提示，2 倍阈值能中止并给出原因；父回合超 Token 预算时在调用前停止。
+
+**R1 落地记录（2026-11-29）**：
+
+| 项 | 落地 |
+|---|---|
+| 策略 | 新增 `runtime-policy.ts`；`chat / research / project / agent` 四档，按“显式任务预算 > 岗位卡 > 意图档 > 系统默认”取更紧值，`turn.meta.runtimePolicy` 可审计 |
+| 父回合 Token | `chatTurnMaxTokens=400K`、`chatProjectTurnMaxTokens=1.5M`；显式 `maxTotalTokens` 仍最高优先；到线返回 `budgetStop.reason='tokens'` 和部分答复 |
+| 错误分类 | 新增 `error-classifier.ts`；`transient / fixable / permanent / resource / cancelled / unknown_side_effect`，写工具超时标 `unknown_side_effect` 且不自动重试 |
+| 熔断 | 新增 `breaker-registry.ts`；模型、内置工具、插件共用进程内三态注册表；默认 3 次/60 秒、半开 1 个探针、60→300 秒退避；key 带公司隔离 |
+| 进展看门狗 | 新增 `progress-watchdog.ts`；模型首 Token、工具开始/结束、计划与子 Agent 事件刷新 `lastProgressAt`；阈值到线发 `status` 事件，2 倍阈值返回 `no_progress` 停止 |
+| 重复结果 | `runAgentTurn` 对所有非写工具按“工具 + 参数 + 结果”签名，连续 3 次相同即停止原地打转；写/独占工具不套此规则 |
+| 前端 | `chat.js` 接收 `status`，复用阶段行显示 `waiting_model / waiting_tool`；手动刷新和 POST 流都覆盖 |
+| 验证 | 全量 `pnpm test` 1704 条通过；`pnpm typecheck` 通过；R1 定向与回归 47 条通过；真实页面发送消息、模型故障转移与自动切模正常；慢模型集成用例覆盖 2 倍无进展停止、调用前 Token 拦截；真实页面 `workspace.read` 正确记为 `effect_scope=read` |
+| 验收中修复 | 调用前 Token 预算在首个模型调用前命中时，`runAgentTurn` 曾因 `sawModel=false` 直接返回 `null`，上层看不到 `budgetStop`；已改为“无模型调用但有明确停止原因时仍返回结果” |
+
+未完成（进入 R2/R3）：熔断状态仍只在进程内，跨实例共享未做；`turn_status` 独立状态表未建；`0 = 不设 Token 上限` 的完整语义未实现。
+
+**R2 落地记录（2026-11-29）**：
+
+| 项 | 落地 |
+|---|---|
+| 账本迁移 | `0111_runtime_ledger.sql`：`agent_steps` 增加参数哈希、输出引用、`effect_scope`、`committed_at`；`tool_operations` 增加 `effect_scope / needs_reconcile / committed_at`；`agent_runs` 增加 `checkpoint_seq / last_progress_at / stop_reason / partial`，并补效果与对账索引 |
+| 逐步步骤 | `agent-runtime.ts` 新增 `beginAgentStep / finishAgentStep`：执行前先落 `running` 行（参数哈希 + 效果范围），执行后按同一 id 收口为 `done/error`，写结果指纹与完成时间；`recordAgentStep` 保留为一次性包装 |
+| 逐步 checkpoint | `checkpointAgentRun()` 每推进一步就 `checkpoint_seq + 1` 并刷新 `last_progress_at`；`routes/chat.ts` 每个工具结果后写一次，回合末再写一次；根网页回合也写 `resume_state_json` |
+| 中断可见 | `sweepOrphanAgentRuns()` 把根 run 标 `interrupted`（子 run 仍 `cancelled`）；根 run 有会话时补一条 `chat_messages` 可见提示，`meta_json` 带 `runtime_interrupted`，重复扫描不重复插入 |
+| 副作用对账 | `tool-idempotency.ts` 写/外部副作用 `running` 超 5 分钟不自动重跑，转 `reconcile` 并标 `unknown_side_effect / needs_reconcile=1`；读操作过期仍允许 `execute`；执行入口遇到 `reconcile` 抛 `EAB_CONFLICT`，要求先核对再决定 |
+| 效果判定 | `routes/tools.ts` 统一口径：`a2a / web / browser` 为 `external`，声明 `write / exclusive` 为 `write`，其余（含未声明并发）为 `read` |
+| 恢复迁移 | `0112_runtime_resume.sql`：`agent_runs` 增加 `resume_attempts / resumed_at / resumed_from`，并补 `status + stop_reason + checkpoint_seq` 索引；续跑先原子占位，进程再次被杀也不会无限重复 |
+| 分状态中断 | `sweepOrphanAgentRuns()` 把根回合分成四类：有待审批单 → `awaiting_approval`；最后一步 `running` 且效果为 `write/external` → `unknown_side_effect`；只读步骤未收口 → `tool_running`；其余 → `streaming`。四类都写不同的可见提示，只有 `streaming` 进入自动续跑 |
+| 自动续跑 | 监听完成后延迟 3 秒执行 `resumeInterruptedChatRuns()`：只挑 `status=interrupted + stop_reason=streaming + checkpoint_seq>0 + resume_attempts=0` 的根网页回合；整理检查点消息（保留已成功工具结果、截断参数降级为空对象、丢弃无 tool 结果的尾条 assistant），用原模型 `approvalMode=defer` 续跑，结果直接写 `chat_messages`，`meta` 带 `runtimeResumed / resumedFromRunId / resumeStatus`；新 run 写 `resumed_from` |
+| 续跑边界 | 本地项目会话不自动续跑（服务端不能代替桌面操作），写一条可见说明；模型缺失、用户停用、检查点损坏、空检查点同样跳过并留痕；`multiInstance` 模式不做全局续跑 |
+| 审批卡恢复 | 新增 `GET /api/chat/sessions/:id/tool-approvals`，按当前用户 + 会话返回未过期待审批；前端打开会话后挂到最后一条 AI 气泡，历史气泡补 `approval-slot`，刷新、换设备、服务重启后审批卡都能重画；点允许/拒绝仍走同一 `decide` 接口；若原 run 已中断，`decide` 返回 `orphaned=true`，页面明确提示“审批已记录但操作未执行，请重新发送”，不再假装命令会在终端执行 |
+| 验证 | `pnpm typecheck` 通过；全量 `pnpm test` 272 文件 1710 条通过；R2 定向 `agent-runtime` 9 条 + `runtime-resume` 3 条通过；真实网页回合 `b5ac4bf3-cc5d-48eb-86d1-acff5a3b60b4` 落 `checkpoint_seq=4`，`workspace.read` 记 `read`、`workspace.write` 记 `write`，两步均 `done` 且有 `input_hash / output_ref / committed_at` |
+| 自动续跑验收 | 真实云空间回合 `b96579af-86f1-4ea5-a39c-99afdad67339` 在 `checkpoint_seq=4` 时杀掉进程；重启后 `stop_reason=streaming`、`resume_attempts=1`，新 run `d7294ee1-2553-4a62-b2be-b16b6c4d09df` 成功并写 `resumed_from`，页面刷新看到中断提示后接续的完整答案 |
+| 审批恢复验收 | 真实删除审批 `run 08f80e68-81d5-4737-8918-cdf4103dbb25` 在等待审批时杀进程；重启后 `stop_reason=awaiting_approval`，刷新页面审批卡重新出现（`r2b-approval-restore-after-restart-20261129.png`），审批单仍为 `pending`；点允许后返回 `orphaned=true`，页面只提示“审批已记录，但原回合已经中断，这次操作没有执行”，文件仍在云空间（`r2b-approval-orphan-final-20261129.png`）；SSE 决定事件原地更新已有卡，不重复画卡，也不新建空 AI 气泡 |
+
+R2 剩余边界：多实例模式仍不做启动续跑（需要跨实例协调锁）；本地项目会话只能由桌面端续跑；`unknown_side_effect` 只做提示和拦截，不自动核对；审批卡受 5 分钟 TTL 限制，过期后只能重新发起。
+
+**R3：成本、Trace 与调度**
+
+1. 成本配额（R3-1 已完成）：父回合 Token/金额、公司日额度、按模型单价估算；调用前拦截，调用后写 `usage_records`。
+2. Trace（R3-2 已完成，含控制台可视化）：`traceId` 串起 turn → model call → tool → plugin → 子 Agent，补 span 树、TTFT、p50/p95、失败分类和熔断打开次数；现有 Prometheus 指标保留。
+3. 队列优先级（R3-3 已完成）：交互回合优先于后台任务；排队中可取消；队列位置可见。
+4. 插件进程隔离 v1（工具常驻子进程 + Windows Job Object 内存限额）已落地；`project.exec` 的 Docker/bwrap 严格模式已有代码，但 Windows 当前默认 local，未做真实容器验收。两者都未完成前，控制台不能把“子进程隔离”说成完整的文件/网络 OS 沙箱。
+
+验收：超预算在模型调用前拦截；一条 trace 能串起父回合、模型调用、工具、插件和子 Agent；交互回合排队优先于后台任务，排队中可取消；插件工具在常驻子进程执行，工具崩溃或超时只终止子进程，热重载会回收旧 worker。
+
+**边界**：
+
+- 单机优先，不为了“稳”先做分布式调度；多实例只保证能横向加。
+- 不承诺任意外部 API 的 exactly-once：没有幂等键就只能 at-most-once + 对账。
+- 非幂等写操作永远不自动重放；恢复时宁可让用户确认，也不重复发消息/写文件。
+- 不用模型自评当硬停止条件；硬停止先由计数器和时钟决定，模型只负责收口表达。
+
+**R3-1 成本配额落地记录（2026-11-29）**：
+
+| 项 | 落地 |
+|---|---|
+| 账本迁移 | `0113_runtime_cost.sql`：`models` 增加 `input_price_micros_per_million / output_price_micros_per_million`；`usage_daily` 增加 `cost_micros`；`usage_quotas` 增加 `monthly_cost_micros / daily_cost_micros`；`agent_runs` 增加 `spent_cost_micros`；新建 `usage_records`（回合级一条，含模型、token、成本、单价版本、来源、run/session）及公司+日期、run、session+日期索引 |
+| 单位口径 | 模型单价用“微元 / 百万 token”，1 元 = 1,000,000 微元；账本、额度、run 累计全部存整数微元；`RuntimePolicy.maxCost` 仍按“元”配置，进入运行时用 `costYuanToMicros()` 换算；0 / 负数 / 未配置 = 不设上限 |
+| 模型单价 | `model-registry` 与 `routes/console` 的 GET/POST/PATCH 全部读写两个单价；控制台模型弹窗新增“成本与计费”（按元/百万 token 填写，提交转微元），列表显示单价或“未配置单价” |
+| 调用前预检 | `routes/chat.ts` 候选循环内按“候选 prompt token + 本轮到输出上限”估最坏成本；超回合 `maxCost` 或公司日成本剩余就不发请求，继续尝试下一候选；全部候选被成本拦截时以 `reason='cost'` 收口，不记为上游故障 |
+| 调用后记账 | `usage-cost.ts` 的 `recordTurnUsage()` 在一个事务内写 `usage_records`、累加 `usage_daily.cost_micros`、回填 `agent_runs.spent_cost_micros`；回合内故障转移多模型时用最后一次成功调用的单价版本 |
+| 子 Agent | 子 Agent 结果带回 `costMicros`，单独写一条 `source='subagent'` 的 `usage_records`，并回填子 run 成本 |
+| 额度闸 | `quota.ts` 聚合成本，支持月度成本硬拦截和公司日成本硬拦截；`assertChatQuota()` 在回合开始先查，成本预检在每次模型请求前再查；公司日成本只对 `company` scope 生效，成员/部门只设月度成本 |
+| 控制台 | 额度页显示本月成本、今日成本、成本列、月度成本与日成本上限；额度弹窗新增 `成本上限 / 日成本`；只设成本时头部显示金额上限而不是“0 次/月”；不足一分时金额保留四位 |
+| 配置 | `chatTurnMaxCost` / `chatProjectTurnMaxCost` 默认 0（不设），环境变量可覆盖；`ExecutionStopReason` 增加 `cost` |
+| 验证 | `pnpm typecheck` 通过；`usage-cost / runtime-policy / quota / runtime-turn-budget` 4 文件 20 条通过；真实页面保存模型单价后聊天写入 `usage_records`（qwen 回合 8,975 输入 / 16 输出 / 9,007 微元），`usage_daily.cost_micros` 与 `agent_runs.spent_cost_micros` 同步；公司日成本设 0.005 元后真实页面返回“公司今日成本额度已用完（¥0.0050/¥0.0050）”，请求未进入模型 |
+
+R3-1 边界：未配置单价的模型（含多数插件模型）成本按 0 记账，不参与预算拦截；钉钉、飞书、定时任务仍走 `bumpUsage()`，只记请求与 token，不记成本；`usage_records` 一回合一条聚合，故障转移只保留最后成功模型的单价版本，暂不支持按单次模型调用逐笔对账；控制台暂未提供“按公司/角色设置回合 `maxCost`”入口，目前只能通过环境变量配置。
+
+**R3-2 Trace 落地记录（2026-11-29）**：
+
+| 项 | 落地 |
+|---|---|
+| 存储迁移 | `0114_runtime_trace.sql`：新建 `runtime_traces` 与 `runtime_spans`；trace 存公司、根 run、会话、用户、状态、起止时间、模型/工具/插件/子 Agent 计数、token、成本、错误分类；span 存父子关系、kind、状态、耗时、TTFT、错误分类、模型/工具 id、效果范围、attrs；补公司+开始时间、trace+开始时间、run、kind+开始时间索引 |
+| 统一 traceId | 根回合 `traceId = 根 runId`；子 Agent 继承父回合 `traceId`，不再另起一条；`parentSpanId` 串成 `turn → model / tool / plugin / agent → 更深层模型或工具` 的树 |
+| 写入口径 | `runtime-trace.ts` 提供 `startTrace / startSpan / endSpan / finishTrace / listTraces / getTrace / traceMetrics`；span 只存结构、耗时、状态和关联 id，不复制正文、工具参数或结果；所有写入吞掉异常，trace 故障不影响主流程 |
+| 接入点 | `routes/chat.ts` 根回合建 trace 和 turn span；每个子 Agent 建 agent span；每次候选模型调用建 model span，首 token 记 `ttftMs`，成功/失败按错误分类收口；工具和插件分别在 `executeTool / executePluginTool` 内建 span；同步、后台、resume 子 Agent 和插件执行都传同一 traceId |
+| 计数口径 | 根回合结束时 `finishTrace` 汇总状态、token、成本；每个 span 收口都会重算 trace 的模型/工具/插件/子 Agent 计数，后台子 Agent 晚于根回合完成也能计入；`modelCalls` 只统计已收口的 span |
+| 统计 | `traceMetrics` 取最近 7 天、最多 2 万 span，在内存算模型 TTFT、模型耗时、工具耗时的 P50/P95，并按 `error_class` 汇总失败数；不额外做采样表 |
+| 控制台 API | `GET /api/console/runtime/traces?limit=&status=`、`GET /api/console/runtime/traces/:id`、`GET /api/console/runtime/trace-metrics?days=`；归入「系统 → 并发与队列」页面权限 |
+| 控制台可视化（2026-11-29 补） | 在「系统 → 并发与队列」新增「链路追踪」：状态筛选、最近 30 条 trace、近 7 天统计卡（链路 / 失败 / 调用构成 / TTFT / 模型耗时 / 工具耗时 / 失败分类），点开一条 trace 展示 span 时间线；时间线按父子缩进、相对起点和耗时条，标 TTFT、状态和错误分类；只读结构，不展示正文或工具参数；页面权限沿用 `concurrency`，不新增二级页 |
+| 可视化验收 | 真实控制台加载 20 条真实 trace；初始自动选中最新一条并展示 `turn → model`；切到 `98ce70f1-1ad4-49da-9a64-2860d2745ce9` 后展示 `turn → model Kilo → agent 子鼠 → model qwen / tool workspace.list / model qwen`，树缩进、耗时条、首字和失败分类均可见；状态筛选「失败」可切到空态，恢复「全部状态」后回到 20 条；点第二条 trace 能把详情从 `3e6e452f…` 切到 `76365274…` |
+| Prometheus | 新增 `eab_runtime_trace_spans_total`、`eab_model_ttft_p50_ms / p95`、`eab_model_call_duration_p50_ms / p95`、`eab_tool_duration_p50_ms / p95`、`eab_runtime_trace_failures_total{category}`、`eab_breaker_open_total`；原有指标保留 |
+| 验证 | `pnpm typecheck` 通过；全量 `pnpm test` 274 文件 1721 条通过；`runtime-trace` 4 条定向测试通过；真实网页回合 `98ce70f1-1ad4-49da-9a64-2860d2745ce9` 树为 `turn(17.7s) → model Kilo(17.6s) / agent 子鼠(8.3s) → model qwen / tool workspace.list / model qwen`，trace 计数 `modelCalls=3 / toolCalls=1 / subagents=1`；控制台 trace 详情、统计 API 和 `/metrics` 的 TTFT、P50/P95、失败分类均返回真实数据 |
+
+R3-2 边界：trace 只做旁路观测，不作为业务事实来源；控制台可视化只读结构与耗时，不展示正文、工具参数或结果，列表只取最近 30 条、统计固定近 7 天，不做分页；修复模型调用、工具轮次用完后的收尾模型调用、部分无 trace 上下文的后台派活尚未单独建 span；`eab_breaker_open_total` 是进程内累计值，多实例不汇总。
+
+**R3-3 队列优先级落地记录（2026-11-29）**：
+
+| 项 | 落地 |
+|---|---|
+| 优先级 | `ChatCapacity` 新增 `interactive / background`；交互回合严格优先于后台任务，后台先到也不能越过排在后面的交互请求；A2A 入站按 `background` 排队，网页对话按 `interactive` |
+| 队列位置 | `acquire(..., { onQueue })` 在入队和每次队列变化时回传 `{ position, ahead, queued, priority }`；网页端通过 SSE `status` 事件显示「排队中 · 第 N 位」，轮到时回传 `null` 并显示「已排到，正在启动回答」 |
+| 排队取消 | `acquire` 接受 `AbortSignal`；排队中点击停止或调用 `/api/chat/runs/:id/cancel` 会从队列移除、退回在途计数，并以 `EAB_CANCELLED` 结束，不再白等 |
+| 准入顺序 | 本地队列分交互池和后台池：先尽量放交互，再放后台；同一池内仍允许后来者使用空闲模型，避免队首卡一个模型拖住整队 |
+| 观测 | `/metrics` 新增 `eab_chat_turns_queued_priority{priority="interactive|background"}`，保留原有 `eab_chat_turns_active / eab_chat_turns_queued`；控制台并发状态带 `interactiveQueued / backgroundQueued` |
+| 验证 | `pnpm typecheck` 通过；全量 `pnpm test` 274 文件 1723 条通过；`chat-capacity` 11 条测试通过，新增「交互越过先到的后台」「排队位置变化」「排队中取消」3 条；真实网页端口以 `EAB_CHAT_MAX_CONCURRENT=1` 并发发起两轮，第二轮收到 `status { state: "queued", text: "排队中 · 下一位就是你" }`，`/metrics` 从 `active 1 / queued 1` 变为取消后的 `active 1 / queued 0`；验收后已按默认并发 8/4 重启 |
+
+R3-3 边界：Redis 共享名额层是各实例轮询抢名额，跨实例无法严格保证交互优先，优先级只在单进程队列内生效；排队位置不持久化，刷新页面后以正在运行的回合快照为准，不恢复历史排队位次。
+
+**R3-4 插件工具子进程隔离（常驻 worker + Windows Job Object，2026-11-29）**：
+
+| 项 | 落地 |
+|---|---|
+| 范围 | 只隔离插件工具的 `execute()`；插件 host 的路由、模型 adapter、页面贡献仍在主进程。工具调用前由父进程做并发位、trace 和超时，子进程只负责真正执行插件代码 |
+| 子进程协议 | 父进程用 `tsx` 启动 `plugin-sandbox-runner.ts`，stdin 连续下发带请求 id 的 `toolName / args / exec / 插件记录 / dbPath / dataRoot`；子进程只 `apply` 一次插件，按 id 逐条执行并回包，stdout 只认带 `eabSandbox` 标记的 JSON 行，插件日志改走 stderr |
+| 常驻 worker | 同一插件实例的空闲子进程默认保留 30 秒，下一次调用直接复用已 apply 的 host；并发调用按实例/全局上限发 worker，同一 worker 同时只跑一条请求。默认单实例最多 2 个、全局最多 8 个 worker，达到上限的调用进入 FIFO 队列，前面的 worker 释放后自动启动，不会为每次并发继续起进程；队列按可启动顺序扫描，一个实例打满不会挡住其他实例。全局最多保留 4 个空闲 worker，单实例只留 1 个空闲；插件热重载、停用、卸载时，空闲 worker 立即回收，正在执行请求的 worker 允许完成当前调用后退休，新调用从新代际重新加载；排队中的调用取消时直接从队列摘除并返回取消错误 |
+| 崩溃与超时 | 子进程异常退出、工具抛错、工具死循环都会以结构化上游错误返回；父进程超时或 AbortSignal 会直接 kill 子进程，主服务不再被插件工具拖死；插件工具 trace span 的 attrs 增加 `sandbox` |
+| OS 限额（Windows Job Object） | Windows 下默认由 PowerShell 包装器创建 Job Object，把 node worker 放进 Job 后再转发 stdin/stdout/stderr。Job 设置 `PROCESS_MEMORY | JOB_MEMORY | JOB_TIME | ACTIVE_PROCESS | KILL_ON_JOB_CLOSE`（0x100\|0x200\|0x4\|0x8\|0x2000=8972）：单个 worker 及其子进程树总内存默认上限 768MB，超限时 Node 分配失败或被系统终止；整棵子树的用户态 CPU 时间默认上限 300 秒，超时后 Job 终止全部进程；活动进程数默认上限 16（含 worker 自己），插件再 fork 会被 Job 拒绝；包装器进程退出、服务被杀或正常关机时 Job 句柄关闭，整棵 worker 子树一起回收。包装器用 8KB 分块读取 stdin 并逐块 Flush，不能依赖 `Stream.CopyTo` 的缓冲，否则 `tsx` 常驻 runner 会收不到首条协议行；`Marshal.SizeOf` 传对象而不是嵌套类型名，避开 Windows PowerShell 5.1 的 C# 编译器对嵌套类型 `typeof` 的兼容问题 |
+| 自适应容量 | 新增 `plugin-sandbox-capacity.ts`：优先读 cgroup v2 `cpu.max` / `memory.max` 和 v1 `cpu.cfs_quota_us` / `memory.limit_in_bytes`，读不到再用 `os.availableParallelism()` 与 `os.totalmem()`；容器里不会被宿主机大核数误导。默认 `EAB_PLUGIN_TOOL_CAPACITY=auto`：单 worker 内存按总内存分档 512 / 768 / 1024 / 1536MB；先留 `max(1GB, 总内存 25%)` 给主服务，再与 `floor(vCPU/2)` 取小得到全局 worker 上限（1–32）；单实例上限为 `clamp(floor(全局/4), 1, 4)`；Job CPU 上限为 `clamp(vCPU×60, 300, 3600)` 秒，活动进程数为 `clamp(vCPU, 8, 64)`。本机 16 vCPU / 23.7GB 算出 8 个全局、2 个单实例、768MB、960 秒、16 进程；64 vCPU / 256GB 算出 32 个全局、4 个单实例、1536MB、3600 秒、64 进程。启动日志打印一行容量摘要，单项环境变量仍可覆盖自动值；`EAB_PLUGIN_TOOL_CAPACITY=fixed` 退回旧固定值 |
+| 状态 | `PluginHostStatus` 增加 `toolExecution: process / inline / none`、`sandboxWorkers`（含 `idle / busy / total / queued`）、`osSandbox: windows-job / none`、`sandboxMemoryMb`、`sandboxCpuSeconds`、`sandboxProcessLimit` 与 `sandboxCapacity`（`mode / vcpu / totalMemoryMb / maxWorkers / maxInstanceWorkers`）；控制台插件详情显示“工具执行：子进程隔离”，下一行显示该实例 worker 池的空闲/执行/排队数，再一行显示“OS 限额：Windows Job · 自动内存 · 自动 CPU 秒数 · 自动进程数”，tooltip 说明整个 worker 进程树受 Job 约束、超内存/CPU 会终止、进程数超限不能再 fork、并发超过单实例/全局上限会先排队、主服务退出时子树一起回收，并标出“自动容量 N vCPU / NGB”与全局/单实例 worker 上限，同时明确不是文件/网络沙箱；个人插件 `/api/my/plugins` 的 host 也返回同一组字段；Prometheus 增加 `eab_plugin_sandbox_workers{state="idle|busy|queued"}` |
+| 配置 | `EAB_PLUGIN_TOOL_SANDBOX=off` 退回主进程内联；`EAB_PLUGIN_TOOL_CAPACITY=auto` 默认按机器自动算，设为 `fixed` 退回旧固定值；`EAB_PLUGIN_TOOL_WORKER_IDLE_MS` 控制空闲回收时间，默认 30000 毫秒，设为 0 等价于每次调用后回收；`EAB_PLUGIN_TOOL_WORKER_MAX` 覆盖全局 worker 上限；`EAB_PLUGIN_TOOL_WORKER_INSTANCE_MAX` 覆盖单实例 worker 上限；`EAB_PLUGIN_TOOL_OS_SANDBOX=off` 关闭 Windows Job，退回普通子进程；`EAB_PLUGIN_TOOL_WORKER_MEMORY_MB` 覆盖 Job 内存上限；`EAB_PLUGIN_TOOL_WORKER_CPU_SECONDS` 覆盖 CPU 上限；`EAB_PLUGIN_TOOL_WORKER_PROCESS_LIMIT` 覆盖活动进程数上限；单项覆盖优先于自动值，未设置时按自动容量 |
+| 验证 | `pnpm typecheck` 通过；全量 `pnpm test` 277 文件 1744 条通过（569.31s），首次全量出现一次与本次改动无关的 `chat-events-bridge` 偶发失败，单独复跑 7/7 通过后全量复跑通过；`plugin-sandbox` 12 条通过：host 注册工具带子进程坐标、独立 PID 返回且子进程看不到主进程的 `EAB_TEST_SECRET`、错误回传、死循环 4 秒被父进程终止、Windows Job 128MB 上限下 400MB 分配被拒、Job 1 秒 CPU 上限终止死循环子进程、Job 4 进程上限下 8 次 fork 出现失败、Job 包装器被强杀后子进程树 PID 消失、连续两次调用同一 worker PID 且模块级计数递增（并按实例统计空闲/执行 worker）、单实例上限 1 时 3 个并发只有 1 个执行且 2 个排队、释放后按序复用同一 PID、热重载不打断执行中的调用并让旧 worker 退休、`EAB_PLUGIN_TOOL_SANDBOX=off` 退回主进程；`plugin-sandbox-capacity` 6 条通过：本机 16 vCPU/24GB 得 8/2/768MB/960s/16、服务器 64 vCPU/256GB 得 32/4/1536MB/3600s/64、4 vCPU/4GB 得 2/1/512MB、2 vCPU/2GB 仍保留 1 个 worker、单项环境变量覆盖且单实例不超过全局、`fixed` 模式退回旧固定值；`plugin-hot-reload` 2 条通过；本机真实启动日志为“自动容量：16 vCPU / 23.7GB → worker 8（实例 2）· 768MB · CPU 960s · 进程 16”；真实插件工具 `cy_api_dsh_list` 返回 200 / 911ms，host 返回 `sandboxCapacity={mode:auto,vcpu:16,totalMemoryMb:24219,maxWorkers:8,maxInstanceWorkers:2}`、`sandboxWorkers={idle:1,busy:0,total:1,queued:0}`、`osSandbox=windows-job`、`sandboxMemoryMb=768`、`sandboxCpuSeconds=960`、`sandboxProcessLimit=16`；`/metrics` 输出 `eab_plugin_sandbox_workers{state="queued"} 0`；控制台插件详情显示“worker 池 0 空闲 · 0 执行 · 0 排队 / OS 限额 Windows Job · 768 MB · CPU 960s · 16 进程” |
+| 降级 | 内存库、库文件不存在、没有 host 入口或 `EAB_PLUGIN_TOOL_SANDBOX=off` 时退回主进程内联，并把控制台状态显示为“主进程内联”；非 Windows、找不到 `powershell.exe` 或 `EAB_PLUGIN_TOOL_OS_SANDBOX=off` 时退回普通子进程，`osSandbox` 显示 `none`；子进程启动失败不会假装隔离成功 |
+
+R3-4 边界：这是进程隔离 + Windows 的内存/CPU/进程数/生命周期限额，不是完整的 OS 文件/网络沙箱；子进程仍继承当前服务账号的磁盘和网络权限，真正的 Docker/bwrap 隔离仍属 `project.exec`。worker 并发上限和排队只在单进程内生效，队列不持久化、不跨实例共享；服务重启后排队调用直接取消，多实例部署时每个实例各自按本机/本 Pod 的 cgroup 配额计算 worker 上限。Job Object 只在 Windows 生效：它限制整个 worker 进程树的内存、用户态 CPU 时间和活动进程数，并保证父进程退出时回收子树，但不限制磁盘写入、网络出站、文件读取范围，也不阻止插件读自己的 DSH_HOME 之外的现有权限文件；Linux 侧仍需 `unshare`/容器方案。CPU 上限是 Job 内所有进程的用户态时间总和，不按单次调用重置；活动进程数上限会把超出的 `spawn` 直接拒绝（Node 可能抛 `spawn UNKNOWN`，业务代码要按错误处理）。Job 包装器依赖 Windows PowerShell 5.1 与 .NET C# `Add-Type`，便携包/安装包必须确认目标机带 `powershell.exe`；包装器多一层 PowerShell 进程，首次调用冷启动比纯 node 子进程慢（本机真实插件工具 877ms）。子进程只继承 PATH、临时目录、代理、证书等运行环境，不再继承主进程的 `EAB_GITHUB_TOKEN` 等密钥变量；插件需要的业务配置从自己的 DSH_HOME 读取。常驻 worker 保留插件模块级状态，但跨 worker、跨进程不共享；主进程路由写入的状态也不会自动带入 worker。插件热重载不保证正在执行的旧代码立刻停止：进行中的调用会拿到旧代码的结果，之后旧 worker 才退出。插件路由、模型 adapter、页面仍与主进程同生共死，插件 host 崩溃仍会影响服务。
+
+R3-4 下一阶段（更完整的 OS 沙箱）：Windows 本机没有 `docker`，`wsl.exe` 里也没有 `bwrap`；云主机 Debian 没有 `docker / podman / bwrap / firejail / nsjail`，但 `unshare -Ur` 可用。因此不能把代码简单切到 Docker/bwrap：Linux 侧可行方向是用 `unshare` 的用户、挂载、PID、网络命名空间做白名单绑定挂载和断网；Windows 侧在 Job Object 之上继续叠 AppContainer 或受限令牌，补文件与网络边界，二者不是同一套实现。完整插件 host worker（路由、模型 adapter 也进子进程）与更完整的文件/网络沙箱仍是下一阶段，不在 R3-4 内硬做。
+
+**R3-5 插件能力声明（2026-11-29）**：
+
+| 项 | 落地 |
+|---|---|
+| 范围 | 只做能力声明、归一化、校验和控制台展示，不改变任何执行路径；插件仍按 R3-4 的 Job Object 限额运行，文件/网络/子进程边界要到 R3-6 才收紧 |
+| 清单格式 | EAB `plugin.json` 用顶层 `capabilities`；DSH `package.json` 用 `dsh.capabilities`。R3-5 当时只支持 `network: none / outbound`；R3-6b 扩展为 `none / outbound / private / any`（见 11.8.3），`files.read / files.write: plugin / data / temp[]`、`childProcess: boolean` 不变；`plugin` 指插件包根、`data` 指该实例的 DSH_HOME、`temp` 指 worker 临时目录；`write` 必须是 `read` 的子集 |
+| 默认值 | 没有 `capabilities` 时 `declared=false`，网络禁止、文件读写为空、子进程禁止，但插件仍合法可用；控制台明确显示“未声明 · 当前继承服务权限”，避免把兼容默认值说成已经隔离 |
+| 校验 | 只要写了 `capabilities`，缺省字段就按最严格值处理；未知字段、未知文件范围、非法网络模式、非布尔 `childProcess`、`write` 不在 `read` 内都会让清单 `valid=false` 并返回具体错误，不会把笔误当成新能力放行 |
+| 状态与接口 | `PluginRecord` 增加 `capabilities`，并随 `/api/plugins`、`/api/my/plugins`、控制台公司/个人插件列表返回；`PluginHostStatus.capabilities` 和 `/api/my/plugins/:id/host` 也返回同一份声明，供后续 strict 沙箱消费 |
+| 控制台 | 插件详情“清单与协议”下新增独占一行的“运行能力”：已声明时显示“网络 · 允许出站/禁止”“读 · 插件目录/数据目录/临时目录”“写 · …”“子进程 · 允许/禁止”；未声明时显示“未声明 · 当前继承服务权限”。个人插件只读详情也显示同一行 |
+| 验证 | `pnpm typecheck` 通过；`plugin-capabilities` 6 条通过：EAB 合法声明、DSH 合法声明、完全未声明保持兼容、非法网络模式拒绝且按“已声明但全部拒绝”展示、写入范围必须包含在读取范围、未知字段/未知范围拒绝；插件相关定向测试 5 文件 27 条通过；真实 `/api/my/plugins` 返回 `{declared:false,network:none,fileRead:[],fileWrite:[],childProcess:false}`，`/api/my/plugins/dsh-cy-api/host` 返回同一份 `capabilities`；控制台公司/个人插件列表也带 `capabilities`，dsh-context 详情显示“运行能力 / 未声明 · 当前继承服务权限”。全量回归本轮未跑完：本机在 1750/1751 条附近出现 vitest worker 退出，后续重跑又出现宿主进程内存不足；单项与定向用例复跑通过，不是断言失败 |
+| 边界 | 当前只声明不执行：未声明插件仍继承服务账号的文件和网络权限；strict 沙箱不能直接打开，否则依赖氚云 API 的 `dsh-cy-api` 会被断网。下一步先让插件作者补齐声明，再按声明启用 Windows AppContainer / 受限令牌和 Linux `unshare` 白名单 |
+
+EAB `plugin.json` 的最小声明示例：
+
+```json
+{
+  "capabilities": {
+    "network": "outbound",
+    "files": { "read": ["plugin", "data", "temp"], "write": ["data", "temp"] },
+    "childProcess": false
+  }
+}
+```
+
+DSH 插件把同一对象放在 `package.json` 的 `dsh.capabilities` 下。只要写了 `capabilities`，没写的字段按最严格值处理；文件范围只认 `plugin / data / temp`，`write` 不能超出 `read`。
+
+R3-5 下一步（R3-6）：先把声明映射成可观测策略——把 `plugin / data / temp` 解析成该实例的真实根目录，在 worker 启动前算出允许读写路径、是否放行出站、是否允许子进程，并先记录“本应拒绝”的访问，不急着断；确认 `dsh-cy-api` 这类需要出站、`dsh-context` 这类不需要出站的插件都不误伤后，再用 Windows AppContainer 或受限令牌加目录 ACL 落地文件/网络边界，最后补 Linux `unshare` 白名单。未声明插件在 R3-6 仍保持当前继承权限，只有显式声明后才进入 strict。
+
+**R3-6a 能力策略映射与只观测预检（2026-11-29）**：
+
+| 项 | 落地 |
+|---|---|
+| 范围 | 只把 R3-5 的能力声明映射成真实路径并在 worker 里记录“本应拒绝”的访问；不拦截、不改插件结果、不改文件权限，也不改变未声明插件的现有行为。strict 文件/网络边界留给 R3-6b |
+| 策略映射 | 新增 `plugin-sandbox-policy.ts`：`plugin` 映射到插件包根，`data` 映射到该实例 `DSH_HOME`，`temp` 映射到当前进程的 `TEMP / TMP / tmpdir()`；`readScopes / writeScopes` 展开成真实 `readRoots / writeRoots`。路径前缀判断先 `resolve`，Windows 下大小写不敏感，`C:\data` 不会误放行 `C:\data-other` |
+| 观测方式 | 新增 `plugin-sandbox-policy-observer.ts`：在 worker `apply` 之前包装 `node:fs`、`node:fs/promises`、`node:net` 的 `Socket.prototype.connect`、`node:dns`、`node:child_process` 的 spawn/exec 系列，再 `syncBuiltinESMExports()`，让插件随后 import 的 named export 也指向包装函数。包装只调用原函数并记录，不阻断 |
+| 生效窗口 | 只在 `tool.execute()` 前后打开/关闭观测；host apply、工具注册、插件加载这些准备阶段不计入，避免把宿主自身的文件操作误报成插件越界 |
+| 回包与聚合 | worker 回包增加 `policy` 摘要：`calls / checks / wouldDeny / lastAt / events / truncated`；父进程按实例累计并去重最近 12 条本应拒绝事件，插件热重载、停用、卸载和全量关机时清空旧口径 |
+| 状态与接口 | `PluginHostStatus` 增加静态 `policy`（真实根、读写范围、网络、子进程）和运行时 `policyObservation`（累计调用、检查数、本应拒绝数、最近事件）；`/api/console/plugins` 的 hosts 返回这两个字段，供管理后台核对真实路径与拒绝事件。员工侧 `/api/my/plugins` 和 `/api/my/plugins/:id/host` 仍只返回 `capabilities`，不把服务器绝对路径和最近拒绝路径下发到个人工作台 |
+| 控制台 | 只有已声明 capabilities 的插件才显示独占一行的“策略预检”：`只观测不拦截`、读根/写根、网络、子进程；执行过工具后追加调用数、检查数、本应拒绝数，并展示最近 2 条拒绝事件，完整路径放在 tooltip。未声明插件不重复占一行，仍显示 R3-5 的“未声明 · 当前继承服务权限”；新增 `.chip.danger` 用于拒绝计数 |
+| 验证 | `plugin-sandbox-policy` 5 条通过：未声明不进入预检、三个 scope 映射到真实目录、允许根内放行且同前缀兄弟目录拒绝、网络/子进程按开关判断、父进程累计与去重；独立 harness 对真实 `node:fs / node:net / node:child_process` 跑出 `checks=4 / wouldDeny=3`，事件为越界读、`127.0.0.1:9` 出站、spawn Node，允许的数据目录写入没有被误报；`node --check app.js` 通过；新增两个模块的隔离 `tsc --noEmit` 通过。全量 `pnpm typecheck` 与 `plugin-sandbox` 集成用例本轮被本机提交内存耗尽挡住：系统提交 87.7GB / 88.2GB，esbuild 报 `VirtualAlloc ... errno=1455`，worker 侧出现 `spawn UNKNOWN`、`Zone Allocation failed`、`Worker exited unexpectedly`，不是本轮断言失败；已先停掉当时服务再跑，仍无法起 worker；同一时段重启服务也因插件依赖安装子进程 `0xC0000409` 退出而失败 |
+| 边界 | 这是 dry-run 观测，不是安全边界：原生绑定、直接 syscall、未包装的第三方网络库、`fs` 之外的文件 API 都可能绕过；路径判断只按字符串前缀，未做 `realpath`，经符号链接或目录联接仍可能指向根外；Windows Job Object 仍只管内存/CPU/进程数和生命周期，不管文件和网络。`temp` 当前取系统临时目录是为了兼容现有插件，strict 阶段要改成 worker 专属临时目录；`dsh-cy-api` 在 strict 前必须先声明 `network: outbound`，否则会被断网 |
+
+R3-6a 的结论是“先看见，再收紧”：已声明插件在真实工具调用中能稳定产出本应拒绝事件，允许的数据目录写入不被误报；未声明插件不进入预检，现有 `dsh-context`、`dsh-our-free-model`、`dsh-cy-api`、`eab-self-card` 的运行路径不变。下一步 R3-6b 才把这份策略接到 Windows 受限令牌 + 目录 ACL 和网络出口控制，并在 Linux 侧做 `unshare` 用户/挂载/网络命名空间白名单；在 `dsh-cy-api` 补齐出站声明之前不打开 strict，避免把真实业务插件断网。
+
+**R3-6b Windows AppContainer 强制文件/网络边界（2026-11-29）**：
+
+| 项 | 落地 |
+|---|---|
+| 范围 | 面向**所有可安装 host 插件**的通用机制：只要清单声明了 `capabilities` 且 runner bundle 存在，Windows worker 就进入 `windows-appcontainer`；未声明插件仍走 `windows-job` 或普通子进程。代码里没有“dsh-cy-api 就放行”的分支，插件差异只来自清单声明；`dsh-cy-api` 只是需要出站网络的真实兼容样本，`dsh-context` 是只读上下文插件的样本 |
+| 服务端模块 | 新增 `plugin-sandbox-appcontainer.ts`：内嵌 C# + PowerShell 包装，负责 `CreateAppContainerProfile` / `DeriveAppContainerSidFromAppContainerName`、`CreateProcess` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`、Job Object、管道继承与 stdin/stdout 转发；profile 按 `sha256(instanceKey)` 固定为 `eab-p-<24位>`，同一实例的多个 worker 复用同一个受限 SID，避免每次启动新 SID、在目录上堆积 ACE |
+| 插件包 staging | 不直接给 `.eab-dev/plugins/<id>` 加 `(OI)(CI)`：那会对已有文件传播 ACE，`dsh-context` 这类 1.6 万文件 / 245MB 的目录会长时间卡住，还会污染用户目录。改为把插件包复制到 `<dbDir>/sandbox-staging/<profile>/<checksum>/plugin`（`dbDir` 是服务数据库所在目录，开发环境即 `.eab-dev`），先在**空目录**上挂 `(OI)(CI)(RX)`，再复制文件，复制出来的每个文件天然继承只读 ACE；worker 的 `record.dir`、`policy.roots.plugin` 和 `readRoots` 都指向 staging，原始插件目录不再被 AppContainer 访问。staging 根跟随数据库目录而不是全机共享的 `%TEMP%`，避免另一个服务或测试进程清扫时误删当前服务的活跃目录；数据库为 `:memory:` 或未配置时才退回实例数据根，再退回 `%TEMP%`。Windows 使用 `robocopy /E /COPY:DAT /DCOPY:T /MT:16` 多线程复制，`dsh-context` 16,435 文件 / 244.8MB 纯复制实测从 22.7 秒降到 9.1 秒，整包首次约 20.2 秒（含 profile 创建与 ACL）；非 Windows 或 robocopy 不可用时回退 Node `cpSync` |
+| 残留与版本清扫 | 实例卸载/停用后，`plugin-host` 比较重扫前后的实例集合：有 worker 在跑的被移除实例交给 `plugin-sandbox` 等 worker 退出后再删 staging 和 profile，并从插件 `data / temp` 根上用 `icacls /remove *<sid>` 撤掉该 profile 的 SID ACE，超过 4 分钟仍忙则留给下次启动；整个 worker 池空闲时执行全量清扫，删除所有非活跃 `staging/<profile>` 并调用 `DeleteAppContainerProfile`。`prepareWindowsAppContainerSpec` 会把本实例的 `data / temp` 根记到内存映射，清理时不需要再反推实例路径；ACE 撤在根上，子项继承项随之失效。同一 profile 下超过 24 小时的旧 checksum 目录在下次 staging 时删除，避免升级版本无限堆积。服务重启实测：先清掉 3 个残留 profile；真实调用生成 1 个活跃 profile 后，再写入 2 个残留并重启，活跃 profile 保留、2 个残留被清掉；随后复用该 staging 再次调用 `dsh-cy-api` 仍 HTTP 200 |
+| 文件边界 | 只授权策略里的 `readRoots / writeRoots / temp`，加上 runner bundle、`process.execPath`；**不授权祖先目录，也不再授权 `eab.db / -wal / -shm`**。staging 根已在启动前预授权，wrapper 按 `EAB_APPCONTAINER_SKIP_GRANT` 跳过重复传播。插件对未声明路径的读返回 `EPERM`，对未声明路径的写同样被 ACL 拒绝 |
+| 数据库代理 | 新增 worker 侧 `plugin-sandbox-db-proxy.ts` 与父进程侧 `plugin-sandbox-db-broker.ts`。worker 把 `db.prepare(sql)` 的 `all/get/run` 编码成 stdout `{"eabSandboxDb":...}` 请求行；父进程执行受限 SQL，把响应写到 `<dataRoot>/.eab-db-rpc/<uuid>/<id>.json`，worker 用 `Atomics.wait` 每 2ms 轮询、默认 15s 超时。父进程每个 worker 独立打开 `Db`，worker 不需要 SQLite 文件读写权限；独立 harness 无 RPC 目录时仍走旧直连，仅用于兼容测试 |
+| 数据库读隔离 | 在 worker 的父连接上安装 `TEMP VIEW`，只暴露 13 张宿主读表：`companies / users / chat_sessions / chat_messages / chat_session_summaries / channel_configs / channel_identities / model_providers / models / plugin_user_installs / plugin_company_installs / plugin_states / plugin_events`。个人 scope 下 `chat_sessions` 再按 `user_id` 过滤，`chat_messages / chat_session_summaries` 只保留当前用户会话；`plugin_user_installs` 只保留当前用户；`users` 只暴露 `id / company_id / dept_id / dept_path / name / title / status / avatar / created_at / updated_at / deleted_at`，联系方式、登录账号、证件和密码列不在视图里；公司 scope 保留公司范围。broker 允许只读 CTE（`WITH`），但按 CTE 查询体逐个检查 FROM 顶层逗号、拒绝 SQL 注释、多语句、`main/temp/schema` 限定名、白名单外的关系名，并用 `EXPLAIN` 拒绝 CTE 里的写 opcode；普通 SELECT 仍在整条语句上检查 FROM 逗号（防止 `FROM users, secrets` 漏解析）。写只执行固定的 `UPDATE main."companies" SET settings_json = ? WHERE id = ?`，并要求第二个参数等于 worker 的 `companyId` |
+| 数据库能力声明 | `dsh.capabilities.database` 支持 `read`（13 张读表白名单内）和 `write`（只允许 `companies.settings_json`）。声明后 broker 只为声明的表建视图，未声明的表和写入直接拒绝；未声明 `database` 的旧插件继续沿用完整读面，避免破坏兼容。`dsh-cy-api` 已声明 9 张读表、无写目标；控制台能力行显示 `数据库 · 读 9 张 · 只读` |
+| ESM loader | AppContainer 下 Node 的动态 `import()` 仍会对 `C:\\` / `D:\\` 盘符根做 `realpath`/`lstat`，而 AppContainer 令牌没有根目录读属性；`--preserve-symlinks` 只能跳过符号链接解析，跳不过这个根检查。新增内存 loader：wrapper 以 `--import data:text/javascript,...` 注册 `resolve` 钩子，`file:` / `./` / `../` 直接返回 URL，裸包名只在插件自己的 `node_modules` 里 `createRequire(...).resolve`，不再向盘符根回溯；loader 本身是 data URL，不额外落盘、不需要授权 |
+| 网络边界 | `network: none / outbound / private / any` 四档：`outbound` 挂 `internetClient`（`S-1-15-3-1`）；`private` 挂 `privateNetworkClientServer`（`S-1-15-3-3`）；`any` 两者都挂；`none` 不挂。实测 `any` 从 AppContainer 连接局域网 `192.168.1.1:80` 成功，`outbound` 公网 `example.com:443` 成功；`private` 单独在 Windows 把当前网络识别为 Public 时会被拒绝（`EACCES`），这是 Windows 网络 profile 语义，不是 SID 没挂上。`dsh-cy-api` 需要公网 GitHub 和可配置的公司内网接口，因此声明 `any`。当前仍只覆盖客户端出站，不提供 inbound 服务监听 |
+| 子进程与资源 | Job Object 继续限制进程树内存 / CPU / 活动进程数；`childProcess:false` 时 `ACTIVE_PROCESS_LIMIT=1`，插件内部 `spawn` 会被 Job 杀掉。AppContainer 只负责文件/网络令牌边界，不替代 Job 的资源限额 |
+| worker 启动 | `plugin-sandbox.ts` 的 AppContainer 分支改为直接启动单文件 runner bundle：`node --import <loader> --preserve-symlinks --preserve-symlinks-main dist/plugin-sandbox-runner.mjs`，不再经过 `tsx`；`plugin-host.ts` 在 `EAB_PLUGIN_SANDBOX_CHILD=1` 时跳过 `realpathSync.native(full)`，避免 host 入口在 AppContainer 下再次撞盘符根 |
+| runner 打包 | 新增 `scripts/build-plugin-sandbox-runner.mjs`：用仓库已有 esbuild 把 `plugin-sandbox-runner.ts` 打成单文件 ESM，约 457KB；banner 注入 `createRequire` 兼容 CJS 依赖（否则 `qrcode` 这类 `require('fs')` 会报 `Dynamic require ... not supported`）。产物在 `packages/server/dist/plugin-sandbox-runner.mjs`，尚未接入正式发布钩子 |
+| 状态与接口 | `PluginHostStatus.osSandbox` 增加 `windows-appcontainer`，新增 `fileBoundary: 'plugin-data-temp' | 'inherited' | 'none'`；AppContainer 且 `childProcess:false` 时状态展示进程上限 1。`/api/console/plugins` 的 hosts 继续只对公司后台返回；员工侧仍只返回 `capabilities`，不下发服务器绝对路径、staging 路径和拒绝事件 |
+| 控制台 | 已声明插件的行从“策略预检”改为“策略边界”；AppContainer 时首枚 chip 显示 `已强制`（tooltip 说明是 OS 层拒绝，不是只记录），并新增“OS 边界”行：`Windows AppContainer · 文件 plugin/data/temp · 网络 … · 内存/CPU/进程数`。Job 模式仍显示“Windows Job · 限额”，明确它不是文件/网络沙箱；静态版本更新为 `app.js?v=20261129r3d` / `app.css?v=20261129r3d` |
+| 真实样本 | `dsh-cy-api` 的 `package.json` 补 `dsh.capabilities`：`network: any`（公网 GitHub + 可配置的公司内网接口）、读 `plugin/data/temp`、写 `data/temp`、`childProcess:false`；`dsh-context` 补只读上下文声明：`network: none`、读 `plugin/data/temp`、写 `data/temp`、`childProcess:false`。两份都是本地安装包样本，用于验证通用机制，不是代码特判 |
+| 验证 | `pnpm typecheck` 0 错误；全量 `pnpm test` 281 个测试文件 / 1768 条通过；`plugin-capabilities` 9/9（含 network 四档归一化、非法网络模式拒绝、database 读表/写目标归一化、未知表与非法写目标拒绝）；`plugin-sandbox-db-broker` 2/2（个人 scope 只读自己的会话/消息/摘要/安装记录、公司 scope 仍读公司范围、users 联系方式不可见、清单读表进一步收窄、未声明写目标拒绝、跨公司/schema/逗号连接拒绝；CTE 单个别名、嵌套别名、同名别名可读，CTE 底层白名单外表和 CTE 分隔逗号误判已覆盖）；`plugin-sandbox` 13/13；`plugin-sandbox-policy` 5/5；`plugin-sandbox-appcontainer` 6/6（staging 复制、实例清理只删自己的目录、清扫保留活跃 profile、profile 名稳定、staging 根跟随数据库目录、清理时撤掉 data/temp 根 SID ACE）。真实 `dsh-cy-api` 已声明 9 张读表且 `write: []`，服务级异步 `POST /api/tools/plugin:c1:dsh-cy-api:user:u_dingtalk_021724185801860353:cy_api_dsh_list/invoke` 返回 HTTP 200、`connectionConfigured:true` 和 4 个 API；控制台插件详情显示 `数据库 · 读 9 张 · 只读`，截图 `.eab-dev/r3-db-capability-20261129.png`；AppContainer 真实探针：`any` 连接局域网 `192.168.1.1:80` 为 `connect`，`outbound` 连接 `example.com:443` 为 `connect`，`private` 单独在 Public profile 下为 `EACCES`，无网络为 `dns/ENOTFOUND` + `tcp/EACCES`；服务按网络改动重启后再次异步调用同一工具仍 HTTP 200，控制台 `dsh-cy-api` 详情显示 `网络 · 公网 + 内网`，截图 `.eab-dev/r3-network-modes-20261129.png`；服务重启清扫实测：先清掉 3 个残留 profile；真实调用生成 1 个活跃 profile 后，再写入 2 个残留并重启，活跃 profile 保留、2 个残留被清掉，随后复用该 staging 再次异步调用 `dsh-cy-api` 仍 HTTP 200；`dsh-context` 16,435 文件 / 244.8MB 的纯复制实测 9.1 秒（旧的逐项 `cpSync` 口径为 22.7 秒），整包 staging 20.2 秒；ACL 回收实测 data/temp 两个根的 SID ACE 均被移除（`aclRootsCleaned:2`），profile 删除后 `icacls` 不再出现该 SID；服务重启加载本轮代码后健康检查正常 |
+| 边界 | staging 是整包复制，大插件首次启动有复制成本：`dsh-context` 16,435 文件 / 244.8MB 纯复制 9.1 秒（旧 `cpSync` 口径 22.7 秒），整包首次约 20.2 秒（含 profile 创建和 ACL），按 `instanceKey + 清单指纹` 缓存，更新后重建；staging 根跟随服务数据库目录而不是 `%TEMP%`，同一台机器上的多个服务/测试进程不会互相清扫；数据库代理个人 scope 已把聊天会话/消息/摘要和 `plugin_user_installs` 收到当前用户，`users` 去掉联系方式、登录账号、证件和密码列，但同公司同事的姓名/部门/职务仍可见，这是渠道身份 JOIN 所需；公司 scope 仍保留公司级全量读，`plugin_states / plugin_events / plugin_company_installs` 没有用户列，仍按公司暴露；未声明 `database` 的旧插件继续使用完整 13 张读面；白名单是宿主代码固定表，插件新增表需要改宿主并重新评估；只读 CTE 已支持（单个别名、嵌套别名和同名别名），CTE 里的写由 `EXPLAIN` 拒绝，schema 限定名、注释、多语句和 FROM 逗号连接仍被拒绝，SQL 关系解析仍是视图名之外的第二道检查，不是 SQLite authorizer；写只允许 `companies.settings_json`，且要求清单声明和 company id 双重校验；响应目录在 `dataRoot/.eab-db-rpc`，未声明 data 读的插件会失败；AppContainer profile 和目录 ACE 已加卸载/停用延迟清扫：后者会删 staging、删 profile，并从 `data / temp` 根撤掉该 SID ACE；启动全量清扫只覆盖 `staging/<profile>` 有目录的 profile，且新进程没有实例到 dataRoot 的映射，因此只能删 profile/staging，不保证回收启动前遗留的 data/temp ACE；外部手工创建或目录已被手工删除的 profile 不在覆盖范围；staging 仍是整包复制，大插件首次启动约 20 秒，更新版本或首次安装仍有成本；`outbound` / `any` 在 Public profile 下可出站，`private` 单独依赖 Windows 把当前网络识别为专用/域网络，Public 下会被拒绝，需要 `any` 或改网络 profile；`childProcess:false` 依赖 Job 活动进程上限，插件若在 host 启动阶段就 spawn 可能被误杀，需真实插件逐个验收；Linux `unshare` 白名单尚未实现 |
+
+R3-6b 的结论是“声明即强制，未声明不假装”：Windows 上已声明 host 插件现在具备真实的文件读写边界、网络开关（`none / outbound / private / any`），以及按公司/用户/清单三重裁剪的数据库读面；数据库不再以 ACL 例外直接交给 worker，也不再允许任意 SELECT。实例卸载/停用和服务启动会清扫不再活跃的 staging 与 AppContainer profile，staging 根跟随服务数据库目录，staging 复制改用 Windows 原生多线程 `robocopy`，`dsh-context` 纯复制从 22.7 秒降到 9.1 秒，整包首次约 20.2 秒。验证覆盖了个人会话行过滤、公司范围保留、用户 PII 列裁剪、清单读表进一步收窄、secrets/schema/CTE 写/其他写拒绝、只读 CTE 单个别名与嵌套别名、AppContainer 局域网 `any` 探针、清扫后真实 DSH 工具调用和服务级 HTTP 调用。剩余风险集中在公司 scope 仍保留全量读、同公司姓名/部门/职务仍可见、`plugin_states / plugin_events` 没有用户列、staging 首次仍需约 20 秒、启动全量清扫不保证回收没有实例映射的遗留 data/temp ACE、`private` 单档对网络 profile 的依赖和 Linux 侧；下一步应补 Linux `unshare`、做完整 host worker 压测，并评估是否把公司级读表也按资源行继续收窄。
 
 ### 11.9 用量与配额
 
@@ -6430,6 +6807,48 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 - 视口 `1296 × 963`，触发器 `x=910–1250`、底部 `y=580`；浮层 `x=910–1250`、顶部 `y=586`，与触发器完全对齐，右侧未被裁切。
 - 输入“钉钉”后只保留钉钉选项，点击后隐藏 select 回写 `dingtalk`、触发器显示“钉钉”；点击外部和返回聊天页都能关闭浮层。
 
+#### 23.3.7.65 员工端工作对话：引导式澄清进入时序思维链节点（2026-11-30）
+
+**问题**
+
+引导式澄清此前是独立浮层：服务端只发送 `clarify` 事件，不写入 `timeline`；前端把带 `meta.clarify` 的 assistant 消息隐藏，再新建一条 AI 回复承载卡片，视觉上像原回答气泡被替换。刷新后历史也走同一逻辑，无法还原“这条回答在等用户选择”。
+
+**目标**
+
+- 引导不再替换回答气泡，也不另起一条 AI 回复；它只是当前 AI 回合时序链里新增的一个 `clarify` 事件。
+- 问题写在节点内，选项卡片挂在该节点下；用户提交后节点保留并改为“已答复”，后续续跑仍复用同一气泡。
+- 历史回放与实时共用同一结构；服务端时间线缺失时，前端按消息 `meta.clarify` 合成节点，保证旧消息也能显示。
+
+**服务端**
+
+- `chat-timeline.ts` 新增 `AgentTimelineClarifyItem`：`kind:'clarify'`、`id`、`seq`、`round`、`atMs`、`answerOffset`、`text`、`label?`、`state:'pending'|'answered'|'cancelled'`、`step?`、`total?`，并加入 `AgentTimelineItem` 联合类型。
+- `routes/chat.ts` 新增 `withClarifyTimeline(clarify)`：题组 `total=questions.length`，单题 `total=1`；`step` 从 `clarify.index` 推导并夹取；单题正文是问题本身，多题是 `第 X / Y 题：问题`；节点 `id` 接在已有时间线之后，`state:'pending'`、`label:'引导'`。
+- `directQuiz`、`choiceDecision`、修复调用 `clarify`、`fallback`、普通 `clarifyCall`、`invalidClarify` 六个返回点统一改为写入 `withClarifyTimeline(...)`；普通完成返回仍用 `timeline()`。
+- `chat-clarify.test.ts` 增加单题与五题题组断言：节点存在、`pending`、题号/总题数正确、正文含问题。21/21 通过。
+
+**前端**
+
+- `normalizeRunTimeline` 接受 `clarify`，`visibleRunTimeline` 把它作为可见事件；`runFlowItemHtml` 渲染 `.run-flow-item.is-clarify`，pending 节点呼吸、answered 节点转灰，节点头部显示“引导 / 第 X 题 / 等待选择或已答复”，问题正文在节点内，只有 pending 时渲染卡片槽。
+- `historyAiBubble` 先读写 `clarify` 再切分正文；服务端 timeline 没有 `clarify` 节点时用 `clarifyTimelineItem()` 合成，待答消息以 `state:'pending'` 展开，已答消息以 `state:'answered'` 回放。
+- `loadMessages` 不再隐藏当前待答消息：它先正常 `appendMessage`，再用 `showClarifyDock(..., {node})` 把卡片挂回节点；`appendLiveMessage` 对跨设备/钉钉新写入的待答消息同样先落气泡再挂节点。
+- `historyClarifyTurn(node)` 是不带实时 turn 闭包的历史适配器：`showClarifyPrompt` 只更新节点与卡片，`waitForReply` 收起卡片并把节点标为已答复，`clearClarifyPrompt` 只清卡片。
+- 实时 `createAiTurn` 新增 `upsertClarifyTimeline` 与 `markPendingClarifyAnswered`：同题组翻页复用 pending 节点，提交时改为 answered，节点不消失；`reset()` 保留上一问节点、清空工具/思考/正文后再续跑。
+- `mergeDoneDetails()` 保留已答复节点，并按 `seq/id` 重新编号，避免与服务端新回合的 `clarify-1` 冲突。
+- `chat.css` 增加节点头部、状态胶囊、问题正文和卡片槽样式；节点内卡片隐藏重复的 `clarify-intro / clarify-head / clarify-question`，只保留选项、补充输入、步骤与退出入口，卡片宽度占满节点内容列。
+
+**验收（2026-11-30）**
+
+- `pnpm exec vitest run packages/server/test/chat-clarify.test.ts`：21/21 通过；`pnpm typecheck`：0 错误；`node --check packages/server/public/chat.js`：通过。
+- 真实浏览器待答态：同一 AI 气泡内出现 1 个“引导”节点，节点状态“等待选择”，下方 3 个选项卡片，没有新建 AI 回复；截图 `.eab-dev/clarify-node-pending-final-20261130.png`。
+- 真实浏览器已答复态：提交选项后卡片收起，节点保留并显示“已答复”，任务卡头部同步从“等待确认”改为“已答复”；截图 `.eab-dev/clarify-node-answered-final2-20261130.png`。
+- 完整模型回合仍受本机模型健康状态阻塞：启动日志显示 22/22 个插件模型暂不可用，两个聊天模型请求均长时间无返回，无法在真实模型输出上跑完整澄清链路；界面状态由与真实流式事件同形的待答消息在浏览器内验证。
+
+**已知限制**
+
+- 历史会话提交引导答案时，`historyClarifyTurn` 没有 `reset`，续跑会新建后续 AI 回合，旧气泡保留“已答复”节点；实时回合复用同一气泡。两边的视觉连续性尚未完全一致。
+- 服务端尚未保存用户选择了哪个选项，已答复节点只显示“已答复”，不展示答案文本。
+- 钉钉侧引导卡片本轮未改，仍走原有链路。
+
 
 
 1. 服务端加密凭据库：账号密码只在浏览器进程注入，模型上下文不接触明文。
@@ -6492,7 +6911,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 | 无鉴权上下文 | Subject + PDP | 需要声明能力，未声明的调用直接失败 |
 | 自由安装 | 审批 + 令牌 | 安装流程变了，需要管理员参与 |
 
-**时序思维链（Temporal Chain of Thought，TCT）**：EAB 对 Agent 任务执行过程的统一命名。它把思考、过程说明、工具动作按真实发生时刻排进同一条工作记录，最终回答单独收口；所有 Agent 共用同一协议，不再把过程话混入回答。实现见 23.3.7.61 与 `packages/server/src/chat-timeline.ts`。
+**时序思维链（Temporal Chain of Thought，TCT）**：EAB 对 Agent 任务执行过程的统一命名。它把思考、过程说明、工具动作、等待用户选择按真实发生时刻排进同一条工作记录，最终回答单独收口；所有 Agent 共用同一协议，不再把过程话混入回答。实现见 23.3.7.42、23.3.7.43、23.3.7.65 与 `packages/server/src/chat-timeline.ts`。
 
 ## 附录 B：本文件与代码的对应关系
 
@@ -6627,3 +7046,8 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 5. 生产监控、灾难恢复演练、真实员工大样本验收。
 
 使用方式见同目录 `EAB使用说明.md`。
+
+
+
+
+

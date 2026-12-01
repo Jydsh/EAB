@@ -100,8 +100,18 @@ describe('引导式澄清', () => {
     expect(result?.text).toBe('你想先处理哪类工作？')
     expect(result?.clarify?.question).toBe('你想先处理哪类工作？')
     expect(result?.clarify?.options.map((option) => option.label)).toEqual(['查通讯录', '整理文档', '设置提醒'])
+    expect(result?.clarify?.options[0]?.recommended).toBe(true)
+    expect(result?.clarify?.options.filter((option) => option.recommended)).toHaveLength(1)
     expect(result?.clarify?.allowCustom).toBe(true)
     expect(result?.toolCalls).toEqual([])
+    const clarifyNode = result?.timeline?.find((item) => item.kind === 'clarify')
+    expect(clarifyNode).toMatchObject({
+      kind: 'clarify',
+      state: 'pending',
+      step: 1,
+      total: 1,
+    })
+    expect(clarifyNode?.text).toContain('你想先处理哪类工作？')
     expect(events.filter((event) => event.type === 'clarify')).toHaveLength(1)
     expect(events.some((event) => event.type === 'tool')).toBe(false)
   })
@@ -525,8 +535,8 @@ describe('引导式澄清', () => {
     state.calls = 0
     state.args = {
       questions: [
-        { question: '判断题：可以直接离开现场吗？', kind: 'single', options: [{ label: '正确' }, { label: '错误' }] },
-        { question: '多选题：哪些必须完成？', kind: 'multiple', options: [{ label: '办理作业票' }, { label: '安全预想' }, { label: '挂设接地线' }] },
+        { question: '判断题：可以直接离开现场吗？', kind: 'single', options: [{ label: '正确', recommended: true }, { label: '错误' }] },
+        { question: '多选题：哪些必须完成？', kind: 'multiple', options: [{ label: '办理作业票', recommended: true }, { label: '安全预想' }, { label: '挂设接地线' }] },
         { question: '填空题：作业编号是多少？', kind: 'text', placeholder: '请输入编号' },
         { question: '第四题：是否需要复核？', kind: 'single', options: [{ label: '需要' }, { label: '不需要' }] },
         { question: '第五题：补充说明', kind: 'text' },
@@ -548,8 +558,13 @@ describe('引导式澄清', () => {
     expect(result?.clarify?.questions?.map((question) => question.kind)).toEqual([
       'single', 'multiple', 'text', 'single', 'text',
     ])
+    expect(result?.clarify?.questions?.[0]?.options[0]?.recommended).toBe(true)
+    expect(result?.clarify?.questions?.[1]?.options[0]?.recommended).toBe(true)
     expect(result?.clarify?.question).toBe('判断题：可以直接离开现场吗？')
     expect(result?.text).toBe('判断题：可以直接离开现场吗？')
+    const clarifyNode = result?.timeline?.find((item) => item.kind === 'clarify')
+    expect(clarifyNode).toMatchObject({ kind: 'clarify', state: 'pending', step: 1, total: 5 })
+    expect(clarifyNode?.text).toContain('第 1 / 5 题')
     expect(events.filter((event) => event.type === 'clarify')).toHaveLength(1)
   })
 

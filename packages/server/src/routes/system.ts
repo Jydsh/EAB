@@ -12,9 +12,12 @@ import {
 } from '../company-assistant.js'
 import { isConsoleRequest, hasConsoleSession } from '../console-auth.js'
 import { pluginToolSemaphore, sharedPluginCapacityStats } from '../plugin-tools.js'
+import { pluginSandboxPoolStats } from '../plugin-sandbox.js'
 import { sharedToolCapacityStats, toolConcurrencyStats } from './tools.js'
 import { activeAgentRunCount, cancelAgentRunTree, getAgentRunDetail, listAgentRuns } from '../agent-runtime.js'
 import { toolDurationStats } from '../tool-metrics.js'
+import { getTrace, listTraces, traceMetrics } from '../runtime-trace.js'
+import { runtimeBreaker } from '../breaker-registry.js'
 import { toolInflightCount, toolInflightSnapshot } from '../tool-inflight.js'
 import { requestCancelAgentRun } from '../realtime-control.js'
 import { capabilityList, ok, readVersion } from '../http.js'
@@ -159,7 +162,10 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
     const capacity = deps.chatCapacity?.stats()
     const toolStats = toolConcurrencyStats()
     const pluginStats = pluginToolSemaphore.stats()
+    const sandboxPool = pluginSandboxPoolStats()
     const sqliteBusy = sqliteBusyStats().count
+    const trace = traceMetrics(deps.db, deps.companyId, 7)
+    const breakerOpenTotal = runtimeBreaker.list().reduce((sum, entry) => sum + entry.openCount, 0)
     const capacityLines = capacity
       ? [
           '# HELP eab_chat_turns_active 当前正在生成的对话 turn 数',
@@ -168,6 +174,10 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
           '# HELP eab_chat_turns_queued 排队等待对话 turn 的数量',
           '# TYPE eab_chat_turns_queued gauge',
           `eab_chat_turns_queued ${capacity.queued}`,
+          '# HELP eab_chat_turns_queued_priority 按优先级拆分的排队数',
+          '# TYPE eab_chat_turns_queued_priority gauge',
+          `eab_chat_turns_queued_priority{priority="interactive"} ${capacity.interactiveQueued}`,
+          `eab_chat_turns_queued_priority{priority="background"} ${capacity.backgroundQueued}`,
           ...capacity.models.flatMap((model) => [
             `eab_chat_model_turns_active{model="${model.modelId.replace(/["\\]/g, '_')}"} ${model.active}`,
             `eab_chat_model_turns_queued{model="${model.modelId.replace(/["\\]/g, '_')}"} ${model.queued}`,
@@ -202,12 +212,45 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
       '# HELP eab_plugin_tool_queued 排队等待插件工具名额的数量',
       '# TYPE eab_plugin_tool_queued gauge',
       `eab_plugin_tool_queued ${pluginStats.queued}`,
+      '# HELP eab_plugin_sandbox_workers 插件工具子进程 worker 数',
+      '# TYPE eab_plugin_sandbox_workers gauge',
+      `eab_plugin_sandbox_workers{state="idle"} ${sandboxPool.idle}`,
+      `eab_plugin_sandbox_workers{state="busy"} ${sandboxPool.busy}`,
+      `eab_plugin_sandbox_workers{state="queued"} ${sandboxPool.queued}`,
       '# HELP eab_agent_runs_active 当前进程内仍在运行的多 Agent 节点数',
       '# TYPE eab_agent_runs_active gauge',
       `eab_agent_runs_active ${activeAgentRunCount()}`,
       '# HELP eab_sqlite_busy_total 事务遇到 SQLITE_BUSY 的次数',
       '# TYPE eab_sqlite_busy_total counter',
       `eab_sqlite_busy_total ${sqliteBusy}`,
+      '# HELP eab_runtime_trace_spans_total 近 7 天模型/工具/插件/子 Agent span 总数',
+      '# TYPE eab_runtime_trace_spans_total gauge',
+      `eab_runtime_trace_spans_total ${trace.modelCalls + trace.toolCalls + trace.pluginCalls + trace.subagents}`,
+      '# HELP eab_model_ttft_p50_ms 近 7 天模型首 Token P50（毫秒）',
+      '# TYPE eab_model_ttft_p50_ms gauge',
+      `eab_model_ttft_p50_ms ${trace.ttftP50Ms}`,
+      '# HELP eab_model_ttft_p95_ms 近 7 天模型首 Token P95（毫秒）',
+      '# TYPE eab_model_ttft_p95_ms gauge',
+      `eab_model_ttft_p95_ms ${trace.ttftP95Ms}`,
+      '# HELP eab_model_call_duration_p50_ms 近 7 天模型调用耗时 P50（毫秒）',
+      '# TYPE eab_model_call_duration_p50_ms gauge',
+      `eab_model_call_duration_p50_ms ${trace.modelP50Ms}`,
+      '# HELP eab_model_call_duration_p95_ms 近 7 天模型调用耗时 P95（毫秒）',
+      '# TYPE eab_model_call_duration_p95_ms gauge',
+      `eab_model_call_duration_p95_ms ${trace.modelP95Ms}`,
+      '# HELP eab_tool_duration_p50_ms 近 7 天工具耗时 P50（毫秒）',
+      '# TYPE eab_tool_duration_p50_ms gauge',
+      `eab_tool_duration_p50_ms ${trace.toolP50Ms}`,
+      '# HELP eab_tool_duration_p95_ms 近 7 天工具耗时 P95（毫秒）',
+      '# TYPE eab_tool_duration_p95_ms gauge',
+      `eab_tool_duration_p95_ms ${trace.toolP95Ms}`,
+      '# HELP eab_runtime_trace_failures_total 近 7 天按错误分类的 span 失败数',
+      '# TYPE eab_runtime_trace_failures_total gauge',
+      ...Object.entries(trace.failuresByClass).map(([category, count]) =>
+        `eab_runtime_trace_failures_total{category="${category.replace(/["\\]/g, '_')}"} ${count}`),
+      '# HELP eab_breaker_open_total 进程内熔断累计打开次数（单机，不跨实例）',
+      '# TYPE eab_breaker_open_total counter',
+      `eab_breaker_open_total ${breakerOpenTotal}`,
     ]
     const text = [
       '# HELP eab_uptime_seconds 进程运行秒数',
@@ -310,6 +353,48 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
         limit: Number.isFinite(limit) ? limit : 10,
       }),
     )
+  })
+
+  /** R3-2：最近 trace 列表；只返回结构统计，不返回正文。 */
+  app.get('/api/console/runtime/traces', async (req) => {
+    if (!isConsoleRequest(req, deps.config)) {
+      throw new EabError(EC.FORBIDDEN, '需要控制台登录后再查看链路追踪')
+    }
+    const query = req.query as { limit?: string; status?: string } | undefined
+    const limit = Number(query?.limit ?? 20)
+    const status = query?.status === 'ok' || query?.status === 'error' || query?.status === 'running'
+      || query?.status === 'cancelled'
+      ? query.status
+      : undefined
+    return ok({
+      items: listTraces(deps.db, deps.companyId, {
+        limit: Number.isFinite(limit) ? limit : 20,
+        ...(status ? { status } : {}),
+      }),
+    })
+  })
+
+  /** R3-2：单条 trace 的 span 树与近 7 天统计。 */
+  app.get('/api/console/runtime/traces/:id', async (req) => {
+    if (!isConsoleRequest(req, deps.config)) {
+      throw new EabError(EC.FORBIDDEN, '需要控制台登录后再查看链路追踪')
+    }
+    const id = (req.params as { id?: string }).id ?? ''
+    const detail = getTrace(deps.db, deps.companyId, id)
+    if (!detail) throw new EabError(EC.NOT_FOUND, '链路不存在或不属于当前公司')
+    return ok({
+      ...detail,
+      metrics: traceMetrics(deps.db, deps.companyId, 7),
+    })
+  })
+
+  app.get('/api/console/runtime/trace-metrics', async (req) => {
+    if (!isConsoleRequest(req, deps.config)) {
+      throw new EabError(EC.FORBIDDEN, '需要控制台登录后再查看链路统计')
+    }
+    const query = req.query as { days?: string } | undefined
+    const days = Number(query?.days ?? 7)
+    return ok(traceMetrics(deps.db, deps.companyId, Number.isFinite(days) ? days : 7))
   })
 
   app.get('/api/console/agent-runs', async (req) => {

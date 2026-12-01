@@ -114,6 +114,60 @@ describe('终端审批方式', () => {
     }).catch((error) => error)
     expect(allowed).toBeUndefined()
   })
+
+  it('操作授权覆盖文件写入与联网：始终询问拦普通写入，全部允许放行，但不可逆动作仍确认', async () => {
+    const db = testDb()
+    const writeTool = { id: 'workspace.write', name: '写入文件', risk: 'write', concurrency: 'write' } as const
+    const irreversibleTool = { id: 'workspace.delete', name: '删除文件', risk: 'irreversible', approval: 'always' } as const
+
+    const smartWrite = await ensureToolApproval(db, subject, writeTool, { path: 'docs/a.md' }, {
+      mode: 'defer',
+      terminalApprovalMode: 'smart',
+    }).catch((error) => error)
+    expect(smartWrite).toBeUndefined()
+
+    const alwaysWrite = await ensureToolApproval(db, subject, writeTool, { path: 'docs/a.md' }, {
+      mode: 'defer',
+      terminalApprovalMode: 'always',
+    }).catch((error) => error)
+    expect(alwaysWrite.code).toBe(EC.APPROVAL_REQUIRED)
+
+    const allowedWrite = await ensureToolApproval(db, subject, writeTool, { path: 'docs/a.md' }, {
+      mode: 'defer',
+      terminalApprovalMode: 'allow',
+    }).catch((error) => error)
+    expect(allowedWrite).toBeUndefined()
+
+    const allowedDelete = await ensureToolApproval(db, subject, irreversibleTool, { path: 'docs/a.md' }, {
+      mode: 'defer',
+      terminalApprovalMode: 'allow',
+    }).catch((error) => error)
+    expect(allowedDelete.code).toBe(EC.APPROVAL_REQUIRED)
+  })
+
+  it('始终询问不打扰只读查看与网页快照', async () => {
+    const db = testDb()
+    const readTool = { id: 'workspace.read', name: '读取文件', risk: 'read', concurrency: 'read' } as const
+    const browserTool = { id: 'browser', name: '浏览器', risk: 'exec', approval: 'always' } as const
+
+    const read = await ensureToolApproval(db, subject, readTool, { path: 'docs/a.md' }, {
+      mode: 'defer',
+      terminalApprovalMode: 'always',
+    }).catch((error) => error)
+    expect(read).toBeUndefined()
+
+    const snapshot = await ensureToolApproval(db, subject, browserTool, { action: 'snapshot' }, {
+      mode: 'defer',
+      terminalApprovalMode: 'always',
+    }).catch((error) => error)
+    expect(snapshot).toBeUndefined()
+
+    const click = await ensureToolApproval(db, subject, browserTool, { action: 'click' }, {
+      mode: 'defer',
+      terminalApprovalMode: 'always',
+    }).catch((error) => error)
+    expect(click.code).toBe(EC.APPROVAL_REQUIRED)
+  })
 })
 
 describe('工具审批门禁', () => {

@@ -996,6 +996,40 @@
   color: var(--brand);
 }
 
+[data-theme='dark'] .terminal-approval-chip {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--ink-2);
+}
+
+[data-theme='dark'] .terminal-approval-chip:hover,
+[data-theme='dark'] .terminal-approval-chip[aria-expanded='true'] {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
+[data-theme='dark'] .terminal-approval-icon {
+  color: var(--muted);
+}
+
+[data-theme='dark'] .terminal-approval-chip:hover .terminal-approval-icon,
+[data-theme='dark'] .terminal-approval-chip[aria-expanded='true'] .terminal-approval-icon {
+  color: var(--brand);
+}
+
+[data-theme='dark'] .terminal-approval-chip .caret {
+  color: var(--muted);
+}
+
+[data-theme='dark'] .terminal-approval-chip:hover .caret,
+[data-theme='dark'] .terminal-approval-chip[aria-expanded='true'] .caret {
+  color: var(--brand);
+}
+
+[data-theme='dark'] #terminal-approval-menu {
+  box-shadow: var(--shadow-md);
+}
+
 [data-theme='dark'] .think-chip {
   background: #122b26;
   border-color: #2c6158;
@@ -1233,4 +1267,62 @@
 
 [data-theme='dark'] .perm-role-radio {
   background: #16242c;
+}
+
+/* ---------------- 顶栏主题按钮：28px 单图标（2026-12-01 阶段 A） ---------------- */
+/* 豆包顶栏没有整条轨道开关；这里只保留一个会换日的图标，悬停才出现浅底。 */
+.chat-head .theme-toggle {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+
+.chat-head .theme-toggle-track,
+.chat-head .theme-toggle[aria-checked='true'] .theme-toggle-track {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.chat-head .theme-toggle-track::before,
+.chat-head .theme-toggle-track::after {
+  display: none;
+}
+
+.chat-head .theme-toggle-knob,
+.chat-head .theme-toggle[aria-checked='true'] .theme-toggle-knob {
+  top: 0;
+  left: 0;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  transform: none;
+}
+
+.chat-head .theme-toggle:hover .theme-toggle-track {
+  background: rgba(127, 137, 145, 0.10);
+}
+
+.chat-head .theme-toggle:hover .theme-toggle-knob {
+  color: var(--text);
+}
+
+.chat-head .theme-toggle:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--brand) 52%, transparent);
+  outline-offset: 1px;
+  border-radius: 8px;
+}
+
+/* 深色顶带同样保持单横带：去掉旧主题层的半透明底、模糊和底线。 */
+[data-theme='dark'] .chat-head {
+  background: var(--bg);
+  border-color: transparent;
+  backdrop-filter: none;
 }

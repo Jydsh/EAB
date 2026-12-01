@@ -12,6 +12,8 @@ import { ok } from '../http.js'
 import { isConsoleRequest } from '../console-auth.js'
 import { resolveActor } from '../session.js'
 import {
+  companyDayCostMicros,
+  dayNow,
   isMonth,
   isQuotaScopeType,
   loadCompanyQuotas,
@@ -57,11 +59,20 @@ function audit(
 function quotaOfRow(limits: QuotaLimits | undefined): {
   requests: number | null
   tokens: number | null
+  costMicros: number | null
+  dailyCostMicros: number | null
   mode: 'hard' | 'soft'
   enabled: boolean
 } | null {
   if (!limits) return null
-  return { requests: limits.requests, tokens: limits.tokens, mode: limits.mode, enabled: limits.enabled }
+  return {
+    requests: limits.requests,
+    tokens: limits.tokens,
+    costMicros: limits.costMicros,
+    dailyCostMicros: limits.dailyCostMicros,
+    mode: limits.mode,
+    enabled: limits.enabled,
+  }
 }
 
 export function registerQuotaRoutes(app: FastifyInstance, deps: ServerDeps): void {
@@ -104,8 +115,9 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: ServerDeps): voi
           requests: acc.requests + item.requests,
           promptTokens: acc.promptTokens + item.promptTokens,
           completionTokens: acc.completionTokens + item.completionTokens,
+          costMicros: acc.costMicros + item.costMicros,
         }),
-        { requests: 0, promptTokens: 0, completionTokens: 0 },
+        { requests: 0, promptTokens: 0, completionTokens: 0, costMicros: 0 },
       )
       const totalTokens = usage.promptTokens + usage.completionTokens
       return {
@@ -149,6 +161,7 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: ServerDeps): voi
           promptTokens: item?.promptTokens ?? 0,
           completionTokens: item?.completionTokens ?? 0,
           totalTokens: item?.totalTokens ?? 0,
+          costMicros: item?.costMicros ?? 0,
         },
         quota: quotaOfRow(quotas.get(`user:${row.id}`)),
       }
@@ -160,6 +173,7 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: ServerDeps): voi
         id: companyId,
         name: company?.name ?? companyId,
         usage: companyUsage,
+        dayCostMicros: companyDayCostMicros(deps.db, companyId, dayNow()),
         quota: quotaOfRow(quotas.get(`company:${companyId}`)),
       },
       departments,
@@ -173,6 +187,8 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: ServerDeps): voi
     Body: {
       monthlyRequests?: number | null
       monthlyTokens?: number | null
+      monthlyCostMicros?: number | null
+      dailyCostMicros?: number | null
       mode?: string
       enabled?: boolean
     }
@@ -187,14 +203,26 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: ServerDeps): voi
 
     const requests = readLimit(req.body?.monthlyRequests, 'monthlyRequests')
     const tokens = readLimit(req.body?.monthlyTokens, 'monthlyTokens')
+    const monthlyCostMicros = readLimit(req.body?.monthlyCostMicros, 'monthlyCostMicros')
+    const dailyCostMicros = readLimit(req.body?.dailyCostMicros, 'dailyCostMicros')
     const mode = String(req.body?.mode ?? 'hard')
     if (!['hard', 'soft'].includes(mode)) throw new EabError(EC.VALIDATION, 'mode 只能是 hard / soft')
     const enabled = req.body?.enabled === undefined ? true : req.body.enabled === true
+    if (dailyCostMicros !== null && scopeType !== 'company') {
+      throw new EabError(EC.VALIDATION, '日成本上限只能设在公司范围', {
+        hint: '成员和部门请使用月度成本上限；日成本是公司级停机保护。',
+      })
+    }
 
-    if (requests === null && tokens === null && enabled) {
-      // 两个指标都不限却又启用，等于没设；直接提示，避免页面上出现"看起来有额度其实没有"的行
-      throw new EabError(EC.VALIDATION, '至少要设置一个上限（请求数或 token）', {
-        hint: '两个都不限时请直接删除这条额度',
+    if (
+      requests === null
+      && tokens === null
+      && monthlyCostMicros === null
+      && dailyCostMicros === null
+      && enabled
+    ) {
+      throw new EabError(EC.VALIDATION, '至少要设置一个上限（请求数、token、月度成本或日成本）', {
+        hint: '都不限时请直接删除这条额度',
       })
     }
 
@@ -202,25 +230,41 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: ServerDeps): voi
     deps.db
       .prepare(
         `INSERT INTO usage_quotas
-           (company_id, scope_type, scope_id, monthly_requests, monthly_tokens, mode, enabled, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           (company_id, scope_type, scope_id, monthly_requests, monthly_tokens,
+            monthly_cost_micros, daily_cost_micros, mode, enabled, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(company_id, scope_type, scope_id) DO UPDATE SET
            monthly_requests = excluded.monthly_requests,
            monthly_tokens = excluded.monthly_tokens,
+           monthly_cost_micros = excluded.monthly_cost_micros,
+           daily_cost_micros = excluded.daily_cost_micros,
            mode = excluded.mode,
            enabled = excluded.enabled,
            updated_at = excluded.updated_at`,
       )
-      .run(companyId, scopeType, scopeId, requests, tokens, mode, enabled ? 1 : 0, now)
+      .run(
+        companyId,
+        scopeType,
+        scopeId,
+        requests,
+        tokens,
+        monthlyCostMicros,
+        dailyCostMicros,
+        mode,
+        enabled ? 1 : 0,
+        now,
+      )
 
     audit(deps, req, companyId, 'ops.quota.update', 'usage_quota', `${scopeType}:${scopeId}`, {
       requests,
       tokens,
+      monthlyCostMicros,
+      dailyCostMicros,
       mode,
       enabled,
     })
     reply.code(201)
-    return ok({ scopeType, scopeId, requests, tokens, mode, enabled })
+    return ok({ scopeType, scopeId, requests, tokens, monthlyCostMicros, dailyCostMicros, mode, enabled })
   })
 
   app.delete<{ Params: { scopeType: string; scopeId: string } }>(

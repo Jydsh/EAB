@@ -43,20 +43,26 @@ CREATE TABLE IF NOT EXISTS eab_chat_sessions_mirror (
   open_conversation_id text,
   last_read_at bigint,
   last_assistant_at bigint,
+  pinned_at bigint,
   mirrored_at timestamptz NOT NULL DEFAULT now()
 )
 `
 
+const ALTER_SQL = [
+  'ALTER TABLE eab_chat_sessions_mirror ADD COLUMN IF NOT EXISTS pinned_at bigint',
+]
+
 const INDEX_SQL = [
   'CREATE INDEX IF NOT EXISTS idx_eab_chat_sessions_mirror_user ON eab_chat_sessions_mirror (company_id, user_id, deleted_at, last_message_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_eab_chat_sessions_mirror_updated ON eab_chat_sessions_mirror (company_id, updated_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_eab_chat_sessions_mirror_pinned ON eab_chat_sessions_mirror (company_id, user_id, pinned_at DESC)',
 ]
 
 const UPSERT_SQL = `
 INSERT INTO eab_chat_sessions_mirror (
   id, company_id, user_id, title, created_at, updated_at, last_message_at, deleted_at,
   source, external_id, space_kind, space_id, model_id, reasoning_effort,
-  open_conversation_id, last_read_at, last_assistant_at
+  open_conversation_id, last_read_at, last_assistant_at, pinned_at
 ) VALUES ?
 ON CONFLICT (id) DO UPDATE SET
   company_id = EXCLUDED.company_id,
@@ -75,6 +81,7 @@ ON CONFLICT (id) DO UPDATE SET
   open_conversation_id = EXCLUDED.open_conversation_id,
   last_read_at = EXCLUDED.last_read_at,
   last_assistant_at = EXCLUDED.last_assistant_at,
+  pinned_at = EXCLUDED.pinned_at,
   mirrored_at = now()
 `
 
@@ -82,7 +89,8 @@ const OUTBOX_SQL = `
 SELECT o.id AS outbox_id, o.op AS outbox_op,
        s.id AS session_id, s.company_id, s.user_id, s.title, s.created_at, s.updated_at,
        s.last_message_at, s.deleted_at, s.source, s.external_id, s.space_kind, s.space_id,
-       s.model_id, s.reasoning_effort, s.open_conversation_id, s.last_read_at, s.last_assistant_at
+       s.model_id, s.reasoning_effort, s.open_conversation_id, s.last_read_at, s.last_assistant_at,
+       s.pinned_at
   FROM eab_pg_outbox o
   LEFT JOIN chat_sessions s ON s.id = o.entity_id
  WHERE o.entity = 'chat_sessions'
@@ -117,6 +125,7 @@ interface OutboxRow {
   open_conversation_id?: string | null
   last_read_at?: number | null
   last_assistant_at?: number | null
+  pinned_at?: number | null
 }
 
 export class PostgresChatMirror {
@@ -141,6 +150,7 @@ export class PostgresChatMirror {
 
   async init(): Promise<void> {
     await this.pg.query(TABLE_SQL)
+    for (const sql of ALTER_SQL) await this.pg.query(sql)
     for (const sql of INDEX_SQL) await this.pg.query(sql)
     // 升级前已有会话在迁移里全部入队；每次 PG 接入再全量刷新一次，避免离线期间漏写。
     this.db.exec(ENQUEUE_ALL_SQL)
@@ -180,13 +190,14 @@ export class PostgresChatMirror {
       row.open_conversation_id ?? null,
       row.last_read_at ?? null,
       row.last_assistant_at ?? null,
+      row.pinned_at ?? null,
     ]
   }
 
   private buildUpsert(rows: readonly OutboxRow[]): { sql: string; values: unknown[] } {
     const tuples = rows.map((_row, index) => {
-      const offset = index * 17
-      return `(${Array.from({ length: 17 }, (_value, column) => `$${offset + column + 1}`).join(', ')})`
+      const offset = index * 18
+      return `(${Array.from({ length: 18 }, (_value, column) => `$${offset + column + 1}`).join(', ')})`
     })
     return {
       sql: UPSERT_SQL.replace('VALUES ?', `VALUES ${tuples.join(', ')}`),
@@ -259,7 +270,7 @@ export class PostgresChatMirror {
 
   async listSessions(query: ChatSessionListQuery): Promise<readonly Record<string, unknown>[]> {
     const rows = await this.pg.query(
-      `SELECT id, title, source, created_at, updated_at, last_message_at, last_read_at,
+      `SELECT id, title, source, created_at, updated_at, last_message_at, last_read_at, pinned_at,
               CASE
                 WHEN last_assistant_at IS NOT NULL
                  AND last_assistant_at > COALESCE(last_read_at, 0) THEN 1
@@ -267,7 +278,8 @@ export class PostgresChatMirror {
               END AS unread
          FROM eab_chat_sessions_mirror
         WHERE company_id = $1 AND user_id = $2 AND deleted_at IS NULL
-        ORDER BY COALESCE(last_message_at, updated_at) DESC, created_at DESC
+        ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC,
+                 COALESCE(last_message_at, updated_at) DESC, created_at DESC
         LIMIT $3`,
       [query.companyId, query.userId, query.limit],
     )

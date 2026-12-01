@@ -1027,7 +1027,7 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
     })
   })
 
-  it('带澄清选项的卡片收口后停在 CONFIRMING，下一次点击才能续用同一张卡', async () => {
+  it('带澄清选项的卡片收口后停在 PROCESSING，下一次点击才能续用同一张卡', async () => {
     const requests: Array<{ url: string; body: Record<string, any> }> = []
     const realFetch = globalThis.fetch
     globalThis.fetch = (async (input: any, init?: RequestInit) => {
@@ -1073,7 +1073,7 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       )
       expect(ok).toBe(true)
       const update = requests.filter((request) => request.url.endsWith('/v1.0/card/ai/instances/update')).at(-1)
-      expect(update?.body.flowStatus).toBe('CONFIRMING')
+      expect(update?.body.flowStatus).toBe('PROCESSING')
       expect(update?.body.flowStatus).not.toBe('FINISH')
       expect(
         requests.some(

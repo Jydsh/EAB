@@ -1615,6 +1615,28 @@ function renderChartBlock(rawCode, options = {}) {
     `<div class="answer-chart-body">${hasSeriesLegend ? chartLegendHtml(model) : ''}${body}</div></div>`
 }
 
+/** 通用 JSON 代码块里如果放的是图表配置，也按图表渲染，不能只认 ```chart。 */
+function isChartSpecCode(code) {
+  const decoded = decodeAnswerEntities(code).trim()
+  if (!decoded.startsWith('{')) return false
+  let spec = null
+  try {
+    spec = JSON.parse(decoded)
+  } catch {
+    return false
+  }
+  if (!spec || typeof spec !== 'object') return false
+  const type = chartTypeOf(spec)
+  if (!type) return false
+  if (type === 'gauge') return Number.isFinite(Number(spec.value))
+  if (type === 'heatmap') {
+    return (Array.isArray(spec.data) && spec.data.length > 0)
+      || (Array.isArray(spec.series) && spec.series.length > 0)
+  }
+  return (Array.isArray(spec.data) && spec.data.length > 0)
+    || (Array.isArray(spec.series) && spec.series.length > 0)
+}
+
 /** Markdown：标题、列表、表格、引用、分隔线、代码块、行内代码、加粗、斜体、链接、图片。 */
 function renderAnswer(text, options = {}) {
   let source = esc(String(text ?? '').replace(/\r\n?/g, '\n'))
@@ -1663,6 +1685,13 @@ function renderAnswer(text, options = {}) {
       const block = codeBlocks[Number(codeMatch[1])] ?? { code: '', language: '' }
       const code = block.code ?? ''
       if (block.language === 'chart') {
+        output.push(renderChartBlock(code))
+        index += 1
+        continue
+      }
+      // 模型有时会把图表配置放进 ```json，而不是 ```chart。
+      // 这里按结构识别，避免用户只看到一坨 JSON 源码。
+      if (['json', 'javascript', 'js', ''].includes(block.language) && isChartSpecCode(code)) {
         output.push(renderChartBlock(code))
         index += 1
         continue
@@ -2029,6 +2058,22 @@ const state = {
   autoModelId: null,
   canChat: true,
   selected: '',
+  /** 右侧工作台是否打开任务详情页；任务本身仍属于当前会话。 */
+  taskPaneOpen: false,
+  /** 右栏对话摘要：当前会话的任务规划、产物、资源与后台运行快照。 */
+  sessionSummarySessionId: '',
+  sessionSummaryLoading: false,
+  sessionSummaryTasks: [],
+  sessionSummaryTask: null,
+  sessionSummaryArtifacts: [],
+  sessionSummaryMemories: [],
+  sessionSummaryMemoryFallback: false,
+  sessionSummaryResources: [],
+  sessionSummarySkills: [],
+  sessionSummaryMore: {},
+  sessionSummaryError: '',
+  sessionSummaryLoadedAt: 0,
+  sessionSummaryRefreshTimer: 0,
   /** 模型目录并发刷新：同一时刻只发一个请求 */
   modelRefreshPromise: null,
   /** 当前会话选中的思考档位；模型没有思考菜单时为空 */
@@ -2103,11 +2148,18 @@ const state = {
   attachments: [],
   personas: [],
   sessionId: null,
+  sessionNavBack: [],
+  sessionNavForward: [],
+  sessionNavTraversing: false,
   sessions: [],
+  /** 已确认删除的会话短期墓碑：挡住删除前发出、删除后才返回的旧列表响应。 */
+  sessionTombstones: new Map(),
+  /** 本页正在删除的会话：服务端回环事件到达时不再重复提示“其他设备删除”。 */
+  localDeleteIds: new Set(),
   /**
    * 未落库的草稿会话：点「新对话 / 新工作任务」后先只在前端开空白态，
    * 不进左侧列表；首条消息发出时才由后端落库。切走 / 关闭即丢弃，不留痕迹。
-   * 结构：{ mode: 'chat' | 'task', spaceKind, spaceId, localProject }
+   * 结构：{ mode: 'chat' | 'task', spaceKind, spaceId, localProject, environment, deviceId }
    */
   draftSession: null,
   historyBefore: null,
@@ -2132,6 +2184,8 @@ const state = {
   /** 重连补拉进行中：避免连续 open 触发多次历史对账。 */
   reconnectCatchUp: false,
   sessionRefreshTimer: 0,
+  /** 会话列表请求序号：旧快照晚到时不能覆盖新快照。 */
+  sessionLoadSeq: 0,
   files: [],
   /** 当前所在的云空间虚拟目录（由文件 relPath 归并出来，空串为根目录）。 */
   workspacePath: '',
@@ -2145,6 +2199,20 @@ const state = {
   wsUploadHideTimer: 0,
   spaceKind: 'cloud',
   spaceLabel: '云空间',
+  /** 执行位置：对话不占电脑；本地 / 云任务占用对应电脑。 */
+  environment: 'none',
+  deviceId: null,
+  /** 当前会话或草稿的类型：chat / task；决定选择器显示“对话”还是执行电脑。 */
+  projectMode: 'chat',
+  /** 上一次任务使用的执行位置；新建工作任务沿用，首次在桌面端默认本地。 */
+  lastTaskEnvironment: null,
+  /** 上一次任务使用的桌面设备；网页端重开工作任务时沿用，掉线则回到云端。 */
+  lastTaskDeviceId: null,
+  /** 同账号当前在线的桌面设备；网页端和桌面端共用这份列表。 */
+  desktopDevices: [],
+  desktopDevicesLoading: false,
+  /** 当前会话绑定但已掉线的设备；只用于显示离线状态，不参与自动改派。 */
+  offlineRuntimeDevice: null,
   /** 当前绑定的本地项目 id；空表示云空间或纯对话 */
   spaceId: null,
   localProjects: [],
@@ -2168,6 +2236,12 @@ const state = {
   projectHomeOpen: false,
   projectHomeProject: null,
   projectHomeTab: 'chat',
+  /** 项目主页跨对话产物：只在“对话产物”标签按需加载，不进入项目级任务看板。 */
+  projectArtifactsProjectId: '',
+  projectArtifactsLoading: false,
+  projectArtifacts: [],
+  projectArtifactsError: '',
+  projectArtifactsLoadedAt: 0,
   cloudPickSelected: [],
   cloudPickTarget: null,
   plugins: [],
@@ -2218,6 +2292,8 @@ const state = {
   agentParentRunId: '',
   /** 当前父 Agent 消息气泡；子 Agent 进度事件到达后仍要能更新这条消息里的进度卡 */
   parentTeamTurn: null,
+  /** 每个父 run 最近一次子 Agent 分支快照；消息 id 还没落库时先缓存，父消息完成时补画。 */
+  liveSubflowSnapshots: new Map(),
   /** 团队进度消息已被合并进父气泡，先暂存给紧接着渲染的父消息 */
   pendingTeamProgress: null,
   /** 团队列表里被选中、详情窗口正在展示的子 Agent */
@@ -2230,6 +2306,8 @@ const state = {
   agentScroll: new Map(),
   /** 右侧工作台当前面板：team / web / file / perm */
   workbenchTab: 'team',
+  /** 关掉最后一个网页标签且没有其它面板时，右栏整体关闭，不回落成摘要 */
+  workbenchClosed: false,
   /** 工作台当前网页；pageId 与 Agent browser 工具复用同一 Playwright 页面 */
   browserPage: null,
   /** 右侧网页标签页；每个条目是一个独立 pageId，切换时只换画面不关页面 */
@@ -2237,6 +2315,8 @@ const state = {
   browserTabSeq: 0,
   /** 用户主动打开过 Agent 团队预览后，即使还没有子 Agent 也保留这个标签页 */
   teamTabOpen: false,
+  /** 用户在本回合主动关掉团队标签；持续到下一批团队任务开始，期间不再自动弹回 */
+  teamTabDismissed: false,
   /** Web 形态的键盘接管面板默认收起，点工具栏键盘图标才展开 */
   browserControlOpen: false,
   /** 实时帧轮询：暂停只停画面，不关页面 */
@@ -2258,8 +2338,8 @@ const state = {
   browserFrameError: '',
   /** 团队与文件是否并排显示 */
   workbenchSplit: false,
-  /** 右侧工作台是否折叠为窄条；只收起外观，不丢 tab / 并排状态 */
-  workbenchCollapsed: false,
+  /** 右侧工作台是否折叠为窄条；只收起外观，不丢 tab / 并排状态。默认收起摘要，避免首屏挤占对话区 */
+  workbenchCollapsed: true,
   /** 权限审批面板是否被用户主动打开；它不是常驻栏，避免每次对话都占右栏 */
   permOpen: false,
   permView: 'apply',
@@ -2290,7 +2370,12 @@ const FILE_SPLIT_RATIO_KEY = 'eab.chat.fileSplitRatio'
 /** 右栏（Agent 团队 / 文件）与对话之间的宽度比例，独立于文件预览记住 */
 const TEAM_SPLIT_RATIO_KEY = 'eab.chat.teamSplitRatio'
 const WEB_SPLIT_RATIO_KEY = 'eab.chat.webSplitRatio.v2'
-const WORKBENCH_COLLAPSED_KEY = 'eab.chat.workbenchCollapsed'
+/** 工作台所有标签共用一个宽度：第一个展开的标签决定宽度，切换标签不再跳变。 */
+const WORKBENCH_SPLIT_RATIO_KEY = 'eab.chat.workbenchSplitRatio.v1'
+let workbenchSplitRatioCache = 0
+/** 对话摘要右栏是固定阅读宽度，单独记住像素宽度，不与网页/文件比例混用。 */
+const SUMMARY_PANE_WIDTH_KEY = 'eab.chat.summaryPaneWidth'
+const WORKBENCH_COLLAPSED_KEY = 'eab.chat.workbenchCollapsed.v2'
 const TEAM_LIST_WIDTH_KEY = 'eab.chat.teamListWidth'
 const SIDE_SECTION_RATIO_KEY = 'eab.chat.sideSectionRatio'
 /** 子 Agent 侧枝的展开状态按父消息记住；刷新后仍停在用户上次看的那条分支。 */
@@ -2300,7 +2385,7 @@ let threadScrollPinned = true
 let threadScrollLastTop = 0
 let threadHasNewBelow = false
 /** 引导问题等待用户选择的最长时间；超时自动采用第一个方向。 */
-const CLARIFY_AUTO_SELECT_MS = 180000
+const CLARIFY_AUTO_SELECT_MS = 90000
 const DEFAULT_INPUT_PLACEHOLDER = '输入消息，Enter 发送，Shift + Enter 换行；/model 切换模型'
 const CHAT_LOCATION_STORAGE_KEY = 'eab.chat.location.v1'
 
@@ -2591,9 +2676,18 @@ function sessionUpdatedAt(session) {
   return Number.isFinite(ts) ? ts : 0
 }
 
-/** 会话列表按最近活动倒序；接口已排序，这里再兜底保证本地即时更新也不会乱序。 */
+/** 会话列表按最近活动倒序；置顶会话固定在本分组最前。接口已排序，这里再兜底保证本地即时更新也不会乱序。 */
 function sortSessionsByRecent(sessions) {
-  return [...(sessions || [])].sort((a, b) => sessionUpdatedAt(b) - sessionUpdatedAt(a))
+  return [...(sessions || [])].sort((a, b) => {
+    const aPinned = a.pinnedAt ? Date.parse(a.pinnedAt) || 0 : 0
+    const bPinned = b.pinnedAt ? Date.parse(b.pinnedAt) || 0 : 0
+    if (aPinned || bPinned) {
+      if (!aPinned) return 1
+      if (!bPinned) return -1
+      if (aPinned !== bPinned) return bPinned - aPinned
+    }
+    return sessionUpdatedAt(b) - sessionUpdatedAt(a)
+  })
 }
 
 function markSessionActive(sessionId) {
@@ -2616,10 +2710,83 @@ function sessionIsRunning(sessionId) {
   return false
 }
 
+/**
+ * 侧栏图标跟随“归属关系”，而不是只看 projectMode：
+ * 已经绑进项目的会话，不管建的是对话还是工作任务，都用工作任务图标；
+ * 从项目里移出、回到云空间或纯对话后，再恢复成对话气泡。
+ */
+function sessionShowsTaskGlyph(session) {
+  if (!session) return false
+  if (session.projectMode === 'task') return true
+  return session.spaceKind === 'local' && Boolean(session.spaceId || session.projectId)
+}
+
 function sideSessionGlyph(task = false) {
   return task
     ? '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.8" y="2.8" width="10.4" height="10.4" rx="2" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="m5.8 10.6.4-2 4.7-4.7a1 1 0 0 1 1.4 0l.5.5a1 1 0 0 1 0 1.4L8 10.2l-2.2.4Z" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/></svg>'
     : '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.4A1.7 1.7 0 0 1 4.7 2.7h6.6A1.7 1.7 0 0 1 13 4.4v5a1.7 1.7 0 0 1-1.7 1.7H7l-2.8 2.1v-2.1H4.7A1.7 1.7 0 0 1 3 9.4V4.4Z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>'
+}
+
+function sessionPinGlyph() {
+  return '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.7 2.4h4.6v2.2l1.2 1.3v1.4H4.5v-1.4l1.2-1.3V2.4Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M8 7.3v5.4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>'
+}
+
+function sessionMoreGlyph() {
+  return '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.4" cy="8" r="1.05" fill="currentColor"/><circle cx="8" cy="8" r="1.05" fill="currentColor"/><circle cx="12.6" cy="8" r="1.05" fill="currentColor"/></svg>'
+}
+
+/** 标题视口 + 两份文案：静止时只显示第一份；超长时右侧渐隐，悬停后循环滚动。 */
+function sessionTitleMarkup(title, variant) {
+  const titleClass = variant === 'project' ? 'project-child-name' : 'side-session-title'
+  const wrapClass = variant === 'project' ? 'project-child-name-wrap' : 'side-session-title-wrap'
+  return `<span class="${wrapClass}" data-session-title-wrap><span class="session-title-track" data-session-title-track><span class="${titleClass} session-title-copy">${esc(title)}</span><span class="${titleClass} session-title-copy session-title-copy-dup" aria-hidden="true">${esc(title)}</span></span></span>`
+}
+
+/** DOM 渲染后按真实宽度决定是否启用渐隐与跑马灯；短标题保持完全静止。 */
+function syncSessionTitleMarquees(root = document) {
+  ensureSessionTitleViewObserver()
+  for (const wrap of root.querySelectorAll('[data-session-title-wrap]')) {
+    const track = wrap.querySelector('[data-session-title-track]')
+    const copy = track?.querySelector('.session-title-copy:not(.session-title-copy-dup)')
+    if (!track || !copy) continue
+    wrap.classList.remove('is-overflowing')
+    const available = wrap.clientWidth
+    if (!available) continue
+    const textWidth = copy.getBoundingClientRect().width
+    if (textWidth <= available + 1) {
+      track.style.removeProperty('--title-marquee-duration')
+      continue
+    }
+    wrap.classList.add('is-overflowing')
+    const duration = Math.max(7, Math.min(24, (textWidth + 36) / 32))
+    track.style.setProperty('--title-marquee-duration', `${duration.toFixed(1)}s`)
+  }
+}
+
+let sessionTitleMarqueeResizeFrame = 0
+window.addEventListener('resize', () => {
+  cancelAnimationFrame(sessionTitleMarqueeResizeFrame)
+  sessionTitleMarqueeResizeFrame = requestAnimationFrame(() => syncSessionTitleMarquees())
+}, { passive: true })
+
+let sessionTitleViewObserver = null
+function ensureSessionTitleViewObserver() {
+  if (sessionTitleViewObserver || typeof ResizeObserver === 'undefined') return
+  sessionTitleViewObserver = new ResizeObserver(() => syncSessionTitleMarquees())
+  for (const el of [$('#session-list'), $('#project-list')]) {
+    if (el) sessionTitleViewObserver.observe(el)
+  }
+}
+
+/** 行内操作：默认隐形，悬停/键盘聚焦才出现；置顶后图钉常显。 */
+function sessionRowActions(session, variant) {
+  const pinned = Boolean(session.pinnedAt)
+  const pinData = variant === 'project' ? 'data-project-session-pin' : 'data-session-pin'
+  const moreData = variant === 'project' ? 'data-project-session-more' : 'data-more'
+  return `<div class="${variant === 'project' ? 'project-child-actions' : 'side-session-actions'}" aria-label="会话操作">
+      <button class="session-row-action session-pin-action ${pinned ? 'is-pinned' : ''}" type="button" ${pinData}="${esc(session.id)}" title="${pinned ? '取消置顶' : '置顶'}" aria-label="${pinned ? '取消置顶' : '置顶'}" aria-pressed="${pinned}">${sessionPinGlyph()}</button>
+      <button class="session-row-action session-more-action" type="button" ${moreData}="${esc(session.id)}" title="会话操作" aria-label="会话操作">${sessionMoreGlyph()}</button>
+    </div>`
 }
 
 function chatProjectGlyph() {
@@ -2655,12 +2822,54 @@ function projectOnlineState(project) {
   return known ? known.deviceOnline !== false : null
 }
 
+/** 历史列表只用一个状态点表达任务；完整状态和进度在会话头部，不在侧栏另起看板。 */
+function sessionTaskTone(status) {
+  if (status === 'running' || status === 'planning') return 'run'
+  if (status === 'waiting_user' || status === 'waiting_approval' || status === 'waiting_plan_confirm' || status === 'draft') return 'wait'
+  if (status === 'completed') return 'done'
+  if (status === 'failed' || status === 'partial') return 'bad'
+  if (status === 'paused') return 'pause'
+  return 'idle'
+}
+
+function sessionTaskLabel(workTask) {
+  if (!workTask) return ''
+  const labels = {
+    draft: '准备中',
+    planning: '拆解中',
+    waiting_plan_confirm: '待确认计划',
+    running: '执行中',
+    waiting_user: '待补充',
+    waiting_approval: '待审批',
+    paused: '已暂停',
+    partial: '部分完成',
+    completed: '已完成',
+    failed: '未完成',
+    cancelled: '已取消',
+  }
+  const label = labels[workTask.status] || '工作任务'
+  const progress = Number(workTask.stepTotal) > 0 ? ` · ${Number(workTask.stepDone) || 0}/${Number(workTask.stepTotal)} 步` : ''
+  return `${label}${progress}`
+}
+
+function sessionTaskDot(session) {
+  if (session.projectMode !== 'task') return ''
+  const workTask = session.workTask
+  if (!workTask) return '<span class="side-task-dot is-idle" aria-hidden="true"></span>'
+  const tone = sessionTaskTone(workTask.status)
+  const taskCount = Math.max(1, Number(workTask.taskCount) || 1)
+  // 多任务会话的状态点跟随当前任务，但无障碍名称不能把某个任务的结论
+  // 直接安到整个会话标题上。
+  const label = taskCount > 1 ? `本会话 ${taskCount} 个任务` : sessionTaskLabel(workTask)
+  return `<span class="side-task-dot is-${esc(tone)}" role="status" aria-label="${esc(label)}" title="${esc(label)}"></span>`
+}
+
 function renderSessions() {
   const box = $('#session-list')
   if (state.view === 'workspace') renderWorkspaceHome()
-  // 桌面端把项目会话挂在项目树里；网页端没有项目树，最近列表直接展示远端项目会话。
+  // 项目会话统一挂在项目树里，最近只放未归属项目的会话；任务和对话完全同一套行。
   const sessions = sortSessionsByRecent(state.sessions).filter(
-    (session) => !desktopBrowserHost || session.spaceKind !== 'local',
+    (session) => session.spaceKind !== 'local',
   )
   $('#side-sessions').hidden = sessions.length === 0 && !state.me
   if (sessions.length === 0) {
@@ -2674,11 +2883,11 @@ function renderSessions() {
       const displayTitle =
         session.source === 'dingtalk' ? String(session.title || '').replace(/^钉钉\s*·\s*/, '') : session.title
       const running = sessionIsRunning(session.id)
-      const task = session.projectMode === 'task'
+      const task = sessionShowsTaskGlyph(session)
       // 项目名本身就是新会话标题时，不再重复挂一次项目徽标。
       const projectName = session.spaceKind === 'local' ? String(session.projectName || '本地项目') : ''
       const showProjectBadge = Boolean(projectName) && displayTitle !== projectName
-      return `<div class="side-session ${session.id === state.sessionId ? 'active' : ''}" data-session="${esc(session.id)}" draggable="true">
+      return `<div class="side-session ${session.id === state.sessionId ? 'active' : ''} ${session.pinnedAt ? 'is-pinned' : ''}" data-session="${esc(session.id)}" draggable="true">
         <button class="side-session-main" type="button" data-open="${esc(session.id)}" title="${esc(session.title)}">
           <span class="side-session-icon ${task ? 'is-task' : ''}" aria-hidden="true">${sideSessionGlyph(task)}</span>${
           running
@@ -2692,8 +2901,8 @@ function renderSessions() {
             : ''
         }${
           session.source === 'dingtalk' ? '<span class="side-session-source">钉钉</span>' : ''
-        }<span class="side-session-title">${esc(displayTitle)}</span></button>
-        <button class="side-session-more" type="button" data-more="${esc(session.id)}" title="会话操作" aria-label="会话操作">⋯</button>
+        }${sessionTaskDot(session)}${sessionTitleMarkup(displayTitle, 'recent')}</button>
+        ${sessionRowActions(session, 'recent')}
       </div>`
     })
     .join('')
@@ -2704,6 +2913,12 @@ function renderSessions() {
     button.addEventListener('click', (event) => {
       event.stopPropagation()
       showSessionMenu(button.dataset.more, button.getBoundingClientRect())
+    })
+  }
+  for (const button of box.querySelectorAll('[data-session-pin]')) {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
+      void toggleSessionPin(button.dataset.sessionPin)
     })
   }
   for (const row of box.querySelectorAll('.side-session')) {
@@ -2728,19 +2943,58 @@ function renderSessions() {
     })
     row.addEventListener('dragend', () => row.classList.remove('is-dragging'))
   }
+  syncSessionTitleMarquees(box)
   syncSideSectionSplit()
 }
 
+const SESSION_TOMBSTONE_TTL_MS = 60_000
+
+function markSessionTombstone(sessionId) {
+  const id = String(sessionId || '')
+  if (!id) return
+  state.sessionTombstones.set(id, Date.now() + SESSION_TOMBSTONE_TTL_MS)
+}
+
+function isSessionTombstoned(sessionId) {
+  const id = String(sessionId || '')
+  if (!id) return false
+  const expiresAt = state.sessionTombstones.get(id)
+  if (!expiresAt) return false
+  if (expiresAt <= Date.now()) {
+    state.sessionTombstones.delete(id)
+    return false
+  }
+  return true
+}
+
+function pruneSessionTombstones() {
+  const now = Date.now()
+  for (const [id, expiresAt] of state.sessionTombstones) {
+    if (expiresAt <= now) state.sessionTombstones.delete(id)
+  }
+}
+
 async function loadSessions() {
+  const seq = ++state.sessionLoadSeq
   try {
     const data = await api(`/api/chat/sessions${qs()}`)
-    state.sessions = sortSessionsByRecent(data.sessions || [])
+    if (seq !== state.sessionLoadSeq) return
+    pruneSessionTombstones()
+    state.sessions = sortSessionsByRecent(
+      (data.sessions || []).filter((session) => !isSessionTombstoned(session.id)),
+    )
   } catch {
-    state.sessions = []
+    if (seq !== state.sessionLoadSeq) return
+    // 网络抖动时保留上一份列表，避免整栏瞬间清空；下次事件或回到前台会再对账。
   }
   renderSessions()
   renderLocalProjects()
   if (state.view === 'schedules') renderScheduleTargetOptions()
+  if (state.sessionId) {
+    const current = state.sessions.find((session) => session.id === state.sessionId)
+    const title = $('#chat-title')
+    if (current && title) title.textContent = current.title || '新对话'
+  }
 }
 
 /** 同一 messageId 的后续结果：更新原气泡，而不是再追加一条。 */
@@ -2749,6 +3003,21 @@ function updateKnownMessage(message, sessionId) {
   const id = String(message.id)
   if (isStandaloneTeamProgressMessage(message)) {
     rememberPendingTeamProgress(message)
+    const target = state.parentTeamTurn
+    if (target && typeof target.teamProgress === 'function') target.teamProgress(state.pendingTeamProgress)
+    // 进度消息的 meta 也带着同一份子 Agent 分支快照；subflow 事件偶发丢失时，
+    // 用它兜底刷新 TCT，避免运行中只看得到团队计数、看不到子 Agent 过程。
+    if (target && typeof target.subflows === 'function' && Array.isArray(message.meta?.subflows)) {
+      target.subflows(message.meta.subflows)
+    }
+    const anchorId = String(message.meta?.parentMessageId || '').trim()
+    if (anchorId) {
+      applyTeamProgressToTeamAnchor(
+        anchorId,
+        message.meta?.teamProgress,
+        Array.isArray(message.meta?.subflows) ? message.meta.subflows : null,
+      )
+    }
     return true
   }
   const thread = $('#thread')
@@ -2756,6 +3025,8 @@ function updateKnownMessage(message, sessionId) {
   const node = Array.from(thread.querySelectorAll('.msg')).find((item) => item.dataset.messageId === id)
   if (!node) return false
   const role = message.role === 'user' ? 'me' : 'ai'
+  node.chatMeta = message.meta && typeof message.meta === 'object' ? message.meta : {}
+  node.chatRich = message.meta && typeof message.meta === 'object' ? message.meta : {}
   node.chatMessage = {
     id,
     role: message.role,
@@ -2768,10 +3039,10 @@ function updateKnownMessage(message, sessionId) {
   if (
     role !== 'me' &&
     message.meta?.clarify &&
-    node.querySelector('.clarify-slot .clarify-card')
+    (state.pendingClarify || node.querySelector('.clarify-slot .clarify-chat, .clarify-slot .clarify-card'))
   ) {
-    // 本地 POST 收尾时已经把可交互面板渲染进实时气泡；随后 SSE 的最终消息
-    // 不能再用 historyAiBubble 覆盖整个气泡，否则面板会被冲掉。
+    // 当前仍有待答引导时，SSE 的最终消息不能整块覆盖实时气泡；
+    // 选项已经移到输入框上方，气泡只需保留同一条实时任务链。
     refreshMessageActions(node)
     syncMessageActionAvailability()
     queueScrollBottomButtonUpdate()
@@ -2780,10 +3051,25 @@ function updateKnownMessage(message, sessionId) {
   if (role === 'me') {
     bubble.textContent = String(message.text || '')
   } else {
+    // 后台唤醒后的原地更新会整块替换气泡；先记住用户展开的任务卡和侧枝，替换后再还原，
+    // 不能因为一条终态消息把用户正在看的子 Agent 过程收回去。
+    const oldPanel = node.querySelector('.run-panel')
+    const oldExpanded = oldPanel ? !oldPanel.classList.contains('is-collapsed') : null
+    const oldToggled = oldPanel?.dataset.userToggled === '1'
+    const oldOpenBranches = [...node.querySelectorAll('.run-subflow[open]:not([data-auto-open="true"])')]
+      .map((item) => `${item.dataset.subflowKey || ''}#${item.dataset.subflowAttempt || '0'}`)
     bubble.innerHTML = historyAiBubble(
       String(message.text || ''),
       message.modelName || '',
-      message.meta || {},
+      (() => {
+        const meta = message.meta || {}
+        const parentRunId = String(meta.teamProgress?.parentRunId || meta.parentRunId || '')
+        const cached = parentRunId ? state.liveSubflowSnapshots.get(parentRunId) : null
+        const subflows = Array.isArray(meta.subflows) && meta.subflows.length > 0
+          ? meta.subflows
+          : (Array.isArray(cached) ? cached : meta.subflows)
+        return subflows ? { ...meta, subflows } : meta
+      })(),
       {
         createdAt: message.createdAt,
         messageId: id,
@@ -2791,9 +3077,254 @@ function updateKnownMessage(message, sessionId) {
       },
     )
     bindToolToggles(node)
+    const nextPanel = node.querySelector('.run-panel')
+    if (nextPanel && oldToggled) nextPanel.dataset.userToggled = '1'
+    if (nextPanel && oldToggled && oldExpanded === true) setRunPanelCollapsed(nextPanel, false)
+    if (oldOpenBranches.length > 0) {
+      for (const branch of node.querySelectorAll('.run-subflow')) {
+        const key = `${branch.dataset.subflowKey || ''}#${branch.dataset.subflowAttempt || '0'}`
+        if (oldOpenBranches.includes(key)) branch.open = true
+      }
+    }
   }
   refreshMessageActions(node)
   syncMessageActionAvailability()
+  queueScrollBottomButtonUpdate()
+  return true
+}
+
+/** 只有一个活动团队回合时，按任务卡状态兜底定位父气泡。 */
+function latestTeamAnchorNode() {
+  const nodes = [...document.querySelectorAll('#thread .msg.ai')].reverse()
+  return nodes.find((node) => {
+    const panel = node.querySelector('.run-panel')
+    if (!panel) return false
+    const status = String(panel.dataset.runStatus || '')
+    return status === '等待汇总' || status === '执行中'
+  }) || null
+}
+
+/** 按 messageId 或父 runId 找任务卡所在气泡；runId 用来兜底早到/晚到的团队事件。 */
+function findTeamAnchorNode(messageId, runId) {
+  const thread = $('#thread')
+  if (!thread) return null
+  const nodes = [...thread.querySelectorAll('.msg.ai')]
+  const id = String(messageId || '')
+  if (id) {
+    const byId = nodes.find((item) => item.dataset.messageId === id)
+    if (byId) return byId
+  }
+  const run = String(runId || '')
+  if (!run) return null
+  return nodes.find((node) => {
+    const rich = node.chatRich || {}
+    const meta = node.chatMeta || {}
+    return node.dataset.runId === run
+      || rich.runId === run
+      || rich.parentRunId === run
+      || rich.teamProgress?.parentRunId === run
+      || meta.runId === run
+      || meta.parentRunId === run
+      || meta.teamProgress?.parentRunId === run
+  }) || null
+}
+
+/**
+ * 父消息已经落库成历史气泡、实时 turn 又被会话刷新释放时，subflow 事件仍然要能
+ * 把子 Agent 分支画回同一条气泡。用节点上保存的 meta/rich 重新生成任务卡，
+ * 保留用户手动展开的任务头和分支。
+ */
+function applySubflowsToTeamAnchor(messageId, subflows, runId = '') {
+  if (!Array.isArray(subflows)) return false
+  const node = findTeamAnchorNode(messageId, runId)
+  if (!node) return false
+  const previousPanel = node.querySelector('.run-panel')
+  const previousExpanded = previousPanel ? !previousPanel.classList.contains('is-collapsed') : false
+  const previousToggled = previousPanel?.dataset.userToggled === '1'
+  const previousOpen = [...node.querySelectorAll('.run-subflow[open]:not([data-auto-open="true"])')]
+    .map((item) => `${item.dataset.subflowKey || ''}#${item.dataset.subflowAttempt || '0'}`)
+  // 思考正文常被用户展开着读；进度/分支重绘不能顺手把它合上。
+  const previousOpenCots = [...node.querySelectorAll('[data-run-cot][open]')]
+    .map((item) => String(item.dataset.flowId || ''))
+    .filter(Boolean)
+  const meta = { ...(node.chatMeta || {}), subflows, teamDisplay: 'inline' }
+  const rich = { ...(node.chatRich || {}), ...meta }
+  node.chatMeta = meta
+  node.chatRich = rich
+  const bubble = node.querySelector('.bubble')
+  if (!bubble) return false
+  const nextHtml = historyAiBubble(
+    node.chatMessage?.text || '',
+    '',
+    rich,
+    {
+      createdAt: node.chatMessage?.createdAt,
+      messageId,
+      channel: meta.channel,
+    },
+  )
+  // 子 Agent 思考会高频推送到同一个父气泡。这里只替换任务卡本身，
+  // 不能每次重写整个 bubble；否则正文、卡片和滚动位置都会被反复重建。
+  const template = document.createElement('template')
+  template.innerHTML = nextHtml
+  const nextPanel = template.content.querySelector('.run-panel')
+  if (previousPanel && nextPanel) {
+    const shouldExpand = Boolean(previousToggled && previousExpanded)
+    nextPanel.classList.toggle('is-collapsed', !shouldExpand)
+    const nextHead = nextPanel.querySelector('.run-head')
+    const currentHead = previousPanel.querySelector('.run-head')
+    if (shouldExpand && nextHead) {
+      nextHead.setAttribute('aria-expanded', 'true')
+      nextHead.setAttribute('aria-label', currentHead?.getAttribute('aria-label') || '收起任务执行过程')
+      nextHead.dataset.tip = currentHead?.dataset.tip || '收起任务执行过程'
+    }
+    patchRunPanel(previousPanel, nextPanel, { animate: false })
+    if (previousToggled) previousPanel.dataset.userToggled = '1'
+  } else {
+    bubble.innerHTML = nextHtml
+  }
+  bindToolToggles(node)
+  const nextPanelAfter = node.querySelector('.run-panel')
+  if (nextPanelAfter && previousToggled) nextPanelAfter.dataset.userToggled = '1'
+  if (previousOpen.length > 0) {
+    for (const branch of node.querySelectorAll('.run-subflow')) {
+      const key = `${branch.dataset.subflowKey || ''}#${branch.dataset.subflowAttempt || '0'}`
+      if (previousOpen.includes(key)) branch.open = true
+    }
+  }
+  if (previousOpenCots.length > 0) {
+    for (const cot of node.querySelectorAll('[data-run-cot]')) {
+      if (previousOpenCots.includes(String(cot.dataset.flowId || ''))) cot.open = true
+    }
+  }
+  return true
+}
+
+function applyTeamWakeReasoningToTeamAnchor(messageId, text, reset = false) {
+  const id = String(messageId || '').trim()
+  if (!id) return false
+  const thread = $('#thread')
+  if (!thread) return false
+  const node = Array.from(thread.querySelectorAll('.msg.ai'))
+    .find((item) => item.dataset.messageId === id)
+  if (!node) return false
+  const reasoning = reset ? '' : String(text || '')
+  node.chatRich = { ...(node.chatRich || {}), teamWakeReasoning: reasoning }
+  const item = node.querySelector('[data-run-resume-thinking]')
+  if (!item) {
+    // 任务卡还没画出 live 思考节点时，用既有分支快照重建一次，后续增量再走直改。
+    if (!reasoning.trim()) return false
+    return applySubflowsToTeamAnchor(id, Array.isArray(node.chatRich?.subflows) ? node.chatRich.subflows : [])
+  }
+  // 本段思考结束先摘掉实时节点，避免最终消息落库前留一个空白“思考中”。
+  if (!reasoning.trim()) {
+    item.remove()
+    return true
+  }
+  const preview = item.querySelector('[data-run-cot-preview]')
+  const body = item.querySelector('[data-run-cot-body]')
+  const summary = item.querySelector('.run-cot-head')
+  if (preview) preview.textContent = runReasoningPreview(reasoning, true)
+  if (body) body.textContent = reasoning
+  if (summary) {
+    const nextPreview = runReasoningPreview(reasoning, true)
+    summary.setAttribute('aria-label', nextPreview ? `展开思考：${nextPreview}` : '展开这段思考')
+  }
+  return true
+}
+
+/**
+ * 后台唤醒轮的工具/派发节点：先写到一个临时 resume segment，
+ * 让父任务卡在运行中就出现动作；最终落库的 resumeSegments 会替换这一层临时数据。
+ */
+function applyTeamWakeToolToTeamAnchor(payload) {
+  const id = String(payload?.messageId || '').trim()
+  if (!id) return false
+  const thread = $('#thread')
+  if (!thread) return false
+  const node = Array.from(thread.querySelectorAll('.msg.ai'))
+    .find((item) => item.dataset.messageId === id)
+  if (!node) return false
+  const liveId = `wake-live-${String(payload.wakeStartedAt || 'current')}`
+  const current = Array.isArray(node.chatRich?.resumeSegments) ? node.chatRich.resumeSegments : []
+  // 同一时刻可能还有上一轮没被最终消息替换的临时段，按 id 前缀先清掉，避免重复动作。
+  const persisted = current.filter((segment) => !String(segment?.id || '').startsWith('wake-live-'))
+  const previous = current.find((segment) => String(segment?.id || '') === liveId)
+  const segment = {
+    ...(previous && typeof previous === 'object' ? previous : {}),
+    id: liveId,
+    startedAt: Number(payload.wakeStartedAt) || Number(previous?.startedAt) || 0,
+    finishedAt: 0,
+    waitStartedAt: Number(payload.waitStartedAt) || Number(previous?.waitStartedAt) || 0,
+    waitFinishedAt: 0,
+    waitingCount: Math.max(0, Number(payload.waitingCount) || Number(previous?.waitingCount) || 0),
+    final: false,
+    timeline: Array.isArray(previous?.timeline) ? [...previous.timeline] : [],
+    tools: Array.isArray(previous?.tools) ? [...previous.tools] : [],
+  }
+  const item = payload?.item && typeof payload.item === 'object' ? payload.item : null
+  if (item && item.id) {
+    const index = segment.timeline.findIndex((entry) => String(entry?.id || '') === String(item.id))
+    const normalized = {
+      kind: 'tool',
+      id: String(item.id),
+      name: String(item.name || '工具调用'),
+      toolId: String(item.toolId || ''),
+      atMs: Math.max(0, Number(item.atMs) || 0),
+      seq: Math.max(1, Number(item.seq) || segment.timeline.length + 1),
+    }
+    if (index >= 0) segment.timeline[index] = normalized
+    else segment.timeline.push(normalized)
+  }
+  const trace = payload?.tool && typeof payload.tool === 'object' ? payload.tool : null
+  if (trace && trace.id) {
+    const index = segment.tools.findIndex((entry) => String(entry?.id || '') === String(trace.id))
+    const normalized = {
+      id: String(trace.id),
+      name: String(trace.name || '工具调用'),
+      toolId: String(trace.toolId || ''),
+      args: trace.args && typeof trace.args === 'object' ? trace.args : {},
+      status: trace.status === 'error' ? 'error' : trace.status === 'done' ? 'done' : 'running',
+      summary: String(trace.summary || ''),
+      durationMs: Math.max(0, Number(trace.durationMs) || 0),
+      round: Number(trace.round) || 0,
+      atMs: Math.max(0, Number(trace.atMs) || 0),
+    }
+    if (index >= 0) segment.tools[index] = { ...segment.tools[index], ...normalized }
+    else segment.tools.push(normalized)
+  }
+  node.chatRich = {
+    ...(node.chatRich || {}),
+    resumeSegments: [...persisted, segment],
+  }
+  return applySubflowsToTeamAnchor(id, Array.isArray(node.chatRich?.subflows) ? node.chatRich.subflows : [])
+}
+
+/**
+ * 后台汇总轮只更新父气泡的正文区，不整块重绘气泡。
+ * 这样任务卡、子 Agent 侧枝和用户展开状态都不会被正文增量冲掉。
+ */
+function updateTeamAnchorStream(messageId, text) {
+  const id = String(messageId || '')
+  const body = String(text || '')
+  if (!id) return false
+  const thread = $('#thread')
+  if (!thread) return false
+  const node = Array.from(thread.querySelectorAll('.msg.ai'))
+    .find((item) => item.dataset.messageId === id)
+  if (!node) return false
+  const answerBlock = node.querySelector('.answer-block')
+  if (!answerBlock) return false
+  let answer = node.querySelector('.answer-text')
+  if (!answer) {
+    answer = document.createElement('div')
+    answer.className = 'answer-text'
+    const slot = answerBlock.querySelector('.approval-slot')
+    if (slot?.nextSibling) answerBlock.insertBefore(answer, slot.nextSibling)
+    else answerBlock.prepend(answer)
+  }
+  answer.innerHTML = renderAnswer(body)
+  if (node.chatMessage) node.chatMessage.text = body
   queueScrollBottomButtonUpdate()
   return true
 }
@@ -2803,11 +3334,44 @@ function appendLiveMessage(message, sessionId, options = {}) {
   if (!message || (message.role !== 'user' && message.role !== 'assistant')) return
   const id = String(message.id || '')
   if (!id) return
+  if (message.role === 'assistant' && message.meta && !(Array.isArray(message.meta.subflows) && message.meta.subflows.length > 0)) {
+    const parentRunId = String(message.meta.teamProgress?.parentRunId || message.meta.parentRunId || '')
+    const cached = parentRunId ? state.liveSubflowSnapshots.get(parentRunId) : null
+    if (Array.isArray(cached) && cached.length > 0) {
+      message.meta = { ...message.meta, subflows: cached }
+    }
+  }
+  // msg_team_progress_* 是团队进度的持久化载体，只更新父气泡内部状态；
+  // 即使 SSE 补拉时丢了 meta，也不能让它长成一条新的“小E”气泡。
+  if (id.startsWith('msg_team_progress_')) {
+    if (message.meta?.teamProgress) {
+      rememberPendingTeamProgress(message)
+      if (state.parentTeamTurn && typeof state.parentTeamTurn.teamProgress === 'function') {
+        state.parentTeamTurn.teamProgress(state.pendingTeamProgress)
+      }
+    }
+    return
+  }
   // 独立的进度卡消息不再长成气泡；它的进度直接写进当前父 Agent 消息。
   if (isStandaloneTeamProgressMessage(message)) {
     rememberPendingTeamProgress(message)
     if (state.parentTeamTurn && typeof state.parentTeamTurn.teamProgress === 'function') {
       state.parentTeamTurn.teamProgress(state.pendingTeamProgress)
+    }
+    if (
+      state.parentTeamTurn
+      && typeof state.parentTeamTurn.subflows === 'function'
+      && Array.isArray(message.meta?.subflows)
+    ) {
+      state.parentTeamTurn.subflows(message.meta.subflows)
+    }
+    const anchorId = String(message.meta?.parentMessageId || '').trim()
+    if (anchorId) {
+      applyTeamProgressToTeamAnchor(
+        anchorId,
+        message.meta?.teamProgress,
+        Array.isArray(message.meta?.subflows) ? message.meta.subflows : null,
+      )
     }
     return
   }
@@ -2830,6 +3394,105 @@ function appendLiveMessage(message, sessionId, options = {}) {
       return
     }
   }
+  // 其它端收到同一引导流的续跑：先并回根气泡，保持一条时序链。
+  const clarifyRootId = String(message.meta?.clarifyRootMessageId || '').trim()
+  if (message.role === 'assistant' && clarifyRootId && clarifyRootId !== id) {
+    const thread = $('#thread')
+    let rootNode = thread
+      ? Array.from(thread.querySelectorAll('.msg.ai')).find((node) => (
+          node.dataset.messageId === clarifyRootId
+          || node.dataset.clarifyRoot === clarifyRootId
+          || node.dataset.latestMessageId === clarifyRootId
+        ))
+      : null
+    if (!rootNode) {
+      // 历史重载或节点属性刷新瞬间会找不到根节点；引导流里正在续跑的那张卡就是根。
+      const flowNode = state.clarifyFlow?.turn?.node
+      if (
+        flowNode?.isConnected
+        && (flowNode.dataset.messageId === clarifyRootId || flowNode.dataset.clarifyRoot === clarifyRootId)
+      ) {
+        rootNode = flowNode
+      }
+    }
+    if (!rootNode) {
+      // 流式收尾时节点上的 messageId 可能被最新行覆盖；按同一条 clarifyFlow 找第一张卡。
+      const flowId = String(message.meta?.clarifyFlowId || '').trim()
+      if (flowId && thread) {
+        rootNode = Array.from(thread.querySelectorAll('.msg.ai'))
+          .find((node) => node.dataset.clarifyFlow === flowId) || null
+      }
+    }
+    if (rootNode) {
+      // 根卡片的 messageId 必须始终是根，而不是最后一次续跑行；否则下一次续跑
+      // 再找根时会失败，又长出一张新的“小E”卡片。
+      rootNode.dataset.clarifyRoot = clarifyRootId
+      rootNode.dataset.messageId = clarifyRootId
+      const rootMeta = rootNode.chatRich && typeof rootNode.chatRich === 'object' ? rootNode.chatRich : {}
+      const mergedMeta = mergeClarifyDisplayMeta(rootMeta, message.meta)
+      const mergedMessage = {
+        ...message,
+        id: clarifyRootId,
+        text: String(message.text || '').trim() ? message.text : String(rootNode.chatMessage?.text || ''),
+        meta: mergedMeta,
+        createdAt: rootNode.chatMessage?.createdAt || message.createdAt,
+      }
+      const updated = updateKnownMessage(mergedMessage, sessionId)
+      // 只有本条新消息自己带着新的 clarify 才重新打开待答坞。根气泡上保留的
+      // 旧 clarify 只是历史记录；续跑/最终回答到达时复用它，会把用户刚选过的
+      // 同一组选项再次弹出来。
+      if (updated && message.meta?.clarify && typeof message.meta.clarify === 'object') {
+        showClarifyDock(message.meta.clarify, {
+          flowMeta: mergedMeta,
+          auto: false,
+          node: rootNode,
+          messageId: clarifyRootId,
+        })
+      }
+      if (updated) return
+    }
+  }
+  // 后台唤醒的最终汇总/中间轮可能没带 rootId：它仍属于上一条 AI 气泡，
+  // 不能因为缺字段就追加一条新的“小E”气泡。
+  const backgroundWake = message.role === 'assistant'
+    && message.meta?.backgroundWake === true
+    && !isStandaloneTeamProgressMessage(message)
+    && !String(message.meta?.clarifyRootMessageId || '').trim()
+  if (backgroundWake) {
+    const thread = $('#thread')
+    const candidates = thread ? Array.from(thread.querySelectorAll('.msg.ai')) : []
+    const target = state.parentTeamTurn?.node?.isConnected
+      ? state.parentTeamTurn.node
+      : [...candidates].reverse().find((node) => node.dataset.clarifyRoot)
+        || candidates[candidates.length - 1]
+        || null
+    if (target) {
+      const targetId = String(target.dataset.clarifyRoot || target.dataset.messageId || '').trim()
+      if (targetId) {
+        const rootMeta = target.chatRich && typeof target.chatRich === 'object' ? target.chatRich : {}
+        const mergedMeta = mergeClarifyDisplayMeta(rootMeta, message.meta)
+        const mergedMessage = {
+          ...message,
+          id: targetId,
+          text: String(message.text || '').trim() ? message.text : String(target.chatMessage?.text || ''),
+          meta: mergedMeta,
+          createdAt: target.chatMessage?.createdAt || message.createdAt,
+        }
+        if (updateKnownMessage(mergedMessage, sessionId)) {
+          // 同上：后台唤醒的汇总没有新的 clarify 时，不能把根上的旧选项重新弹出来。
+          if (message.meta?.clarify && typeof message.meta.clarify === 'object') {
+            showClarifyDock(message.meta.clarify, {
+              flowMeta: mergedMeta,
+              auto: false,
+              node: target,
+              messageId: targetId,
+            })
+          }
+          return
+        }
+      }
+    }
+  }
   // 引导续跑复用原 assistant 消息 ID：已渲染过就就地替换正文/思考/工具，不再长新气泡。
   if (updateKnownMessage(message, sessionId)) return
   if (state.localLiveMessageIds.has(id)) return
@@ -2844,15 +3507,42 @@ function appendLiveMessage(message, sessionId, options = {}) {
     message.role === 'assistant' && message.meta?.clarify && typeof message.meta.clarify === 'object'
       ? message.meta.clarify
       : null
-  // 最新一条带 clarify 的 assistant 消息就是当前待答问题：
-  // 不能按“中间澄清步骤”隐藏，否则网页只显示正文/空气泡，看不到可交互面板。
+  // 跨设备/钉钉新写入的待答消息也要先落自己的气泡，再把卡片挂到它的时序节点；
+  // 不能只弹一个“引导浮层”再把原消息藏掉，那会让用户误以为回答被替换。
   if (messageClarify) {
-    showClarifyDock(messageClarify, { flowMeta: message.meta, auto: true })
+    const node = appendMessage(
+      'ai',
+      message.text,
+      message.modelName || undefined,
+      message.meta?.attachments,
+      message.meta,
+      {
+        scroll: false,
+        messageId: id,
+        channel: message.meta?.channel,
+        pendingClarify: true,
+        createdAt: message.createdAt,
+        feedback: message.feedback,
+        reported: message.reported,
+      },
+    )
+    showClarifyDock(messageClarify, { flowMeta: message.meta, auto: true, node, messageId: id })
     if (sessionId && sessionId === state.sessionId) scheduleSessionRefresh()
     return
   }
   // 多页引导的中间选择/追问只用于续跑，不进入聊天消息流。
-  if (isHiddenClarifyStep(message)) return
+  if (isHiddenClarifyStep(message)) {
+    // 同一会话另一个页面/客户端已经提交了这页答案时，本页立刻撤掉待答卡和计时器，
+    // 不能等自动选择再提交一次。
+    const flowId = String(message.meta?.clarifyFlowId || '').trim()
+    if (flowId && state.clarifyFlow?.id === flowId && !state.clarifyFlow.submitted) {
+      state.clarifyFlow.submitted = true
+      stopClarifyAuto(state.clarifyFlow)
+      state.pendingClarify = null
+      hideClarifyDockView()
+    }
+    return
+  }
 
   const thread = $('#thread')
   const follow = Boolean(thread && threadScrollPinned)
@@ -3159,6 +3849,7 @@ function setupChatEvents() {
     }
     void reconcileActiveRunsAfterReconnect()
     void catchUpCurrentSessionAfterReconnect()
+    scheduleSessionRefresh()
   }
   const remoteLive = $('#remote-live')
   if (remoteLive) {
@@ -3177,12 +3868,75 @@ function setupChatEvents() {
     } catch {
       return
     }
+    if (payload?.type === 'session') {
+      handleSessionEvent(payload)
+      return
+    }
     if (!payload?.sessionId) return
+    // 删除已经落库：删除前发出的增量/工具事件可能仍在路上，不能再让旧会话冒出来。
+    if (isSessionTombstoned(payload.sessionId)) return
+
+    // 后台最终汇总的正文增量：只更新原父气泡的 answer-text，保留任务卡与侧枝。
+    if (payload.type === 'team_stream') {
+      if (payload.sessionId !== state.sessionId) return
+      updateTeamAnchorStream(payload.messageId, payload.text)
+      return
+    }
+
+    // 后台父汇总轮的真实思考：写到当前任务卡链尾的“思考中”节点，而不是通用进度话术。
+    if (payload.type === 'team_reasoning') {
+      if (payload.sessionId !== state.sessionId) return
+      applyTeamWakeReasoningToTeamAnchor(
+        payload.messageId,
+        payload.text,
+        payload.reset === true,
+      )
+      return
+    }
+
+    // 后台父汇总轮的工具/派发：父回合结束后也要把动作节点实时补进同一条时序链。
+    if (payload.type === 'team_tool') {
+      if (payload.sessionId !== state.sessionId) return
+      applyTeamWakeToolToTeamAnchor(payload)
+      return
+    }
+
+    // 团队计数快照：子 Agent 的 assign 事件可能早到/丢失，头部 0/2 不能等到最终消息才更新。
+    if (payload.type === 'team_progress') {
+      if (payload.sessionId !== state.sessionId) return
+      const parentRunId = String(payload.runId || '')
+      if (parentRunId) state.agentParentRunId = parentRunId
+      if (parentRunId && Array.isArray(payload.subflows)) {
+        state.liveSubflowSnapshots.set(parentRunId, payload.subflows)
+      }
+      const liveTurn = payload.messageId
+        ? state.liveTurns.get(String(payload.messageId))?.turn
+        : null
+      const targetTurn = liveTurn || state.parentTeamTurn
+      if (targetTurn && typeof targetTurn.teamProgress === 'function') {
+        targetTurn.teamProgress(payload.progress)
+        if (Array.isArray(payload.subflows) && typeof targetTurn.subflows === 'function') {
+          targetTurn.subflows(payload.subflows)
+        }
+      } else {
+        applyTeamProgressToTeamAnchor(
+          payload.messageId,
+          payload.progress,
+          Array.isArray(payload.subflows) ? payload.subflows : null,
+          parentRunId,
+        )
+      }
+      return
+    }
 
     // 后台子 Agent 的父任务卡分支：按父 run 找到仍在生成的父气泡，挂在 agent_spawn 动作下。
     if (payload.type === 'subflow') {
-      if (payload.sessionId !== state.sessionId) return
       const parentRunId = String(payload.runId || '')
+      // 先缓存快照：事件到达时父消息可能还没落库，不能把 branch 数据一起丢掉。
+      if (parentRunId && Array.isArray(payload.subflows)) {
+        state.liveSubflowSnapshots.set(parentRunId, payload.subflows)
+      }
+      if (payload.sessionId !== state.sessionId) return
       const snapshot = parentRunId
         ? [...state.activeRunSnapshots.values()].find((item) => String(item.runId || '') === parentRunId)
         : null
@@ -3198,7 +3952,18 @@ function setupChatEvents() {
           .reverse()
           .find((item) => item.sessionId === payload.sessionId)?.turn
       const targetTurn = entry?.turn || fallbackTurn
-      if (targetTurn && typeof targetTurn.subflows === 'function') targetTurn.subflows(payload.subflows)
+      if (targetTurn && typeof targetTurn.subflows === 'function') {
+        targetTurn.subflows(payload.subflows)
+        return
+      }
+      // 父消息可能已经落成历史气泡，live turn 被刷新释放；按 messageId/父 runId 找回原气泡重绘。
+      if (payload.messageId || parentRunId) {
+        if (applySubflowsToTeamAnchor(String(payload.messageId || ''), payload.subflows, parentRunId)) return
+      }
+      const anchor = latestTeamAnchorNode()
+      if (anchor?.dataset.messageId) {
+        applySubflowsToTeamAnchor(anchor.dataset.messageId, payload.subflows, parentRunId)
+      }
       return
     }
 
@@ -3247,6 +4012,25 @@ function setupChatEvents() {
         String(runtime.messageId || '') === String(payload.messageId || '')
       ) {
         runtime.turn.phase(payload.phase, payload.text)
+      }
+      return
+    }
+
+    // R1：模型/工具长时间没有新进展。只更新阶段行，不清空已有正文或思考。
+    if (payload.type === 'status' && payload.text) {
+      if (payload.sessionId !== state.sessionId) return
+      const live = state.liveTurns.get(String(payload.messageId || ''))
+      if (live?.turn) {
+        live.turn.phase(payload.state || 'waiting_model', payload.text)
+        return
+      }
+      const runtime = runtimeFor(payload.sessionId)
+      if (
+        runtime?.turn &&
+        runtime.sending &&
+        String(runtime.messageId || '') === String(payload.messageId || '')
+      ) {
+        runtime.turn.phase(payload.state || 'waiting_model', payload.text)
       }
       return
     }
@@ -3352,6 +4136,34 @@ function setupChatEvents() {
     if (payload.type === 'approval' && payload.approval) {
       if (payload.messageId && state.localLiveMessageIds.has(String(payload.messageId))) return
       if (payload.sessionId !== state.sessionId) return
+      // 审批决定事件到达时，卡片可能已经从历史气泡恢复出来。
+      // 直接原地收口，不要为一条“已批准”事件新建空 AI 气泡。
+      const approvalId = String(payload.approval.id || '')
+      const decidedCard = approvalId
+        ? document.querySelector(`.approval-card[data-approval-id="${CSS.escape(approvalId)}"]`)
+        : null
+      if (decidedCard && payload.approval.status && payload.approval.status !== 'pending') {
+        decidedCard.classList.add('is-decided')
+        const actions = decidedCard.querySelector('.approval-actions')
+        const stateLine = decidedCard.querySelector('.approval-state')
+        if (actions) actions.hidden = true
+        if (stateLine) {
+          stateLine.hidden = false
+          if (!stateLine.textContent) {
+            stateLine.textContent =
+              payload.approval.status === 'approved'
+                ? '已允许执行。'
+                : payload.approval.status === 'rejected'
+                  ? '已拒绝执行。'
+                  : '审批已过期，命令未执行。'
+          }
+        }
+        return
+      }
+      if (payload.approval.status && payload.approval.status !== 'pending') {
+        // 没有对应卡片时，决定事件只用于让已有界面收口；不为它新建气泡。
+        return
+      }
       const snapshot = runSnapshotOf(payload)
       if (!snapshot) return
       const entry = liveTurnForSnapshot(snapshot, { fromEvent: true })
@@ -3370,17 +4182,29 @@ function setupChatEvents() {
         state.activeRunSnapshots.delete(id)
         state.historyMessageIds.add(id)
         if (liveTurn.turn.node) {
-          liveTurn.turn.node.dataset.messageId = id
-          liveTurn.turn.node.chatMessage = {
-            id,
+          const node = liveTurn.turn.node
+          const rootId = String(node.dataset.clarifyRoot || '').trim()
+          // 引导续跑的最终行 id 是“最新消息行”，不是根。把 messageId 覆盖成它，
+          // 会让下一次续跑和下一张卡都找不到根，于是同一条引导长出多张卡。
+          node.dataset.messageId = rootId || id
+          node.dataset.latestMessageId = id
+          node.chatMessage = {
+            id: rootId || id,
             role: 'assistant',
             text: String(payload.message.text || ''),
             createdAt: payload.message.createdAt || new Date().toISOString(),
           }
-          setMessageTime(liveTurn.turn.node, payload.message.createdAt)
-          refreshMessageActions(liveTurn.turn.node)
+          setMessageTime(node, payload.message.createdAt)
+          refreshMessageActions(node)
         }
         const meta = payload.message.meta || {}
+        const teamParentRunId = String(meta.teamProgress?.parentRunId || meta.parentRunId || '')
+        // 子 Agent 的 subflow 事件可能早于父消息落库（messageId 还是空），
+        // 这时缓存快照，父消息收尾时补进同一个气泡，不能等全部完成再补一次。
+        const cachedSubflows = teamParentRunId ? state.liveSubflowSnapshots.get(teamParentRunId) : null
+        const messageSubflows = Array.isArray(meta.subflows) && meta.subflows.length > 0
+          ? meta.subflows
+          : (Array.isArray(cachedSubflows) ? cachedSubflows : undefined)
         // EventSource 的最终消息也携带完整 reasoning / toolCalls；不能只传正文，
         // 否则实时气泡收尾后会丢掉“已深度思考”和工具调用记录（刷新后才恢复）。
         liveTurn.turn.finish({
@@ -3394,6 +4218,16 @@ function setupChatEvents() {
           reasoning: meta.reasoning || '',
           timeline: Array.isArray(meta.timeline) ? meta.timeline : [],
           toolCalls: Array.isArray(meta.toolCalls) ? meta.toolCalls : [],
+          // 后台唤醒轮的思考/动作已经追加在 resumeSegments 里，必须一起交给实时气泡；
+          // 只传初始 timeline 会让最终气泡丢掉第二轮节点，刷新历史后才补回来。
+          resumeSegments: Array.isArray(meta.resumeSegments) ? meta.resumeSegments : [],
+          resumeTimeline: meta.resumeTimeline,
+          resumeAnswer: meta.resumeAnswer,
+          backgroundWake: meta.backgroundWake === true,
+          subflows: messageSubflows,
+          teamWaitStartedAt: meta.teamWaitStartedAt,
+          teamWaitFinishedAt: meta.teamWaitFinishedAt,
+          teamPendingCount: meta.teamPendingCount,
           teamProgress: meta.teamProgress,
           clarify: meta.clarify,
           tokens: meta.tokens,
@@ -3453,11 +4287,14 @@ function setupChatEvents() {
   source.addEventListener('ready', () => {
     void refreshModelCatalog()
     scheduleWorkspaceRefresh()
+    // 首次连接或重连后对账一次会话列表：离线期间别的端可能删/改过会话。
+    scheduleSessionRefresh()
   })
   if (!state.workspaceVisibilityBound) {
     state.workspaceVisibilityBound = true
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return
+      scheduleSessionRefresh()
       if (state.workspaceRefreshPending) {
         state.workspaceRefreshPending = false
         scheduleWorkspaceRefresh()
@@ -3840,6 +4677,83 @@ function startAgentTeamPolling(sessionId) {
   }, 4000)
 }
 
+/** 历史气泡没有实时 turn 对象时，把审批卡直接画进它的 approval-slot。 */
+function renderApprovalCard(slot, request) {
+  const id = String(request?.id || '')
+  if (!slot || !id) return
+  let card = slot.querySelector(`[data-approval-id="${CSS.escape(id)}"]`)
+  if (!card) {
+    card = document.createElement('div')
+    card.className = 'approval-card'
+    card.dataset.approvalId = id
+    card.innerHTML = `<div class="approval-head"><span class="approval-badge">需批准</span><span>${esc(request.toolName || request.toolId || '工具执行')}</span></div>
+      <div class="approval-args">${esc(String(request.argsSummary || '等待审批参数…'))}</div>
+      <div class="approval-note">${request.expiresAt ? `请在 ${new Date(Number(request.expiresAt)).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 前处理；超时会自动取消。` : '审批通过后只执行这一次，不会记住长期授权。'}</div>
+      <div class="approval-actions"><button class="approval-allow" type="button">允许执行</button><button type="button" data-approval-reject>拒绝</button></div>
+      <div class="approval-state" hidden></div>`
+    const allow = card.querySelector('.approval-allow')
+    const reject = card.querySelector('[data-approval-reject]')
+    const stateLine = card.querySelector('.approval-state')
+    const buttons = [allow, reject]
+    const decide = async (decision) => {
+      for (const button of buttons) button.disabled = true
+      stateLine.hidden = false
+      stateLine.textContent = decision === 'approved' ? '正在确认…' : '正在拒绝…'
+      try {
+        const data = await api(`/api/chat/tool-approvals/${encodeURIComponent(id)}/decide`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            decision,
+            reason: decision === 'approved' ? '聊天内逐条确认' : '聊天内拒绝',
+          }),
+        })
+        card.classList.add('is-decided')
+        if (decision === 'approved' && data?.orphaned) {
+          stateLine.textContent = '审批已记录，但原回合已经中断，这次操作没有执行。请重新发送这条操作。'
+          return
+        }
+        stateLine.textContent = decision === 'approved'
+          ? '已允许，命令即将在右侧终端执行。'
+          : '已拒绝，这条命令不会执行。'
+        if (decision === 'approved') {
+          state.terminalOpen = true
+          state.workbenchTab = 'terminal'
+          syncWorkbenchLayout()
+        }
+      } catch (error) {
+        stateLine.textContent = error?.message || '审批处理失败'
+        for (const button of buttons) button.disabled = false
+        banner(stateLine.textContent, 'warn')
+      }
+    }
+    allow.addEventListener('click', () => void decide('approved'))
+    reject.addEventListener('click', () => void decide('rejected'))
+    slot.appendChild(card)
+  }
+  slot.hidden = false
+}
+
+/**
+ * 服务重启/刷新后把仍然有效的审批卡挂回最后一轮回答。
+ * 审批本身早就落库了，这里只负责重画；点允许/拒绝走的仍是同一个 decide 接口。
+ */
+async function restorePendingApprovals(sessionId, turn) {
+  if (!sessionId || !turn || typeof turn.approval !== 'function') return
+  try {
+    const data = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}/tool-approvals`)
+    if (state.sessionId !== sessionId) return
+    for (const item of data?.approvals || []) {
+      turn.approval({
+        ...item,
+        id: item.approvalId || item.id,
+      })
+    }
+  } catch {
+    // 审批恢复失败不能挡住会话本身；用户仍可从控制台审批页处理。
+  }
+}
+
 async function openSession(sessionId) {
   if (state.voiceConversation.active) exitVoiceConversation({ silent: true, reason: '切换会话后，语音对话已结束' })
   clearRemoteLive()
@@ -3856,10 +4770,23 @@ async function openSession(sessionId) {
     if (seq !== state.openSeq) return
     // 标签页跟着对话走：切走前先保存旧会话的标签，切回时再按该会话自己的快照恢复。
     switchBrowserTabScope(data.session.id)
+    const previousSessionId = state.sessionId
     state.sessionId = data.session.id
+    if (previousSessionId && previousSessionId !== state.sessionId) {
+      if (state.sessionNavTraversing) state.sessionNavTraversing = false
+      else {
+        state.sessionNavBack.push(previousSessionId)
+        state.sessionNavForward = []
+      }
+      syncSessionHistoryButtons()
+    }
     state.view = 'chat'
     persistChatLocation()
     applySessionSpace(data.session)
+    if (state.environment === 'local' && state.deviceId && !runtimeDeviceIsOnline(state.deviceId)) {
+      // 打开历史会话时设备可能已掉线；补一次状态，胶囊显示“离线”而不是空白设备名。
+      void loadDesktopDevices({ force: true })
+    }
     // 终端审批方式是会话自己的持久设置；新会话默认按需确认。
     state.terminalApprovalMode = normalizeTerminalApprovalMode(data.session.terminalApprovalMode)
     renderTerminalApprovalChip()
@@ -3887,23 +4814,55 @@ async function openSession(sessionId) {
       data.session.projectMode === 'task',
       state.spaceKind === 'local' ? projectOnlineState(state.localProject) : null,
     )
+    emitTaskContext({
+      sessionId: data.session.id,
+      projectMode: data.session.projectMode === 'task' ? 'task' : 'chat',
+      spaceKind: state.spaceKind,
+      environment: state.environment,
+      deviceId: state.deviceId,
+      projectId: state.spaceKind === 'local' ? state.localProject?.id ?? null : null,
+      projectName: state.spaceKind === 'local' ? state.localProject?.name ?? null : null,
+    })
+    void loadSessionSummary(data.session.id, { force: true })
     void restoreBrowserTabsForSession(data.session.id)
     resetThread()
     const thread = $('#thread')
     const pendingClarify = trailingPendingClarify(data.messages)
+    // 同一引导流的多条 assistant 消息先合并成一条展示消息；真实 id 仍全部登记。
+    const displayMessages = mergeClarifyDisplayMessages(
+      applyClarifyAnswersToMessages(data.messages),
+      pendingClarify,
+    )
+    const pendingClarifyDisplay = displayMessages.find((message) => message.__pendingClarify) || null
+    for (const message of data.messages) {
+      if (message.id) state.historyMessageIds.add(message.id)
+    }
+    /** 服务重启后审批卡要回到最后一轮 AI 气泡上；这里只保留最近一条。 */
+    let lastAiTurn = null
+    /** 待答澄清节点必须挂回它自己的历史气泡，不能新建一条 AI 回复。 */
+    let pendingClarifyNode = null
     if (thread) thread.style.visibility = 'hidden'
     try {
-      for (const message of data.messages) {
-        if (message.id) state.historyMessageIds.add(message.id)
-        // 多页澄清的中间答复/中间问题只用于续跑，不在聊天记录里显示。
-        if (isHiddenClarifyStep(message)) continue
+      for (const message of displayMessages) {
+        // 多页澄清的选择/中间答复只用于续跑；assistant 中间消息已经合并进根气泡。
+        if (message.role === 'user' && isHiddenClarifyStep(message)) continue
+        if (
+          message.role === 'assistant'
+          && isHiddenClarifyStep(message)
+          && !message.__pendingClarify
+          && !message.meta?.clarifyFlowId
+          && !message.meta?.clarifyRootMessageId
+        ) {
+          continue
+        }
         // 独立进度卡只作为父消息的进度数据源，不再单独占一条气泡。
+        if (String(message.id || '').startsWith('msg_team_progress_')) continue
         if (isStandaloneTeamProgressMessage(message)) {
           rememberPendingTeamProgress(message)
           continue
         }
         const teamProgress = teamProgressForMessage(message)
-        appendMessage(
+        const turn = appendMessage(
           message.role === 'user' ? 'me' : 'ai',
           message.text,
           message.role === 'assistant' && message.modelName ? message.modelName : undefined,
@@ -3911,8 +4870,16 @@ async function openSession(sessionId) {
           message.role === 'assistant'
             ? (teamProgress ? { ...message.meta, teamProgress } : message.meta)
             : undefined,
-          { scroll: false, channel: message.meta?.channel, pendingClarify: pendingClarify === message, messageId: message.id, createdAt: message.createdAt, feedback: message.feedback, reported: message.reported },
+          { scroll: false, channel: message.meta?.channel, pendingClarify: Boolean(message.__pendingClarify), messageId: message.id, createdAt: message.createdAt, feedback: message.feedback, reported: message.reported },
         )
+        if (message.__pendingClarify) pendingClarifyNode = turn
+        if (message.role === 'assistant') {
+          lastAiTurn = typeof turn.approval === 'function'
+            ? turn
+            : {
+                approval: (request) => renderApprovalCard(turn.querySelector('.approval-slot'), request),
+              }
+        }
       }
       state.pendingTeamProgress = null
       if (data.messages.length > 0) {
@@ -3923,9 +4890,23 @@ async function openSession(sessionId) {
       if (thread) thread.style.visibility = ''
     }
     attachLiveTurnForSession(data.session.id)
+    void restorePendingApprovals(data.session.id, lastAiTurn)
     startAgentTeamPolling(data.session.id)
-    if (pendingClarify?.meta?.clarify) {
-      showClarifyDock(pendingClarify.meta.clarify, { flowMeta: pendingClarify.meta, auto: true })
+    if (pendingClarifyDisplay?.meta?.clarify) {
+      const pendingTimeline = Array.isArray(pendingClarifyDisplay.meta.timeline)
+        ? pendingClarifyDisplay.meta.timeline
+        : []
+      const pendingNode = [...pendingTimeline]
+        .reverse()
+        .find((item) => item?.kind === 'clarify' && item.state === 'pending')
+      const pendingStep = Number(pendingNode?.step) || 0
+      showClarifyDock(pendingClarifyDisplay.meta.clarify, {
+        flowMeta: pendingClarifyDisplay.meta,
+        auto: false,
+        step: pendingStep,
+        node: pendingClarifyNode,
+        messageId: pendingClarifyDisplay.id,
+      })
     } else {
       clearClarifyDock()
     }
@@ -3936,6 +4917,7 @@ async function openSession(sessionId) {
       updateScrollBottomButton()
     })
   } catch (err) {
+    state.sessionNavTraversing = false
     resetHistoryState()
     if (err.code === 'EAB_NOT_FOUND') {
       // 列表可能是上一次加载留下的旧数据：会话已经删除时，顺手从侧边栏移除，
@@ -3950,8 +4932,50 @@ async function openSession(sessionId) {
   }
 }
 
+function syncSessionHistoryButtons() {
+  const back = $('#chat-history-back')
+  const forward = $('#chat-history-forward')
+  if (back) {
+    back.disabled = state.sessionNavBack.length === 0
+    back.setAttribute('aria-disabled', back.disabled ? 'true' : 'false')
+  }
+  if (forward) {
+    forward.disabled = state.sessionNavForward.length === 0
+    forward.setAttribute('aria-disabled', forward.disabled ? 'true' : 'false')
+  }
+}
+
+async function goSessionHistory(direction) {
+  const target = direction === 'back' ? state.sessionNavBack.pop() : state.sessionNavForward.shift()
+  if (!target) return
+  const current = state.sessionId
+  if (direction === 'back') state.sessionNavForward.unshift(current)
+  else state.sessionNavBack.push(current)
+  state.sessionNavTraversing = true
+  syncSessionHistoryButtons()
+  await openSession(target)
+  if (state.sessionId !== target) {
+    state.sessionNavTraversing = false
+    if (direction === 'back') state.sessionNavBack.push(target)
+    else state.sessionNavForward.unshift(target)
+  }
+  syncSessionHistoryButtons()
+}
+
 function genericSessionTitle(mode) {
   return mode === 'task' ? '新工作任务' : '新对话'
+}
+
+/**
+ * 把当前会话的任务语义广播给任务工作区。
+ * 任务模块不读 chat 的 state，避免两边各自维护 sessionId 后切会话时对不上。
+ */
+function emitTaskContext(context) {
+  document.dispatchEvent(new CustomEvent('eab:task-context', { detail: context }))
+}
+
+function emitTaskUpdated(detail = {}) {
+  document.dispatchEvent(new CustomEvent('eab:task-updated', { detail }))
 }
 
 /**
@@ -3990,8 +5014,19 @@ function ensureChatViewVisible() {
  * 纯前端空白草稿：不落库、不进左侧列表。首条消息发出后才由后端创建会话；
  * 在此之前切走 / 关闭标签，草稿直接丢弃，不留任何记录。
  */
-function enterBlankDraft({ mode = 'chat', spaceKind = 'cloud', spaceId = null, localProject = null } = {}) {
+function enterBlankDraft({ mode = 'chat', spaceKind = 'cloud', spaceId = null, localProject = null, environment = null, deviceId = null } = {}) {
   const task = mode === 'task'
+  const resolvedEnvironment = task
+    ? (environment === 'local' || environment === 'cloud'
+        ? environment
+        : localProject ? 'local' : desktopBrowserHost ? 'local' : 'cloud')
+    : localProject ? 'local' : 'none'
+  const effectiveProject = resolvedEnvironment === 'cloud' ? null : localProject
+  if (effectiveProject && resolvedEnvironment === 'local') spaceKind = 'local'
+  const resolvedDeviceId = resolvedEnvironment === 'local'
+    ? String(deviceId || state.deviceId || state.desktopInfo?.deviceId || effectiveProject?.deviceId || '').trim() || null
+    : null
+  localProject = effectiveProject
   hideSettings()
   if (state.voiceConversation.active) exitVoiceConversation({ silent: true })
   setChatMode('chat')
@@ -4003,7 +5038,21 @@ function enterBlankDraft({ mode = 'chat', spaceKind = 'cloud', spaceId = null, l
   state.openSeq += 1
   switchBrowserTabScope('')
   state.sessionId = null
-  state.draftSession = { mode: task ? 'task' : 'chat', spaceKind, spaceId: localProject ? localProject.id : spaceId, localProject }
+  state.projectMode = task ? 'task' : 'chat'
+  state.environment = resolvedEnvironment
+  state.deviceId = resolvedDeviceId
+  state.draftSession = {
+    mode: state.projectMode,
+    spaceKind,
+    spaceId: localProject ? localProject.id : spaceId,
+    localProject,
+    environment: resolvedEnvironment,
+    deviceId: resolvedDeviceId,
+  }
+  if (task) {
+    state.lastTaskEnvironment = resolvedEnvironment
+    state.lastTaskDeviceId = resolvedEnvironment === 'local' ? resolvedDeviceId : null
+  }
   state.spaceKind = spaceKind
   state.spaceId = localProject ? localProject.id : spaceId
   state.localProject = localProject
@@ -4020,10 +5069,21 @@ function enterBlankDraft({ mode = 'chat', spaceKind = 'cloud', spaceId = null, l
   resetHistoryState()
   $('#chat-title').textContent = genericSessionTitle(mode)
   renderChatContextBadges(localProject, task, localProject ? projectOnlineState(localProject) : null)
+  emitTaskContext({
+    sessionId: null,
+    draft: true,
+    projectMode: task ? 'task' : 'chat',
+    spaceKind,
+    environment: resolvedEnvironment,
+    deviceId: resolvedDeviceId,
+    projectId: spaceKind === 'local' ? localProject?.id ?? null : null,
+    projectName: spaceKind === 'local' ? localProject?.name ?? null : null,
+  })
   resetThread()
   renderSessions()
   renderQueueState()
   renderSpaceChip()
+  renderRuntimeChip()
   renderLocalProjectSide()
   if (state.me && spaceKind !== 'local') void loadWorkspaceFiles(true)
   persistChatLocation()
@@ -4062,12 +5122,39 @@ async function openNewSession(mode = 'chat') {
     syncWorkbenchLayout(true)
   }
   clearComposerAttachments()
-  const project = state.spaceKind === 'local' ? state.localProject : null
-  if (project) {
-    enterBlankDraft({ mode, spaceKind: 'local', spaceId: project.id, localProject: project })
-    return
+  const currentProject = state.spaceKind === 'local' ? state.localProject : null
+  let environment = 'none'
+  let project = null
+  let deviceId = null
+  if (task) {
+    const ownDeviceId = desktopBrowserHost ? await runtimeDeviceId() : null
+    const rememberedDeviceId = state.lastTaskDeviceId
+    const preferredDeviceId = currentProject?.deviceId
+      || ownDeviceId
+      || (rememberedDeviceId && runtimeDeviceIsOnline(rememberedDeviceId) ? rememberedDeviceId : null)
+    if (preferredDeviceId) {
+      environment = 'local'
+      deviceId = preferredDeviceId
+      project = currentProject && (!currentProject.deviceId || currentProject.deviceId === preferredDeviceId)
+        ? currentProject
+        : null
+    } else {
+      // 网页端没有可用电脑时回到云电脑；不会凭空把旧设备重新绑到新任务。
+      environment = 'cloud'
+    }
+  } else {
+    project = currentProject
+    environment = project ? 'local' : 'none'
+    deviceId = project?.deviceId ?? null
   }
-  enterBlankDraft({ mode, spaceKind: state.spaceKind === 'none' ? 'none' : 'cloud', spaceId: null, localProject: null })
+  enterBlankDraft({
+    mode,
+    spaceKind: project ? 'local' : 'cloud',
+    spaceId: project?.id ?? null,
+    localProject: project,
+    environment,
+    deviceId: environment === 'local' ? deviceId : null,
+  })
 }
 
 async function newSession(options = {}) {
@@ -5018,11 +6105,23 @@ function loadWorkspaceKindContent() {
   else void loadMyPlugins()
 }
 
+function timeGreeting(date = new Date()) {
+  const hour = date.getHours()
+  if (hour >= 5 && hour < 9) return '早上好'
+  if (hour >= 9 && hour < 11) return '上午好'
+  if (hour >= 11 && hour < 14) return '中午好'
+  if (hour >= 14 && hour < 18) return '下午好'
+  return '晚上好'
+}
+
+function greetingWithName(name) {
+  const prefix = timeGreeting()
+  const display = String(name || '').trim()
+  return display ? `${prefix}，${display}` : prefix
+}
+
 function workspaceGreeting() {
-  const hour = new Date().getHours()
-  const prefix = hour < 5 ? '夜深了' : hour < 11 ? '早上好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好'
-  const name = String(state.me?.person?.name || '').trim()
-  return name ? `${prefix}，${name}` : prefix
+  return greetingWithName(state.me?.person?.name)
 }
 
 function workspaceTodayDate() {
@@ -5111,7 +6210,7 @@ function renderWorkspaceHome() {
     recentBox.innerHTML = recent.length
       ? recent
           .map((session) => {
-            const task = session.projectMode === 'task'
+            const task = sessionShowsTaskGlyph(session)
             const title = String(session.title || '').replace(/^钉钉\s*·\s*/, '') || '未命名对话'
             const time = fmtSessionTime(session.updatedAt || session.lastMessageAt || session.createdAt)
             return `<button class="workspace-home-recent-row" type="button" data-workspace-session="${esc(session.id)}" title="${esc(title)}">
@@ -6231,25 +7330,170 @@ function hideSessionMenu() {
   if (!menu) return
   menu.hidden = true
   menu.dataset.session = ''
+  menu.dataset.surface = ''
+  menu._anchorRect = null
+  $('#chat-more')?.setAttribute('aria-expanded', 'false')
 }
 
-function showSessionMenu(sessionId, anchor) {
+function placeSessionMenu(anchor) {
+  const menu = $('#session-menu')
+  if (!menu) return
+  const box = menu.getBoundingClientRect()
+  const isProjectMenu = menu.dataset.surface === 'project-session'
+  let left = isProjectMenu ? anchor.right + 8 : anchor.right - box.width
+  if (isProjectMenu && left + box.width > window.innerWidth - 8) {
+    left = anchor.left - box.width - 8
+  }
+  left = Math.min(Math.max(8, left), window.innerWidth - box.width - 8)
+  const below = anchor.bottom + 4
+  const preferredTop = isProjectMenu ? anchor.top - 4 : below
+  const top = preferredTop + box.height + 8 > window.innerHeight
+    ? Math.max(8, anchor.bottom - box.height - 4)
+    : Math.max(8, preferredTop)
+  menu.style.left = `${left}px`
+  menu.style.top = `${top}px`
+}
+
+const SESSION_MENU_ICONS = {
+  share: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 12.1c.3-3.5 2.6-5.5 6.1-5.7V3.8l4.1 3.3-4.1 3.3v-2.2c-3 0-5.1 1.2-6.1 3.7Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  task: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.8" y="3.4" width="10.4" height="10.8" rx="2" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M5.2 3.4V2.6h5.6v.8M5.2 7.4h5.6M5.2 10.2h3.8" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+  rename: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13h3.1L12.8 6.3a1.8 1.8 0 0 0-2.5-2.5L3.6 10.5V13Z" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="m9.6 4.6 2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+  delete: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 5.1h9.6M6.2 5.1V3.5h3.6v1.6M5.5 5.1l.7 8.4h4.6l.7-8.4M6.9 7.4v4.2M9.1 7.4v4.2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+  more: '<svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><circle cx="3.4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12.6" cy="8" r="1"/></svg>',
+  copy: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.1" y="5.1" width="8.2" height="8.2" rx="1.7" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M10.6 5.1V3.9A1.5 1.5 0 0 0 9.1 2.4H3.9A1.5 1.5 0 0 0 2.4 3.9v5.2A1.5 1.5 0 0 0 3.9 10.6h1.2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+  folder: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.4 4.8a1.4 1.4 0 0 1 1.4-1.4h3l1.4 1.8h4a1.4 1.4 0 0 1 1.4 1.4v5.8a1.4 1.4 0 0 1-1.4 1.4H3.8A1.4 1.4 0 0 1 2.4 12.4Z" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+  branch: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.7v4a2.2 2.2 0 0 0 2.2 2.3h5M4 13.3v-4a2.2 2.2 0 0 1 2.2-2.3h5" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="m9.3 6.8 2.4 2.2-2.4 2.2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+  theme: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.1 9.3A5.4 5.4 0 1 1 6.7 2.9 4.3 4.3 0 0 0 6 6.3 4.3 4.3 0 0 0 13.1 9.3Z" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+}
+
+function sessionMenuHeaderRow(action, label, icon, options = {}) {
+  const disabled = options.disabled ? ' disabled' : ''
+  const danger = options.danger ? ' is-danger' : ''
+  return `<button type="button" data-act="${action}" class="${danger}"${disabled}>
+    <span class="session-menu-icon">${SESSION_MENU_ICONS[icon] || ''}</span>
+    <span class="session-menu-label">${label}</span>
+    ${options.hint ? `<span class="session-menu-shortcut">${esc(options.hint)}</span>` : ''}
+    ${options.submenu ? '<span class="session-menu-subarrow" aria-hidden="true">›</span>' : ''}
+  </button>`
+}
+
+function projectForSession(session) {
+  if (session?.project) return session.project
+  const projectId = session?.projectId || ''
+  return (state.localProjects || []).find((item) => item.id === projectId) || (state.localProject || null)
+}
+
+function showSessionMenu(sessionId, anchor, options = {}) {
   const menu = $('#session-menu')
   const session = sessionById(sessionId)
   if (!menu || !session) return
   hideProjectMenu()
   hideFileMenu()
-  menu.innerHTML = `<div class="session-menu-title">${esc(session.title)}</div>
-    <button type="button" data-act="rename">重命名</button>
-    <button type="button" data-act="delete" class="is-danger">删除</button>`
+  const hasTask = Boolean(session.workTask) || session.projectMode === 'task'
+  const header = Boolean(options.header)
+  const dark = document.documentElement.dataset.theme === 'dark'
+  const project = projectForSession(session)
+  const hasWorkdir = Boolean(project?.rootPath)
+  if (header) {
+    menu.innerHTML = `<div class="session-menu-title">${esc(session.title)}</div>
+      ${sessionMenuHeaderRow('share', '分享链接', 'share')}
+      ${hasTask ? sessionMenuHeaderRow('task', '任务详情', 'task') : ''}
+      ${sessionMenuHeaderRow('rename', '重命名', 'rename')}
+      ${sessionMenuHeaderRow('delete', '删除', 'delete', { danger: true })}
+      ${sessionMenuHeaderRow('more-sub', '更多', 'more', { submenu: true })}
+      <div class="session-menu-submenu" hidden>
+        ${sessionMenuHeaderRow('branch', '在新对话中继续', 'branch')}
+        ${sessionMenuHeaderRow('copy-workdir', '复制工作目录', 'copy', { disabled: !hasWorkdir })}
+        ${sessionMenuHeaderRow('open-workdir', '打开项目文件夹', 'folder', { disabled: !hasWorkdir })}
+        ${sessionMenuHeaderRow('theme', dark ? '切换到浅色' : '切换到深色', 'theme')}
+      </div>`
+  } else {
+    menu.innerHTML = `
+      ${sessionMenuHeaderRow('rename', '重命名', 'rename', { hint: '修改名称' })}
+      ${sessionMenuHeaderRow('share', '分享链接', 'share', { hint: '复制链接' })}
+      ${hasTask ? sessionMenuHeaderRow('task', '任务详情', 'task', { hint: '查看任务' }) : ''}
+      <div class="session-menu-sep" aria-hidden="true"></div>
+      ${sessionMenuHeaderRow('delete', '删除', 'delete', { danger: true, hint: '不可恢复' })}
+      <div class="session-menu-sep" aria-hidden="true"></div>
+      ${sessionMenuHeaderRow('more-sub', '更多', 'more', { submenu: true })}
+      <div class="session-menu-submenu" hidden>
+        ${sessionMenuHeaderRow('branch', '在新对话中继续', 'branch')}
+        ${sessionMenuHeaderRow('copy-workdir', '复制工作目录', 'copy', { disabled: !hasWorkdir })}
+        ${sessionMenuHeaderRow('open-workdir', '打开项目文件夹', 'folder', { disabled: !hasWorkdir })}
+        ${sessionMenuHeaderRow('theme', dark ? '切换到浅色' : '切换到深色', 'theme')}
+      </div>`
+  }
   menu.dataset.session = sessionId
+  menu.dataset.surface = header ? 'chat-head' : 'project-session'
+  menu._anchorRect = { top: anchor.top, right: anchor.right, bottom: anchor.bottom, left: anchor.left, width: anchor.width, height: anchor.height }
   menu.hidden = false
-  const box = menu.getBoundingClientRect()
-  const left = Math.min(Math.max(8, anchor.right - box.width), window.innerWidth - box.width - 8)
-  const below = anchor.bottom + 4
-  const top = below + box.height + 8 > window.innerHeight ? Math.max(8, anchor.top - box.height - 4) : below
-  menu.style.left = `${left}px`
-  menu.style.top = `${top}px`
+  placeSessionMenu(anchor)
+  if (header) $('#chat-more')?.setAttribute('aria-expanded', 'true')
+}
+
+function showChatHeadMenu(anchor) {
+  const menu = $('#session-menu')
+  if (!menu) return
+  hideProjectMenu()
+  hideFileMenu()
+  const session = sessionById(state.sessionId)
+  if (session) {
+    showSessionMenu(session.id, anchor, { header: true })
+    return
+  }
+  const dark = document.documentElement.dataset.theme === 'dark'
+  menu.innerHTML = `<div class="session-menu-title">当前对话</div>
+    ${sessionMenuHeaderRow('theme', dark ? '切换到浅色' : '切换到深色', 'theme')}`
+  menu.dataset.session = ''
+  menu.dataset.surface = 'chat-head'
+  menu.hidden = false
+  placeSessionMenu(anchor)
+  $('#chat-more')?.setAttribute('aria-expanded', 'true')
+}
+
+function fallbackCopyText(text) {
+  if (!text) return false
+  if (typeof fallbackCopyPlainText === 'function') {
+    fallbackCopyPlainText(text)
+    return true
+  }
+  return false
+}
+
+async function copySessionWorkdir(session) {
+  const root = String(projectForSession(session)?.rootPath || '').trim()
+  if (!root) {
+    banner('这个对话没有可复制的工作目录', 'warn')
+    return
+  }
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(root)
+    else if (!fallbackCopyText(root)) throw new Error('clipboard unavailable')
+    banner('工作目录已复制', 'ok')
+  } catch {
+    banner(`工作目录：${root}`, 'info')
+  }
+}
+
+function openSessionWorkdir(session) {
+  const project = projectForSession(session)
+  if (!project?.rootPath) {
+    banner('这个对话没有可打开的项目目录', 'warn')
+    return
+  }
+  openLocalProjectFolderFor(project)
+}
+
+async function copyCurrentChatLink() {
+  const url = new URL(location.href)
+  url.searchParams.delete('dock')
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(url.toString())
+    else fallbackCopyPlainText(url.toString())
+    banner('分享链接已复制', 'ok')
+  } catch {
+    banner('复制分享链接失败，请手动复制页面地址', 'bad')
+  }
 }
 
 function hideMessageMenu() {
@@ -6510,54 +7754,345 @@ function openConfirmCard({ eyebrow = '危险操作', title, targetLabel = '目�
   })
 }
 
+function openDeleteSessionConfirm({ title, message, confirmText = '删除' }) {
+  return new Promise((resolve) => {
+    const previousFocus = document.activeElement
+    const overlay = document.createElement('div')
+    overlay.className = 'modal-overlay session-delete-overlay'
+    overlay.innerHTML = `<div class="session-delete-modal" role="dialog" aria-modal="true" aria-labelledby="session-delete-title" aria-describedby="session-delete-message" data-eab-focus-owned="1">
+      <div class="session-delete-head">
+        <span class="session-delete-icon" aria-hidden="true">
+          <svg viewBox="0 0 22 22"><circle cx="11" cy="11" r="11" fill="#ff9500"/><path d="M11 5.4v6.5" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/><circle cx="11" cy="16.2" r="1.25" fill="#fff"/></svg>
+        </span>
+        <h2 id="session-delete-title">${esc(title)}</h2>
+      </div>
+      <p class="session-delete-message" id="session-delete-message">${esc(message)}</p>
+      <div class="session-delete-actions">
+        <button class="session-delete-btn is-ghost" type="button">取消</button>
+        <button class="session-delete-btn is-danger" type="button">${esc(confirmText)}</button>
+      </div>
+    </div>`
+    document.body.appendChild(overlay)
+
+    const cancelBtn = overlay.querySelector('.session-delete-btn.is-ghost')
+    const confirmBtn = overlay.querySelector('.session-delete-btn.is-danger')
+    let settled = false
+
+    const finish = (confirmed) => {
+      if (settled) return
+      settled = true
+      document.removeEventListener('keydown', onKeydown, true)
+      overlay.remove()
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+        previousFocus.focus({ preventScroll: true })
+      } else {
+        $('#input')?.focus()
+      }
+      resolve(confirmed)
+    }
+
+    function onKeydown(event) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        finish(false)
+        return
+      }
+      if (event.key !== 'Tab') return
+      const focusables = [cancelBtn, confirmBtn]
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+
+    cancelBtn.addEventListener('click', () => finish(false))
+    confirmBtn.addEventListener('click', () => finish(true))
+    overlay.addEventListener('mousedown', (event) => {
+      if (event.target === overlay) finish(false)
+    })
+    document.addEventListener('keydown', onKeydown, true)
+    requestAnimationFrame(() => cancelBtn.focus())
+  })
+}
+
+function openSessionRenameModal(currentTitle, onSave) {
+  return new Promise((resolve) => {
+    document.querySelector('.session-rename-overlay')?.remove()
+    const previousFocus = document.activeElement
+    const overlay = document.createElement('div')
+    overlay.className = 'modal-overlay session-rename-overlay'
+    overlay.innerHTML = `<div class="session-rename-modal" role="dialog" aria-modal="true" aria-labelledby="session-rename-title" data-eab-focus-owned="1">
+      <div class="session-rename-head">
+        <h2 id="session-rename-title">编辑对话名称</h2>
+        <button class="session-rename-x" type="button" aria-label="关闭">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <input class="session-rename-input" type="text" maxlength="60" autocomplete="off" spellcheck="false" value="${esc(currentTitle || '')}" aria-labelledby="session-rename-title" aria-describedby="session-rename-error" />
+      <div class="session-rename-error" id="session-rename-error" role="alert" hidden></div>
+      <div class="session-rename-actions">
+        <button class="session-rename-btn is-ghost" type="button">取消</button>
+        <button class="session-rename-btn is-primary" type="button">确定</button>
+      </div>
+    </div>`
+    document.body.appendChild(overlay)
+
+    const input = overlay.querySelector('.session-rename-input')
+    const error = overlay.querySelector('.session-rename-error')
+    const closeBtn = overlay.querySelector('.session-rename-x')
+    const cancelBtn = overlay.querySelector('.session-rename-btn.is-ghost')
+    const saveBtn = overlay.querySelector('.session-rename-btn.is-primary')
+    let busy = false
+    let settled = false
+
+    const destroy = (saved) => {
+      if (settled) return
+      settled = true
+      document.removeEventListener('keydown', onKeydown, true)
+      overlay.remove()
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus({ preventScroll: true })
+      resolve(saved)
+    }
+
+    const setBusy = (value) => {
+      busy = value
+      input.disabled = value
+      closeBtn.disabled = value
+      cancelBtn.disabled = value
+      saveBtn.disabled = value
+      saveBtn.textContent = value ? '保存中…' : '确定'
+    }
+
+    const showError = (message) => {
+      error.textContent = message || ''
+      error.hidden = !message
+    }
+
+    const cancel = () => {
+      if (!busy) destroy(false)
+    }
+
+    const submit = async () => {
+      if (busy) return
+      const next = String(input.value || '').trim()
+      if (!next) {
+        showError('对话名称不能为空')
+        input.focus()
+        return
+      }
+      if (next === String(currentTitle || '').trim()) {
+        destroy(false)
+        return
+      }
+      showError('')
+      setBusy(true)
+      try {
+        await onSave(next)
+        destroy(true)
+      } catch (err) {
+        showError(err?.message || '会话重命名失败，请稍后重试')
+        setBusy(false)
+        input.focus()
+        input.select()
+      }
+    }
+
+    function onKeydown(event) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        cancel()
+        return
+      }
+      if (event.key === 'Tab') {
+        const focusables = [closeBtn, input, cancelBtn, saveBtn].filter((el) => !el.disabled)
+        if (!focusables.length) {
+          event.preventDefault()
+          return
+        }
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault()
+          first.focus()
+        }
+        return
+      }
+      if (event.key === 'Enter' && !event.isComposing && event.target === input) {
+        event.preventDefault()
+        submit()
+      }
+    }
+
+    closeBtn.addEventListener('click', cancel)
+    cancelBtn.addEventListener('click', cancel)
+    saveBtn.addEventListener('click', submit)
+    overlay.addEventListener('mousedown', (event) => {
+      if (event.target === overlay) cancel()
+    })
+    document.addEventListener('keydown', onKeydown, true)
+    requestAnimationFrame(() => {
+      input.focus()
+      input.select()
+    })
+  })
+}
+
 async function renameSession(sessionId, currentTitle) {
   if (!sessionId) return
-  const title = window.prompt('会话名称', currentTitle || '新对话')
-  if (!title || !title.trim()) return
-  const next = title.trim()
-  try {
+  const saved = await openSessionRenameModal(currentTitle, async (next) => {
     await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}${qs()}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ title: next }),
     })
     if (state.sessionId === sessionId) $('#chat-title').textContent = next
-    await loadSessions()
-  } catch (err) {
-    banner(err.message || '会话重命名失败，请稍后重试', 'bad')
+  })
+  if (!saved) return
+  await loadSessions()
+}
+
+/** 置顶 / 取消置顶：先乐观更新列表，失败再回滚，避免点击后图标要等一次网络往返才变化。 */
+async function toggleSessionPin(sessionId) {
+  const session = sessionById(sessionId)
+  if (!session) return
+  const previous = session.pinnedAt || null
+  const next = !previous
+  session.pinnedAt = next ? new Date().toISOString() : null
+  state.sessions = sortSessionsByRecent(state.sessions)
+  renderSessions()
+  renderLocalProjects()
+  try {
+    const saved = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}/pin${qs()}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pinned: next }),
+    })
+    const current = sessionById(sessionId)
+    if (current) current.pinnedAt = saved?.pinnedAt || null
+    state.sessions = sortSessionsByRecent(state.sessions)
+    renderSessions()
+    renderLocalProjects()
+  } catch {
+    const current = sessionById(sessionId)
+    if (current) current.pinnedAt = previous
+    state.sessions = sortSessionsByRecent(state.sessions)
+    renderSessions()
+    renderLocalProjects()
+    banner('置顶状态更新失败，请稍后重试', 'bad')
+  }
+}
+
+/** 本页删除请求进行中：服务端回环事件不要再说成“其他设备删除”。 */
+function rememberLocalDelete(sessionId) {
+  const id = String(sessionId || '')
+  if (!id) return
+  state.localDeleteIds.add(id)
+  window.setTimeout(() => state.localDeleteIds.delete(id), 5_000)
+}
+
+/** 会话已在服务端消失：先清掉该会话残留的运行态，避免删除后还追加旧气泡。 */
+function forgetSessionRuntime(sessionId) {
+  const id = String(sessionId || '')
+  if (!id) return
+  const runtime = state.runtimes.get(runtimeKey(id))
+  try {
+    runtime?.controller?.abort?.()
+  } catch {
+    // 已结束的请求无法取消，忽略即可。
+  }
+  state.runtimes.delete(runtimeKey(id))
+  for (const [messageId, snapshot] of [...state.activeRunSnapshots]) {
+    if (String(snapshot?.sessionId || '') !== id) continue
+    state.activeRunSnapshots.delete(messageId)
+    state.liveTurns.delete(messageId)
+    state.localLiveMessageIds.delete(messageId)
+  }
+  for (const [messageId, entry] of [...state.liveTurns]) {
+    if (String(entry?.sessionId || '') !== id) continue
+    state.liveTurns.delete(messageId)
+    state.localLiveMessageIds.delete(messageId)
+  }
+}
+
+/** 当前会话被删除：关闭相关标签页、作废待返回的打开请求，并回到新对话。 */
+function closeDeletedSession(sessionId) {
+  const id = String(sessionId || '')
+  forgetSessionRuntime(id)
+  if (state.sessionId !== id) return false
+  if (desktopBrowserHost && typeof desktopBrowserHost.close === 'function') {
+    for (const tab of state.browserTabs) {
+      if (tab.pageId && tab.native) desktopBrowserHost.close(tab.pageId)
+    }
+  }
+  switchBrowserTabScope('')
+  state.openSeq += 1
+  state.sessionId = null
+  state.draftSession = null
+  $('#chat-title').textContent = '新对话'
+  resetHistoryState()
+  resetThread()
+  clearRemoteLive(id)
+  persistChatLocation()
+  return true
+}
+
+function handleSessionEvent(payload) {
+  const sessionId = String(payload?.sessionId || '')
+  const action = String(payload?.action || '')
+  if (!sessionId || !action) return
+  if (action === 'deleted') {
+    markSessionTombstone(sessionId)
+    state.sessions = state.sessions.filter((session) => session.id !== sessionId)
+    const wasCurrent = closeDeletedSession(sessionId)
+    renderSessions()
+    if (wasCurrent && !state.localDeleteIds.has(sessionId)) {
+      banner('会话已在其他设备删除', 'info')
+    }
+    scheduleSessionRefresh()
+    return
+  }
+  if (action === 'created' || action === 'updated' || action === 'read') {
+    scheduleSessionRefresh()
   }
 }
 
 async function deleteSession(sessionId) {
   if (!sessionId) return
   const session = sessionById(sessionId)
-  const confirmed = await openConfirmCard({
-    eyebrow: '会话管理',
-    title: '删除这个会话？',
-    targetLabel: '要删除的会话',
-    target: `「${session?.title || '未命名'}」`,
-    message: '删除后聊天记录会软删除，可在数据库审计中追溯。',
-    confirmText: '删除会话',
+  const isTask = Boolean(session?.workTask) || session?.projectMode === 'task'
+  const status = session?.workTask?.status || ''
+  const running = ['draft', 'planning', 'waiting_plan_confirm', 'running', 'waiting_user', 'waiting_approval'].includes(status)
+  const confirmed = await openDeleteSessionConfirm({
+    title: isTask ? '确定删除工作任务？' : '确定删除对话？',
+    message: isTask
+      ? `${running ? '任务正在执行，删除会先停止当前回合。' : ''}任务记录和对话将不可恢复，已生成的文件仍保留在项目文件夹。`
+      : '删除后，聊天记录将不可恢复。',
+    confirmText: isTask ? '删除任务' : '删除',
   })
   if (!confirmed) return
+  rememberLocalDelete(sessionId)
   try {
-    await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}${qs()}`, { method: 'DELETE' })
-    banner('会话已删除', 'ok')
-    if (state.sessionId === sessionId) {
-      if (desktopBrowserHost && typeof desktopBrowserHost.close === 'function') {
-        for (const tab of state.browserTabs) {
-          if (tab.pageId && tab.native) desktopBrowserHost.close(tab.pageId)
-        }
-      }
-      switchBrowserTabScope('')
-      state.sessionId = null
-      $('#chat-title').textContent = '新对话'
-      resetHistoryState()
-      resetThread()
-      persistChatLocation()
-    }
+    const result = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}${qs()}`, { method: 'DELETE' })
+    markSessionTombstone(sessionId)
+    state.sessions = state.sessions.filter((session) => session.id !== sessionId)
+    if (state.sessionId === sessionId) closeTaskPane()
+    banner(result?.taskDeleted ? '任务已删除，产物文件保留' : '会话已删除', 'ok')
+    window.dispatchEvent(new CustomEvent('eab:task-deleted', {
+      detail: { sessionId, taskId: result?.taskId || '', artifactsRetained: Boolean(result?.artifactsRetained) },
+    }))
+    closeDeletedSession(sessionId)
+    renderSessions()
     await loadSessions()
   } catch (err) {
+    state.localDeleteIds.delete(sessionId)
     banner(err.message || '会话删除失败，请稍后重试', 'bad')
   }
 }
@@ -6722,17 +8257,17 @@ function spaceLabelFor(kind) {
 const TERMINAL_APPROVAL_META = {
   always: {
     label: '始终询问',
-    desc: '每次执行有风险的操作前，都先等你确认。',
+    desc: '在本地电脑上编辑外部文件或访问互联网始终询问',
     icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.2 12V6.2a1.4 1.4 0 0 1 2.8 0v5.2M11 11V4.8a1.4 1.4 0 0 1 2.8 0v6.2M13.8 11V6a1.4 1.4 0 0 1 2.8 0v7.1M16.6 13V9.2a1.4 1.4 0 0 1 2.8 0v5.6c0 3.6-2.5 6.2-6.1 6.2h-1.1c-2 0-3.4-.8-4.5-2.4l-2.8-4.1a1.4 1.4 0 0 1 2.2-1.7l1.9 2.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   },
   smart: {
     label: '按需确认',
-    desc: '只在高风险动作前询问；读取、查看等不改动环境的操作不打扰。',
+    desc: '只针对有风险的操作进行询问',
     icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m8.3 12.2 2.4 2.4 5-5.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   },
   allow: {
     label: '全部允许',
-    desc: '终端与进程操作不再询问；其他高风险操作仍按安全策略确认。',
+    desc: '不受限制的访问互联网和编辑你电脑上的任何文件',
     icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 7.4v5.4M12 16.4v.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
   },
 }
@@ -6772,14 +8307,14 @@ function renderTerminalApprovalMenu() {
   const menu = $('#terminal-approval-menu')
   if (!menu) return
   const mode = normalizeTerminalApprovalMode(state.terminalApprovalMode)
-  menu.innerHTML = `<div class="terminal-approval-menu-head">风险操作授权</div>${Object.entries(TERMINAL_APPROVAL_META)
+  menu.innerHTML = `${Object.entries(TERMINAL_APPROVAL_META)
     .map(([key, item]) => `<button class="terminal-approval-option ${key === mode ? 'is-active' : ''} is-${key}" type="button" role="menuitemradio" aria-checked="${key === mode ? 'true' : 'false'}" data-terminal-approval="${key}">
       <span class="terminal-approval-option-icon">${item.icon}</span>
       <span class="terminal-approval-option-copy">
         <span class="terminal-approval-option-title">${item.label}</span>
         <span class="terminal-approval-option-desc">${item.desc}</span>
       </span>
-      <span class="terminal-approval-check">✓</span>
+      <span class="terminal-approval-check">${key === mode ? '✓' : ''}</span>
     </button>`)
     .join('')}`
   menu.hidden = false
@@ -6828,14 +8363,6 @@ function bindTerminalApprovalPicker() {
     if (menu.hidden) {
       closeComposerPopovers('terminal-approval')
       renderTerminalApprovalMenu()
-      const rect = menu.getBoundingClientRect()
-      if (rect.right > window.innerWidth - 8) {
-        menu.style.left = 'auto'
-        menu.style.right = '0'
-      } else {
-        menu.style.left = '0'
-        menu.style.right = 'auto'
-      }
     } else {
       hideTerminalApprovalMenu()
     }
@@ -7014,6 +8541,7 @@ function closeComposerPopovers(except = '') {
     ['#add-menu', '#pick-add', 'add'],
     ['#terminal-approval-menu', '#terminal-approval-chip', 'terminal-approval'],
     ['#space-menu', '#space-chip', 'space'],
+    ['#runtime-menu', '#runtime-chip', 'runtime'],
   ]) {
     if (key === except) continue
     const menu = $(menuSelector)
@@ -7213,6 +8741,8 @@ function bindComposerOverflow() {
   })
   window.addEventListener('resize', () => {
     for (const [menuSelector, triggerSelector] of [
+      ['#space-menu', '#space-chip'],
+      ['#runtime-menu', '#runtime-chip'],
       ['#model-menu', '#model-chip'],
       ['#add-menu', '#pick-add'],
       ['#terminal-approval-menu', '#terminal-approval-chip'],
@@ -7264,24 +8794,428 @@ function bindComposerOverflowLayout() {
   scheduleComposerOverflowLayout()
 }
 
+const RUNTIME_TARGET_META = {
+  chat: {
+    label: '对话',
+    desc: '直接对话，不占用电脑',
+    icon: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 3.4h9.6a1.2 1.2 0 0 1 1.2 1.2v5.5a1.2 1.2 0 0 1-1.2 1.2H8l-3 2.1v-2.1H3.2A1.2 1.2 0 0 1 2 10.1V4.6a1.2 1.2 0 0 1 1.2-1.2Z" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/><path d="M5.1 7.2h5.8" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>',
+  },
+  local: {
+    label: '本地电脑',
+    desc: '在这台电脑上执行任务',
+    icon: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="7.6" rx="1.1" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5.2 13h5.6M8 10.6v2.4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
+  },
+  cloud: {
+    label: '云电脑',
+    desc: '在个人云空间执行任务',
+    icon: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h7a2.4 2.4 0 0 0 .3-4.8A3.6 3.6 0 0 0 5 5.5a3 3 0 0 0-.5 6Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
+  },
+}
+
+function currentRuntimeTarget() {
+  if (state.projectMode !== 'task') return 'chat'
+  return state.environment === 'local' ? 'local' : 'cloud'
+}
+
+function runtimeTargetOfSession(session) {
+  if (!session || session.projectMode !== 'task') return 'chat'
+  return session.environment === 'local' ? 'local' : 'cloud'
+}
+
+function currentRuntimeDeviceId() {
+  return state.projectMode === 'task' && state.environment === 'local'
+    ? String(state.deviceId || '').trim() || null
+    : null
+}
+
+function runtimeDeviceName(deviceId) {
+  const id = String(deviceId || '').trim()
+  if (!id) return ''
+  const listed = (state.desktopDevices || []).find((device) => device.deviceId === id)
+  if (listed?.name) return String(listed.name)
+  if (String(state.desktopInfo?.deviceId || '') === id) {
+    return String(state.desktopInfo?.deviceName || '').trim() || '本机桌面'
+  }
+  if (state.offlineRuntimeDevice?.deviceId === id && state.offlineRuntimeDevice.name) {
+    return String(state.offlineRuntimeDevice.name)
+  }
+  const project = (state.localProjects || []).find((item) => item.deviceId === id)
+  return String(project?.deviceName || '').trim()
+}
+
+/** 当前是不是这台桌面端本机；网页端恒为 false。 */
+function isOwnDesktopDevice(deviceId) {
+  return Boolean(
+    desktopBrowserHost
+      && deviceId
+      && String(state.desktopInfo?.deviceId || '') === String(deviceId),
+  )
+}
+
+function runtimeDeviceIsOnline(deviceId) {
+  const id = String(deviceId || '').trim()
+  if (!id) return false
+  if (isOwnDesktopDevice(id)) return true
+  return (state.desktopDevices || []).some((device) => device.deviceId === id)
+}
+
+function runtimeDeviceDisplayName(deviceId) {
+  const id = String(deviceId || '').trim()
+  if (!id) return ''
+  if (isOwnDesktopDevice(id)) return '本地电脑'
+  return runtimeDeviceName(id) || '已绑定的电脑'
+}
+
+function runtimeTargetLabel(target, deviceId = null) {
+  if (target !== 'local') return RUNTIME_TARGET_META[target]?.label || '对话'
+  const device = deviceId || currentRuntimeDeviceId()
+  return device ? runtimeDeviceDisplayName(device) : '本地电脑'
+}
+
+function renderRuntimeChip() {
+  const chip = $('#runtime-chip')
+  const label = $('#runtime-chip-label')
+  const icon = $('#runtime-chip-icon')
+  if (!chip || !label || !icon) return
+  const target = currentRuntimeTarget()
+  const deviceId = currentRuntimeDeviceId()
+  const meta = RUNTIME_TARGET_META[target]
+  const display = target === 'local' ? runtimeDeviceDisplayName(deviceId) : meta.label
+  label.textContent = display
+  icon.innerHTML = meta.icon
+  if (target === 'local') {
+    const deviceName = runtimeDeviceName(deviceId)
+    const online = runtimeDeviceIsOnline(deviceId)
+    chip.title = `会话模式：${display}${deviceName && display !== deviceName ? ` · ${deviceName}` : ''}${online ? '' : ' · 离线'}`
+  } else {
+    chip.title = `会话模式：${meta.label}`
+  }
+  chip.setAttribute('aria-label', chip.title)
+  chip.classList.toggle('is-local', target === 'local')
+  chip.classList.toggle('is-cloud', target === 'cloud')
+  renderComposerMoreState()
+}
+
+function runtimeDeviceOption(device, currentDeviceId) {
+  const deviceId = String(device.deviceId || '').trim()
+  if (!deviceId) return ''
+  const own = isOwnDesktopDevice(deviceId)
+  const online = device.online !== false
+  const name = String(device.name || '').trim()
+  const title = own ? '本地电脑' : name || '桌面电脑'
+  const desc = online
+    ? own && name ? `在 ${name} 上执行` : '在线 · 在这台电脑上执行'
+    : '当前离线 · 重新连接后可继续'
+  const active = currentDeviceId === deviceId
+  return `<button class="runtime-option${active ? ' is-active' : ''}${online ? '' : ' is-offline'}" type="button" role="menuitemradio" aria-checked="${active ? 'true' : 'false'}" aria-label="${esc(`工作任务 · ${title}${online ? '' : ' · 离线'}${desc ? `，${desc}` : ''}`)}" title="${esc(desc)}" data-runtime-device="${esc(deviceId)}"${online ? '' : ' disabled'}>
+    <span class="runtime-option-icon">${RUNTIME_TARGET_META.local.icon}</span>
+    <span class="runtime-option-label">
+      <span class="runtime-option-kind">工作任务</span>
+      <span class="runtime-option-status${online ? '' : ' is-offline'}" aria-hidden="true"></span>
+      <span class="runtime-option-name">${esc(title)}</span>
+    </span>
+    <span class="runtime-option-check" aria-hidden="true">${active ? '✓' : ''}</span>
+  </button>`
+}
+
+function runtimeDeviceChoices() {
+  const currentDeviceId = currentRuntimeDeviceId()
+  const devices = []
+  const ownId = String(state.desktopInfo?.deviceId || '').trim()
+  if (desktopBrowserHost && ownId) {
+    devices.push({
+      deviceId: ownId,
+      name: String(state.desktopInfo?.deviceName || '').trim(),
+      online: true,
+    })
+  }
+  for (const device of state.desktopDevices || []) {
+    if (device.deviceId === ownId) continue
+    devices.push({ ...device, online: true })
+  }
+  const currentMissing = currentDeviceId
+    && currentDeviceId !== ownId
+    && !devices.some((device) => device.deviceId === currentDeviceId)
+  if (currentMissing) {
+    devices.push({
+      deviceId: currentDeviceId,
+      name: state.offlineRuntimeDevice?.deviceId === currentDeviceId
+        ? state.offlineRuntimeDevice.name
+        : runtimeDeviceName(currentDeviceId),
+      online: false,
+    })
+  }
+  return devices
+}
+
+function renderRuntimeMenu() {
+  const menu = $('#runtime-menu')
+  if (!menu) return
+  const current = currentRuntimeTarget()
+  const currentDeviceId = currentRuntimeDeviceId()
+  const devices = runtimeDeviceChoices()
+  const deviceRows = devices.map((device) => runtimeDeviceOption(device, currentDeviceId)).join('')
+  const emptyRow = devices.length
+    ? ''
+    : `<div class="runtime-menu-empty">
+        <strong>${state.desktopDevicesLoading ? '正在查找在线电脑…' : '暂无在线电脑'}</strong>
+        <span>${desktopBrowserHost ? '打开其他电脑的 EAB 桌面端并登录同账号后，会显示在这里。' : '在目标电脑打开 EAB 桌面端并登录同账号后，就能在网页端选择它。'}</span>
+      </div>`
+  const chatOption = `<button class="runtime-option${current === 'chat' ? ' is-active' : ''}" type="button" role="menuitemradio" aria-checked="${current === 'chat' ? 'true' : 'false'}" aria-label="对话，${RUNTIME_TARGET_META.chat.desc}" title="${RUNTIME_TARGET_META.chat.desc}" data-runtime-target="chat">
+    <span class="runtime-option-icon">${RUNTIME_TARGET_META.chat.icon}</span>
+    <span class="runtime-option-label">
+      <span class="runtime-option-name">${RUNTIME_TARGET_META.chat.label}</span>
+    </span>
+    <span class="runtime-option-check" aria-hidden="true">${current === 'chat' ? '✓' : ''}</span>
+  </button>`
+  const cloudOption = `<button class="runtime-option${current === 'cloud' ? ' is-active' : ''}" type="button" role="menuitemradio" aria-checked="${current === 'cloud' ? 'true' : 'false'}" aria-label="工作任务 · 云电脑，${RUNTIME_TARGET_META.cloud.desc}" title="${RUNTIME_TARGET_META.cloud.desc}" data-runtime-target="cloud">
+    <span class="runtime-option-icon">${RUNTIME_TARGET_META.cloud.icon}</span>
+    <span class="runtime-option-label">
+      <span class="runtime-option-kind">工作任务</span>
+      <span class="runtime-option-status" aria-hidden="true"></span>
+      <span class="runtime-option-name">${RUNTIME_TARGET_META.cloud.label}</span>
+    </span>
+    <span class="runtime-option-check" aria-hidden="true">${current === 'cloud' ? '✓' : ''}</span>
+  </button>`
+  menu.innerHTML = `${chatOption}${deviceRows}${emptyRow}${cloudOption}`
+  for (const option of menu.querySelectorAll('[data-runtime-target]')) {
+    option.addEventListener('click', () => void switchRuntimeTarget(option.dataset.runtimeTarget))
+  }
+  for (const option of menu.querySelectorAll('[data-runtime-device]:not([disabled])')) {
+    option.addEventListener('click', () => void switchRuntimeTarget('local', option.dataset.runtimeDevice))
+  }
+}
+
+function hideRuntimeMenu() {
+  const menu = $('#runtime-menu')
+  if (menu) menu.hidden = true
+  $('#runtime-chip')?.setAttribute('aria-expanded', 'false')
+}
+
+/** 拉取同账号在线桌面设备；当前绑定设备掉线时补一条只读离线状态。 */
+async function loadDesktopDevices(options = {}) {
+  if (state.desktopDevicesLoading && !options.force) return
+  state.desktopDevicesLoading = true
+  try {
+    const data = await api('/api/desktop/devices')
+    state.desktopDevices = Array.isArray(data?.devices) ? data.devices : []
+    const bound = currentRuntimeDeviceId()
+    if (bound && !isOwnDesktopDevice(bound) && !state.desktopDevices.some((device) => device.deviceId === bound)) {
+      try {
+        const status = await api(`/api/desktop/bridge/status?deviceId=${encodeURIComponent(bound)}`)
+        state.offlineRuntimeDevice = {
+          deviceId: bound,
+          name: String(status?.device?.name || runtimeDeviceName(bound) || '').trim(),
+          lastSeenAt: Number(status?.device?.lastSeenAt) || 0,
+          online: false,
+        }
+      } catch {
+        state.offlineRuntimeDevice = {
+          deviceId: bound,
+          name: runtimeDeviceName(bound),
+          lastSeenAt: 0,
+          online: false,
+        }
+      }
+    } else {
+      state.offlineRuntimeDevice = null
+    }
+  } catch (err) {
+    if (options.strict) throw err
+  } finally {
+    state.desktopDevicesLoading = false
+    renderRuntimeChip()
+    const menu = $('#runtime-menu')
+    if (menu && !menu.hidden) renderRuntimeMenu()
+  }
+}
+
+function bindRuntimePicker() {
+  renderRuntimeChip()
+  const chip = $('#runtime-chip')
+  const menu = $('#runtime-menu')
+  if (!chip || !menu) return
+  chip.addEventListener('click', (event) => {
+    event.stopPropagation()
+    const open = menu.hidden
+    if (open) {
+      closeComposerPopovers('runtime')
+      renderRuntimeMenu()
+      void loadDesktopDevices({ force: true })
+    }
+    menu.hidden = !open
+    if (open) positionComposerPopover(menu, chip)
+    chip.setAttribute('aria-expanded', open ? 'true' : 'false')
+  })
+}
+
+/** 当前桌面端本机设备；网页端返回 null。 */
+async function runtimeDeviceId() {
+  if (!desktopBrowserHost) return null
+  try {
+    await ensureDesktopInfo()
+  } catch {
+    /* 设备信息失败时下面按没有设备处理，由服务端统一报错 */
+  }
+  return String(state.desktopInfo?.deviceId || '').trim() || null
+}
+
+function projectFitsRuntime(project, target, deviceId) {
+  if (!project) return null
+  if (target === 'cloud') return null
+  if (target === 'local' && deviceId && project.deviceId && project.deviceId !== deviceId) return null
+  return project
+}
+
+async function switchRuntimeTarget(target, requestedDeviceId = null) {
+  if (target !== 'chat' && target !== 'local' && target !== 'cloud') return
+  hideRuntimeMenu()
+  if (state.sessionId) {
+    // 当前回复还没结束就切执行位置，历史能保留但新环境要下一条消息才生效；
+    // 直接拦在前端，避免用户以为这条回复也跟着换了电脑。
+    if (sessionReplyBusy()) {
+      banner('当前回复还在生成，完成后再切换执行位置', 'warn')
+      return
+    }
+  }
+  const deviceId = target === 'local'
+    ? String(requestedDeviceId || '').trim() || await runtimeDeviceId()
+    : null
+  if (target === 'local' && !deviceId) {
+    banner('没有识别到可用的电脑，暂时不能切换执行位置', 'warn')
+    return
+  }
+  if (target === 'local' && !runtimeDeviceIsOnline(deviceId)) {
+    banner(`「${runtimeDeviceDisplayName(deviceId)}」当前离线，请重新连接或选择其他电脑`, 'warn')
+    void loadDesktopDevices({ force: true })
+    return
+  }
+  const project = projectFitsRuntime(state.localProject, target, deviceId)
+  const sessionId = state.sessionId
+  if (sessionId) {
+    try {
+      const result = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}/runtime`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          target,
+          deviceId: target === 'local' ? deviceId : null,
+          projectId: target === 'cloud' ? null : project?.id ?? null,
+        }),
+      })
+      if (!result?.session) throw new Error('服务端没有返回新的会话状态')
+      applySessionSpace(result.session)
+      state.projectMode = result.session.projectMode === 'task' ? 'task' : 'chat'
+      state.environment = result.session.environment === 'local'
+        ? 'local'
+        : result.session.environment === 'cloud' ? 'cloud' : 'none'
+      state.deviceId = result.session.deviceId || null
+      if (state.projectMode === 'task') {
+        state.lastTaskEnvironment = state.environment === 'local' ? 'local' : 'cloud'
+        state.lastTaskDeviceId = state.environment === 'local' ? state.deviceId : null
+      }
+      renderRuntimeChip()
+      renderSpaceChip()
+      await loadSessions()
+      renderSessions()
+      renderChatContextBadges(
+        state.spaceKind === 'local' ? state.localProject : null,
+        state.projectMode === 'task',
+        state.spaceKind === 'local' ? projectOnlineState(state.localProject) : null,
+      )
+      emitTaskContext({
+        sessionId,
+        projectMode: state.projectMode,
+        spaceKind: state.spaceKind,
+        environment: state.environment,
+        deviceId: state.deviceId,
+        projectId: state.spaceKind === 'local' ? state.localProject?.id ?? null : null,
+        projectName: state.spaceKind === 'local' ? state.localProject?.name ?? null : null,
+      })
+      banner(`已切换到「${runtimeTargetLabel(target, deviceId)}」，从下一条消息起生效`, 'ok')
+      $('#input')?.focus()
+    } catch (err) {
+      banner(err.message || '切换执行位置失败', 'bad')
+    }
+    return
+  }
+
+  const task = target !== 'chat'
+  const nextSpaceKind = project ? 'local' : 'cloud'
+  state.projectMode = task ? 'task' : 'chat'
+  state.environment = task ? target : project ? 'local' : 'none'
+  state.deviceId = task && target === 'local' ? deviceId : project?.deviceId ?? null
+  if (task) {
+    state.lastTaskEnvironment = target
+    state.lastTaskDeviceId = target === 'local' ? deviceId : null
+  }
+  state.spaceKind = nextSpaceKind
+  state.spaceId = project?.id ?? null
+  state.localProject = project
+  state.localFilePath = ''
+  state.localFileEntries = []
+  stopLocalFilesWatcher()
+  state.draftSession = {
+    mode: task ? 'task' : 'chat',
+    spaceKind: nextSpaceKind,
+    spaceId: project?.id ?? null,
+    localProject: project,
+    environment: state.environment,
+    deviceId: state.deviceId,
+  }
+  $('#chat-title').textContent = genericSessionTitle(state.projectMode)
+  renderRuntimeChip()
+  renderSpaceChip()
+  renderLocalProjectSide()
+  renderChatContextBadges(project, task, project ? projectOnlineState(project) : null)
+  emitTaskContext({
+    sessionId: null,
+    draft: true,
+    projectMode: state.projectMode,
+    spaceKind: state.spaceKind,
+    environment: state.environment,
+    deviceId: state.deviceId,
+    projectId: project?.id ?? null,
+    projectName: project?.name ?? null,
+  })
+  if (nextSpaceKind === 'cloud') {
+    closeWorkspaceFile()
+    void loadWorkspaceFiles(true)
+  } else {
+    closeWorkspaceFile()
+  }
+  banner(`已切换到「${runtimeTargetLabel(target, deviceId)}」`, 'ok')
+  $('#input')?.focus()
+}
+
 function renderSpaceChip() {
   const label = $('#space-chip-label')
   const chip = $('#space-chip')
+  const icon = $('#space-chip-icon')
   if (!label || !chip) return
   const kind =
     state.spaceKind === 'none' ? 'none' : state.spaceKind === 'local' && state.localProject ? 'local' : 'cloud'
   state.spaceKind = kind
   state.spaceLabel = spaceLabelFor(kind)
-  // 云空间是平台自带能力，不再作为需要用户选择的空间项展示。
-  // 输入区只显示“项目”入口：未归属项目时保持中性文案，归入项目后显示项目名。
-  label.textContent = kind === 'local' ? state.localProject?.name || '项目' : '项目'
+  const cloudTask = state.projectMode === 'task' && state.environment === 'cloud'
+  // 普通对话也保留项目入口；云电脑固定以个人云空间作为项目，不再让用户改选本机项目。
+  label.textContent = cloudTask
+    ? '个人云空间'
+    : kind === 'local' ? state.localProject?.name || '项目' : '项目'
+  if (icon) {
+    icon.innerHTML = cloudTask
+      ? '<svg viewBox="0 0 16 16"><path d="M4.5 11.5h7a2.4 2.4 0 0 0 .3-4.8A3.6 3.6 0 0 0 5 5.5a3 3 0 0 0-.5 6Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'
+      : spaceMenuFolderIcon()
+  }
   chip.classList.toggle('is-none', kind === 'none')
   chip.classList.toggle('is-local', kind === 'local')
-  chip.title =
-    kind === 'local'
+  chip.classList.toggle('is-cloud', cloudTask)
+  chip.title = cloudTask
+    ? '云电脑使用个人云空间作为项目；点击查看'
+    : kind === 'local'
       ? `当前对话属于「${state.spaceLabel}」；点击可切换项目`
       : '选择当前对话归属的项目'
-  chip.setAttribute('aria-label', kind === 'local' ? `项目：${state.spaceLabel}` : '项目')
+  chip.setAttribute('aria-label', cloudTask ? '项目：个人云空间' : kind === 'local' ? `项目：${state.spaceLabel}` : '项目')
   renderComposerMoreState()
   scheduleComposerOverflowLayout()
 }
@@ -7294,6 +9228,19 @@ function applySessionSpace(session) {
       ? 'none'
       : 'cloud'
   state.spaceKind = kind
+  state.projectMode = session?.projectMode === 'task' ? 'task' : 'chat'
+  state.environment = session?.environment === 'local'
+    ? 'local'
+    : session?.environment === 'cloud' ? 'cloud' : 'none'
+  // 兼容旧会话：没有 environment 字段时按原有空间与类型推导。
+  if (!session?.environment) {
+    state.environment = state.projectMode === 'task' ? (kind === 'local' ? 'local' : 'cloud') : kind === 'local' ? 'local' : 'none'
+  }
+  state.deviceId = String(session?.deviceId ?? session?.project?.deviceId ?? '').trim() || null
+  if (state.projectMode === 'task') {
+    state.lastTaskEnvironment = state.environment === 'local' ? 'local' : 'cloud'
+    state.lastTaskDeviceId = state.environment === 'local' ? state.deviceId : null
+  }
   if (kind === 'local') {
     state.localProject = session.project
     state.spaceId = session.project.id
@@ -7309,6 +9256,7 @@ function applySessionSpace(session) {
     stopLocalFilesWatcher()
   }
   renderSpaceChip()
+  renderRuntimeChip()
   renderLocalProjectSide()
 }
 
@@ -7354,7 +9302,11 @@ function bindSpacePicker() {
       renderSpaceMenu()
     }
     menu.hidden = !open
+    if (open) positionComposerPopover(menu, chip)
     chip.setAttribute('aria-expanded', open ? 'true' : 'false')
+  })
+  document.addEventListener('click', (event) => {
+    if (!event.target.closest('#runtime-chip') && !event.target.closest('#runtime-menu')) hideRuntimeMenu()
   })
   document.addEventListener('click', (event) => {
     if (!event.target.closest('#space-chip') && !event.target.closest('#space-menu')) hideSpaceMenu()
@@ -7377,7 +9329,23 @@ function spaceMenuNoProjectIcon() {
 function renderSpaceMenu() {
   const menu = $('#space-menu')
   if (!menu) return
-  const projects = state.localProjects || []
+  if (state.projectMode === 'task' && state.environment === 'cloud') {
+    menu.innerHTML = `<div class="space-menu-projects">
+      <button class="space-menu-project is-active" type="button" disabled>
+        <span class="space-menu-project-icon"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h7a2.4 2.4 0 0 0 .3-4.8A3.6 3.6 0 0 0 5 5.5a3 3 0 0 0-.5 6Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg></span>
+        <span class="space-menu-project-name">个人云空间</span>
+        <span class="space-menu-device">云电脑默认工作区</span>
+        <span class="space-menu-check" aria-hidden="true">✓</span>
+      </button>
+    </div>`
+    return
+  }
+  const projects = (state.localProjects || []).filter((project) => (
+    state.environment !== 'local'
+      || !state.deviceId
+      || !project.deviceId
+      || project.deviceId === state.deviceId
+  ))
   const activeProjectId = state.spaceKind === 'local' ? state.localProject?.id || '' : ''
   const cloudActive = state.spaceKind === 'cloud'
   const projectRows = projects.length
@@ -7443,6 +9411,7 @@ async function assignConversationSpace(kind, project, options = {}) {
     return
   }
   const sessionId = state.sessionId
+  let movedSession = null
   if (sessionId) {
     try {
       const result = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}/space`, {
@@ -7450,7 +9419,8 @@ async function assignConversationSpace(kind, project, options = {}) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ spaceKind: kind, spaceId: kind === 'local' ? project?.id : null }),
       })
-      if (kind === 'local' && result?.session?.project) project = result.session.project
+      movedSession = result?.session ?? null
+      if (kind === 'local' && movedSession?.project) project = movedSession.project
     } catch (err) {
       banner(err.message || '切换项目失败', 'bad')
       return
@@ -7459,11 +9429,33 @@ async function assignConversationSpace(kind, project, options = {}) {
   state.spaceKind = kind
   state.spaceId = kind === 'local' ? project?.id || null : null
   state.localProject = kind === 'local' ? project : null
+  if (movedSession) {
+    state.projectMode = movedSession.projectMode === 'task' ? 'task' : 'chat'
+    state.environment = movedSession.environment === 'local'
+      ? 'local'
+      : movedSession.environment === 'cloud' ? 'cloud' : 'none'
+    state.deviceId = movedSession.deviceId || null
+  } else {
+    state.environment = kind === 'local'
+      ? 'local'
+      : state.projectMode === 'task'
+        ? (state.environment === 'local' ? 'local' : 'cloud')
+        : 'none'
+    state.deviceId = kind === 'local' ? project?.deviceId ?? null : state.environment === 'local' ? state.deviceId : null
+  }
+  if (!sessionId && state.draftSession) {
+    state.draftSession.spaceKind = kind
+    state.draftSession.spaceId = state.spaceId
+    state.draftSession.localProject = state.localProject
+    state.draftSession.environment = state.environment
+    state.draftSession.deviceId = state.deviceId
+  }
   state.localFilePath = ''
   state.localFileEntries = []
   stopLocalFilesWatcher()
   if (kind === 'local' && project) setProjectCollapsed(project.id, false)
   renderSpaceChip()
+  renderRuntimeChip()
   renderLocalProjectSide()
   renderLocalProjects()
   if (kind === 'cloud') {
@@ -7602,18 +9594,18 @@ function projectSessionsFor(projectId) {
 }
 
 function projectSessionRow(session, options = {}) {
-  const task = session.projectMode === 'task'
+  const task = sessionShowsTaskGlyph(session)
   const running = sessionIsRunning(session.id)
   const title = session.source === 'dingtalk'
     ? String(session.title || '').replace(/^钉钉\s*·\s*/, '')
     : session.title
-  return `<div class="project-child-row ${session.id === state.sessionId ? 'is-active' : ''}" data-project-session-row="${esc(session.id)}">
+  return `<div class="project-child-row ${session.id === state.sessionId ? 'is-active' : ''} ${session.pinnedAt ? 'is-pinned' : ''}" data-project-session-row="${esc(session.id)}">
     <button class="project-child ${session.id === state.sessionId ? 'is-active' : ''} ${task ? 'is-task' : ''}" type="button" data-project-session="${esc(session.id)}" title="${esc(session.title)}">
       <span class="project-child-icon ${task ? 'is-task' : ''}" aria-hidden="true">${sideSessionGlyph(task)}</span>
-      <span class="project-child-name">${esc(title)}</span>
+      ${sessionTitleMarkup(title, 'project')}
       ${running ? '<span class="project-child-running" role="status" aria-label="正在执行"></span>' : session.unread && session.id !== state.sessionId ? '<span class="side-session-unread" aria-label="有新回复"></span>' : ''}
     </button>
-    <button class="project-child-more" type="button" data-project-session-more="${esc(session.id)}" title="会话操作" aria-label="会话操作">⋯</button>
+    ${sessionRowActions(session, 'project')}
   </div>`
 }
 
@@ -7624,10 +9616,10 @@ function renderLocalProjects() {
   if (state.view === 'workspace') renderWorkspaceHome()
   ensureProjectCollapsedLoaded()
   const projects = state.localProjects || []
-  // 网页端不再重复渲染项目树：远端项目会话直接进最近列表，通过输入区项目选择器继续。
+  // 项目树在桌面端和网页端都显示：网页端只是不能新建本地目录，已有项目的会话仍按项目归档。
   // 没有项目时整块收起，不用“还没有项目”的空状态占侧栏位置。
-  section.hidden = !state.me || !desktopBrowserHost || projects.length === 0
-  if (!state.me || !desktopBrowserHost || projects.length === 0) return
+  section.hidden = !state.me || projects.length === 0
+  if (!state.me || projects.length === 0) return
   box.innerHTML = projects
     .map((project) => {
       const sessions = projectSessionsFor(project.id)
@@ -7640,6 +9632,12 @@ function renderLocalProjects() {
             <span class="project-row-copy">
               <strong>${esc(project.name)}</strong>
             </span>
+          </button>
+          <button class="project-hover-action project-home-entry" type="button" data-project-home="${esc(project.id)}" title="项目主页" aria-label="项目主页">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 7.1 8 2.6l5.4 4.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M4.1 6.3v6.4h7.8v-6.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
+          <button class="project-hover-action project-new-task" type="button" data-project-new-task="${esc(project.id)}" title="新建工作任务" aria-label="新建工作任务">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3.2" y="3.2" width="12.2" height="12.2" rx="2.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m7 12.6.5-2.5 5.7-5.7a1.2 1.2 0 0 1 1.7 0l.7.7a1.2 1.2 0 0 1 0 1.7l-5.7 5.7-2.9.1Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
           </button>
           <button class="project-more" type="button" data-project-more="${esc(project.id)}" aria-label="项目操作" title="项目操作">⋯</button>
         </div>
@@ -7665,10 +9663,30 @@ function renderLocalProjects() {
       showSessionMenu(button.dataset.projectSessionMore, button.getBoundingClientRect())
     })
   }
+  for (const button of box.querySelectorAll('[data-project-session-pin]')) {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
+      void toggleSessionPin(button.dataset.projectSessionPin)
+    })
+  }
   for (const row of box.querySelectorAll('[data-project-session-row]')) {
     row.addEventListener('contextmenu', (event) => {
       event.preventDefault()
       showSessionMenu(row.dataset.projectSessionRow, row.getBoundingClientRect())
+    })
+  }
+  for (const button of box.querySelectorAll('[data-project-home]')) {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
+      const project = (state.localProjects || []).find((item) => item.id === button.dataset.projectHome)
+      if (project) openProjectHome(project)
+    })
+  }
+  for (const button of box.querySelectorAll('[data-project-new-task]')) {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
+      const project = (state.localProjects || []).find((item) => item.id === button.dataset.projectNewTask)
+      if (project) void createProjectSession(project, 'task')
     })
   }
   for (const button of box.querySelectorAll('[data-project-more]')) {
@@ -7677,6 +9695,7 @@ function renderLocalProjects() {
       showProjectMenu(button.dataset.projectMore, button.getBoundingClientRect())
     })
   }
+  syncSessionTitleMarquees(box)
 }
 
 function renderLocalProjectSide() {
@@ -7913,7 +9932,7 @@ function showProjectMenu(projectId, anchor) {
   hideSessionMenu()
   menu.innerHTML = `<div class="session-menu-title">${esc(project.name)}</div>
     <button type="button" data-project-act="new-chat">新建对话</button>
-    <button type="button" data-project-act="new-task">新建工作任务</button>
+    <button type="button" data-project-act="home">项目主页</button>
     <button type="button" data-project-act="open-folder">打开文件夹</button>
     <button type="button" data-project-act="rename">重命名</button>
     <button type="button" data-project-act="delete" class="is-danger">移除项目</button>`
@@ -7936,12 +9955,12 @@ async function handleProjectMenuAction(action) {
     await createProjectSession(project, action === 'new-task' ? 'task' : 'chat')
     return
   }
+  if (action === 'home') {
+    openProjectHome(project)
+    return
+  }
   if (action === 'open-folder') {
-    if (typeof desktopBrowserHost?.openPath === 'function') {
-      void desktopBrowserHost.openPath(project.rootPath)
-    } else {
-      banner(`项目目录：${project.rootPath}`, 'info')
-    }
+    await openLocalProjectFolderFor(project)
     return
   }
   if (action === 'rename') {
@@ -7991,6 +10010,7 @@ function closeProjectHome(options = {}) {
   const composer = document.querySelector('.composer')
   if (composer) composer.hidden = false
   document.body.classList.remove('project-home-open')
+  syncWorkbenchLayout()
   if (!options.silent) renderLocalProjects()
 }
 
@@ -8000,9 +10020,8 @@ function openProjectHome(project) {
   const switchedProject = state.projectHomeProject?.id !== project.id
   state.projectHomeOpen = true
   state.projectHomeProject = project
-  if (switchedProject || !['chat', 'tasks', 'config'].includes(state.projectHomeTab)) state.projectHomeTab = 'chat'
-  const badge = $('#chat-task-badge')
-  if (badge) badge.hidden = true
+  if (switchedProject || !['chat', 'artifacts', 'config'].includes(state.projectHomeTab)) state.projectHomeTab = 'chat'
+  renderChatContextBadges(project, false, projectOnlineState(project))
   const pane = $('#project-pane')
   const thread = $('#thread')
   const composer = document.querySelector('.composer')
@@ -8011,8 +10030,9 @@ function openProjectHome(project) {
   if (composer) composer.hidden = true
   document.body.classList.add('project-home-open')
   const title = $('#chat-title')
-  if (title) title.textContent = project.name
+  if (title) title.textContent = project.name || '项目主页'
   renderProjectHome()
+  syncWorkbenchLayout()
   renderLocalProjects()
 }
 
@@ -8021,126 +10041,312 @@ function renderProjectHome() {
   const project = state.projectHomeProject
   if (!inner || !project) return
   const sessions = projectSessionsFor(project.id)
-  const chats = sessions.filter((session) => session.projectMode !== 'task')
-  const tasks = sessions.filter((session) => session.projectMode === 'task')
+  const running = sessions.filter((session) => sessionIsRunning(session.id)).length
   const tab = state.projectHomeTab
-  const initial = String(project.name || 'P').trim().slice(0, 1).toUpperCase()
   const online = project.deviceOnline !== false
-  const content = tab === 'config'
-    ? `<form class="project-config" id="project-config-form">
-        <label class="project-config-field">
-          <span>项目名称</span>
-          <input name="name" value="${esc(project.name)}" maxlength="60" />
-        </label>
-        <div class="project-config-field">
-          <span>工作目录</span>
-          <div class="project-config-path">${esc(project.rootPath || '—')}<button type="button" id="project-config-open-folder">打开文件夹</button></div>
-          <em>目录在安装 EAB 桌面端的电脑上；服务端只保存设备和路径记录。</em>
+  const directory = localBaseName(project.rootPath || '') || '未绑定目录'
+  const artifacts = state.projectArtifactsProjectId === project.id ? state.projectArtifacts : []
+  const artifactCount = artifacts.length
+  const summary = state.workspaceSummary || {}
+  const skillCount = summary.loaded ? Number(summary.skills) || 0 : null
+  const pluginCount = summary.loaded ? Number(summary.plugins) || 0 : null
+  const canOpenFolder = typeof desktopBrowserHost?.openPath === 'function'
+  const folderActionLabel = canOpenFolder ? '打开文件夹' : '复制路径'
+  const instructionText = String(project.instructions || '').trim()
+  const instructionPreview = instructionText
+    ? `${instructionText.replace(/\s+/g, ' ').slice(0, 92)}${instructionText.length > 92 ? '…' : ''}`
+    : '未设置项目指令。补充背景信息，让项目内回答更贴合当前上下文。'
+  const cloudRefs = Array.isArray(project.cloudRefs) ? project.cloudRefs : []
+
+  const configContent = `<form class="project-config project-config-list" id="project-config-form">
+    <section class="project-config-row is-instructions">
+      <div class="project-config-row-head">
+        <div class="project-config-copy">
+          <strong>指令</strong>
+          <span>${esc(instructionPreview)}</span>
         </div>
-        <div class="project-config-field">
-          <span>云端资源</span>
-          <div class="project-config-cloud">
-            ${(project.cloudRefs || []).length > 0
-              ? project.cloudRefs.map((ref) => `<span class="project-config-chip">${esc(String(ref).split('/').pop() || ref)}</span>`).join('')
-              : '<em>还没有关联云端资源。</em>'}
-            <button type="button" id="project-config-cloud">选择云端资源</button>
-          </div>
-        </div>
-        <label class="project-config-field">
-          <span>项目指令</span>
-          <textarea name="instructions" rows="7" maxlength="8000" placeholder="项目内所有对话与工作任务共享的长期规则">${esc(project.instructions || '')}</textarea>
-          <em>这些规则会随项目内每轮对话注入 Agent；不要放一次性任务说明。</em>
-        </label>
-        <div class="project-config-actions">
+        <button type="button" class="project-config-icon-btn" data-project-focus-instructions aria-label="编辑项目指令" title="编辑项目指令">${SESSION_MENU_ICONS.rename}</button>
+      </div>
+      <div class="project-config-editor" hidden>
+        <textarea name="instructions" rows="5" maxlength="8000" placeholder="提供当前项目的背景信息，让豆包的回复更精准，更符合要求。">${esc(instructionText)}</textarea>
+        <div class="project-config-editor-foot">
           <span class="project-config-status" id="project-config-status" role="status" aria-live="polite"></span>
-          <button class="btn primary" type="submit">保存修改</button>
+          <button type="button" class="project-config-text-btn" data-project-cancel-instructions>取消</button>
+          <button class="project-config-save" type="submit">保存</button>
         </div>
-      </form>`
-    : tab === 'tasks'
-      ? `<div class="project-home-hero">
-          <div class="project-home-hero-copy">
-            <span class="project-home-kicker">WORK TASKS</span>
-            <h3>把复杂事情交给工作任务</h3>
-            <p>工作任务适合多步骤执行：先规划，再调用工具、读写项目文件，最后汇总产物。它和普通对话分开记录。</p>
-          </div>
-          <button class="btn primary" type="button" data-project-new-task>新建工作任务</button>
+      </div>
+    </section>
+    <section class="project-config-row">
+      <div class="project-config-row-head">
+        <div class="project-config-copy">
+          <strong>云端资源</strong>
+          <span>项目内所有对话可引用的资料</span>
         </div>
-        ${renderProjectHomeList(tasks, 'task')}`
-      : `<div class="project-home-hero">
-          <div class="project-home-hero-copy">
-            <span class="project-home-kicker">CONVERSATIONS</span>
-            <h3>在「${esc(project.name)}」里继续</h3>
-            <p>项目内对话共享项目指令、工作目录与云端资源，历史和产物都归在这个项目下。</p>
-          </div>
-          <button class="btn primary" type="button" data-project-new-chat>新建对话</button>
+        <button type="button" class="project-config-text-btn" id="project-config-cloud">选择</button>
+      </div>
+      <div class="project-config-cloud">
+        ${cloudRefs.length > 0
+          ? cloudRefs.map((ref) => `<span class="project-config-chip">${esc(String(ref).split('/').pop() || ref)}</span>`).join('')
+          : '<em>还没有关联云端资源。</em>'}
+      </div>
+    </section>
+    <section class="project-config-row">
+      <div class="project-config-row-head">
+        <div class="project-config-copy">
+          <strong>工作目录</strong>
+          <span>项目文件与终端的工作位置</span>
         </div>
-        ${renderProjectHomeList(chats, 'chat')}`
+        <button type="button" class="project-config-text-btn" data-project-open-folder>${folderActionLabel}</button>
+      </div>
+      <div class="project-config-workspace">
+        <span class="project-config-folder-icon" aria-hidden="true">${SESSION_MENU_ICONS.folder}</span>
+        <div><strong>${esc(directory)}</strong><em title="${esc(project.rootPath || '')}">${esc(project.rootPath || '—')}</em></div>
+        <span class="project-config-primary">主要</span>
+      </div>
+    </section>
+    <section class="project-config-row">
+      <div class="project-config-row-head">
+        <div class="project-config-copy">
+          <strong>技能和插件</strong>
+          <span>项目对话默认继承工作台能力</span>
+        </div>
+        <button type="button" class="project-config-text-btn" data-project-open-plugins>查看</button>
+      </div>
+      <div class="project-config-counts is-inline">
+        <span><strong>${skillCount == null ? '—' : skillCount}</strong> 个技能</span>
+        <i aria-hidden="true"></i>
+        <span><strong>${pluginCount == null ? '—' : pluginCount}</strong> 个插件</span>
+      </div>
+    </section>
+    <section class="project-config-row">
+      <div class="project-config-row-head">
+        <div class="project-config-copy">
+          <strong>执行与权限</strong>
+          <span>本项目对话的执行边界</span>
+        </div>
+      </div>
+      <div class="project-config-policy">
+        <span>按需确认</span><span>自动模型</span><span>串行执行</span>
+      </div>
+    </section>
+  </form>`
+
+  const content = tab === 'config'
+    ? configContent
+    : tab === 'artifacts'
+      ? renderProjectArtifacts(project)
+      : `<div class="project-panel-head">
+          <div><strong>最近对话</strong><span>按最近活跃排序</span></div>
+          <button class="project-panel-new" type="button" data-project-new-chat>+ 新建对话</button>
+        </div>
+        ${renderProjectHomeList(sessions)}`
+
   inner.innerHTML = `
     <div class="project-home-head">
       <div class="project-home-identity">
-        <span class="project-home-avatar" aria-hidden="true">${esc(initial)}</span>
+        <span class="project-home-avatar" aria-hidden="true">${chatProjectGlyph()}</span>
         <div class="project-home-title">
-          <span class="project-home-kicker">PROJECT</span>
           <h2>${esc(project.name)}</h2>
           <div class="project-home-meta">
-            <span class="project-home-device ${online ? 'is-online' : 'is-offline'}"><i></i>${online ? '桌面端在线' : '桌面端离线'}</span>
-            <span class="project-home-path" title="${esc(project.rootPath || '')}">${esc(project.rootPath || '—')}</span>
+            <span class="project-home-path" title="${esc(project.rootPath || '')}">${esc(project.rootPath || '未绑定目录')}</span>
+            <i class="project-home-dot" aria-hidden="true"></i>
+            <span>${sessions.length} 个对话</span>
+            ${running ? `<i class="project-home-dot" aria-hidden="true"></i><span class="project-home-running">${running} 个运行中</span>` : ''}
+            <span class="project-home-device ${online ? 'is-online' : 'is-offline'}"><i></i>${online ? '在线' : '离线'}</span>
           </div>
         </div>
       </div>
       <div class="project-home-actions">
-        <button class="btn ghost sm" type="button" data-project-open-folder>打开文件夹</button>
-        <button class="btn ghost sm" type="button" data-project-home-settings>项目配置</button>
+        <button class="project-home-action" type="button" data-project-open-folder>${folderActionLabel}</button>
+        <button class="project-home-more" type="button" data-project-more="${esc(project.id)}" title="项目操作" aria-label="项目操作">⋯</button>
       </div>
     </div>
     <div class="project-home-tabs" role="tablist" aria-label="项目主页">
-      <button type="button" role="tab" data-project-tab="chat" aria-selected="${tab === 'chat'}" class="${tab === 'chat' ? 'is-active' : ''}">对话<span>${chats.length}</span></button>
-      <button type="button" role="tab" data-project-tab="tasks" aria-selected="${tab === 'tasks'}" class="${tab === 'tasks' ? 'is-active' : ''}">工作任务<span>${tasks.length}</span></button>
+      <button type="button" role="tab" data-project-tab="chat" aria-selected="${tab === 'chat'}" class="${tab === 'chat' ? 'is-active' : ''}">对话<span>${sessions.length}</span></button>
+      <button type="button" role="tab" data-project-tab="artifacts" aria-selected="${tab === 'artifacts'}" class="${tab === 'artifacts' ? 'is-active' : ''}">对话产物${artifactCount ? `<span>${artifactCount}</span>` : ''}</button>
       <button type="button" role="tab" data-project-tab="config" aria-selected="${tab === 'config'}" class="${tab === 'config' ? 'is-active' : ''}">项目配置</button>
     </div>
-    <div class="project-home-body">${content}</div>`
+    <div class="project-home-body"><div class="project-home-panel">${content}</div></div>`
+
   for (const button of inner.querySelectorAll('[data-project-tab]')) {
     button.addEventListener('click', () => {
       state.projectHomeTab = button.dataset.projectTab
       renderProjectHome()
     })
   }
-  inner.querySelector('[data-project-new-chat]')?.addEventListener('click', () => void createProjectSession(project, 'chat'))
-  inner.querySelector('[data-project-new-task]')?.addEventListener('click', () => void createProjectSession(project, 'task'))
+  inner.querySelectorAll('[data-project-new-chat]').forEach((button) => {
+    button.addEventListener('click', () => void createProjectSession(project, 'chat'))
+  })
   inner.querySelectorAll('[data-project-session]').forEach((button) => {
     button.addEventListener('click', () => openSession(button.dataset.projectSession))
   })
   inner.querySelectorAll('[data-project-open-folder], #project-config-open-folder').forEach((button) => {
     button.addEventListener('click', () => openLocalProjectFolderFor(project))
   })
-  inner.querySelector('[data-project-home-settings]')?.addEventListener('click', () => {
-    state.projectHomeTab = 'config'
-    renderProjectHome()
+  inner.querySelector('[data-project-more]')?.addEventListener('click', (event) => {
+    showProjectMenu(project.id, event.currentTarget.getBoundingClientRect())
+  })
+  inner.querySelector('[data-project-focus-instructions]')?.addEventListener('click', () => {
+    const editor = inner.querySelector('.project-config-editor')
+    const row = editor?.closest('.project-config-row')
+    if (!editor) return
+    editor.hidden = false
+    row?.classList.add('is-editing')
+    const textarea = editor.querySelector('textarea[name="instructions"]')
+    textarea?.focus()
+    textarea?.setSelectionRange(textarea.value.length, textarea.value.length)
+  })
+  inner.querySelector('[data-project-cancel-instructions]')?.addEventListener('click', () => {
+    const editor = inner.querySelector('.project-config-editor')
+    const row = editor?.closest('.project-config-row')
+    if (!editor) return
+    editor.hidden = true
+    row?.classList.remove('is-editing')
+  })
+  inner.querySelector('[data-project-open-plugins]')?.addEventListener('click', () => {
+    document.querySelector('[data-side-action="plugins"]')?.click()
   })
   inner.querySelector('#project-config-cloud')?.addEventListener('click', () => openCloudPicker({ target: 'project', project }))
+  inner.querySelector('[data-project-artifacts-retry]')?.addEventListener('click', () => {
+    state.projectArtifactsLoadedAt = 0
+    void loadProjectArtifacts(project, { force: true })
+  })
+  inner.querySelectorAll('[data-project-artifact]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const index = Number(button.dataset.projectArtifact || -1)
+      const artifact = state.projectArtifacts[index]
+      if (!artifact) return
+      // 项目主页是独立页面：产物一律在当前页弹层预览，不能切到对话右栏，否则会留下半截项目页。
+      const relPath = String(artifact.relPath || '').trim()
+      const absPath = relPath ? localJoinPath(project.rootPath || '', relPath) : ''
+      if (artifact.fileId) {
+        void showCloudProjectFilePreview(artifact, project, relPath, absPath)
+      } else if (relPath) {
+        void showLocalFilePreview(relPath, project, absPath)
+      } else {
+        banner('这个产物没有可预览的文件路径', 'warn')
+      }
+    })
+  })
   inner.querySelector('#project-config-form')?.addEventListener('submit', (event) => {
     event.preventDefault()
     void saveProjectConfig(project, event.currentTarget)
   })
+
+  if (tab === 'artifacts' && state.projectArtifactsProjectId !== project.id && !state.projectArtifactsLoading) {
+    window.setTimeout(() => {
+      if (state.projectHomeProject?.id === project.id && state.projectHomeTab === 'artifacts') {
+        void loadProjectArtifacts(project)
+      }
+    }, 0)
+  }
+  if (tab === 'config' && !summary.loaded) {
+    void loadWorkspaceSummary().then(() => {
+      if (state.projectHomeProject?.id === project.id && state.projectHomeTab === 'config') renderProjectHome()
+    })
+  }
 }
 
-function renderProjectHomeList(sessions, mode) {
+function renderProjectArtifacts(project) {
+  const loading = state.projectArtifactsLoading && state.projectArtifactsProjectId === project.id
+  const error = state.projectArtifactsProjectId === project.id ? state.projectArtifactsError : ''
+  const artifacts = state.projectArtifactsProjectId === project.id ? state.projectArtifacts : []
+  const head = (sub = '') => `<div class="project-panel-head"><div><strong>对话产物</strong><span>${esc(sub || '跨对话汇总')}</span></div></div>`
+  if (loading) {
+    return `${head('正在汇总…')}<div class="project-home-empty"><span class="project-home-empty-icon" aria-hidden="true">◌</span><strong>正在汇总对话产物…</strong><p>只读取已登记的产物，不扫描整个磁盘。</p></div>`
+  }
+  if (error) {
+    return `${head('读取失败')}<div class="project-home-empty"><strong>产物读取失败</strong><p>${esc(error)}</p><button class="project-panel-new" type="button" data-project-artifacts-retry>重试</button></div>`
+  }
+  if (artifacts.length === 0) {
+    return `${head('暂无产物')}<div class="project-home-empty"><span class="project-home-empty-icon" aria-hidden="true">▤</span><strong>还没有对话产物</strong><p>任务生成的文件会归到这里；普通对话上传的文件仍在各自对话的资源区。</p></div>`
+  }
+  return `${head(`跨对话汇总 · ${artifacts.length} 项`)}
+    <div class="project-artifact-list">
+      ${artifacts.map((artifact, index) => `<button class="project-artifact-row" type="button" data-project-artifact="${index}">
+        <span class="project-artifact-icon" aria-hidden="true">${artifactIcon(artifact.kind)}</span>
+        <span class="project-artifact-main"><strong>${esc(artifact.name || '未命名产物')}</strong><em>${esc([...new Set([artifact.taskTitle, artifact.sessionTitle].filter(Boolean))].join(' · ') || '工作任务')} · ${fmtSessionTime(artifact.updatedAt || artifact.createdAt)}</em></span>
+        <span class="project-artifact-open">打开</span>
+      </button>`).join('')}
+    </div>`
+}
+
+function artifactIcon(kind) {
+  const value = String(kind || '').toLowerCase()
+  if (value === 'image') return '▧'
+  if (value === 'sheet') return '▦'
+  if (value === 'folder') return '▱'
+  return '▤'
+}
+
+async function loadProjectArtifacts(project, options = {}) {
+  if (!project) return
+  if (state.projectArtifactsLoading && !options.force) return
+  state.projectArtifactsProjectId = project.id
+  state.projectArtifactsLoading = true
+  state.projectArtifactsError = ''
+  try {
+    const data = await api(`/api/work-tasks?projectId=${encodeURIComponent(project.id)}&q=&limit=200&offset=0`)
+    const tasks = Array.isArray(data?.tasks) ? data.tasks : []
+    const candidates = tasks.filter((task) => Number(task.artifactCount) > 0).slice(0, 30)
+    const details = await Promise.all(candidates.map((task) =>
+      api(`/api/work-tasks/${encodeURIComponent(task.id)}?events=0&runs=0`).catch(() => null)))
+    const sessionMap = new Map((state.sessions || []).map((session) => [session.id, session]))
+    const seen = new Set()
+    const items = []
+    for (const detail of details) {
+      if (!detail?.task) continue
+      const session = sessionMap.get(detail.task.sessionId)
+      for (const artifact of detail.artifacts || []) {
+        const key = artifact.fileId || `${artifact.relPath || ''}::${artifact.name || ''}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        items.push({
+          ...artifact,
+          taskTitle: detail.task.title || '工作任务',
+          sessionTitle: session?.title || '',
+          updatedAt: artifact.updatedAt || artifact.createdAt || detail.task.updatedAt,
+        })
+      }
+    }
+    items.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+    state.projectArtifacts = items
+    state.projectArtifactsLoadedAt = Date.now()
+  } catch (error) {
+    state.projectArtifacts = []
+    state.projectArtifactsError = error.message || '产物读取失败'
+  } finally {
+    state.projectArtifactsLoading = false
+    if (state.projectHomeOpen && state.projectHomeProject?.id === project.id && state.projectHomeTab === 'artifacts') {
+      renderProjectHome()
+    }
+  }
+}
+
+function renderProjectHomeList(sessions) {
   if (sessions.length === 0) {
     return `<div class="project-home-empty">
-      <span class="project-home-empty-icon" aria-hidden="true">${mode === 'task' ? '◇' : '◌'}</span>
-      <strong>${mode === 'task' ? '还没有工作任务' : '还没有对话'}</strong>
-      <p>${mode === 'task' ? '把需要多步执行的事情放到工作任务里。' : '从右下角新建一个对话，项目规则会自动继承。'}</p>
+      <span class="project-home-empty-icon" aria-hidden="true">${sideSessionGlyph(false)}</span>
+      <strong>还没有对话</strong>
+      <p>新建一个对话，项目指令、工作目录和云端资源会自动继承。</p>
+      <button class="project-panel-new is-empty" type="button" data-project-new-chat>+ 新建对话</button>
     </div>`
   }
   return `<div class="project-home-list">
-    ${sessions.map((session) => `<button class="project-home-row" type="button" data-project-session="${esc(session.id)}">
-      <span class="project-home-row-icon ${session.projectMode === 'task' ? 'is-task' : ''}" aria-hidden="true">${session.projectMode === 'task' ? '◇' : '◌'}</span>
-      <span class="project-home-row-main">
-        <strong>${esc(session.title)}</strong>
-        <em>${session.projectMode === 'task' ? '工作任务' : '对话'} · ${fmtSessionTime(session.updatedAt)}</em>
-      </span>
-      <span class="project-home-row-arrow" aria-hidden="true">›</span>
-    </button>`).join('')}
+    ${sessions.map((session) => {
+      const task = session.projectMode === 'task'
+      const glyphTask = sessionShowsTaskGlyph(session)
+      const running = sessionIsRunning(session.id)
+      return `<button class="project-home-row" type="button" data-project-session="${esc(session.id)}">
+        <span class="project-home-row-icon ${glyphTask ? 'is-task' : ''}" aria-hidden="true">${sideSessionGlyph(glyphTask)}</span>
+        <span class="project-home-row-main">
+          <strong>${esc(session.title || '未命名对话')}</strong>
+          <em>${task ? '工作任务' : '对话'} · ${fmtSessionTime(session.updatedAt)}${running ? ' · 正在运行' : ''}</em>
+        </span>
+        ${running ? '<span class="project-child-running" role="status" aria-label="正在执行"></span>' : ''}
+        <span class="project-home-row-arrow" aria-hidden="true">›</span>
+      </button>`
+    }).join('')}
   </div>`
 }
 
@@ -8155,17 +10361,28 @@ function fmtSessionTime(value) {
   return new Date(time).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })
 }
 
-function openLocalProjectFolderFor(project) {
-  if (!project || typeof desktopBrowserHost?.openPath !== 'function') {
-    banner(`项目目录：${project?.rootPath || '—'}`, 'info')
+async function openLocalProjectFolderFor(project) {
+  const root = String(project?.rootPath || '').trim()
+  if (!root) {
+    banner('这个项目还没有绑定本地目录', 'warn')
     return
   }
-  void desktopBrowserHost.openPath(project.rootPath)
+  if (typeof desktopBrowserHost?.openPath === 'function') {
+    void desktopBrowserHost.openPath(root)
+    return
+  }
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(root)
+    else if (!fallbackCopyText(root)) throw new Error('clipboard unavailable')
+    banner('网页版不能直接打开本地文件夹，已复制项目路径', 'ok')
+  } catch {
+    banner(`项目目录：${root}`, 'info')
+  }
 }
 
 async function saveProjectConfig(project, form) {
   const status = form.querySelector('#project-config-status')
-  const name = String(form.elements.name?.value || '').trim()
+  const name = String(form.elements.name?.value || project.name || '').trim()
   const instructions = String(form.elements.instructions?.value || '')
   if (!name) {
     if (status) status.textContent = '项目名称不能为空'
@@ -8337,14 +10554,272 @@ async function loadLocalFiles(path, options = {}) {
   }
 }
 
-function openLocalProjectFile(relPath) {
-  if (!state.localProject) return
-  const absPath = localJoinPath(state.localProject.rootPath, relPath)
-  if (typeof desktopBrowserHost?.revealPath === 'function') {
-    void desktopBrowserHost.revealPath(absPath)
+let localFilePreviewSeq = 0
+
+function openLocalProjectFile(relPath, projectId = '') {
+  const cleanPath = String(relPath || '').trim()
+  if (!cleanPath) return
+  void (async () => {
+    let project = (state.localProjects || []).find((item) => item.id === projectId)
+      || (state.projectHomeProject?.id === projectId ? state.projectHomeProject : null)
+      || (state.localProject?.id === projectId ? state.localProject : null)
+    if (projectId && !project) {
+      try {
+        const data = await api(localApiUrl('/api/local-projects'))
+        state.localProjects = data.projects || []
+        project = state.localProjects.find((item) => item.id === projectId) || null
+      } catch {
+        project = null
+      }
+    }
+    if (!projectId) project = project || state.localProject || state.projectHomeProject
+    const rootPath = project?.rootPath || ''
+    const absPath = rootPath ? localJoinPath(rootPath, cleanPath) : cleanPath
+    if (typeof desktopBrowserHost?.revealPath === 'function') {
+      void desktopBrowserHost.revealPath(absPath)
+      return
+    }
+    await showLocalFilePreview(cleanPath, project, absPath)
+  })()
+}
+
+function closeLocalFilePreview() {
+  localFilePreviewSeq += 1
+  const modal = $('#local-file-modal')
+  if (modal) {
+    modal.hidden = true
+    modal.dataset.absPath = ''
+    modal.dataset.fileId = ''
+  }
+  const download = $('#local-file-download')
+  if (download) download.hidden = true
+  const body = $('#local-file-body')
+  if (body) body.innerHTML = ''
+}
+
+function artifactPreviewKind(name, mime = '') {
+  const extMatch = /\.([a-z0-9]+)$/i.exec(String(name || ''))
+  const ext = extMatch ? extMatch[1].toLowerCase() : ''
+  const type = String(mime || '').toLowerCase()
+  if (['md', 'markdown', 'mdown', 'mkd'].includes(ext)) return 'markdown'
+  if (ext === 'json' || ext === 'jsonc' || type === 'application/json') return 'json'
+  if (ext === 'csv' || ext === 'tsv' || type === 'text/csv') return 'csv'
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico'].includes(ext) || type.startsWith('image/')) return 'image'
+  if (['css', 'scss', 'less', 'js', 'cjs', 'mjs', 'ts', 'tsx', 'jsx', 'html', 'htm', 'xml', 'yml', 'yaml', 'py', 'java', 'go', 'rs', 'sql', 'sh', 'ps1', 'toml', 'ini', 'conf', 'env'].includes(ext)) return 'code'
+  if (['txt', 'log', 'text', 'out', 'err'].includes(ext) || type.startsWith('text/')) return 'text'
+  if (['pdf'].includes(ext) || type === 'application/pdf') return 'pdf'
+  return 'binary'
+}
+
+function artifactKindLabel(kind, name = '') {
+  if (kind === 'markdown') return 'Markdown'
+  if (kind === 'json') return 'JSON'
+  if (kind === 'csv') return 'CSV'
+  if (kind === 'text') return '文本'
+  if (kind === 'image') return '图片'
+  if (kind === 'pdf') return 'PDF'
+  if (kind === 'code') {
+    const ext = /\.([a-z0-9]+)$/i.exec(String(name || ''))
+    return ext ? ext[1].toUpperCase() : '代码'
+  }
+  return '文件'
+}
+
+function artifactCodePreviewHtml(text, language = '文本') {
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n')
+  const rows = lines.map((line, index) => `<div class="artifact-code-line"><span class="artifact-code-no">${index + 1}</span><span class="artifact-code-text">${esc(line) || '&nbsp;'}</span></div>`).join('')
+  return `<div class="artifact-code">
+    <div class="artifact-code-head"><span>${esc(language)}</span><i>${lines.length} 行</i></div>
+    <div class="artifact-code-body">${rows}</div>
+  </div>`
+}
+
+function parseCsvPreview(text, maxRows = 400) {
+  const source = String(text ?? '').replace(/\r\n?/g, '\n')
+  const rows = []
+  let row = []
+  let field = ''
+  let quoted = false
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index]
+    if (quoted) {
+      if (char === '"' && source[index + 1] === '"') {
+        field += '"'
+        index += 1
+      } else if (char === '"') {
+        quoted = false
+      } else {
+        field += char
+      }
+      continue
+    }
+    if (char === '"') {
+      quoted = true
+    } else if (char === ',') {
+      row.push(field)
+      field = ''
+    } else if (char === '\n') {
+      row.push(field)
+      if (row.some((cell) => cell.trim())) rows.push(row.slice(0, 40))
+      row = []
+      field = ''
+      if (rows.length > maxRows) break
+    } else {
+      field += char
+    }
+  }
+  if (field || row.length) {
+    row.push(field)
+    if (row.some((cell) => cell.trim())) rows.push(row.slice(0, 40))
+  }
+  return { rows: rows.slice(0, maxRows), truncated: rows.length > maxRows }
+}
+
+function artifactCsvPreviewHtml(text) {
+  const { rows, truncated } = parseCsvPreview(text)
+  if (!rows.length) return '<div class="local-file-error">CSV 没有可显示的表格数据。</div>'
+  const head = rows[0]
+  const bodyRows = rows.slice(1)
+  return `<div class="artifact-table-wrap">
+    <table class="artifact-table">
+      <thead><tr>${head.map((cell) => `<th>${esc(cell)}</th>`).join('')}</tr></thead>
+      <tbody>${bodyRows.map((cells) => `<tr>${head.map((_, index) => `<td>${esc(cells[index] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody>
+    </table>
+    ${truncated ? '<p class="artifact-table-note">仅显示前 400 行</p>' : ''}
+  </div>`
+}
+
+function artifactPreviewHtml(text, name, mime = '') {
+  const kind = artifactPreviewKind(name, mime)
+  if (kind === 'markdown') {
+    return `<div class="file-markdown-view artifact-markdown">${renderAnswer(String(text ?? ''))}</div>`
+  }
+  if (kind === 'json') {
+    let pretty = String(text ?? '')
+    try { pretty = JSON.stringify(JSON.parse(pretty), null, 2) } catch { /* 保持原文 */ }
+    return artifactCodePreviewHtml(pretty, 'JSON')
+  }
+  if (kind === 'csv') return artifactCsvPreviewHtml(text)
+  if (kind === 'code') return artifactCodePreviewHtml(text, artifactKindLabel(kind, name))
+  if (kind === 'text') return `<div class="artifact-plain"><pre>${esc(String(text ?? '') || '（空文件）')}</pre></div>`
+  if (kind === 'image') {
+    return `<div class="artifact-image"><img src="${esc(String(text || ''))}" alt="${esc(name)}"></div>`
+  }
+  return `<div class="local-file-error">《${esc(name)}》暂不支持在项目主页内预览。</div>`
+}
+
+async function showCloudProjectFilePreview(artifact, project, relPath, absPath) {
+  const modal = $('#local-file-modal')
+  if (!modal) return
+  const name = String(artifact?.name || relPath.split(/[\\/]/).pop() || '云端文件')
+  const nameEl = $('#local-file-name')
+  const metaEl = $('#local-file-meta')
+  const body = $('#local-file-body')
+  const status = $('#local-file-status')
+  const mime = String(artifact?.mime || '')
+  const kind = artifactPreviewKind(name, mime)
+  if (nameEl) nameEl.textContent = name
+  if (metaEl) metaEl.textContent = `${project?.name || '项目'} · ${artifactKindLabel(kind, name)} · 云端文件${relPath ? ` · ${relPath}` : ''}`
+  if (status) status.textContent = ''
+  if (body) body.innerHTML = '<div class="local-file-loading">正在读取文件…</div>'
+  modal.dataset.absPath = relPath || absPath || name
+  modal.dataset.fileId = artifact?.fileId || ''
+  const download = $('#local-file-download')
+  if (download) download.hidden = !artifact?.fileId
+  modal.hidden = false
+  if (!artifact?.fileId) {
+    if (body) body.innerHTML = '<div class="local-file-error">这个产物没有可读取的云端文件。</div>'
     return
   }
-  banner(`文件路径：${absPath}`, 'info')
+  if (kind === 'image') {
+    if (body) {
+      body.innerHTML = `<div class="artifact-image"><img src="/api/workspace/files/${encodeURIComponent(artifact.fileId)}/preview" alt="${esc(name)}"></div>`
+    }
+    if (status) status.textContent = `图片 · ${fmtSize(Number(artifact.sizeBytes) || 0)} · 云端文件`
+    return
+  }
+  if (kind === 'binary' || kind === 'pdf') {
+    if (body) {
+      body.innerHTML = `<div class="local-file-error">《${esc(name)}》是${kind === 'pdf' ? ' PDF ' : '二进制'}文件，暂不支持在项目主页内排版预览。<br>可下载后在本地查看，或到所属对话右侧打开。</div>`
+    }
+    if (status) status.textContent = `${artifactKindLabel(kind, name)} · ${fmtSize(Number(artifact.sizeBytes) || 0)} · 云端文件`
+    return
+  }
+  try {
+    const response = await fetch(`/api/workspace/files/${encodeURIComponent(artifact.fileId)}/download`, {
+      signal: AbortSignal.timeout(12000),
+    })
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null)
+      throw new Error(payload?.error?.message || payload?.message || `HTTP ${response.status}`)
+    }
+    const text = await response.text()
+    const totalLines = text ? text.split(/\r?\n/).length : 0
+    if (body) body.innerHTML = artifactPreviewHtml(text, name, mime)
+    if (status) {
+      status.textContent = `${artifactKindLabel(kind, name)} · ${totalLines} 行 · ${fmtSize(Number(artifact.sizeBytes) || new Blob([text]).size)} · 云端文件`
+    }
+  } catch (err) {
+    if (body) body.innerHTML = `<div class="local-file-error">${esc(err.message || '读取云端文件失败')}</div>`
+    if (status) status.textContent = '读取失败'
+  }
+}
+
+async function showLocalFilePreview(relPath, project, absPath) {
+  const modal = $('#local-file-modal')
+  if (!modal) return
+  const seq = ++localFilePreviewSeq
+  const name = String(relPath).split(/[\\/]/).pop() || relPath
+  const nameEl = $('#local-file-name')
+  const metaEl = $('#local-file-meta')
+  const body = $('#local-file-body')
+  const status = $('#local-file-status')
+  const kind = artifactPreviewKind(relPath)
+  if (nameEl) nameEl.textContent = name
+  if (metaEl) metaEl.textContent = `${project?.name || '本地项目'} · ${artifactKindLabel(kind, name)} · ${absPath}`
+  if (status) status.textContent = ''
+  if (body) body.innerHTML = '<div class="local-file-loading">正在读取文件…</div>'
+  modal.dataset.absPath = absPath
+  modal.dataset.fileId = ''
+  const download = $('#local-file-download')
+  if (download) download.hidden = true
+  modal.hidden = false
+  if (!project?.id) {
+    if (status) status.textContent = '未关联项目'
+    if (body) body.innerHTML = `<div class="local-file-error">这个文件没有关联到可读取的项目目录。<br>${esc(absPath)}</div>`
+    return
+  }
+  if (kind === 'image' || kind === 'pdf' || kind === 'binary') {
+    if (body) {
+      body.innerHTML = `<div class="local-file-error">《${esc(name)}》是${artifactKindLabel(kind, name)}文件，网页端暂不支持直接排版预览。<br>可复制路径后用本地应用打开。</div>`
+    }
+    if (status) status.textContent = `${artifactKindLabel(kind, name)} · 本地文件`
+    return
+  }
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), 12000)
+  try {
+    const data = await api(localApiUrl(`/api/local-projects/${encodeURIComponent(project.id)}/file`, {
+      path: relPath,
+      limit: 2000,
+    }), { signal: controller.signal })
+    if (seq !== localFilePreviewSeq) return
+    if (body) body.innerHTML = artifactPreviewHtml(data?.text || '', name, '')
+    if (status) {
+      status.textContent = `${artifactKindLabel(kind, name)} · ${Number(data?.totalLines) || 0} 行 · ${fmtSize(data?.size || 0)}${data?.truncated ? ' · 仅显示前 2000 行' : ''}`
+    }
+  } catch (err) {
+    if (seq !== localFilePreviewSeq) return
+    const aborted = err?.name === 'AbortError'
+    if (body) {
+      body.innerHTML = `<div class="local-file-error">${esc(aborted
+        ? '桌面端 12 秒内没有返回文件。请确认 EAB 桌面端仍在前台运行；文件路径：'
+        : (err.message || '读取文件失败'))}${aborted ? `<br>${esc(absPath)}` : ''}</div>`
+    }
+    if (status) status.textContent = aborted ? '读取超时' : '读取失败'
+  } finally {
+    window.clearTimeout(timer)
+  }
 }
 
 function openLocalProjectFolder() {
@@ -9382,8 +11857,7 @@ function agentTeamProgress(runs) {
 }
 
 /** 后端进度消息带的是计数快照，团队面板带的是实时 run；统一成同一个形状再渲染。 */
-function normalizeTeamProgress(input) {
-  if (!input || typeof input !== 'object') return null
+function normalizeTeamProgress(input) {  if (!input || typeof input !== 'object') return null
   const completed = Math.max(0, Number(input.completed) || 0)
   const failed = Math.max(0, Number(input.failed) || 0)
   const explicitTotal = Math.max(0, Number(input.total) || 0)
@@ -9449,6 +11923,12 @@ function normalizeTeamProgress(input) {
     note: String(input.note || '').trim(),
     parentRunId: String(input.parentRunId || input.runId || '').trim(),
   }
+}
+
+/** 团队还在收口（运行、等待答复或等主 Agent 汇总）时，任务卡要继续显示为进行中。 */
+function teamProgressIsLive(progress) {
+  const state = String(progress?.state || '').trim()
+  return ['running', 'watching', 'waiting', '进行中', '等待回复', '待汇总'].includes(state)
 }
 
 function teamProgressCardHtml(progressInput, note = '') {
@@ -9523,6 +12003,38 @@ function applyTeamProgressCard(card, progress) {
           : `子 Agent 已结束 · 已结束 ${progress.done} / ${progress.total}，等待主 Agent 汇总。`
     note.textContent = oneLinePreview(progress.note || fallbackNote, 180)
   }
+}
+
+/** 后台唤醒时父气泡的任务卡可能没有独立进度卡；把“正在汇总（已用 X 秒）”直接补在卡头下方。 */
+function updateTeamAnchorProgressNote(anchor, progress) {
+  if (!anchor || !progress) return
+  const text = String(progress.note || '').trim()
+  if (!text) return
+  let note = anchor.querySelector('[data-run-team-note]')
+  if (!note) {
+    const rule = anchor.querySelector('.run-rule')
+    if (!rule) return
+    note = document.createElement('div')
+    note.className = 'run-team-note'
+    note.setAttribute('data-run-team-note', '')
+    rule.after(note)
+  }
+  note.textContent = oneLinePreview(text, 180)
+}
+
+/** 后台进度消息没有独立气泡：按 parentMessageId 把进度和计时补进原父气泡。 */
+function applyTeamProgressToTeamAnchor(anchorId, progressInput, subflows = null, runId = '') {
+  const id = String(anchorId || '').trim()
+  const progress = normalizeTeamProgress(progressInput)
+  if (!progress) return false
+  const anchor = findTeamAnchorNode(id, runId)
+  if (!anchor) return false
+  anchor.chatMeta = { ...(anchor.chatMeta || {}), teamProgress: progress }
+  anchor.chatRich = { ...(anchor.chatRich || {}), teamProgress: progress }
+  applyTeamProgressCard(anchor.querySelector('.team-progress-card'), progress)
+  updateTeamAnchorProgressNote(anchor, progress)
+  if (Array.isArray(subflows)) applySubflowsToTeamAnchor(id || anchor.dataset.messageId || '', subflows, runId)
+  return true
 }
 
 /** 进度气泡和团队面板共享同一份实时 run；当前父运行中的进度卡随团队状态一起刷新。 */
@@ -9629,8 +12141,12 @@ let workbenchLayoutSignature = ''
 
 /** 新建一个空网页标签；输入网址并成功打开后才真正分配 pageId。 */
 function newBrowserTabId() {
-  state.browserTabSeq += 1
-  return `browser_tab_${state.browserTabSeq}`
+  let id = ''
+  do {
+    state.browserTabSeq += 1
+    id = `browser_tab_${state.browserTabSeq}`
+  } while (state.browserTabs.some((tab) => tab.tabId === id))
+  return id
 }
 
 function browserTabTitle(tab) {
@@ -9792,14 +12308,35 @@ function removeBrowserTab(tabId) {
   state.browserNoticeBad = false
   state.browserControlOpen = false
   stopBrowserFramePolling()
-  state.workbenchTab = state.agentRuns.size > 0 ? 'team' : state.filePreview ? 'file' : state.permOpen ? 'perm' : 'web'
+  const hasOtherPane =
+    (state.teamTabOpen && !state.teamTabDismissed)
+    || Boolean(state.filePreview)
+    || state.permOpen
+    || state.cloudSpaceOpen
+    || state.taskPaneOpen
+    || (Boolean(desktopBrowserHost) && state.terminalOpen)
+  if (hasOtherPane) {
+    state.workbenchClosed = false
+    state.workbenchTab = state.teamTabOpen && !state.teamTabDismissed ? 'team' : state.filePreview ? 'file' : state.permOpen ? 'perm' : 'web'
+  } else {
+    // 最后一个网页标签关闭后右栏没有可回退的面板：直接关闭右栏，
+    // 不能把未主动打开过的对话摘要当成兜底内容弹出来。
+    state.workbenchClosed = true
+    state.workbenchTab = 'web'
+  }
   renderWebPane()
   syncWorkbenchLayout()
 }
 
 function workbenchTabIcon(kind) {
+  if (kind === 'summary') {
+    return '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.8 3.4h10.4v7.2H7.2L4 13V10.6H2.8z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M5 6.1h6M5 8.2h4" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>'
+  }
   if (kind === 'team') {
     return '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="3.8" r="1.7" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="3.9" cy="11.4" r="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="12.1" cy="11.4" r="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M7.2 5.4 4.7 9.9M8.8 5.4l2.5 4.5M5.5 11.4h5" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>'
+  }
+  if (kind === 'task') {
+    return '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.6" y="2.6" width="10.8" height="10.8" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="m5 8 1.9 1.9L11 5.9" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>'
   }
   if (kind === 'perm') {
     return '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 12.8 4v3.4c0 3-2 5.4-4.8 6.4-2.8-1-4.8-3.4-4.8-6.4V4L8 2.2Z" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="m6 8 1.4 1.4 2.6-2.6" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/></svg>'
@@ -9816,17 +12353,36 @@ function workbenchTabIcon(kind) {
   return '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.3" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M3 8h10M8 2.8c1.6 1.5 2.3 3.2 2.3 5.2S9.6 12.5 8 13.2C6.4 12.5 5.7 10 5.7 8s.7-3.7 2.3-5.2Z" fill="none" stroke="currentColor" stroke-width="1.05"/></svg>'
 }
 
-function renderWorkbenchTabs({ hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasTerminal }) {
+function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasTerminal, hasTask }) {
   const list = $('#workbench-tab-list')
   if (!list) return
   const tabs = []
-  if (hasTeam) {
+  // 摘要不是浏览器标签页：只有摘要自身作为右栏主视图时才出标题行；
+  // 切到网页标签后标签条只保留网页标签，摘要由主对话顶栏的独立按钮恢复。
+  if (hasSummary && state.workbenchTab === 'summary' && !state.workbenchSplit) {
+    tabs.push({
+      key: 'summary',
+      kind: 'summary',
+      title: '对话摘要',
+      count: 0,
+      close: null,
+    })
+  }  if (hasTeam) {
     tabs.push({
       key: 'team',
       kind: 'team',
       title: 'Agent 团队',
       count: state.agentRuns.size,
-      close: state.agentRuns.size === 0 ? 'team' : '',
+      close: 'team',
+    })
+  }
+  if (hasTask) {
+    tabs.push({
+      key: 'task',
+      kind: 'task',
+      title: '任务详情',
+      count: 0,
+      close: 'task',
     })
   }
   if (hasCloud) {
@@ -9888,9 +12444,14 @@ function renderWorkbenchTabs({ hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasT
     button.dataset.workbenchKey = tab.key
     if (tab.tabId) button.dataset.browserTab = tab.tabId
     button.setAttribute('role', 'tab')
-    const active = state.workbenchSplit
-      ? tab.kind === 'team' || tab.kind === 'file'
-      : state.workbenchTab === tab.kind && (tab.kind !== 'web' || state.browserPage?.tabId === tab.tabId)
+    const active = tab.kind === 'web'
+      // 网页页签只有在工作台正显示网页时才选中；业务页签激活时，
+      // 浏览器里“上次看的网页”不能继续亮成第二个白色页签。
+      ? (state.workbenchTab === 'web'
+        && (state.browserPage === tab || Boolean(state.browserPage && state.browserPage.tabId === tab.tabId)))
+      : state.workbenchSplit
+        ? tab.kind === 'team' || tab.kind === 'file'
+        : state.workbenchTab === tab.kind
     button.classList.toggle('is-active', active)
     button.classList.toggle('is-draft', Boolean(tab.draft))
     button.setAttribute('aria-selected', active ? 'true' : 'false')
@@ -9935,22 +12496,44 @@ function renderWorkbenchTabs({ hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasT
     }
     list.append(button)
   }
+  // 当前页签落在可视区外时只滚动标签条本身，避免整页横向移动，
+  // 也避免标签数量减少后保留旧滚动位置，把第一个页签裁成半截。
+  requestAnimationFrame(syncWorkbenchTabStrip)
+}
+
+function syncWorkbenchTabStrip() {
+  const list = $('#workbench-tab-list')
+  if (!list) return
   const active = list.querySelector('.workbench-tab.is-active')
-  active?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  if (list.scrollWidth <= list.clientWidth + 1) {
+    list.scrollLeft = 0
+    return
+  }
+  if (!active) return
+  const left = active.offsetLeft
+  const right = left + active.offsetWidth
+  const viewLeft = list.scrollLeft
+  const viewRight = viewLeft + list.clientWidth
+  if (left < viewLeft + 4) list.scrollLeft = Math.max(0, left - 4)
+  else if (right > viewRight - 4) list.scrollLeft = Math.min(list.scrollWidth - list.clientWidth, right - list.clientWidth + 4)
 }
 
 function workbenchLayoutStateSignature() {
   return [
     state.view,
     state.mode,
+    state.projectHomeOpen ? '1' : '0',
+    state.sessionId || '',
     state.agentRuns.size,
     state.teamTabOpen ? '1' : '0',
+    state.teamTabDismissed ? '1' : '0',
     Boolean(state.filePreview),
     state.cloudSpaceOpen ? '1' : '0',
     state.cloudSpacePath,
     state.cloudSpaceLoading ? '1' : '0',
     state.cloudSpaceError,
     Boolean(state.permOpen),
+    state.taskPaneOpen ? '1' : '0',
     state.terminalOpen ? '1' : '0',
     state.terminalSessionId,
     state.terminalStatus,
@@ -9960,6 +12543,7 @@ function workbenchLayoutStateSignature() {
     state.browserPage?.pageId || '',
     state.browserPaused ? '1' : '0',
     state.workbenchCollapsed ? '1' : '0',
+    state.workbenchClosed ? '1' : '0',
     state.workbenchSplit ? '1' : '0',
     state.workbenchTab,
     state.permRequests.todo.length,
@@ -10042,6 +12626,7 @@ function currentWorkbenchShell() {
     filePreviewId: String(state.filePreview?.id || ''),
     filePreviewSplit: Boolean(state.filePreview) && state.mode === 'chat',
     workbenchTab: String(state.workbenchTab || 'web'),
+    workbenchClosed: Boolean(state.workbenchClosed),
     workbenchCollapsed: Boolean(state.workbenchCollapsed),
     workbenchSplit: Boolean(state.workbenchSplit),
     terminalOpen: Boolean(state.terminalOpen),
@@ -10059,8 +12644,9 @@ function emptyWorkbenchShell() {
     permOpen: false,
     filePreviewId: '',
     filePreviewSplit: true,
-    workbenchTab: 'web',
-    workbenchCollapsed: false,
+    workbenchTab: 'summary',
+    workbenchClosed: false,
+    workbenchCollapsed: true,
     workbenchSplit: false,
     terminalOpen: false,
     terminalSessionId: '',
@@ -10070,12 +12656,19 @@ function emptyWorkbenchShell() {
 }
 
 function readSavedWorkbenchShell(saved) {
-  if (saved?.shell && typeof saved.shell === 'object') return { ...emptyWorkbenchShell(), ...saved.shell }
+  if (saved?.shell && typeof saved.shell === 'object') {
+    const shell = { ...emptyWorkbenchShell(), ...saved.shell }
+    // 摘要作为默认右栏时始终从收起态进入；网页、文件、终端等显式打开的标签仍按上次状态恢复。
+    const noOtherPane = !shell.teamTabOpen && !shell.cloudSpaceOpen && !shell.permOpen && !shell.filePreviewId && !shell.terminalOpen
+    const emptyWeb = shell.workbenchTab === 'web' && !(Array.isArray(saved?.tabs) && saved.tabs.length)
+    if (noOtherPane && (shell.workbenchTab === 'summary' || emptyWeb)) shell.workbenchCollapsed = true
+    return shell
+  }
   // 兼容第三轮的旧快照：当时只存了网页标签和激活标签类型。
   return {
     ...emptyWorkbenchShell(),
-    workbenchTab: String(saved?.workbenchTab || 'web'),
-    workbenchCollapsed: Boolean(saved?.workbenchCollapsed),
+    workbenchTab: String(saved?.workbenchTab || 'summary'),
+    workbenchCollapsed: saved?.workbenchTab === 'summary' || !saved?.workbenchTab ? true : Boolean(saved?.workbenchCollapsed),
     workbenchSplit: Boolean(saved?.workbenchSplit),
   }
 }
@@ -10088,6 +12681,7 @@ function applyWorkbenchShell(shell) {
   state.cloudSpaceError = ''
   state.teamTabOpen = Boolean(next.teamTabOpen)
   state.permOpen = Boolean(next.permOpen)
+  state.workbenchClosed = Boolean(next.workbenchClosed)
   state.workbenchCollapsed = Boolean(next.workbenchCollapsed)
   state.workbenchSplit = Boolean(next.workbenchSplit)
   state.terminalOpen = Boolean(next.terminalOpen)
@@ -10136,10 +12730,12 @@ function clearWorkbenchShell() {
   state.cloudSpaceLoading = false
   state.cloudSpaceError = ''
   state.teamTabOpen = false
+  state.teamTabDismissed = false
   state.permOpen = false
-  state.workbenchCollapsed = false
+  state.workbenchClosed = false
+  state.workbenchCollapsed = true
   state.workbenchSplit = false
-  state.workbenchTab = 'web'
+  state.workbenchTab = 'summary'
   state.terminalOpen = false
   state.terminalSessionId = ''
   state.terminalPid = 0
@@ -10326,9 +12922,12 @@ async function restoreBrowserTabsForSession(sessionId) {
     if (!tab?.tabId) continue
     if (tab.draft) {
       // 正式会话里保留用户手动开的空白标签页；刷新后按本地快照补回。
-      if (state.browserTabs.some((item) => item.tabId === tab.tabId)) continue
+      // 旧版本恢复时会沿用重复的 browser_tab_N，这里给重复草稿补一个新编号，
+      // 否则两条草稿会被同时判成当前页，关闭按钮也会关错标签。
+      let tabId = String(tab.tabId)
+      if (state.browserTabs.some((item) => item.tabId === tabId)) tabId = newBrowserTabId()
       state.browserTabs.push({
-        tabId: String(tab.tabId),
+        tabId,
         pageId: '',
         sessionId: target,
         native: false,
@@ -10403,22 +13002,804 @@ async function restoreBrowserTabs() {
   await restoreBrowserTabsForSession(browserTabsScopeSessionId || state.sessionId || '')
 }
 
+function summaryTaskStatusText(status) {
+  return {
+    pending: '待开始',
+    running: '执行中',
+    paused: '已暂停',
+    completed: '已完成',
+    failed: '失败',
+    cancelled: '已取消',
+  }[status] || '工作任务'
+}
+
+function summaryTaskStatusTone(status) {
+  if (status === 'completed') return 'is-done'
+  if (status === 'running') return 'is-running'
+  if (status === 'paused') return 'is-paused'
+  if (status === 'failed' || status === 'cancelled') return 'is-bad'
+  return 'is-idle'
+}
+
+const SUMMARY_SECTION_VISIBLE_LIMIT = 5
+const SUMMARY_COLLAPSE_STORAGE_KEY = 'eab.summary.collapsed.v1'
+const SUMMARY_CHEVRON_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+const SUMMARY_PLUS_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>'
+const SUMMARY_MEMORY_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.2 4.2a2.2 2.2 0 0 1 3.7-1.4 2.2 2.2 0 0 1 3.7 1.4 2 2 0 0 1 .8 3.5 2 2 0 0 1-.8 3.4 2.2 2.2 0 0 1-3.7 1.4 2.2 2.2 0 0 1-3.7-1.4 2 2 0 0 1-.8-3.4 2 2 0 0 1 .8-3.5Z" fill="none" stroke="currentColor" stroke-width="1.15"/><path d="M8 4.1v7.8M5.4 6.2h1.8M8.8 6.2h1.8M5.4 9.4h1.8M8.8 9.4h1.8" fill="none" stroke="currentColor" stroke-width="1.05" stroke-linecap="round"/></svg>'
+const SUMMARY_TERMINAL_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.8" width="12" height="10.4" rx="2" fill="none" stroke="currentColor" stroke-width="1.15"/><path d="m4.6 6.2 1.7 1.8-1.7 1.8M8 9.9h3.2" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+const SUMMARY_TASK_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.2" width="11" height="11.6" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.15"/><path d="M5 5.2h6M5 8h6M5 10.8h3.5" fill="none" stroke="currentColor" stroke-width="1.05" stroke-linecap="round"/></svg>'
+
+function summaryFileBadge(name) {
+  const raw = String(name || '')
+  const ext = raw.includes('.') ? raw.split('.').pop()?.toLowerCase() || '' : ''
+  const labelMap = {
+    md: 'M', markdown: 'M', txt: 'TXT', json: '{}', js: 'JS', mjs: 'JS', cjs: 'JS',
+    ts: 'TS', tsx: 'TS', jsx: 'JS', html: 'H', css: 'C', csv: 'CSV',
+    png: 'IMG', jpg: 'IMG', jpeg: 'IMG', webp: 'IMG', gif: 'GIF', svg: 'SVG',
+    pdf: 'PDF', doc: 'DOC', docx: 'DOC', xls: 'XLS', xlsx: 'XLS', ppt: 'PPT', pptx: 'PPT',
+    zip: 'ZIP', rar: 'ZIP', '7z': 'ZIP', mp4: 'VID', mov: 'VID', mp3: 'AUD', wav: 'AUD',
+  }
+  const toneMap = {
+    md: 'is-doc', txt: 'is-doc', pdf: 'is-pdf', doc: 'is-doc', docx: 'is-doc',
+    xls: 'is-sheet', xlsx: 'is-sheet', csv: 'is-sheet', ppt: 'is-ppt', pptx: 'is-ppt',
+    png: 'is-image', jpg: 'is-image', jpeg: 'is-image', webp: 'is-image', gif: 'is-image', svg: 'is-image',
+    js: 'is-code', mjs: 'is-code', cjs: 'is-code', ts: 'is-code', tsx: 'is-code', jsx: 'is-code', json: 'is-code', html: 'is-code', css: 'is-code',
+  }
+  const label = labelMap[ext] || (ext ? ext.slice(0, 3).toUpperCase() : '?')
+  return `<span class="summary-row-badge ${toneMap[ext] || 'is-file'}" aria-hidden="true">${esc(label)}</span>`
+}
+
+function summaryCollapsedStorageKey(sessionId) {
+  return `${SUMMARY_COLLAPSE_STORAGE_KEY}:${currentUserId() || 'anon'}:${String(sessionId || '')}`
+}
+
+function summaryCollapsedMap(sessionId) {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(summaryCollapsedStorageKey(sessionId)) || '{}')
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function summarySectionIsCollapsed(sessionId, key, fallback) {
+  const map = summaryCollapsedMap(sessionId)
+  return Object.prototype.hasOwnProperty.call(map, key) ? Boolean(map[key]) : Boolean(fallback)
+}
+
+function setSummarySectionCollapsed(sessionId, key, collapsed) {
+  try {
+    const map = summaryCollapsedMap(sessionId)
+    map[key] = Boolean(collapsed)
+    localStorage.setItem(summaryCollapsedStorageKey(sessionId), JSON.stringify(map))
+  } catch {
+    // 本地存储不可用时只影响记忆折叠状态，不阻塞摘要。
+  }
+}
+
+function summaryRunStatusText(status) {
+  return {
+    running: '运行中',
+    waiting: '等待回复',
+    done: '已完成',
+    succeeded: '已完成',
+    failed: '失败',
+    cancelled: '已取消',
+    paused: '已暂停',
+    queued: '排队中',
+  }[status] || '进行中'
+}
+
+function summarySectionHtml(sessionId, section) {
+  const { key, title, rows, action = '', note = '', defaultCollapsed = false } = section
+  if (!rows.length) return ''
+  const collapsed = summarySectionIsCollapsed(sessionId, key, defaultCollapsed)
+  const expanded = Boolean(state.sessionSummaryMore[key])
+  const visible = expanded ? rows : rows.slice(0, SUMMARY_SECTION_VISIBLE_LIMIT)
+  const bodyId = `summary-section-body-${key}`
+  return `<section class="summary-section" data-summary-section="${esc(key)}">
+    <div class="summary-section-head">
+      <button class="summary-section-toggle" type="button" data-summary-toggle-section="${esc(key)}" aria-expanded="${collapsed ? 'false' : 'true'}" aria-controls="${bodyId}">
+        <span>${esc(title)}</span>
+        <span class="summary-section-chevron" aria-hidden="true">${SUMMARY_CHEVRON_ICON}</span>
+      </button>
+      ${action}
+    </div>
+    <div class="summary-section-body" id="${bodyId}"${collapsed ? ' hidden' : ''}>
+      ${visible.join('')}
+      ${rows.length > SUMMARY_SECTION_VISIBLE_LIMIT
+        ? `<button class="summary-section-more" type="button" data-summary-more="${esc(key)}" aria-expanded="${expanded ? 'true' : 'false'}">${expanded ? '收起' : '查看更多'}</button>`
+        : ''}
+      ${note ? `<div class="summary-section-note">${esc(note)}</div>` : ''}
+    </div>
+  </section>`
+}
+
+function summaryMemoryRow(memory) {
+  const content = String(memory.content || memory.excerpt || '').trim()
+  return `<button class="summary-row" type="button" data-summary-memory="${esc(memory.id || '')}" title="${esc(content)}">
+    <span class="summary-row-icon is-memory" aria-hidden="true">${SUMMARY_MEMORY_ICON}</span>
+    <span class="summary-row-title">${esc(content)}</span>
+  </button>`
+}
+
+function summaryArtifactSummaryRow(artifact) {
+  const name = artifact.name || String(artifact.relPath || artifact.fileId || '').split('/').pop() || '未命名产物'
+  return `<button class="summary-row" type="button" data-summary-artifact data-file-id="${esc(artifact.fileId || '')}" data-rel-path="${esc(artifact.relPath || '')}" title="${esc(name)}">
+    ${summaryFileBadge(name)}
+    <span class="summary-row-title">${esc(name)}</span>
+  </button>`
+}
+
+function summaryResourceRow(resource) {
+  const name = attachmentDisplayName(resource)
+  const preview = isRasterImageAttachment(resource) ? attachmentPreviewUrl(resource) : ''
+  return `<button class="summary-row" type="button" data-summary-resource data-file-id="${esc(resource.workspaceFileId || '')}" data-preview-url="${esc(preview)}" data-resource-name="${esc(name)}" title="${esc(name)}">
+    ${preview ? `<span class="summary-row-thumb"><img src="${esc(preview)}" alt="" loading="lazy" decoding="async"></span>` : summaryFileBadge(name)}
+    <span class="summary-row-title">${esc(name)}</span>
+  </button>`
+}
+
+function summaryRunRow(run) {
+  const title = run.title || run.name || run.key || run.role || '子 Agent'
+  return `<button class="summary-row" type="button" data-summary-run="${esc(run.childId || run.id || '')}" title="${esc(`${title} · ${summaryRunStatusText(run.status)}`)}">
+    <span class="summary-row-icon is-run" aria-hidden="true">${SUMMARY_TERMINAL_ICON}</span>
+    <span class="summary-row-title">${esc(title)}</span>
+    <span class="summary-run-dot ${run.status === 'running' ? 'is-running' : run.status === 'failed' ? 'is-bad' : ''}" aria-hidden="true"></span>
+  </button>`
+}
+
+function summaryTaskRow(task, stepDone, stepTotal, taskCount) {
+  const meta = stepTotal > 0
+    ? `${stepDone}/${stepTotal} 步`
+    : taskCount > 1 ? `本会话 ${taskCount} 个任务` : summaryTaskStatusText(task.status)
+  return `<button class="summary-row" type="button" data-summary-task title="${esc(task.title || '工作任务')}">
+    <span class="summary-row-icon is-task" aria-hidden="true">${SUMMARY_TASK_ICON}</span>
+    <span class="summary-row-title">${esc(task.title || '工作任务')}</span>
+    <span class="summary-row-side ${summaryTaskStatusTone(task.status)}">${esc(meta)}</span>
+  </button>`
+}
+
+function summarySkillRow(skill) {
+  const name = skill.name || skill.id || '技能'
+  return `<button class="summary-row" type="button" data-summary-skill="${esc(skill.id || '')}" title="${esc(name)}">
+    <span class="summary-row-skill" aria-hidden="true">${esc(String(name).slice(0, 1).toUpperCase())}</span>
+    <span class="summary-row-title">${esc(name)}</span>
+  </button>`
+}
+
+function summaryRecentFileRow(file) {
+  const name = file.name || String(file.relPath || '').split('/').pop() || '未命名文件'
+  return `<button class="summary-row" type="button" data-summary-file="${esc(file.id || file.fileId || '')}" data-rel-path="${esc(file.relPath || file.path || '')}" title="${esc(name)}">
+    ${summaryFileBadge(name)}
+    <span class="summary-row-title">${esc(name)}</span>
+  </button>`
+}
+
+function renderSessionSummary() {
+  const body = $('#summary-pane-body')
+  if (!body) return
+  const session = sessionById(state.sessionId)
+  if (!session) {
+    body.innerHTML = '<div class="summary-empty"><strong>当前对话还没有内容</strong><p>开始对话后，这里会汇总相关记忆、对话产物、对话资源和最近文件。</p></div>'
+    return
+  }
+  if (state.sessionSummaryLoading && state.sessionSummarySessionId === session.id) {
+    body.innerHTML = '<div class="summary-loading"><i></i><span>正在读取对话摘要…</span></div>'
+    return
+  }
+  const baseTask = session.workTask || null
+  const task = state.sessionSummaryTask ? { ...(baseTask || {}), ...state.sessionSummaryTask } : baseTask
+  const tasks = state.sessionSummaryTasks || []
+  const artifacts = state.sessionSummaryArtifacts || []
+  const memories = state.sessionSummaryMemories || []
+  const resources = state.sessionSummaryResources || []
+  const skills = state.sessionSummarySkills || []
+  const runs = [...state.agentRuns.values()]
+    .filter((run) => String(run.childId || '').startsWith(`${session.id}:`) || String(run.sessionId || '') === session.id)
+    .sort((a, b) => {
+      const active = Number(b.status === 'running') - Number(a.status === 'running')
+      return active || Number(b.updatedAt || 0) - Number(a.updatedAt || 0)
+    })
+  const files = (state.files || [])
+    .filter((file) => !file?.workspaceKind || file.workspaceKind === 'file')
+    .slice()
+    .sort((a, b) => Number(b.updatedAt || b.createdAt || b.mtime || 0) - Number(a.updatedAt || a.createdAt || a.mtime || 0))
+  const stepDone = Number(task?.stepDone || task?.progress?.stepDone || baseTask?.stepDone || baseTask?.progress?.stepDone || 0)
+  const stepTotal = Number(task?.stepTotal || task?.progress?.stepTotal || baseTask?.stepTotal || baseTask?.progress?.stepTotal || 0)
+
+  const sections = [
+    {
+      key: 'memories',
+      title: '相关记忆',
+      rows: memories.map(summaryMemoryRow),
+      note: state.sessionSummaryMemoryFallback ? '当前对话未召回记忆，展示最近有效的个人记忆' : '',
+      defaultCollapsed: false,
+    },
+    {
+      key: 'artifacts',
+      title: '对话产物',
+      rows: artifacts.map(summaryArtifactSummaryRow),
+      action: `<button class="summary-section-action" type="button" data-summary-create aria-haspopup="menu" aria-expanded="false" title="创建" aria-label="创建">${SUMMARY_PLUS_ICON}</button>`,
+      note: '仅展示当前对话产生的产物',
+      defaultCollapsed: false,
+    },
+    {
+      key: 'resources',
+      title: '对话资源',
+      rows: resources.map(summaryResourceRow),
+      defaultCollapsed: false,
+    },
+    {
+      key: 'runs',
+      title: '后台任务',
+      rows: runs.map(summaryRunRow),
+      defaultCollapsed: false,
+    },
+    {
+      key: 'plans',
+      title: '任务规划',
+      rows: task ? [summaryTaskRow(task, stepDone, stepTotal, tasks.length)] : [],
+      defaultCollapsed: false,
+    },
+    {
+      key: 'skills',
+      title: '技能',
+      rows: skills.map(summarySkillRow),
+      defaultCollapsed: false,
+    },
+    {
+      key: 'recentFiles',
+      title: '最近文件',
+      rows: files.map(summaryRecentFileRow),
+      defaultCollapsed: true,
+    },
+  ].map((section) => summarySectionHtml(session.id, section)).join('')
+
+  body.innerHTML = `${state.sessionSummaryError ? `<div class="summary-error">${esc(state.sessionSummaryError)}</div>` : ''}${sections || '<div class="summary-empty"><strong>当前对话还没有摘要内容</strong><p>上传文件、创建产物或开始任务后，这里会自动汇总。</p></div>'}`
+}
+
+function summaryRecallHitsFromMessages(messages) {
+  const hits = new Map()
+  for (const message of [...messages].reverse()) {
+    const memoryHits = message?.meta?.longTermMemoryRecall
+    if (!Array.isArray(memoryHits)) continue
+    for (const hit of memoryHits) {
+      const id = String(hit?.id || '')
+      if (!id || hits.has(id)) continue
+      const content = String(hit.excerpt || '').trim()
+      if (!content) continue
+      hits.set(id, {
+        id,
+        content,
+        memoryTypeLabel: String(hit.memoryTypeLabel || hit.memoryType || '记忆'),
+        createdAt: '',
+        source: 'auto',
+      })
+    }
+  }
+  return [...hits.values()]
+}
+
+function summaryResourcesFromMessages(messages) {
+  const resources = new Map()
+  for (const message of [...messages].reverse()) {
+    if (message?.role !== 'user') continue
+    const attachments = message?.meta?.attachments
+    if (!Array.isArray(attachments)) continue
+    for (const attachment of attachments) {
+      const fileId = String(attachment?.workspaceFileId || '').trim()
+      if (!fileId || resources.has(fileId)) continue
+      if (['deleted', 'missing', 'forbidden', 'pending', 'unsaved'].includes(String(attachment?.workspaceStatus || ''))) continue
+      resources.set(fileId, { ...attachment, workspaceFileId: fileId })
+    }
+  }
+  return [...resources.values()]
+}
+
+async function loadSessionSummary(sessionId = state.sessionId, options = {}) {
+  const id = String(sessionId || '')
+  if (!id) {
+    state.sessionSummarySessionId = ''
+    state.sessionSummaryTasks = []
+    state.sessionSummaryTask = null
+    state.sessionSummaryArtifacts = []
+    state.sessionSummaryMemories = []
+    state.sessionSummaryMemoryFallback = false
+    state.sessionSummaryResources = []
+    state.sessionSummarySkills = []
+    state.sessionSummaryMore = {}
+    state.sessionSummaryError = ''
+    renderSessionSummary()
+    return
+  }
+  if (!options.force && state.sessionSummarySessionId === id && Date.now() - state.sessionSummaryLoadedAt < 15_000) {
+    renderSessionSummary()
+    return
+  }
+  if (state.sessionSummarySessionId !== id) state.sessionSummaryMore = {}
+  state.sessionSummarySessionId = id
+  state.sessionSummaryLoading = true
+  state.sessionSummaryError = ''
+  renderSessionSummary()
+  try {
+    const tasksData = await api(`/api/work-tasks?sessionId=${encodeURIComponent(id)}&limit=50`).catch(() => null)
+    const tasks = Array.isArray(tasksData?.tasks) ? tasksData.tasks.slice() : []
+    tasks.sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0))
+    const task = tasksData?.task || tasks[0] || null
+
+    const [messagesResult, memoriesResult, skillsResult, detailResult] = await Promise.allSettled([
+      api(qsAppend(`/api/chat/sessions/${encodeURIComponent(id)}/messages?limit=100`)),
+      api(qsAppend('/api/memories?status=active')),
+      api(qsAppend('/api/my/skills')),
+      task?.id ? api(`/api/work-tasks/${encodeURIComponent(task.id)}?events=0&runs=0`) : Promise.resolve(null),
+    ])
+    if (state.sessionId !== id) return
+
+    const messages = messagesResult.status === 'fulfilled' && Array.isArray(messagesResult.value?.messages)
+      ? messagesResult.value.messages
+      : []
+    const modules = memoriesResult.status === 'fulfilled' && Array.isArray(memoriesResult.value?.memories)
+      ? memoriesResult.value.memories
+      : []
+    const memoryMap = new Map(modules.map((memory) => [String(memory.id || ''), memory]))
+    const recallHits = summaryRecallHitsFromMessages(messages)
+    const fallbackMemories = modules
+      .filter((memory) => memory?.confirmed !== false && String(memory?.content || '').trim())
+      .sort((a, b) => {
+        const recalled = String(b.lastRecalledAt || '').localeCompare(String(a.lastRecalledAt || ''))
+        return recalled || String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      })
+      .slice(0, 5)
+
+    state.sessionSummaryTasks = tasks
+    state.sessionSummaryTask = detailResult.status === 'fulfilled' ? (detailResult.value?.task || task) : task
+    state.sessionSummaryArtifacts = detailResult.status === 'fulfilled' && Array.isArray(detailResult.value?.artifacts)
+      ? detailResult.value.artifacts
+      : []
+    state.sessionSummaryMemories = recallHits.length
+      ? recallHits.slice(0, 5).map((hit) => {
+          const memory = memoryMap.get(hit.id)
+          return {
+            ...hit,
+            content: memory?.content || hit.content,
+            memoryTypeLabel: memory?.memoryTypeLabel || hit.memoryTypeLabel,
+            createdAt: memory?.createdAt || '',
+            source: memory?.source || hit.source,
+          }
+        })
+      : fallbackMemories.map((memory) => ({
+          id: String(memory.id || ''),
+          content: String(memory.content || ''),
+          memoryTypeLabel: String(memory.memoryTypeLabel || memory.memoryType || '记忆'),
+          createdAt: memory.createdAt || '',
+          source: memory.source || 'manual',
+        }))
+    state.sessionSummaryMemoryFallback = !recallHits.length && fallbackMemories.length > 0
+    state.sessionSummaryResources = summaryResourcesFromMessages(messages)
+    state.sessionSummarySkills = skillsResult.status === 'fulfilled' && Array.isArray(skillsResult.value?.skills)
+      ? skillsResult.value.skills.filter((skill) => skill.enabled && skill.valid).slice(0, 20)
+      : []
+    state.sessionSummaryLoadedAt = Date.now()
+  } catch (error) {
+    if (state.sessionId === id) state.sessionSummaryError = error.message || '读取对话摘要失败'
+  } finally {
+    if (state.sessionSummarySessionId === id) {
+      state.sessionSummaryLoading = false
+      renderSessionSummary()
+    }
+  }
+}
+
+let summaryCreateMenuTrigger = null
+let summaryMemoryTrigger = null
+
+function formatSummaryMemoryTime(memory) {
+  const parsed = Date.parse(String(memory.createdAt || ''))
+  return Number.isFinite(parsed) ? fmtSessionTime(parsed) : ''
+}
+
+function hideSummaryCreateMenu(options = {}) {
+  const menu = $('#summary-create-menu')
+  if (!menu) return
+  menu.hidden = true
+  if (summaryCreateMenuTrigger) {
+    summaryCreateMenuTrigger.setAttribute('aria-expanded', 'false')
+    if (options.focus && summaryCreateMenuTrigger.isConnected) summaryCreateMenuTrigger.focus({ preventScroll: true })
+  }
+  summaryCreateMenuTrigger = null
+}
+
+function showSummaryCreateMenu(trigger) {
+  const menu = $('#summary-create-menu')
+  if (!menu || !trigger) return
+  hideSummaryMemoryPopover()
+  summaryCreateMenuTrigger = trigger
+  trigger.setAttribute('aria-expanded', 'true')
+  menu.hidden = false
+  const box = menu.getBoundingClientRect()
+  const anchor = trigger.getBoundingClientRect()
+  const left = Math.min(Math.max(8, anchor.right - box.width), window.innerWidth - box.width - 8)
+  const top = Math.min(anchor.bottom + 6, window.innerHeight - box.height - 8)
+  menu.style.left = `${left}px`
+  menu.style.top = `${top}px`
+  menu.querySelector('[role="menuitem"]')?.focus({ preventScroll: true })
+}
+
+function hideSummaryMemoryPopover(options = {}) {
+  const popover = $('#summary-memory-popover')
+  if (!popover) return
+  popover.hidden = true
+  if (summaryMemoryTrigger && options.focus && summaryMemoryTrigger.isConnected) {
+    summaryMemoryTrigger.focus({ preventScroll: true })
+  }
+  summaryMemoryTrigger = null
+}
+
+function showSummaryMemoryPopover(trigger, memory) {
+  const popover = $('#summary-memory-popover')
+  if (!popover || !memory) return
+  hideSummaryCreateMenu()
+  summaryMemoryTrigger = trigger
+  const meta = [memory.memoryTypeLabel, memory.source === 'auto' ? '对话中自动使用' : '个人记忆', formatSummaryMemoryTime(memory)]
+    .filter(Boolean)
+    .join(' · ')
+  popover.innerHTML = `<div class="summary-memory-head">
+      <span class="summary-memory-icon" aria-hidden="true">${SUMMARY_MEMORY_ICON}</span>
+      <strong>相关记忆</strong>
+      <button class="summary-memory-close" type="button" data-summary-memory-close aria-label="关闭记忆详情">×</button>
+    </div>
+    <div class="summary-memory-body">${esc(memory.content || '')}</div>
+    <div class="summary-memory-meta">${esc(meta)}</div>`
+  popover.hidden = false
+  const box = popover.getBoundingClientRect()
+  const anchor = trigger.getBoundingClientRect()
+  const left = Math.min(Math.max(8, anchor.left - 8), window.innerWidth - box.width - 8)
+  const above = anchor.top - box.height - 7
+  const top = above >= 8 ? above : Math.min(anchor.bottom + 7, window.innerHeight - box.height - 8)
+  popover.style.left = `${left}px`
+  popover.style.top = `${top}px`
+  popover.querySelector('[data-summary-memory-close]')?.focus({ preventScroll: true })
+}
+
+function runSummaryCreateAction(action) {
+  if (action === 'web') {
+    newBrowserTabFromToolbar()
+    return
+  }
+  if (action === 'local') {
+    $('#file-any')?.click()
+    return
+  }
+  if (action === 'library') {
+    openCloudSpacePane()
+    return
+  }
+  if (action === 'terminal') {
+    void openTerminalPane()
+  }
+}
+
+function bindSummaryPane() {
+  const pane = $('#summary-pane')
+  if (!pane || pane.dataset.bound) return
+  pane.dataset.bound = '1'
+  $('#summary-refresh')?.addEventListener('click', () => void loadSessionSummary(state.sessionId, { force: true }))
+  $('#summary-collapse')?.addEventListener('click', () => {
+    setWorkbenchCollapsed(true)
+    const focusTarget = state.browserTabs.length ? $('#chat-new-tab') : $('#workbench-restore')
+    focusTarget?.focus()
+  })
+  $('#workbench-open-web')?.addEventListener('click', () => {
+    const current = state.browserPage && state.browserTabs.some((tab) => tab.tabId === state.browserPage.tabId)
+      ? state.browserPage
+      : state.browserTabs[state.browserTabs.length - 1]
+    if (current) activateBrowserTab(current.tabId)
+    else newBrowserTabFromToolbar()
+  })
+  $('#summary-pane-body')?.addEventListener('click', (event) => {
+    const toggle = event.target.closest('[data-summary-toggle-section]')
+    if (toggle) {
+      const key = toggle.dataset.summaryToggleSection
+      const collapsed = toggle.getAttribute('aria-expanded') === 'true'
+      hideSummaryCreateMenu()
+      hideSummaryMemoryPopover()
+      setSummarySectionCollapsed(state.sessionId, key, collapsed)
+      renderSessionSummary()
+      requestAnimationFrame(() => {
+        const next = document.querySelector(`[data-summary-toggle-section="${CSS.escape(key)}"]`)
+        next?.focus({ preventScroll: true })
+      })
+      return
+    }
+    const more = event.target.closest('[data-summary-more]')
+    if (more) {
+      const key = more.dataset.summaryMore
+      state.sessionSummaryMore[key] = !state.sessionSummaryMore[key]
+      renderSessionSummary()
+      requestAnimationFrame(() => {
+        const next = document.querySelector(`[data-summary-more="${CSS.escape(key)}"]`)
+        next?.focus({ preventScroll: true })
+      })
+      return
+    }
+    const create = event.target.closest('[data-summary-create]')
+    if (create) {
+      event.preventDefault()
+      event.stopPropagation()
+      const alreadyOpen = !$('#summary-create-menu')?.hidden && summaryCreateMenuTrigger === create
+      hideSummaryCreateMenu()
+      if (!alreadyOpen) showSummaryCreateMenu(create)
+      return
+    }
+    const memoryRow = event.target.closest('[data-summary-memory]')
+    if (memoryRow) {
+      const memory = (state.sessionSummaryMemories || []).find((item) => String(item.id || '') === memoryRow.dataset.summaryMemory)
+      if (memory) showSummaryMemoryPopover(memoryRow, memory)
+      return
+    }
+    const taskRow = event.target.closest('[data-summary-task]')
+    if (taskRow) {
+      if (!$('#task-pane')?.hidden) return
+      window.dispatchEvent(new CustomEvent('eab:task-pane', { detail: { open: true, sessionId: state.sessionId } }))
+      return
+    }
+    const artifact = event.target.closest('[data-summary-artifact]')
+    if (artifact) {
+      const fileId = artifact.dataset.fileId
+      const relPath = artifact.dataset.relPath
+      if (fileId) window.dispatchEvent(new CustomEvent('eab:task-open-artifact', { detail: { fileId, opener: artifact } }))
+      else if (relPath) window.dispatchEvent(new CustomEvent('eab:task-open-local', { detail: { relPath, opener: artifact } }))
+      return
+    }
+    const resource = event.target.closest('[data-summary-resource]')
+    if (resource) {
+      const previewUrl = resource.dataset.previewUrl
+      const fileId = resource.dataset.fileId
+      if (previewUrl) openImageLightbox(previewUrl, resource.dataset.resourceName || '图片')
+      else if (fileId) window.dispatchEvent(new CustomEvent('eab:task-open-artifact', { detail: { fileId, opener: resource } }))
+      return
+    }
+    const runRow = event.target.closest('[data-summary-run]')
+    if (runRow) {
+      openWorkbenchKind('team')
+      return
+    }
+    const skillRow = event.target.closest('[data-summary-skill]')
+    if (skillRow) {
+      state.skillSelected = skillRow.dataset.summarySkill || null
+      openPluginsPage('skills', skillRow)
+      return
+    }
+    const file = event.target.closest('[data-summary-file]')
+    if (file && !file.disabled) {
+      const fileId = file.dataset.summaryFile
+      const relPath = file.dataset.relPath
+      if (fileId) window.dispatchEvent(new CustomEvent('eab:task-open-artifact', { detail: { fileId, opener: file } }))
+      else if (relPath) window.dispatchEvent(new CustomEvent('eab:task-open-local', { detail: { relPath, opener: file } }))
+    }
+  })
+  $('#summary-create-menu')?.addEventListener('click', (event) => {
+    const item = event.target.closest('[data-summary-create-action]')
+    if (!item) return
+    event.preventDefault()
+    const action = item.dataset.summaryCreateAction
+    hideSummaryCreateMenu()
+    runSummaryCreateAction(action)
+  })
+  $('#summary-create-menu')?.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      hideSummaryCreateMenu({ focus: true })
+      return
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    const items = [...document.querySelectorAll('#summary-create-menu [role="menuitem"]')]
+    if (!items.length) return
+    event.preventDefault()
+    const index = items.indexOf(document.activeElement)
+    const next = event.key === 'ArrowDown'
+      ? items[(index + 1 + items.length) % items.length]
+      : items[(index - 1 + items.length) % items.length]
+    next?.focus({ preventScroll: true })
+  })
+  $('#summary-memory-popover')?.addEventListener('click', (event) => {
+    if (event.target.closest('[data-summary-memory-close]')) hideSummaryMemoryPopover({ focus: true })
+  })
+  document.addEventListener('click', (event) => {
+    if (summaryCreateMenuTrigger && !event.target.closest('#summary-create-menu') && !event.target.closest('[data-summary-create]')) {
+      hideSummaryCreateMenu()
+    }
+    if (!$('#summary-memory-popover')?.hidden && !event.target.closest('#summary-memory-popover') && !event.target.closest('[data-summary-memory]')) {
+      hideSummaryMemoryPopover()
+    }
+  })
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return
+    if (!$('#summary-create-menu')?.hidden) {
+      event.preventDefault()
+      hideSummaryCreateMenu({ focus: true })
+    } else if (!$('#summary-memory-popover')?.hidden) {
+      event.preventDefault()
+      hideSummaryMemoryPopover({ focus: true })
+    }
+  })
+}
+
+/** 任务详情只是当前会话的右栏标签；打开/关闭都不改变会话本身。 */
+function openTaskPane(options = {}) {
+  const session = sessionById(state.sessionId)
+  if (!session?.workTask) return false
+  state.taskPaneOpen = true
+  state.workbenchCollapsed = false
+  state.workbenchSplit = false
+  state.workbenchTab = 'task'
+  syncWorkbenchLayout(true)
+  window.dispatchEvent(new CustomEvent('eab:task-pane-show', { detail: { sessionId: session.id } }))
+  if (options.focus) $('#task-pane-close')?.focus()
+  return true
+}
+
+function closeTaskPane(options = {}) {
+  state.taskPaneOpen = false
+  if (state.workbenchTab === 'task') state.workbenchTab = nextWorkbenchTab()
+  syncWorkbenchLayout(true)
+  window.dispatchEvent(new CustomEvent('eab:task-pane-hide'))
+  if (options.focus) {
+    if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
+    else $('#workbench-dock')?.focus()
+  }
+}
+
+async function showTaskDetailForSession(sessionId) {
+  const id = String(sessionId || '')
+  if (!id) return
+  if (state.sessionId !== id) await openSession(id)
+  if (state.sessionId !== id) return
+  openTaskPane({ focus: true })
+}
+
+function nextWorkbenchTab() {
+  if (state.filePreview) return 'file'
+  if (state.teamTabOpen && !state.teamTabDismissed) return 'team'
+  if (state.cloudSpaceOpen) return 'cloud'
+  if (state.browserTabs.length > 0) return 'web'
+  if (state.permOpen) return 'perm'
+  return 'summary'
+}
+
+let chatHeadObserver = null
+
+/** 顶栏与右栏共用同一条 52px 横带：右栏展开时，右栏头占同一行的右侧列。 */
+function syncChatHeadLayout() {
+  const head = $('.chat-head')
+  const rail = $('#workbench-rail')
+  const railHead = $('#chat-head-rail')
+  const stage = $('#chat-stage')
+  if (!head || !rail || !railHead || !stage) return
+  const open = !rail.hidden && !rail.classList.contains('is-collapsed') && !isGlobalDrawerOpen()
+  head.classList.toggle('is-rail-open', open)
+  railHead.hidden = !open
+  const activeKind = $('.workbench-tab[data-workbench-kind].is-active')?.dataset.workbenchKind || state.workbenchTab || ''
+  railHead.dataset.workbenchMode = open ? activeKind : ''
+  const tabsEl = $('#workbench-tabs')
+  const summaryTabEl = $('.workbench-tab[data-workbench-kind="summary"]')
+  if (tabsEl) {
+    const summaryMode = activeKind === 'summary'
+    tabsEl.setAttribute('role', summaryMode ? 'presentation' : 'tablist')
+    tabsEl.setAttribute('aria-label', summaryMode ? '对话摘要' : '右侧工作台标签页')
+  }
+  if (summaryTabEl) {
+    if (activeKind === 'summary') {
+      summaryTabEl.setAttribute('role', 'heading')
+      summaryTabEl.setAttribute('aria-level', '2')
+      summaryTabEl.setAttribute('tabindex', '-1')
+      summaryTabEl.removeAttribute('aria-selected')
+    } else {
+      summaryTabEl.setAttribute('role', 'tab')
+      summaryTabEl.removeAttribute('aria-level')
+      summaryTabEl.removeAttribute('tabindex')
+      summaryTabEl.setAttribute('aria-selected', summaryTabEl.classList.contains('is-active') ? 'true' : 'false')
+    }
+  }
+  const inlineAdd = $('#workbench-add-inline')
+  if (inlineAdd) inlineAdd.hidden = !open || activeKind !== 'web'
+  const railAdd = $('#workbench-add')
+  if (railAdd) railAdd.hidden = !open || activeKind === 'web' || activeKind === 'summary'
+  syncSessionHistoryButtons()
+  if (open) {
+    const stageRect = stage.getBoundingClientRect()
+    const railRect = rail.getBoundingClientRect()
+    const width = Math.max(0, Math.round(stageRect.right - railRect.left))
+    head.style.setProperty('--workbench-head-width', `${width}px`)
+  } else {
+    head.style.setProperty('--workbench-head-width', '0px')
+  }
+
+  const inChat = state.view === 'chat' && state.mode === 'chat'
+  const collapsed = open === false && !rail.hidden
+  const more = $('#chat-more')
+  if (more) more.hidden = !inChat
+  const share = $('#chat-share')
+  if (share) {
+    share.hidden = !inChat || state.projectHomeOpen || !state.sessionId || state.historyMessageIds.size === 0
+  }
+  const summaryToggle = $('#chat-summary-toggle')
+  if (summaryToggle) {
+    // 豆包同款：主对话顶栏保留独立的“对话摘要”入口。
+    // 网页标签条里不放摘要；摘要关闭或被网页标签顶掉时，用户仍能从这里回到摘要。
+    const canOpenSummary = inChat && !state.projectHomeOpen && Boolean(state.sessionId) && activeKind !== 'summary'
+    summaryToggle.hidden = !canOpenSummary
+    summaryToggle.setAttribute('aria-expanded', canOpenSummary ? 'false' : 'true')
+  }
+  const newTab = $('#chat-new-tab')
+  if (newTab) {
+    // 右栏收起或关掉最后一个标签后，顶栏都保留新标签入口，不能只剩下摘要。
+    newTab.hidden = !inChat || state.projectHomeOpen || !(collapsed || state.workbenchClosed)
+    if (!newTab.hidden) {
+      const label = state.browserTabs.length ? '打开标签页' : '新建标签页'
+      newTab.title = `${label}（Ctrl+Shift+B）`
+      newTab.setAttribute('aria-label', label)
+    }
+  }
+  const summaryCollapse = $('#summary-collapse')
+  const summaryActive = Boolean($('.workbench-tab[data-workbench-kind="summary"].is-active'))
+  const openWeb = $('#workbench-open-web')
+  if (openWeb) {
+    openWeb.hidden = !open || activeKind !== 'summary'
+    const label = state.browserTabs.length ? '打开标签页' : '新建标签页'
+    openWeb.title = label
+    openWeb.setAttribute('aria-label', label)
+  }
+  if (summaryCollapse) {
+    summaryCollapse.hidden = !open || state.workbenchSplit || !summaryActive
+  }
+  const paneCollapse = $('#workbench-pane-collapse')
+  if (paneCollapse) {
+    paneCollapse.hidden = !open || summaryActive
+  }
+
+  if (!chatHeadObserver && typeof ResizeObserver !== 'undefined') {
+    chatHeadObserver = new ResizeObserver(() => syncChatHeadLayout())
+    chatHeadObserver.observe(rail)
+    chatHeadObserver.observe(stage)
+  }
+}
+
 function syncWorkbenchLayout(force = false) {
   const rail = $('#workbench-rail')
   const teamPane = $('#team-pane')
+  const summaryPane = $('#summary-pane')
   const webPane = $('#web-pane')
   const filePane = $('#file-pane')
   const permPane = $('#perm-pane')
   const cloudPane = $('#cloud-pane')
   const terminalPane = $('#terminal-pane')
+  const taskPane = $('#task-pane')
   const main = $('.chat-main')
-  if (!rail || !teamPane || !webPane || !filePane || !permPane || !cloudPane || !terminalPane || !main) return
+  if (!rail || !teamPane || !summaryPane || !webPane || !filePane || !permPane || !cloudPane || !terminalPane || !taskPane || !main) return
   const signature = workbenchLayoutStateSignature()
   if (!force && signature === workbenchLayoutSignature) return
   workbenchLayoutSignature = signature
+  bindSummaryPane()
 
   const inChat = state.mode === 'chat'
-  const hasTeam = inChat && (state.agentRuns.size > 0 || state.teamTabOpen)
+  // 用户重新打开任一标签或面板时，解除“关掉最后一个标签后右栏整体关闭”的临时状态。
+  if (
+    state.workbenchClosed
+    && (state.workbenchTab !== 'web'
+      || state.browserTabs.length > 0
+      || state.teamTabOpen
+      || Boolean(state.filePreview)
+      || state.permOpen
+      || state.cloudSpaceOpen
+      || state.taskPaneOpen
+      || state.terminalOpen)
+  ) {
+    state.workbenchClosed = false
+  }
+  // 没有运行中的子 Agent 时显示团队空状态，而不是拒绝打开并落回云空间。
+  const hasTeam = inChat && !state.teamTabDismissed && state.teamTabOpen
   // 工作台整页预览也复用同一个文件栏；只看对话模式会把它藏掉，导致 PDF/Office 预览只剩 DOM。
   const hasFile = Boolean(state.filePreview)
   // 云空间与审批可以在对话页作为分栏，也可以在独立页上作为右侧浮层抽屉打开。
@@ -10427,6 +13808,10 @@ function syncWorkbenchLayout(force = false) {
   const hasWeb = inChat && state.browserTabs.length > 0
   // 终端只属于桌面宿主；终端标签打开期间与网页标签并列在右栏。
   const hasTerminal = inChat && Boolean(desktopBrowserHost) && state.terminalOpen
+  // 任务详情不是独立页面，只是当前会话在右侧工作台里的一个标签。
+  const hasTask = inChat && state.taskPaneOpen && Boolean(sessionById(state.sessionId)?.workTask)
+  // 对话摘要是右栏常驻主视图；但关掉最后一个网页标签且没有其它面板时右栏应整体关闭。
+  const hasSummary = inChat && !state.projectHomeOpen && !state.workbenchClosed
 
   // 页面对象与标签条目保持同一份引用；刷新后若只有 pageId 没有标签，补一个。
   if (inChat && state.browserPage?.pageId && !browserTabIdForPage(state.browserPage.pageId)) {
@@ -10446,34 +13831,39 @@ function syncWorkbenchLayout(force = false) {
     state.browserPage = null
     stopBrowserFramePolling()
   }
-  const hasWorkbench = hasTeam || hasFile || hasPerm || hasWeb || hasCloud || hasTerminal
-  rail.hidden = !hasWorkbench
+  const hasWorkbench = hasSummary || hasTeam || hasFile || hasPerm || hasWeb || hasCloud || hasTerminal || hasTask
+  rail.hidden = state.projectHomeOpen || !hasWorkbench
   const collapsed = hasWorkbench && state.workbenchCollapsed
   rail.classList.toggle('is-collapsed', collapsed)
 
   // 当前面板没有内容时自动切到另一个，避免打开一个空白面板。
   const tabAvailable = (name) =>
-    name === 'team' ? hasTeam : name === 'web' ? hasWeb : name === 'file' ? hasFile : name === 'cloud' ? hasCloud : name === 'terminal' ? hasTerminal : hasPerm
+    name === 'summary' ? hasSummary : name === 'team' ? hasTeam : name === 'web' ? hasWeb : name === 'file' ? hasFile : name === 'cloud' ? hasCloud : name === 'terminal' ? hasTerminal : name === 'task' ? hasTask : hasPerm
   if (state.workbenchSplit && !(hasTeam && hasFile)) state.workbenchSplit = false
-  if (!tabAvailable(state.workbenchTab)) {
-    state.workbenchTab = hasTeam ? 'team' : hasCloud ? 'cloud' : hasWeb ? 'web' : hasTerminal ? 'terminal' : hasFile ? 'file' : hasPerm ? 'perm' : state.workbenchTab
+  if (!state.workbenchClosed && !tabAvailable(state.workbenchTab)) {
+    state.workbenchTab = hasTask ? 'task' : hasTeam ? 'team' : hasCloud ? 'cloud' : hasWeb ? 'web' : hasTerminal ? 'terminal' : hasFile ? 'file' : hasPerm ? 'perm' : 'summary'
   }
 
+  const showSummary = hasSummary && !state.workbenchSplit && state.workbenchTab === 'summary'
   const showTeam = hasTeam && (state.workbenchSplit || state.workbenchTab === 'team')
   const showWeb = hasWeb && !state.workbenchSplit && state.workbenchTab === 'web'
   const showFile = hasFile && (state.workbenchSplit || state.workbenchTab === 'file')
+  const showTask = hasTask && !state.workbenchSplit && state.workbenchTab === 'task'
   const showPerm = hasPerm && !state.workbenchSplit && state.workbenchTab === 'perm'
   const showCloud = hasCloud && !state.workbenchSplit && state.workbenchTab === 'cloud'
   const showTerminal = hasTerminal && !state.workbenchSplit && state.workbenchTab === 'terminal'
+  summaryPane.hidden = !showSummary
   teamPane.hidden = !showTeam
   webPane.hidden = !showWeb
   filePane.hidden = !showFile
+  taskPane.hidden = !showTask
   permPane.hidden = !showPerm
   cloudPane.hidden = !showCloud
   terminalPane.hidden = !showTerminal
   $('#workbench-body')?.classList.toggle('is-split', state.workbenchSplit && showTeam && showFile)
+  if (showSummary) renderSessionSummary()
 
-  renderWorkbenchTabs({ hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasTerminal })
+  renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasTerminal, hasTask })
   const split = $('#workbench-split')
   if (split) {
     split.hidden = !(hasTeam && hasFile)
@@ -10482,44 +13872,34 @@ function syncWorkbenchLayout(force = false) {
   }
   const restore = $('#workbench-restore')
   if (restore) {
-    restore.hidden = !collapsed
+    // 网页标签没有关闭时，顶栏只保留加号：点击加号直接回到现有标签，
+    // 不再额外显示一个“展开网页”的图标。
+    restore.hidden = !collapsed || hasWeb
     restore.setAttribute('aria-expanded', collapsed ? 'false' : 'true')
-    const restoreLabel = $('#workbench-restore-label')
-    if (restoreLabel) {
-      restoreLabel.textContent =
-        state.workbenchTab === 'web' && hasWeb
-          ? '网页'
-          : state.workbenchTab === 'cloud' && hasCloud
-            ? '云空间'
-            : state.workbenchTab === 'perm' && hasPerm
-              ? '审批'
-              : state.workbenchTab === 'terminal' && hasTerminal
-                ? '终端'
-                : state.workbenchTab === 'file' && hasFile
-                  ? '文件'
-                  : '团队'
-    }
-    const restoreCount = $('#workbench-restore-count')
-    if (restoreCount) {
-      const total =
-        state.workbenchTab === 'web' && hasWeb
-          ? state.browserTabs.length
-          : state.workbenchTab === 'cloud' && hasCloud
-            ? state.files.length
-            : state.workbenchTab === 'perm' && hasPerm
-              ? state.permRequests.todo.length
-              : state.workbenchTab === 'terminal' && hasTerminal
-                ? 0
-                : state.agentRuns.size
-      restoreCount.hidden = total === 0
-      restoreCount.textContent = String(total)
-    }
+    const restoreLabel =
+      state.workbenchTab === 'summary' && hasSummary
+        ? '摘要'
+        : state.workbenchTab === 'task' && hasTask
+          ? '任务'
+          : state.workbenchTab === 'web' && hasWeb
+            ? '网页'
+            : state.workbenchTab === 'cloud' && hasCloud
+              ? '云空间'
+              : state.workbenchTab === 'perm' && hasPerm
+                ? '审批'
+                : state.workbenchTab === 'terminal' && hasTerminal
+                  ? '终端'
+                  : state.workbenchTab === 'file' && hasFile
+                    ? '文件'
+                    : '团队'
+    restore.title = `展开${restoreLabel}（Ctrl+Shift+U）`
+    restore.setAttribute('aria-label', `展开${restoreLabel}`)
   }
 
   const dock = $('#workbench-dock')
   if (dock) {
     // 顶栏加号常驻在审批旁：工作台开或关都能新建网页标签；只有不在对话模式时隐藏。
-    dock.hidden = !inChat
+    dock.hidden = !inChat || state.projectHomeOpen
   }
 
   if (inChat) main.classList.toggle('is-split-preview', !rail.hidden)
@@ -10533,8 +13913,13 @@ function syncWorkbenchLayout(force = false) {
   main.classList.toggle('is-web-only', !rail.hidden && hasWeb && !hasTeam && !hasFile && !hasPerm)
   main.classList.toggle('is-terminal-only', !rail.hidden && hasTerminal && !hasWeb && !hasTeam && !hasFile && !hasPerm)
   main.classList.toggle('is-web-active', !rail.hidden && !collapsed && showWeb)
+  main.classList.toggle('is-summary-only', !rail.hidden && !collapsed && showSummary)
   const resizer = $('#file-split-resizer')
-  if (resizer) resizer.hidden = !(inChat && !rail.hidden && !collapsed)
+  if (resizer) {
+    // 摘要栏在 980px 以下改为上下排，分界线没有意义，直接隐藏。
+    const summaryStacked = showSummary && window.matchMedia('(max-width: 980px)').matches
+    resizer.hidden = !(inChat && !rail.hidden && !collapsed && !summaryStacked)
+  }
   // 从文件 / 权限页切回团队，或展开右栏后，容器尺寸才真正可用；
   // 这时再还原一次滚动位置，避免隐藏期间 clientHeight=0 把贴底状态算丢。
   if (showTeam && state.agentSelectedId) {
@@ -10543,14 +13928,13 @@ function syncWorkbenchLayout(force = false) {
     })
   }
   // 从定时任务等窄容器页面切回对话时，.chat-main 会先以窄宽度参与一次夹取；
-  // 布局落位后按记住的原始比例重算一次，避免 64% 被临时窄宽度压成 47%。
+  // 布局落位后按工作台统一宽度重算一次，切换任何标签都不改变整体宽度。
   if (inChat && !rail.hidden && !collapsed && !document.body.classList.contains('is-resizing-split')) {
-    if (hasTeam) restoreTeamSplitRatio()
-    else if (hasFile) restoreFileSplitRatio()
-    else if (hasWeb || hasTerminal) restoreWebSplitRatio()
-    else if (hasPerm) restoreTeamSplitRatio()
+    // 摘要也和其他标签共用同一个宽度；切换任何右栏视图都不再重算比例。
+    restoreWorkbenchSplitRatio()
   }
   // 原生网页 View 覆盖在 Web 页面之上，必须在布局真正落位后再同步矩形。
+  syncChatHeadLayout()
   scheduleDesktopBrowserViewSync()
   syncGlobalDrawerChrome()
   scheduleBrowserTabsPersist()
@@ -10569,6 +13953,7 @@ function syncGlobalDrawerChrome() {
   if (scrim) scrim.hidden = !overlay
   // 独立页没有抽屉时保持隐藏；有抽屉时让 chat-main 变成只承载右侧抽屉的透明固定层。
   main.hidden = overlay ? false : state.view !== 'chat'
+  syncChatHeadLayout()
 }
 
 function isGlobalDrawerOpen() {
@@ -10616,6 +14001,18 @@ function setWorkbenchCollapsed(collapsed, options = {}) {
   }
   syncWorkbenchLayout()
 }
+
+/* 对话页右栏标题栏的收起/展开快捷键，与豆包一致 */
+document.addEventListener('keydown', (event) => {
+  if (!event.ctrlKey || !event.shiftKey || String(event.key).toLowerCase() !== 'u') return
+  if (state.mode !== 'chat' || state.projectHomeOpen) return
+  const target = event.target
+  if (target instanceof Element && target.closest('input, textarea, [contenteditable="true"]')) return
+  const rail = $('#workbench-rail')
+  if (!rail || rail.hidden) return
+  event.preventDefault()
+  setWorkbenchCollapsed(!state.workbenchCollapsed)
+})
 
 /* ---------------- 权限审批面板 ---------------- */
 
@@ -11115,13 +14512,15 @@ function renderPermissionPane() {
   const body = $('#perm-body')
   if (!body) return
   const counts = { mine: state.permRequests.mine.length, todo: state.permRequests.todo.length }
-  const sub = $('#perm-pane-sub')
+  const sub = $('#perm-pane-title')
   if (sub && state.permConfig) {
+    let hint = ''
     const available = (state.permConfig.scopes || []).length
-    if (state.permView === 'mine') sub.textContent = '查看你已经发起过的权限申请，以及当前审批进度和处理结果。'
-    else if (state.permView === 'todo') sub.textContent = '查看当前轮到你的审批；处理后结果会同步给申请人。'
-    else if (available) sub.textContent = '勾选当前身份缺少的权限点，多选合并成一张审批单；通过后只授予所选权限，不新增角色，到期自动失效。'
-    else sub.textContent = '你已拥有全部可申请权限；这里可以查看当前权限，或联系公司管理员调整角色。'
+    if (state.permView === 'mine') hint = '查看你已经发起过的权限申请，以及当前审批进度和处理结果。'
+    else if (state.permView === 'todo') hint = '查看当前轮到你的审批；处理后结果会同步给申请人。'
+    else if (available) hint = '勾选当前身份缺少的权限点，多选合并成一张审批单；通过后只授予所选权限，不新增角色，到期自动失效。'
+    else hint = '你已拥有全部可申请权限；这里可以查看当前权限，或联系公司管理员调整角色。'
+    sub.title = hint
   }
   const todoCount = $('#perm-todo-count')
   if (todoCount) {
@@ -11408,7 +14807,10 @@ function beginParentAgentTurn(runId) {
   const next = String(runId || '').trim()
   if (next) state.agentParentRunId = next
   const runtime = currentRuntime()
-  if (runtime?.turn) state.parentTeamTurn = runtime.turn
+  if (runtime?.turn) {
+    state.parentTeamTurn = runtime.turn
+    if (next && runtime.turn.node) runtime.turn.node.dataset.runId = next
+  }
   const title = $('#chat-title')?.textContent?.trim()
   state.agentParentName = title && title !== '新对话' ? title : '当前对话'
   renderAgentDock()
@@ -11709,6 +15111,10 @@ function updateAgentEvent(data) {
   }
 
   state.agentRuns.set(data.childId, next)
+  // 新一批团队任务开始才恢复团队标签；同一回合里用户主动关掉后不再自动弹回。
+  if (next.parentRunId && next.parentRunId !== state.agentParentRunId) {
+    state.teamTabDismissed = false
+  }
   // 子任务的 parentRunId 才是这一批并行工作的真正父 run；团队头部和父气泡
   // 都按它过滤，避免上一轮已完成的子 Agent 把新一轮显示成 1/4。
   if (next.parentRunId) state.agentParentRunId = next.parentRunId
@@ -11808,11 +15214,12 @@ function agentThreadEntryHtml(entry, run) {
     </div>`
   }
   if (entry.kind === 'report') {
+    const body = entry.error ? humanizeAgentFailureText(entry.text) : entry.text
     return `<div class="agent-chat-row is-agent">
       <span class="agent-chat-avatar is-agent" aria-hidden="true">子</span>
       <div class="agent-chat-main">
         <div class="agent-chat-meta"><span>${esc(name)} · 过程记录</span>${time ? `<time>${esc(time)}</time>` : ''}</div>
-        <div class="agent-chat-bubble is-report${entry.error ? ' is-error' : ''} is-markdown">${agentBubbleContent(entry.text)}</div>
+        <div class="agent-chat-bubble is-report${entry.error ? ' is-error' : ''} is-markdown">${agentBubbleContent(body)}</div>
       </div>
     </div>`
   }
@@ -11837,12 +15244,14 @@ function agentThreadEntryHtml(entry, run) {
     </div>`
   }
   if (entry.kind === 'done') {
-    const label = entry.status === 'failed' ? `${esc(name)} · 失败` : entry.status === 'cancelled' ? `${esc(name)} · 已取消` : `${esc(name)} · 完成`
+    const failed = entry.status === 'failed'
+    const label = failed ? `${esc(name)} · 未完成` : entry.status === 'cancelled' ? `${esc(name)} · 已取消` : `${esc(name)} · 完成`
+    const body = failed ? humanizeAgentFailureText(entry.text) || '本轮未完成，可以重试' : (entry.text || label)
     return `<div class="agent-chat-row is-agent">
-      <span class="agent-chat-avatar is-agent${entry.status === 'failed' ? ' is-error' : ''}" aria-hidden="true">子</span>
+      <span class="agent-chat-avatar is-agent${failed ? ' is-error' : ''}" aria-hidden="true">子</span>
       <div class="agent-chat-main">
         <div class="agent-chat-meta"><span>${label}</span>${time ? `<time>${esc(time)}</time>` : ''}</div>
-        <div class="agent-chat-bubble is-done${entry.status === 'failed' ? ' is-error' : ''}">${esc(entry.text || label)}</div>
+        <div class="agent-chat-bubble is-done${failed ? ' is-error' : ''}">${esc(body)}</div>
       </div>
     </div>`
   }
@@ -11934,7 +15343,7 @@ function agentCotPanelKey(run, kind, index) {
 }
 
 function agentReasoningPanelHtml(run, entries, index, isLastBlock) {
-  const text = entries.map((entry) => String(entry.text || '')).join('')
+  const text = humanizeAgentFailureInline(entries.map((entry) => String(entry.text || '')).join(''))
   const key = agentCotPanelKey(run, 'think', index)
   const expanded = state.agentPanelOpen.get(key) === true
   const active = run.status === 'running' && isLastBlock
@@ -12157,6 +15566,46 @@ function agentArtifactsHtml(run) {
   </div>`
 }
 
+/** 历史消息里还留着“预算硬停”“达到 token 上限”等内部说法，展示时统一翻成用户能懂的原因。 */
+function humanizeAgentFailureText(value) {
+  let text = String(value || '').replace(/\s+/g, ' ').trim()
+  if (!text) return ''
+  const usage = text.match(/已用\s*(\d+)\s*tokens?\s*\/\s*(\d+)\s*轮/i)
+  const budgetHit = /(token|预算).*(上限|不足|耗尽)|(任务预算硬停|执行预算)/i.test(text)
+  if (budgetHit && usage) {
+    const used = Math.max(0, Number(usage[1]) || 0)
+    const rounds = Math.max(1, Number(usage[2]) || 1)
+    if (used <= 0) {
+      return `可用预算连首轮输入都不够（已用 0 tokens / ${rounds} 轮），还没有产出可用结果。可以重试，或把任务拆小。`
+    }
+    return `执行预算不足（已用 ${used} tokens / ${rounds} 轮），已停止本轮。可以重试，或把任务拆小。`
+  }
+  if (budgetHit) return '执行预算不足，已停止本轮。可以重试，或把任务拆小。'
+  if (/时长|超时|时间.*上限/.test(text)) return '执行时长超过上限，已停止本轮。可以重试，或把任务拆小。'
+  if (/轮次/.test(text) && /(上限|用完|不足)/.test(text)) return '可用轮次已用完，还没有形成最终结果。可以重试，或把任务拆小。'
+  return text
+    .replace(/^(【执行预算】|任务预算硬停[:：]|执行预算[:：]|子\s*Agent\s*未完成[:：]?)\s*/i, '')
+}
+
+/** 只替换正文里遗留的内部短语，保留原段落和结论结构。 */
+function humanizeAgentFailureInline(value) {
+  return String(value || '')
+    .replace(/任务预算硬停[:：]?\s*达到本任务 token 上限/g, '可用预算不足')
+    .replace(/任务预算硬停[:：]?/g, '预算不足')
+    .replace(/达到本任务 token 上限/g, '可用预算不足')
+    .replace(/达到本回合模型轮次上限/g, '轮次已用完')
+    .replace(/【执行预算】/g, '')
+}
+
+/** 右侧详情底部只留短状态，完整原因已经在线程里的失败气泡中。 */
+function agentErrorHeadline(error) {
+  const text = String(error || '').replace(/\s+/g, ' ').trim()
+  if (!text) return ''
+  if (/预算|token|轮次|时长|超时|停止/.test(text)) return '执行未完成，可重试'
+  if (/服务重启/.test(text)) return '服务重启，任务已中断'
+  return oneLinePreview(text, 28)
+}
+
 /** 右侧预览：一个子 Agent 与父 Agent 的对话流，父右子左。 */
 function agentDetailHtml(run) {
   const status = run.status || 'running'
@@ -12196,7 +15645,7 @@ function agentDetailHtml(run) {
           <i class="agent-scroll-dot" aria-hidden="true"></i>
         </button>
       </span>
-      ${run.error ? `<span class="agent-chat-error" title="${esc(run.error)}">${esc(run.error)}</span>` : ''}
+      ${run.error ? `<span class="agent-chat-error" title="${esc(run.error)}">${esc(agentErrorHeadline(run.error))}</span>` : ''}
       ${status === 'running' || status === 'waiting' ? '' : `<button class="agent-chat-continue" type="button" data-agent-continue="${esc(key)}" title="让主 Agent 继续和这个子 Agent 对话">继续对话</button>`}
     </footer>
   </article>`
@@ -12432,6 +15881,7 @@ function resetAgentRuns() {
   }
   state.agentRuns.clear()
   state.agentScroll.clear()
+  state.teamTabDismissed = false
   state.agentSelectedId = ''
   state.agentUserSelectedAt = 0
   state.agentParentRunId = ''
@@ -14099,6 +17549,7 @@ async function openWorkspaceFile(id, options = {}) {
   // 用户可能在上一次会话里收起过右栏；打开文件预览时必须重新展开，否则窄屏只剩标签条。
   if (split && state.workbenchCollapsed) setWorkbenchCollapsed(false, { persist: false })
   if (split) restoreFileSplitRatio()
+  if (split) state.workbenchTab = 'file'
   syncWorkbenchLayout()
   // 对话内预览保留左栏对话和输入区，只把右侧让给文件；工作台/窄屏仍走整页预览。
   $('#thread').hidden = !split
@@ -15368,6 +18819,32 @@ function openUpdateReadyDialog(update = {}) {
     overlay.querySelector('.eab-update-confirm').addEventListener('click', () => finish(true))
     overlay.querySelector('.eab-update-cancel').focus({ preventScroll: true })
   })
+}
+
+/** 设置页“服务连接”行：只展示当前服务地址，修改入口交给桌面主进程的配置页。 */
+function formatDesktopServerAddress(raw) {
+  try {
+    const parsed = new URL(String(raw || ''))
+    const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : ''
+    return `${parsed.protocol}//${parsed.host}${path}`
+  } catch {
+    return String(raw || '').trim()
+  }
+}
+
+async function refreshDesktopServerHint() {
+  if (!desktopBrowserHost) return
+  const hint = $('#settings-server-hint')
+  if (!hint) return
+  try {
+    const info = await desktopBrowserHost.getServerInfo?.()
+    const url = String(info?.serverUrl || '').trim()
+    hint.textContent = url
+      ? `${formatDesktopServerAddress(url)} · 点击修改服务地址`
+      : '尚未配置 EAB 服务地址，点击填写'
+  } catch {
+    hint.textContent = '读取当前服务地址失败，点击重试'
+  }
 }
 
 /** 桌面版更新：界面只展示状态，检查/下载由主进程执行；安装确认使用页面自绘浮层。 */
@@ -17362,6 +20839,7 @@ function openWorkbenchKind(kind) {
     return
   }
   if (kind === 'team') {
+    state.teamTabDismissed = false
     state.teamTabOpen = true
     state.workbenchTab = 'team'
     state.workbenchCollapsed = false
@@ -17385,25 +20863,75 @@ function openWorkbenchKind(kind) {
 }
 
 function newBrowserTabFromToolbar() {
+  // 收起右栏且已有未关闭的网页标签时，加号首先回到现有标签，不新建空标签。
+  if (state.workbenchCollapsed) {
+    const current = state.browserPage && state.browserTabs.some((tab) => tab.tabId === state.browserPage.tabId)
+      ? state.browserPage
+      : state.browserTabs[state.browserTabs.length - 1]
+    if (current) {
+      activateBrowserTab(current.tabId)
+      return
+    }
+  }
   state.workbenchCollapsed = false
   state.workbenchTab = 'web'
   state.workbenchSplit = false
   newBrowserDraftTab()
 }
 
+/** 从主对话顶栏回到对话摘要；网页标签仍保留在 state.browserTabs 里。 */
+function openSummaryFromHeader() {
+  state.workbenchCollapsed = false
+  state.workbenchTab = 'summary'
+  state.workbenchSplit = false
+  stopBrowserFramePolling()
+  syncWorkbenchLayout(true)
+  renderSessionSummary()
+}
+
+function bindChatHeadControls() {
+  $('#chat-compose')?.addEventListener('click', () => {
+    if (state.projectHomeOpen && state.projectHomeProject) {
+      void createProjectSession(state.projectHomeProject, 'chat')
+      return
+    }
+    void newSession()
+  })
+  $('#chat-history-back')?.addEventListener('click', () => void goSessionHistory('back'))
+  $('#chat-history-forward')?.addEventListener('click', () => void goSessionHistory('forward'))
+  $('#chat-share')?.addEventListener('click', () => void copyCurrentChatLink())
+  $('#chat-summary-toggle')?.addEventListener('click', () => openSummaryFromHeader())
+  $('#chat-more')?.addEventListener('click', (event) => {
+    event.preventDefault()
+    event.stopPropagation()
+    const button = event.currentTarget
+    const open = !$('#session-menu')?.hidden
+    hideSessionMenu()
+    if (!open) showChatHeadMenu(button.getBoundingClientRect())
+  })
+  $('#chat-new-tab')?.addEventListener('click', (event) => {
+    event.preventDefault()
+    newBrowserTabFromToolbar()
+  })
+  $('#workbench-pane-collapse')?.addEventListener('click', () => {
+    setWorkbenchCollapsed(true)
+    const focusTarget = state.browserTabs.length ? $('#chat-new-tab') : $('#workbench-restore')
+    focusTarget?.focus()
+  })
+}
+
 function bindWorkbenchAddMenu() {
   const add = $('#workbench-add')
+  const inlineAdd = $('#workbench-add-inline')
   const dock = $('#workbench-dock')
-  add?.addEventListener('click', (event) => {
+  const openNewTab = (event) => {
     event.preventDefault()
     event.stopPropagation()
     newBrowserTabFromToolbar()
-  })
-  dock?.addEventListener('click', (event) => {
-    event.preventDefault()
-    event.stopPropagation()
-    newBrowserTabFromToolbar()
-  })
+  }
+  add?.addEventListener('click', openNewTab)
+  inlineAdd?.addEventListener('click', openNewTab)
+  dock?.addEventListener('click', openNewTab)
 }
 
 function bindWorkbenchTabs() {
@@ -17412,16 +20940,25 @@ function bindWorkbenchTabs() {
   bindDesktopUpdates()
   bindBrowserPaneShortcuts()
   bindWorkbenchAddMenu()
+  document.addEventListener('click', (event) => {
+    const trigger = event.target.closest('[data-open-team]')
+    if (!trigger) return
+    event.preventDefault()
+    event.stopPropagation()
+    openWorkbenchKind('team')
+  })
   bindCloudSpaceActions()
   bindTerminalPane()
   $('#cloud-pane-refresh')?.addEventListener('click', () => void refreshCloudSpace())
   try {
-    state.workbenchCollapsed = localStorage.getItem(WORKBENCH_COLLAPSED_KEY) === '1'
+    const savedCollapsed = localStorage.getItem(WORKBENCH_COLLAPSED_KEY)
+    state.workbenchCollapsed = savedCollapsed === null ? true : savedCollapsed === '1'
   } catch {
-    state.workbenchCollapsed = false
+    state.workbenchCollapsed = true
   }
   const tabs = $('#workbench-tabs')
   if (tabs) {
+    window.addEventListener('resize', () => requestAnimationFrame(syncWorkbenchTabStrip), { passive: true })
     const tabList = $('#workbench-tab-list')
     tabList?.addEventListener('wheel', (event) => {
       if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
@@ -17461,8 +20998,17 @@ function bindWorkbenchTabs() {
           return
         }
         if (kind === 'team') {
+          // 只关右栏可见性，不终止子 Agent；本回合后续事件不再自动把团队标签弹回来。
           state.teamTabOpen = false
-          syncWorkbenchLayout()
+          state.teamTabDismissed = true
+          state.workbenchSplit = false
+          syncWorkbenchLayout(true)
+          if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
+          else $('#workbench-dock')?.focus()
+          return
+        }
+        if (kind === 'task') {
+          closeTaskPane({ focus: true })
           return
         }
         if (kind === 'perm') {
@@ -17482,8 +21028,24 @@ function bindWorkbenchTabs() {
         activateBrowserTab(tab.getAttribute('data-browser-tab') || '')
         return
       }
+      if (kind === 'task') {
+        state.taskPaneOpen = true
+        state.workbenchTab = 'task'
+        syncWorkbenchLayout()
+        window.dispatchEvent(new CustomEvent('eab:task-pane-show', { detail: { sessionId: state.sessionId } }))
+        return
+      }
+      if (kind === 'summary') {
+        state.workbenchTab = 'summary'
+        syncWorkbenchLayout()
+        void loadSessionSummary(state.sessionId)
+        return
+      }
       state.workbenchTab = kind === 'file' ? 'file' : kind === 'perm' ? 'perm' : kind === 'cloud' ? 'cloud' : kind === 'terminal' ? 'terminal' : 'team'
-      if (kind === 'team') state.teamTabOpen = true
+      if (kind === 'team') {
+        state.teamTabDismissed = false
+        state.teamTabOpen = true
+      }
       if (kind === 'terminal') {
         syncWorkbenchLayout()
         focusTerminalInput()
@@ -17501,6 +21063,7 @@ function bindWorkbenchTabs() {
     state.workbenchSplit = !state.workbenchSplit
     syncWorkbenchLayout()
   })
+  $('#task-pane-close')?.addEventListener('click', () => closeTaskPane({ focus: true }))
   $('#workbench-restore')?.addEventListener('click', () => {
     setWorkbenchCollapsed(false)
     $('#workbench-add')?.focus()
@@ -18176,7 +21739,7 @@ function wakeLeadingMatch(spoken, alias) {
 }
 
 const WAKE_COMMAND_PREFIX = /^(帮我|帮忙|请|麻烦|打开|关掉|关闭|查|搜索|找|发|写|做|生成|总结|翻译|提醒|今天|现在|给我|把|我想|我要|你能|能否|多少|怎么|什么|为什么|谁|哪里|几点|计算|安排|预约)/
-const WAKE_GREETING = /^(你好|您好|在吗|在不在|早上好|下午好|晚上好|嗨)/
+const WAKE_GREETING = /^(你好|您好|在吗|在不在|早上好|上午好|中午好|下午好|晚上好|嗨)/
 
 function matchWakePhrase(text) {
   let spoken = normalizeWakeText(text)
@@ -21864,7 +25427,7 @@ function renderEmpty(me) {
     me.company && me.person.deptName !== me.company.name
       ? `${me.company.name} · ${me.person.deptName}`
       : me.person.deptName
-  $('#empty-title').textContent = `你好，${me.person.name}`
+  $('#empty-title').textContent = greetingWithName(me.person.name)
   $('#empty-sub').textContent = `${org} · ${state.models.length} 个模型可用。问点什么开始。`
 }
 
@@ -23626,6 +27189,14 @@ async function openFileDockPreview() {
 
 document.addEventListener('click', (event) => {
   if (!(event.target instanceof Element)) return
+  const jump = event.target.closest('[data-clarify-jump]')
+  if (!jump) return
+  event.preventDefault()
+  focusClarifyDock()
+})
+
+document.addEventListener('click', (event) => {
+  if (!(event.target instanceof Element)) return
   const close = event.target.closest('[data-file-dock-close]')
   if (close) {
     event.preventDefault()
@@ -23683,6 +27254,38 @@ function formatRunDuration(ms) {
   return `${hours}小时${restMinutes ? `${restMinutes}分` : ''}`
 }
 
+/**
+ * 任务卡总耗时由页面级秒表统一推进。
+ * 单条消息自己的 interval 会随父回合结束、续跑重置、任务卡重绘被反复清掉；
+ * 这里不依赖某个闭包，只按 DOM 上的锚点每秒走，子 Agent 等待期间也不会停。
+ */
+let liveRunDurationTicker = 0
+function startLiveRunDurationTicker() {
+  if (liveRunDurationTicker) return
+  liveRunDurationTicker = setInterval(() => {
+    document.querySelectorAll('[data-run-duration-value][data-run-active="true"]').forEach((value) => {
+      if (!value.isConnected) return
+      const base = Number(value.dataset.runDurationBase) || 0
+      const started = Number(value.dataset.runStartedAt) || 0
+      const now = Date.now()
+      // 以任务起点为锚点持续推进；渲染时已经带出的时长只做下限，避免回退。
+      const elapsed = started > 0 ? Math.max(0, now - started) : 0
+      const shown = Math.max(base, elapsed)
+      if (shown > 0) {
+        const text = formatRunDuration(shown)
+        value.textContent = text
+        // 可见秒数在涨时，任务头的 aria-label 也要同步，否则读屏和无障碍树会一直报旧值。
+        const head = value.closest('.run-panel')?.querySelector('.run-head')
+        if (head) {
+          const prefix = head.querySelector('.run-meter-prefix')?.textContent || '已处理'
+          const expanded = head.getAttribute('aria-expanded') === 'true'
+          head.setAttribute('aria-label', `${expanded ? '收起' : '展开'}任务执行过程，${prefix} ${text}`)
+        }
+      }
+    })
+  }, 1000)
+}
+
 const RUN_STEP_ICONS = {
   read: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h5l3 3v8h-8v-11Z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8.3 2.8v3.1h3M5.3 8h4.4M5.3 10.4h3.1" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>',
   edit: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13l.7-3.2L10.9 2.6a1.2 1.2 0 0 1 1.7 1.7L5.9 11.6 3 13Z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M9.7 4.2l1.9 1.9" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>',
@@ -23718,6 +27321,203 @@ function runStepMeta(trace) {
   if (trace.status === 'running') return '执行中'
   if (trace.status === 'error') return '失败'
   return ''
+}
+
+const RUN_PARENT_QUESTION_TOOL_IDS = new Set(['agent.ask_parent', 'agent.consult'])
+
+function isParentQuestionTool(trace) {
+  return RUN_PARENT_QUESTION_TOOL_IDS.has(String(trace?.toolId || ''))
+}
+
+/** 提问只给一行摘要：去掉 Markdown 噪音和章节标题，避免动作行本身又变成一段正文。 */
+function runQuestionPreviewText(raw) {
+  const text = String(raw || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/^\s*【[^】]{1,20}】\s*/, '')
+    .replace(/[#>*_`~]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text.length > 64 ? `${text.slice(0, 64)}…` : text
+}
+
+function runQuestionPayload(trace) {
+  const args = trace?.args && typeof trace.args === 'object' ? trace.args : {}
+  const parsed = parseToolSummaryObject(trace) || {}
+  return {
+    question: String(args.question || parsed.question || '').trim(),
+    context: String(args.context || parsed.context || '').trim(),
+    options: String(args.options || parsed.options || '').trim(),
+    recommendation: String(args.recommendation || parsed.recommendation || '').trim(),
+    target: String(args.agent || args.target || parsed.agent || parsed.target || '').trim(),
+  }
+}
+
+function runQuestionPreview(trace) {
+  const payload = runQuestionPayload(trace)
+  return runQuestionPreviewText(payload.question)
+}
+
+function runQuestionFieldHtml(label, text) {
+  const value = String(text || '').trim()
+  if (!value) return ''
+  return `<div class="run-question-field"><span class="run-question-kicker">${esc(label)}</span><div class="run-answer is-note">${renderAnswer(value)}</div></div>`
+}
+
+function runQuestionDetailHtml(trace) {
+  const payload = runQuestionPayload(trace)
+  const fields = [
+    runQuestionFieldHtml('问题', payload.question),
+    runQuestionFieldHtml('协作对象', payload.target),
+    runQuestionFieldHtml('当前进度与卡点', payload.context),
+    runQuestionFieldHtml('可选方向', payload.options),
+    runQuestionFieldHtml('我的建议', payload.recommendation),
+  ].filter(Boolean)
+  if (fields.length > 0) return `<div class="run-question-detail">${fields.join('')}</div>`
+  const raw = String(trace?.summary || '').trim()
+  const fallback = raw && !raw.startsWith('{') ? raw : ''
+  return `<div class="run-question-detail">${fallback ? runQuestionFieldHtml('内容', fallback) : '<span class="run-question-empty">暂无提问详情</span>'}</div>`
+}
+
+/** 子 Agent 提问收成动作行：默认只显示一行摘要，展开后才看完整问题，避免撑高父时间线。 */
+function runParentQuestionStepHtml(trace, { questionState = '' } = {}) {
+  const status = trace.status === 'error' ? 'is-error' : trace.status === 'running' ? 'is-running' : 'is-done'
+  const preview = runQuestionPreview(trace)
+  const stateClass = questionState === '待答复' ? 'is-waiting' : questionState === '未答复' ? 'is-error' : 'is-answered'
+  return `<details class="run-step run-question-step ${status}" data-run-step data-run-question>
+    <summary class="run-step-row run-question-row">
+      <span class="run-step-icon" aria-hidden="true">${runStepIcon(trace)}</span>
+      <span class="run-step-label">${esc(runStepLabel(trace))}</span>
+      ${preview ? `<span class="run-question-preview" title="${esc(preview)}">${esc(preview)}</span>` : ''}
+      ${questionState ? `<span class="run-question-state ${stateClass}">${esc(questionState)}</span>` : ''}
+      <span class="run-step-chevron" aria-hidden="true">›</span>
+    </summary>
+    <div class="run-step-body">${runQuestionDetailHtml(trace)}</div>
+  </details>`
+}
+
+/** 子 Agent 的汇报和流式说明只保留一行摘要；完整正文仍在右侧团队详情里。 */
+function runReportPreviewText(raw) {
+  const text = String(raw || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s*(?:#{1,6}|[-*+]|\d+\.)\s+/gm, '')
+    .replace(/[*_`~>]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text.length > 78 ? `${text.slice(0, 78)}…` : text
+}
+
+function runReportStateLabel(branch, item, branchStatus = '') {
+  const status = String(branch?.status || branchStatus || '')
+  if (status === 'failed') return '未完成'
+  if (status === 'cancelled') return '已取消'
+  if (item.kind === 'progress') {
+    return status === 'running' || status === 'waiting' ? '进行中' : '已完成'
+  }
+  return '已汇报'
+}
+
+function runChildReportHtml(item, tools, { branch = null, branchStatus = '' } = {}) {
+  const isProgress = item.kind === 'progress'
+  const label = isProgress ? '说明' : '汇报'
+  const state = runReportStateLabel(branch, item, branchStatus)
+  const displayText = state === '未完成' ? humanizeAgentFailureText(item.text) : item.text
+  const preview = runReportPreviewText(displayText)
+  const stateClass = state === '未完成' ? 'is-error' : state === '进行中' ? 'is-running' : 'is-done'
+  const detail = `<div class="run-report-detail"><div class="run-answer is-note">${renderAnswer(displayText, { omitCodeBlocks: writtenFileContentBlocks(tools) })}</div></div>`
+  const aria = `展开子 Agent ${label}${preview ? `，${preview}` : ''}`
+  return `<details class="run-report-step${isProgress ? ' is-progress' : ' is-report'}" data-run-report>
+    <summary class="run-report-row" aria-label="${esc(aria)}">
+      ${isProgress ? `<span class="run-report-kicker">${esc(label)}</span>` : ''}
+      <span class="run-report-preview" title="${esc(preview)}">${esc(preview || `查看${label}全文`)}</span>
+      <span class="run-report-state ${stateClass}">${esc(state)}</span>
+      <span class="run-step-chevron" aria-hidden="true">›</span>
+    </summary>
+    <div class="run-report-body">${detail}</div>
+  </details>`
+}
+
+/** 主 Agent 收口后的最终回复只放在气泡正文区，不再进入时序思维链。 */
+
+/** 并行分支结束后的主链收口标记，让父 Agent 的思考重新回到主干缩进。 */
+function runResumeHeadHtml(label = '主 Agent 收口') {
+  return `<div class="run-flow-item is-resume-head" role="listitem" data-run-resume-head>
+    <span class="run-flow-time" aria-hidden="true"></span>
+    <span class="run-flow-node is-resume" aria-hidden="true"></span>
+    <div class="run-flow-main"><span class="run-resume-kicker">${esc(label)}</span></div>
+  </div>`
+}
+
+/** 等待子 Agent 是主链上的真实阶段，不再用正文占位句表达。 */
+function runWaitRowHtml({ atMs = 0, startedAt = 0, finishedAt = 0, count = 0, live = false, text = '' } = {}) {
+  const elapsed = finishedAt > 0 && startedAt > 0
+    ? formatRunDuration(Math.max(0, finishedAt - startedAt))
+    : ''
+  const rawLabel = String(text || '').trim()
+  // 等待节点是一条有始有终的阶段：子 Agent 回收、唤醒轮开始后不能还挂着“等待中”。
+  // 收口后默认文案也改成“已返回”，避免出现“已完成 · 等待 1 个子 Agent 完成”这种自相矛盾。
+  const label = rawLabel || (live
+    ? (count > 0 ? `等待 ${count} 个子 Agent 完成` : '等待子 Agent 返回')
+    : (count > 0 ? `${count} 个子 Agent 已返回` : '子 Agent 结果已返回'))
+  const stateText = live ? '等待中' : '已完成'
+  return `<div class="run-flow-item is-wait${live ? ' is-live' : ' is-done'}" role="listitem" data-run-wait>
+    ${runTimeHtml(atMs)}
+    <span class="run-flow-node is-wait" aria-hidden="true"></span>
+    <div class="run-flow-main">
+      <span class="run-wait-kicker${live ? '' : ' is-done'}">${stateText}</span>
+      <span class="run-wait-text">${esc(label)}</span>
+      <span class="run-wait-elapsed"${elapsed ? '' : ' hidden'}>${esc(elapsed)}</span>
+    </div>
+  </div>`
+}
+
+/** 唤醒轮还在处理结果时，主链尾部显示实时“思考中”，正文用模型真实 reasoning。 */
+function runResumeLiveThinkingHtml(atMs, text) {
+  const clean = String(text || '').trim()
+  return `<div class="run-flow-item is-reasoning is-live is-resume-thinking" role="listitem" data-run-resume-thinking>
+    ${runTimeHtml(atMs)}
+    <span class="run-flow-node" aria-hidden="true"></span>
+    <div class="run-flow-main">${runCotHtml({ id: 'resume-live-thinking', text: clean }, { active: true })}</div>
+  </div>`
+}
+
+/** 中间唤醒轮的过程说明：和子 Agent 汇报一样收成一行，完整正文点开看。 */
+function runResumeNoteHtml(text, tools) {
+  const clean = String(text || '').trim()
+  if (!clean) return ''
+  const preview = runReportPreviewText(clean)
+  const detail = `<div class="run-report-detail"><div class="run-answer is-note">${renderAnswer(clean, { omitCodeBlocks: writtenFileContentBlocks(tools) })}</div></div>`
+  return `<details class="run-report-step is-resume-note" data-run-report>
+    <summary class="run-report-row" aria-label="${esc(`展开主 Agent 本轮的说明${preview ? `，${preview}` : ''}`)}">
+      <span class="run-report-kicker">说明</span>
+      <span class="run-report-preview" title="${esc(preview)}">${esc(preview || '查看本轮说明')}</span>
+      <span class="run-report-state is-done">已记录</span>
+      <span class="run-step-chevron" aria-hidden="true">›</span>
+    </summary>
+    <div class="run-report-body">${detail}</div>
+  </details>`
+}
+
+/** 唤醒失败也要在主链上收口，不能让链停在最后一个子 Agent 分支上。 */
+function runResumeFailureHtml(reason) {
+  const clean = humanizeAgentFailureText(reason)
+  if (!clean) return ''
+  return `<div class="run-flow-item is-answer is-note is-resume-failure" role="listitem" data-run-resume-failure>
+    <span class="run-flow-time is-answer" aria-hidden="true">未完成</span>
+    <span class="run-flow-node is-answer is-resume-failure" aria-hidden="true"></span>
+    <div class="run-flow-main">
+      <span class="run-report-kicker">本轮未完成</span>
+      <div class="run-answer is-note">${esc(clean)}</div>
+    </div>
+  </div>`
+}
+
+function runQuestionStateLabel(branch) {
+  if (!branch || !branch.status) return ''
+  if (branch.status === 'waiting') return '待答复'
+  if (branch.status === 'failed' || branch.status === 'cancelled') return '未答复'
+  return '已答复'
 }
 
 function runStepLabel(trace) {
@@ -23796,7 +27596,8 @@ function toolTerminalCardHtml(trace) {
   return `<div class="tool-row"><span>命令输出</span><pre>${esc(text)}</pre></div>`
 }
 
-function runStepHtml(trace) {
+function runStepHtml(trace, { questionState = '' } = {}) {
+  if (isParentQuestionTool(trace)) return runParentQuestionStepHtml(trace, { questionState })
   const status = trace.status === 'error' ? 'is-error' : trace.status === 'running' ? 'is-running' : 'is-done'
   const meta = runStepMeta(trace)
   return `<details class="run-step ${status}" data-run-step>
@@ -23861,6 +27662,15 @@ function runCollapsedPreview(timeline, tools, plan, active, subflows = [], start
       }
       if (!lastReasoningText) lastReasoningText = String(item.text || '').trim()
       continue
+    }
+    if (item.kind === 'clarify') {
+      return {
+        icon: RUN_PREVIEW_ICONS.answer,
+        label: item.state === 'answered' ? '已答复引导问题' : item.state === 'cancelled' ? '已取消引导问题' : '等待你的选择',
+        detail: String(item.text || '').replace(/\s+/g, ' ').trim(),
+        kind: 'clarify',
+        active: item.state !== 'answered' && item.state !== 'cancelled',
+      }
     }
     if (item.kind === 'answer') {
       const text = String(item.text || '').replace(/\s+/g, ' ').trim()
@@ -24007,12 +27817,50 @@ function runKindSummary(tools) {
 }
 
 /** 历史/实时统一时间线的输入归一化；坏数据不能让整条工作记录消失。 */
+/** 澄清节点文案：单题只显示问题，多题带题号，历史与实时共用同一套。 */
+function clarifyTimelineText(clarify, step = 1, total = 1) {
+  const questions = Array.isArray(clarify?.questions) ? clarify.questions : []
+  const safeTotal = Math.max(1, Number(total) || questions.length || 1)
+  const safeStep = Math.min(safeTotal, Math.max(1, Number(step) || 1))
+  const source = String(
+    questions[safeStep - 1]?.question
+    || clarify?.question
+    || questions[0]?.question
+    || '',
+  ).trim()
+  return source.replace(/^第\s*\d+\s*(?:\/\s*\d+\s*)?(?:题)?\s*(?:（[^）]{1,10}）)?\s*[：:]\s*/, '')
+}
+
+/** 把服务端/历史里的 clarify 还原成时序节点，供历史回放和实时兜底共用。 */
+function clarifyTimelineItem(clarify, options = {}) {
+  const questions = Array.isArray(clarify?.questions) ? clarify.questions : []
+  const total = Math.max(1, questions.length || Number(options.total) || 1)
+  const step = Math.min(total, Math.max(1, Number(options.step) || Number(clarify?.index) + 1 || 1))
+  return {
+    kind: 'clarify',
+    id: String(options.id || 'clarify-1'),
+    seq: Math.max(1, Number(options.seq) || 1),
+    atMs: Math.max(0, Number(options.atMs) || 0),
+    answerOffset: Math.max(0, Number(options.answerOffset) || 0),
+    round: Math.max(0, Number(options.round) || 0),
+    text: clarifyTimelineText(clarify, step, total),
+    label: '引导',
+    state: options.state === 'answered' || options.state === 'cancelled' ? options.state : 'pending',
+    step,
+    total,
+    intro: String(options.intro || clarify?.intro || '').trim(),
+    answer: String(options.answer || '').trim(),
+    answeredAt: Math.max(0, Number(options.answeredAt) || 0),
+    flowId: String(options.flowId || '').trim(),
+  }
+}
+
 function normalizeRunTimeline(input) {
   const rows = Array.isArray(input) ? input : []
   return rows
     .map((item, index) => {
       if (!item || typeof item !== 'object') return null
-      if (item.kind !== 'reasoning' && item.kind !== 'progress' && item.kind !== 'tool' && item.kind !== 'answer' && item.kind !== 'status') return null
+      if (item.kind !== 'reasoning' && item.kind !== 'progress' && item.kind !== 'tool' && item.kind !== 'answer' && item.kind !== 'status' && item.kind !== 'clarify') return null
       const atMs = Number(item.atMs)
       return {
         kind: item.kind,
@@ -24026,6 +27874,12 @@ function normalizeRunTimeline(input) {
         name: String(item.name || ''),
         label: String(item.label || ''),
         state: String(item.state || ''),
+        step: Math.max(1, Number(item.step) || 1),
+        total: Math.max(1, Number(item.total) || 1),
+        intro: String(item.intro || ''),
+        answer: String(item.answer || ''),
+        answeredAt: Math.max(0, Number(item.answeredAt) || 0),
+        flowId: String(item.flowId || ''),
         order: index,
       }
     })
@@ -24035,7 +27889,7 @@ function normalizeRunTimeline(input) {
 
 function visibleRunTimeline(input, tools) {
   return normalizeRunTimeline(input).filter((item) => {
-    if (item.kind === 'reasoning' || item.kind === 'progress' || item.kind === 'answer' || item.kind === 'status') return Boolean(item.text.trim())
+    if (item.kind === 'reasoning' || item.kind === 'progress' || item.kind === 'answer' || item.kind === 'status' || item.kind === 'clarify') return Boolean(item.text.trim())
     const trace = tools.find((candidate) => String(candidate.id || '') === item.id)
     return Boolean(trace) && !isRunPlanTool(trace)
   })
@@ -24095,6 +27949,52 @@ function splitRunAnswerTimeline(input, tools, text) {
  * 父任务卡下的子 Agent 分支：历史 meta 与实时 SSE 共用同一结构。
  * 子层只认自己的 timeline/tools，不能回退到父工具表，否则会出现同名 id 串线。
  */
+const SUBFLOW_STATUS_RANK = { running: 0, waiting: 1, succeeded: 2, failed: 2, cancelled: 2 }
+
+/** 同一分支的新旧快照按 updatedAt、时间轴长度和终态优先级取新，避免迟到的旧快照把已完成打回进行中。 */
+function subflowSnapshotRecency(branch) {
+  const updatedAt = Number(branch?.updatedAt) || 0
+  const timelineLength = Array.isArray(branch?.timeline) ? branch.timeline.length : 0
+  const statusRank = SUBFLOW_STATUS_RANK[String(branch?.status || '')] ?? 0
+  return [updatedAt, timelineLength, statusRank]
+}
+
+function isNewerSubflowSnapshot(next, previous) {
+  if (!previous) return true
+  const nextRecency = subflowSnapshotRecency(next)
+  const previousRecency = subflowSnapshotRecency(previous)
+  for (let index = 0; index < nextRecency.length; index += 1) {
+    if (nextRecency[index] !== previousRecency[index]) {
+      return nextRecency[index] > previousRecency[index]
+    }
+  }
+  return false
+}
+
+/**
+ * 子 Agent 分支是累积快照，SSE 可能乱序，team_progress 和 subflow 也可能携带不同批次。
+ * 合并时保留每条分支更新更晚的版本，并保持首次出现顺序，不能让旧快照覆盖新状态。
+ */
+function mergeSubflowSnapshots(previous, incoming) {
+  const previousRows = Array.isArray(previous) ? previous.filter(Boolean) : []
+  const incomingRows = normalizeSubflows(incoming)
+  const merged = []
+  const seen = new Set()
+  for (const item of incomingRows) {
+    const key = `${item.key}#${item.attempt}`
+    const old = previousRows.find((branch) => `${branch.key}#${branch.attempt}` === key)
+    merged.push(isNewerSubflowSnapshot(item, old) ? item : old)
+    seen.add(key)
+  }
+  for (const old of previousRows) {
+    const key = `${old.key}#${old.attempt}`
+    if (seen.has(key)) continue
+    merged.push(old)
+    seen.add(key)
+  }
+  return merged.map((branch, index) => ({ ...branch, order: index }))
+}
+
 function normalizeSubflows(input) {
   const rows = Array.isArray(input) ? input : []
   return rows
@@ -24123,31 +28023,51 @@ function normalizeSubflows(input) {
     .slice(0, 12)
 }
 
-/** 每一步在任务开始后第几秒发生；旧数据没有时刻时退回两位数序号。 */
+/** 每一步在整轮任务计时上的起始刻度；不是距上一步的增量。 */
 function formatRunOffset(atMs, seq = 0) {
   if (atMs === null || atMs === undefined || !Number.isFinite(Number(atMs))) {
-    return String(Math.max(0, Number(seq) || 0)).padStart(2, '0')
+    return ''
   }
-  const totalSeconds = Math.max(0, Math.round(Number(atMs) / 1000))
-  if (totalSeconds < 60) return `+${totalSeconds}s`
-  const minutes = Math.floor(totalSeconds / 60)
+  const totalSeconds = Math.max(0, Math.floor(Number(atMs) / 1000))
+  if (totalSeconds < 3600) {
+    const minutes = Math.floor(totalSeconds / 60)
+    const seconds = totalSeconds % 60
+    return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+  }
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
   const seconds = totalSeconds % 60
-  return `+${minutes}:${String(seconds).padStart(2, '0')}`
+  return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+}
+
+/** 时间轴左侧的绝对计时；语义标签（父思考/题组等）仍走原来的纯文本样式。 */
+function runTimeStampHtml(stamp, extraClass = '') {
+  if (!stamp) return `<span class="run-flow-time is-time-code${extraClass}" aria-hidden="true"></span>`
+  return `<span class="run-flow-time is-time-code${extraClass}" aria-hidden="true"><span class="run-flow-time-code">${esc(stamp)}</span></span>`
+}
+
+function runTimeHtml(atMs) {
+  return runTimeStampHtml(formatRunOffset(atMs))
 }
 
 function runReasoningPreview(text, streaming = false) {
   return streaming ? livePreview(text, 92) : firstLinePreview(text, 92)
 }
 
-function runCotHtml(item, { active = false } = {}) {
-  const preview = runReasoningPreview(item.text, active)
+function runCotHtml(item, { active = false, kicker = '思考', rich = false } = {}) {
+  const body = humanizeAgentFailureInline(item.text)
+  const preview = runReasoningPreview(body, active)
+  const bodyHtml = rich
+    ? renderAnswer(body)
+    : esc(body)
+  const actionLabel = kicker.includes('回答') ? '展开回答' : '展开思考'
   return `<details class="run-cot${active ? ' is-live' : ''}" data-run-cot data-flow-id="${esc(item.id)}">
-    <summary class="run-cot-head" aria-label="${esc(preview ? `展开思考：${preview}` : '展开这段思考')}">
-      <span class="run-cot-kicker">${active ? '思考中' : '思考'}</span>
+    <summary class="run-cot-head" aria-label="${esc(preview ? `${actionLabel}：${preview}` : actionLabel)}">
+      <span class="run-cot-kicker">${active ? '思考中' : esc(kicker)}</span>
       <span class="run-cot-preview" data-run-cot-preview>${esc(preview)}</span>
       <span class="run-cot-chevron" aria-hidden="true">›</span>
     </summary>
-    <div class="run-cot-body" data-run-cot-body>${esc(item.text)}</div>
+    <div class="run-cot-body${rich ? ' is-rich' : ''}" data-run-cot-body>${bodyHtml}</div>
   </details>`
 }
 
@@ -24264,14 +28184,23 @@ function runSubflowStateLabel(branch, visual) {
   if (visual === 'stale') return '未完成'
   if (visual === 'running') return '进行中'
   if (visual === 'waiting') return '等待答复'
-  if (visual === 'failed') return '失败'
+  if (visual === 'failed') return '未完成'
   if (visual === 'cancelled') return '已取消'
   return '已完成'
 }
 
 /** 收起行只放“这条分支现在在干嘛”；完成分支改回动作数量，避免和时间线抢信息。 */
 function runSubflowLatestText(branch, visual) {
-  if (visual === 'waiting') return '等待父 Agent 答复'
+  if (visual === 'waiting') {
+    const events = visibleRunTimeline(branch.timeline, branch.tools)
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const item = events[index]
+      if (item.kind !== 'answer') continue
+      if (item.label === '父回答') return '父 Agent 已答复'
+      if (item.label === '父思考') return '父 Agent 正在思考'
+    }
+    return '等待父 Agent 答复'
+  }
   if (visual !== 'running') return runSubflowCounts(branch)
   const events = visibleRunTimeline(branch.timeline, branch.tools)
   let fallbackStatus = ''
@@ -24339,7 +28268,6 @@ function runSubflowDisplayTitle(branch) {
 
 function runBranchStatusRecordHtml(entry) {
   const { branch, visual, item } = entry
-  const stamp = formatRunOffset(item.atMs, item.seq)
   const title = runSubflowDisplayTitle(branch)
   const hue = runSubflowHue(branch)
   const stateClass = visual === 'failed'
@@ -24353,7 +28281,7 @@ function runBranchStatusRecordHtml(entry) {
   const recordClass = entry.live ? '' : ' is-record'
   const icon = visual === 'done' ? RUN_PREVIEW_ICONS.done : RUN_PREVIEW_ICONS.think
   return `<div class="run-flow-item is-branch is-branch-status${recordClass}${stateClass}${liveClass}" role="listitem" style="--branch-hue:${hue}" data-flow-id="${esc(item.id)}" data-branch="${esc(title)}" aria-label="${esc(`${title}：${item.text}`)}">
-    <span class="run-flow-time" aria-hidden="true">${esc(stamp)}</span>
+    ${runTimeHtml(item.atMs)}
     <span class="run-flow-node is-branch" aria-hidden="true"></span>
     <div class="run-flow-main">
       <div class="run-flow-status">
@@ -24482,6 +28410,27 @@ function runSubflowTimelineEntries(subflows, { parentActive = false, parentStart
   return entries
 }
 
+/** 子 Agent 头像用名字首字，和右侧团队里的岗位身份保持一致。 */
+function runSubflowInitial(branch) {
+  const name = String(branch?.title || '').split(/[（(]/)[0].trim()
+  return name.slice(0, 1) || '子'
+}
+
+/** 失败分支收起的行里只放可读原因，不把内部“预算硬停”原样铺开。 */
+function runSubflowFailurePreview(branch) {
+  const events = visibleRunTimeline(branch?.timeline || [], branch?.tools || [])
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const item = events[index]
+    if (!['answer', 'progress', 'status'].includes(String(item?.kind || ''))) continue
+    const text = String(item?.text || '').replace(/\s+/g, ' ').trim()
+    if (!text) continue
+    const clean = humanizeAgentFailureText(text)
+    if (/^(执行失败|失败|未完成|已取消|已停止|任务已中止|任务被中止)$/.test(clean)) continue
+    if (/预算|token|轮次|时长|超时|停止|失败|错误|未完成/i.test(clean)) return livePreview(clean, 56)
+  }
+  return '未产出可用结果'
+}
+
 function runParallelHeadHtml(branches, parentActive = false) {
   const stats = runSubflowParallelStats(branches, parentActive)
   const live = stats.running + stats.waiting > 0
@@ -24497,72 +28446,153 @@ function runParallelHeadHtml(branches, parentActive = false) {
   if (stats.cancelled > 0) meta.push(`${stats.cancelled} 已取消`)
   if (stats.stale > 0) meta.push(`${stats.stale} 未完成`)
   if (!live && stats.failed === 0 && stats.cancelled === 0 && stats.stale === 0) meta.push('全部完成')
-  return `<div class="run-parallel-head${live ? ' is-live' : ' is-complete'}">
-    <span class="run-parallel-icon" aria-hidden="true">${RUN_PREVIEW_ICONS.parallel}</span>
+  const visibleBranches = branches.slice(0, 3)
+  const extra = branches.length - visibleBranches.length
+  const avatarStack = visibleBranches.map((branch) => (
+    `<span class="run-parallel-avatar" style="--branch-hue:${runSubflowHue(branch)}">${esc(runSubflowInitial(branch))}</span>`
+  )).join('') + (extra > 0 ? `<span class="run-parallel-more">+${extra}</span>` : '')
+  return `<button class="run-parallel-head${live ? ' is-live' : ' is-complete'}" type="button" data-open-team data-tip="打开 Agent 团队详情" aria-label="${esc(`${title}，${meta.join('，')}；打开 Agent 团队详情`)}">
+    <span class="run-parallel-avatars" aria-hidden="true">${avatarStack}</span>
     <span class="run-parallel-kicker">${esc(kicker)}</span>
     <span class="run-parallel-title">${esc(title)}</span>
     <span class="run-parallel-meta" aria-live="polite">${esc(meta.join(' · '))}</span>
-  </div>`
+  </button>`
 }
 
-/** 子 Agent 分支是父主干下面的一段侧枝；并行时每个分支保留自己的色标和实时动作。 */
-function runSubflowBranchHtml(branch, { parentActive = false, openSubflows = null } = {}) {
+/** 子 Agent 分支和父级思考/工具共用一条时间线，不再单独做成卡片。 */
+function runSubflowBranchHtml(branch, { parentActive = false, openSubflows = null, parentStartedAt = 0 } = {}) {
   const visual = runSubflowVisualStatus(branch, parentActive)
   const stateLabel = runSubflowStateLabel(branch, visual)
-  const latest = runSubflowLatestText(branch, visual)
+  const latest = visual === 'failed'
+    ? runSubflowFailurePreview(branch)
+    : runSubflowLatestText(branch, visual)
   const title = branch.attempt > 0 ? `${branch.title}（第${branch.attempt + 1}次）` : branch.title
   const hue = runSubflowHue(branch)
-  const open = openSubflows?.has(runSubflowBranchKey(branch)) ? ' open' : ''
+  const rawStartedAt = Number(branch.startedAt) || 0
+  const relativeStartedAt = rawStartedAt > 0 && rawStartedAt < 24 * 60 * 60 * 1000
+  const startedAt = rawStartedAt > 0 && parentStartedAt > 0 && rawStartedAt >= parentStartedAt
+    ? rawStartedAt - parentStartedAt
+    : relativeStartedAt
+      ? rawStartedAt
+      : 0
+  const stampAt = startedAt > 0 || relativeStartedAt ? startedAt : null
+  const savedOpen = Boolean(openSubflows?.has(runSubflowBranchKey(branch)))
+  // 子 Agent 运行中也默认收起；只有用户自己点开的侧枝才保持展开。
+  const open = savedOpen ? ' open' : ''
   const body = branch.timeline.length > 0 || branch.tools.length > 0
-    ? runTimelineHtml(branch.timeline, branch.tools, { active: branch.status === 'running' && parentActive })
+    ? runTimelineHtml(branch.timeline, branch.tools, { active: branch.status === 'running' && parentActive, branchStatus: branch.status, compactReports: true, timeOffsetMs: startedAt })
     : '<div class="run-subflow-empty">子 Agent 还没有输出过程。</div>'
   const aria = `展开子 Agent ${title} 的过程，当前状态：${stateLabel}${latest ? `，${latest}` : ''}`
-  return `<details class="run-subflow is-${visual}" style="--branch-hue:${hue}" data-subflow-key="${esc(branch.key)}" data-subflow-attempt="${branch.attempt}" data-subflow-status="${visual}"${open}>
-    <summary class="run-subflow-head" aria-label="${esc(aria)}">
-      <span class="run-subflow-orb" aria-hidden="true"></span>
-      <span class="run-subflow-copy">
-        <span class="run-subflow-title" title="${esc(title)}">${esc(title)}</span>
-        <span class="run-subflow-live" title="${esc(latest)}">${esc(latest)}</span>
-      </span>
-      <span class="run-subflow-state">${esc(stateLabel)}</span>
-      <span class="run-subflow-chevron" aria-hidden="true">›</span>
-    </summary>
-    <div class="run-subflow-body">${body}</div>
-  </details>`
-}
-
-function runSubflowsHtml(branches, { parentActive = false, openSubflows = null } = {}) {
-  if (!branches || branches.length === 0) return ''
-  const stats = runSubflowParallelStats(branches, parentActive)
-  const head = branches.length > 1 ? runParallelHeadHtml(branches, parentActive) : ''
-  const groupKey = runSubflowBranchKey(branches[0])
-  return `<div class="run-parallel${stats.parallel ? ' is-parallel' : ''}${stats.running + stats.waiting > 0 ? ' is-live' : ' is-complete'}" data-parallel-key="${esc(groupKey)}" role="group" aria-label="子 Agent 任务">
-    ${head}
-    <div class="run-subflows" role="list" aria-label="子 Agent 工作分支">
-      ${branches.map((branch) => runSubflowBranchHtml(branch, { parentActive, openSubflows })).join('')}
+  return `<div class="run-flow-item is-branch is-subflow is-${visual}" style="--branch-hue:${hue}" data-subflow-row>
+    ${runTimeHtml(stampAt)}
+    <span class="run-flow-node is-branch" aria-hidden="true"></span>
+    <div class="run-flow-main">
+      <details class="run-subflow is-${visual}" data-subflow-key="${esc(branch.key)}" data-subflow-attempt="${branch.attempt}" data-subflow-status="${visual}"${open}>
+        <summary class="run-subflow-head" aria-label="${esc(aria)}">
+          <span class="run-subflow-copy">
+            <span class="run-subflow-title" title="${esc(title)}">${esc(title)}</span>
+            <span class="run-subflow-live${visual === 'failed' ? ' is-error' : ''}" title="${esc(latest)}">${esc(latest)}</span>
+          </span>
+          <span class="run-subflow-state">${esc(stateLabel)}</span>
+          <span class="run-subflow-chevron" aria-hidden="true">›</span>
+        </summary>
+        <div class="run-subflow-body">${body}</div>
+      </details>
     </div>
   </div>`
 }
 
+function runSubflowsHtml(branches, { parentActive = false, openSubflows = null, parentStartedAt = 0 } = {}) {
+  if (!branches || branches.length === 0) return ''
+  const stats = runSubflowParallelStats(branches, parentActive)
+  const live = stats.running + stats.waiting > 0
+  const groupKey = runSubflowBranchKey(branches[0])
+  return `<div class="run-subflow-flow${live ? ' is-live' : ' is-complete'}" data-parallel-key="${esc(groupKey)}" role="group" aria-label="子 Agent 任务">
+    ${branches.map((branch) => runSubflowBranchHtml(branch, { parentActive, openSubflows, parentStartedAt })).join('')}
+  </div>`
+}
 
-function runFlowItemHtml(item, tools, { active = false, isLast = false, branch = null } = {}) {
-  const stamp = formatRunOffset(item.atMs, item.seq)
+
+/** 时序链里只保留每一步的选择，去掉隐藏续跑文本的客套句和重复“第 x 步”。 */
+function formatClarifyAnswer(answer) {
+  return String(answer || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line && !line.includes('我确认了以下信息'))
+    .map((line) => line.replace(/（第\s*\d+\s*(?:步|题)\s*[·：:]\s*/, '（'))
+    .join('\n')
+}
+
+function runFlowItemHtml(item, tools, { active = false, isLast = false, branch = null, branchStatus = '', compactReports = false, timeOffsetMs = 0 } = {}) {
+  const rawAt = item.atMs === null || item.atMs === undefined ? null : Number(item.atMs)
+  const stamp = formatRunOffset(
+    rawAt === null || !Number.isFinite(rawAt) ? null : rawAt + Math.max(0, Number(timeOffsetMs) || 0),
+  )
   const branchClass = branch ? ' is-branch' : ''
   const branchStyle = branch ? ` style="--branch-hue:${runSubflowHue(branch)}"` : ''
   const branchData = branch ? ` data-branch="${esc(runSubflowDisplayTitle(branch))}"` : ''
   if (item.kind === 'answer' || item.kind === 'progress') {
     const isProgress = item.kind === 'progress'
     const label = String(item.label || '').trim() || '说明'
-    const mark = isProgress ? formatRunOffset(item.atMs, item.seq) : label
-    return `<div class="run-flow-item is-answer is-note${isProgress ? ' is-progress' : ''}${branchClass}" role="listitem"${branchStyle} data-flow-id="${esc(item.id)}"${branchData}>
-      <span class="run-flow-time is-answer" aria-hidden="true">${esc(mark)}</span>
+    // 父子对话：父 Agent 的思考也要有独立落点，不能被当成子 Agent 的思考。
+    if (item.kind === 'answer' && label === '父思考') {
+      return `<div class="run-flow-item is-reasoning is-parent-thought${branchClass}" role="listitem"${branchStyle} data-flow-id="${esc(item.id)}"${branchData}>
+      <span class="run-flow-time is-answer" aria-hidden="true">父思考</span>
+      <span class="run-flow-node is-answer${branch ? ' is-branch' : ''}" aria-hidden="true"></span>
+      <div class="run-flow-main">${runCotHtml(item, { kicker: '父 Agent 思考' })}</div>
+    </div>`
+    }
+    // 提问正文不再铺进父时间线：问题已收进上面的追问动作行，完整问答留在右侧团队详情。
+    if (item.kind === 'answer' && label === '提问') return ''
+    // 父 Agent 的答复也默认收起：先给一行摘要，用户点开才看完整决策正文。
+    if (item.kind === 'answer' && label === '父回答') {
+      return `<div class="run-flow-item is-answer is-note is-parent-reply${branchClass}" role="listitem"${branchStyle} data-flow-id="${esc(item.id)}"${branchData}>
+      <span class="run-flow-time is-answer" aria-hidden="true">父回答</span>
+      <span class="run-flow-node is-answer${branch ? ' is-branch' : ''}" aria-hidden="true"></span>
+      <div class="run-flow-main">${runCotHtml(item, { kicker: '父 Agent 回答', rich: true })}</div>
+    </div>`
+    }
+    // 子 Agent 的最终汇报/过程说明和提问一样收成单行摘要，完整正文留在右侧团队详情。
+    const childReport = (Boolean(branch) || compactReports) && (label === '汇报' || (isProgress && label === '说明'))
+    if (childReport) {
+      return `<div class="run-flow-item is-answer is-note is-report${isProgress ? ' is-progress' : ''}${branchClass}" role="listitem"${branchStyle} data-flow-id="${esc(item.id)}"${branchData}>
+      ${isProgress ? runTimeStampHtml(stamp, ' is-answer') : `<span class="run-flow-time is-answer" aria-hidden="true">${esc(label)}</span>`}
+      <span class="run-flow-node is-answer${branch ? ' is-branch' : ''}" aria-hidden="true"></span>
+      <div class="run-flow-main">${runChildReportHtml(item, tools, { branch, branchStatus })}</div>
+    </div>`
+    }
+    return `<div class="run-flow-item is-answer is-note${isProgress ? ' is-progress' : ''}${label === '父回答' ? ' is-parent-reply' : ''}${branchClass}" role="listitem"${branchStyle} data-flow-id="${esc(item.id)}"${branchData}>
+      ${isProgress ? runTimeStampHtml(stamp, ' is-answer') : `<span class="run-flow-time is-answer" aria-hidden="true">${esc(label)}</span>`}
       <span class="run-flow-node is-answer${branch ? ' is-branch' : ''}" aria-hidden="true"></span>
       <div class="run-flow-main">${isProgress ? `<span class="run-note-kicker">${esc(label)}</span>` : ''}<div class="run-answer is-note">${renderAnswer(item.text, { omitCodeBlocks: writtenFileContentBlocks(tools) })}</div></div>
     </div>`
   }
+  if (item.kind === 'clarify') {
+    const state = item.state === 'answered' || item.state === 'cancelled' ? item.state : 'pending'
+    const stateLabel = state === 'answered' ? '已确认' : state === 'cancelled' ? '已取消' : '正在询问用户'
+    const isQuiz = item.mode === 'quiz' || item.label === '题组'
+    const step = Math.max(1, Number(item.step) || 1)
+    const intro = isQuiz && step === 1 ? String(item.intro || '').trim() : ''
+    const answer = formatClarifyAnswer(item.answer)
+    return `<div class="run-flow-item is-clarify is-${state}${branchClass}" role="listitem"${branchStyle} data-flow-id="${esc(item.id)}"${branchData}>
+      <span class="run-flow-time" aria-hidden="true">${esc(isQuiz ? '题组' : '?')}</span>
+      <span class="run-flow-node is-clarify${branch ? ' is-branch' : ''}" aria-hidden="true"></span>
+      <div class="run-flow-main">
+        <div class="run-clarify-node" data-run-clarify data-run-clarify-id="${esc(item.id)}" data-clarify-step="${step}" data-state="${state}">
+          <div class="run-clarify-head">
+            <span class="run-clarify-step">${esc(stateLabel)}</span>
+            ${state === 'pending' ? `<button class="run-clarify-jump" type="button" data-clarify-jump aria-label="回到这次提问">去选择 <span aria-hidden="true">↑</span></button>` : ''}
+          </div>
+          ${intro ? `<div class="run-clarify-intro">${esc(intro)}</div>` : ''}
+          ${isQuiz ? `<div class="run-clarify-question">${esc(item.text)}</div>` : ''}
+          <div class="run-clarify-answer" data-run-clarify-answer${answer ? '' : ' hidden'}>${answer ? `<span class="run-clarify-answer-label">你的选择</span><div class="run-clarify-answer-text">${esc(answer)}</div>` : ''}</div>
+        </div>
+      </div>
+    </div>`
+  }
   if (item.kind === 'reasoning') {
     return `<div class="run-flow-item is-reasoning${branchClass}${active && isLast ? ' is-live' : ''}" role="listitem"${branchStyle} data-flow-id="${esc(item.id)}"${branchData}>
-      <span class="run-flow-time" aria-hidden="true">${esc(stamp)}</span>
+      ${runTimeStampHtml(stamp)}
       <span class="run-flow-node${branch ? ' is-branch' : ''}" aria-hidden="true"></span>
       <div class="run-flow-main">${runCotHtml(item, { active: active && isLast })}</div>
     </div>`
@@ -24571,56 +28601,194 @@ function runFlowItemHtml(item, tools, { active = false, isLast = false, branch =
   if (!trace) return ''
   const status = trace.status === 'error' ? 'is-error' : trace.status === 'running' ? 'is-running' : 'is-done'
   return `<div class="run-flow-item is-tool ${status}${branchClass}" role="listitem"${branchStyle} data-flow-id="${esc(item.id)}"${branchData}>
-    <span class="run-flow-time" aria-hidden="true">${esc(stamp)}</span>
+    ${runTimeStampHtml(stamp)}
     <span class="run-flow-node${branch ? ' is-branch' : ''}" aria-hidden="true"></span>
-    <div class="run-flow-main">${runStepHtml(trace)}</div>
+    <div class="run-flow-main">${runStepHtml(trace, { questionState: isParentQuestionTool(trace) ? runQuestionStateLabel(branch || { status: branchStatus }) : '' })}</div>
   </div>`
 }
 
-/** 单条工作记录流：父任务动作和子 Agent 动作按发生时间落在同一列，不另起并行组。 */
-function runTimelineHtml(input, tools, { active = false, subflows = [], parentActive = false, parentStartedAt = 0 } = {}) {
-  const events = visibleRunTimeline(input, tools)
-  const entries = []
-  let previousAt = 0
-  events.forEach((item, index) => {
-    const rawAt = item.atMs === null || item.atMs === undefined ? NaN : Number(item.atMs)
-    const finite = Number.isFinite(rawAt)
-    const atMs = finite ? Math.max(0, rawAt) : index === events.length - 1 ? Number.POSITIVE_INFINITY : previousAt
-    if (finite) previousAt = atMs
-    entries.push({
-      type: 'parent',
-      item,
-      sortAt: atMs,
-      // answer 是由正文按 offset 派生出来的过程说明：同一时刻要排在触发它的
-      // 工具/思考之前，不能因为 atMs 与下一事件相同而跑到后面。
-      sortOrder: item.kind === 'answer' ? -1 : 0,
-      index,
-    })
-  })
-  const branchEntries = runSubflowTimelineEntries(subflows, { parentActive, parentStartedAt })
-  const ordered = [...entries, ...branchEntries].sort((left, right) => (
-    left.sortAt - right.sortAt
-    || left.sortOrder - right.sortOrder
-    || Number(left.item.seq || 0) - Number(right.item.seq || 0)
-    || Number(left.index || 0) - Number(right.index || 0)
-  ))
-  if (ordered.length === 0) return ''
-  const parentLast = events.length - 1
-  return `<div class="run-flow" role="list" aria-label="工作记录，按发生时间排列">
-    ${ordered.map((entry) => {
-      if (entry.type === 'branch-status') return runBranchStatusRecordHtml(entry)
-      if (entry.type === 'branch') {
-        return runFlowItemHtml(entry.item, entry.tools, {
-          active: active && entry.branch.status === 'running' && entry.isLast,
-          isLast: entry.isLast,
-          branch: entry.branch,
-        })
-      }
-      return runFlowItemHtml(entry.item, tools, {
-        active: active && entry.item.kind === 'reasoning' && entry.index === parentLast,
-        isLast: entry.index === parentLast,
+/** 单条工作记录流：父任务动作按发生时间排列，子 Agent 作为派发动作下的侧枝展开。 */
+function runTimelineHtml(input, tools, {
+  active = false,
+  subflows = [],
+  parentActive = false,
+  parentStartedAt = 0,
+  timeOffsetMs = 0,
+  openSubflows = null,
+  branchStatus = '',
+  compactReports = false,
+  resumeSegments = [],
+  resumeTimeline = [],
+  resumeAnswer = '',
+  waitStartedAt = 0,
+  waitFinishedAt = 0,
+  waitCount = 0,
+  teamWaiting = false,
+  teamNote = '',
+  teamReasoning = '',
+} = {}) {
+  const relativeAt = (value) => {
+    const abs = Number(value) || 0
+    if (abs <= 0) return 0
+    return parentStartedAt > 0 ? Math.max(0, abs - parentStartedAt) : abs
+  }
+  const orderedFor = (timelineInput, toolInput) => {
+    const events = visibleRunTimeline(timelineInput, toolInput)
+    const entries = []
+    let previousAt = 0
+    events.forEach((item, index) => {
+      const rawAt = item.atMs === null || item.atMs === undefined ? NaN : Number(item.atMs)
+      const finite = Number.isFinite(rawAt)
+      const atMs = finite ? Math.max(0, rawAt) : index === events.length - 1 ? Number.POSITIVE_INFINITY : previousAt
+      if (finite) previousAt = atMs
+      entries.push({
+        type: 'parent',
+        item,
+        sortAt: atMs,
+        // answer 是由正文按 offset 派生出来的过程说明：同一时刻要排在触发它的
+        // 工具/思考之前，不能因为 atMs 与下一事件相同而跑到后面。
+        sortOrder: item.kind === 'answer' ? -1 : 0,
+        index,
       })
-    }).join('')}
+    })
+    return entries.sort((left, right) => (
+      left.sortAt - right.sortAt
+      || left.sortOrder - right.sortOrder
+      || Number(left.item.seq || 0) - Number(right.item.seq || 0)
+    ))
+  }
+  const normalizedSegments = (Array.isArray(resumeSegments) ? resumeSegments : [])
+    .filter((segment) => segment && typeof segment === 'object')
+    .map((segment, index) => ({
+      id: String(segment.id || `wake-${index + 1}`),
+      timeline: normalizeRunTimeline(segment.timeline),
+      tools: normalizeRecoveredToolCalls(Array.isArray(segment.tools) ? segment.tools : []),
+      answer: String(segment.answer || '').trim(),
+      note: String(segment.note || '').trim(),
+      final: Boolean(segment.final),
+      failed: Boolean(segment.failed),
+      reason: String(segment.reason || '').trim(),
+      startedAt: Number(segment.startedAt) || 0,
+      finishedAt: Number(segment.finishedAt) || 0,
+      waitStartedAt: Number(segment.waitStartedAt) || 0,
+      waitFinishedAt: Number(segment.waitFinishedAt) || 0,
+      waitingCount: Math.max(0, Number(segment.waitingCount) || 0),
+      index,
+    }))
+  // 兼容旧消息：single resumeTimeline/resumeAnswer 视作一轮已完成的收口段。
+  if (normalizedSegments.length === 0) {
+    const legacyTimeline = normalizeRunTimeline(resumeTimeline)
+    const legacyAnswer = String(resumeAnswer || '').trim()
+    if (legacyTimeline.length > 0 || legacyAnswer) {
+      normalizedSegments.push({
+        id: 'wake-1',
+        timeline: legacyTimeline,
+        tools: [],
+        answer: legacyAnswer,
+        note: '',
+        final: true,
+        failed: false,
+        reason: '',
+        startedAt: 0,
+        finishedAt: 0,
+        waitStartedAt: Number(waitStartedAt) || 0,
+        waitFinishedAt: Number(waitFinishedAt) || 0,
+        waitingCount: Math.max(0, Number(waitCount) || 0),
+        index: 0,
+      })
+    }
+  }
+  const ordered = orderedFor(input, tools)
+  // 只把仍有可见内容的唤醒段算作 TCT 内容；仅有父级思考或最终正文的段不再撑出一张空卡。
+  const hasResume = normalizedSegments.some((segment) => segment.waitStartedAt > 0
+    || segment.failed
+    || (!segment.final && Boolean(segment.note))
+    || visibleRunTimeline(segment.timeline, segment.tools)
+      .some((item) => item.kind !== 'answer'))
+  const displayWaitCount = Math.max(0, Number(waitCount) || 0)
+  // 只剩 0 个待完成时，父 Agent 已经进入“整理汇总”而不是“等待子 Agent”；
+  // 此时不能再挂一条假的等待节点，链尾直接显示思考中。
+  const hasWait = teamWaiting
+    && (displayWaitCount > 0 || subflows.some((branch) => branch.status === 'running' || branch.status === 'waiting'))
+    && (subflows.length > 0 || waitStartedAt > 0)
+  // 唤醒轮的真实思考必须直接上链：等待节点结束后，链尾不能只剩一段空白。
+  // 这里和 team_reasoning 的直改共用同一块 DOM，首帧由整卡渲染补出节点。
+  const wakeThinking = teamWaiting && (
+    Boolean(String(teamReasoning || '').trim())
+    || /正在(?:处理|整理).*(?:子 Agent|结果|汇总)|正在生成最终汇总/.test(String(teamNote || ''))
+  )
+  if (ordered.length === 0 && subflows.length === 0 && !hasResume && !hasWait && !wakeThinking) return ''
+  const parentLast = ordered.length - 1
+  const parentRowsLive = active && !teamWaiting && !hasResume
+  const usedBranches = new Set()
+  const renderRows = (rows, rowTools, options = {}) => rows.map((entry) => {
+    const html = runFlowItemHtml(entry.item, rowTools, {
+      active: Boolean(options.active) && entry.item.kind === 'reasoning' && entry.index === options.lastIndex,
+      isLast: entry.index === options.lastIndex,
+      branchStatus,
+      compactReports,
+      timeOffsetMs: Math.max(0, Number(timeOffsetMs) || 0),
+    })
+    if (entry.item.kind === 'reasoning' || entry.item.kind === 'answer') return html
+    const trace = rowTools.find((candidate) => String(candidate.id || '') === String(entry.item.id || ''))
+    if (!trace || !isRunAgentSpawnTool(trace)) return html
+    const branches = runSubflowsForTrace(trace, subflows, true)
+      .filter((branch) => !usedBranches.has(runSubflowBranchKey(branch)))
+    branches.forEach((branch) => usedBranches.add(runSubflowBranchKey(branch)))
+    return `${html}${branches.length > 0
+      ? runSubflowsHtml(branches, { parentActive, openSubflows, parentStartedAt })
+      : ''}`
+  }).join('')
+  const rows = renderRows(ordered, tools, { active: parentRowsLive, lastIndex: parentLast })
+  // 没有匹配到派发动作的分支（历史数据缺失参数或模型改写了动作名）仍要展示，不能吞掉子 Agent 过程。
+  const leftover = subflows.filter((branch) => !usedBranches.has(runSubflowBranchKey(branch)))
+  // 分支快照存在时以每条子 Agent 的真实状态为准；团队计数可能先到终态，
+  // 不能让仍在运行的分支被提前写成“已返回”。
+  const pendingBranchCount = subflows.filter(
+    (branch) => branch.status === 'running' || branch.status === 'waiting',
+  ).length
+  const pendingWaitCount = subflows.length > 0 ? pendingBranchCount : displayWaitCount
+  const resumeRows = normalizedSegments.map((segment) => {
+    // 父 Agent 可能被第一个返回的子 Agent 提前唤醒，此时其余分支仍在运行；
+    // 这条等待节点必须继续是“等待中”，不能提前收口成“2 个已返回”。
+    const wait = segment.waitStartedAt > 0
+      ? runWaitRowHtml({
+          atMs: relativeAt(segment.waitStartedAt),
+          startedAt: segment.waitStartedAt,
+          finishedAt: pendingBranchCount > 0 ? 0 : segment.waitFinishedAt,
+          count: pendingBranchCount > 0 ? pendingBranchCount : segment.waitingCount,
+          live: pendingBranchCount > 0,
+        })
+      : ''
+    // 唤醒轮是主链上真实继续的一段，思考节点和动作一样要保留；
+    // 这里只过滤最终正文，避免和气泡正文重复。
+    const segmentOrdered = orderedFor(segment.timeline, segment.tools)
+      .filter((entry) => entry.item.kind !== 'answer')
+    const segmentLast = segmentOrdered.length - 1
+    const segmentRows = renderRows(segmentOrdered, segment.tools, {
+      active: false,
+      lastIndex: segmentLast,
+    })
+    // 最终正文只留在气泡正文区；时序思维链里再挂一条“回复”会和正文重复。
+    const failure = segment.failed ? runResumeFailureHtml(segment.reason) : ''
+    return `${wait}${segmentRows}${failure}`
+  }).join('')
+  // 父 Agent 让出后、下一轮唤醒还没落库时，链尾保留等待状态；
+  // 父级“继续/收口”的思考用独立实时节点显示，不能只有一句等待文案。
+  const pendingWait = hasWait
+    ? runWaitRowHtml({
+        atMs: relativeAt(waitStartedAt),
+        startedAt: waitStartedAt,
+        finishedAt: 0,
+        count: pendingWaitCount > 0 ? pendingWaitCount : displayWaitCount,
+        live: pendingWaitCount > 0 || !wakeThinking,
+      })
+    : ''
+  const liveThinking = wakeThinking
+    ? runResumeLiveThinkingHtml(relativeAt(Date.now()), teamReasoning || teamNote)
+    : ''
+  return `<div class="run-flow" role="list" aria-label="工作记录，按发生时间排列">
+    ${rows}${leftover.length > 0 ? runSubflowsHtml(leftover, { parentActive, openSubflows, parentStartedAt }) : ''}${resumeRows}${pendingWait}${liveThinking}
   </div>`
 }
 
@@ -24629,6 +28797,7 @@ function runTimelineCounts(input, tools) {
   return {
     reasoning: events.filter((item) => item.kind === 'reasoning').length,
     progress: events.filter((item) => item.kind === 'progress').length,
+    clarify: events.filter((item) => item.kind === 'clarify').length,
     tools: tools.length,
   }
 }
@@ -24639,11 +28808,11 @@ function runTimelineCounts(input, tools) {
  */
 /** 失败原因放进任务卡本身，避免用户展开任务后仍只看到思考、找不到为什么停。 */
 function runErrorPreviewHtml(error) {
-  const preview = oneLinePreview(error, 120)
+  const preview = oneLinePreview(humanizeAgentFailureText(error), 120)
   if (!preview) return ''
   return `<button class="run-collapsed is-error" type="button" data-run-preview-kind="error" aria-label="${esc(`展开任务执行过程，失败原因：${preview}`)}" aria-expanded="false">
     <span class="run-collapsed-icon" aria-hidden="true">!</span>
-    <span class="run-collapsed-label">回答没有完成</span>
+    <span class="run-collapsed-label">本轮未完成</span>
     <span class="run-collapsed-detail" data-run-collapsed-detail aria-hidden="true">${esc(preview)}</span>
     <span class="run-collapsed-chevron" aria-hidden="true">›</span>
   </button>`
@@ -24660,50 +28829,129 @@ function runLivePhaseHtml(livePhase) {
   </div>`
 }
 
-function runPanelHtml(toolsInput, { plan = null, timeline = [], subflows = [], active = false, expanded = null, durationMs = 0, startedAt = 0, status = '', error = '', openSubflows = null, livePhase = null } = {}) {
+function runPanelHtml(toolsInput, { plan = null, timeline = [], subflows = [], teamProgress = null, active = false, expanded = null, durationMs = 0, startedAt = 0, taskStartedAt = 0, status = '', error = '', openSubflows = null, livePhase = null, resumeSegments = [], resumeTimeline = [], resumeAnswer = '', teamWaitStartedAt = 0, teamWaitFinishedAt = 0, teamPendingCount = 0, teamReasoning = '' } = {}) {
   const tools = normalizeRecoveredToolCalls(toolsInput).filter((trace) => !isRunPlanTool(trace))
   const planSteps = Array.isArray(plan?.steps) ? plan.steps : []
+  const team = teamProgress && Number(teamProgress.total) > 0 ? teamProgress : null
   const flowCounts = runTimelineCounts(timeline, tools)
-  const hasFlow = flowCounts.reasoning > 0 || flowCounts.progress > 0 || flowCounts.tools > 0
-  if (tools.length === 0 && planSteps.length === 0 && !hasFlow && subflows.length === 0) return ''
+  const hasFlow = flowCounts.reasoning > 0 || flowCounts.progress > 0 || flowCounts.clarify > 0 || flowCounts.tools > 0
+  const segments = Array.isArray(resumeSegments) ? resumeSegments.filter((segment) => segment && typeof segment === 'object') : []
+  const segmentHasVisibleContent = (segment) => {
+    const counts = runTimelineCounts(segment.timeline, normalizeRecoveredToolCalls(Array.isArray(segment.tools) ? segment.tools : []))
+    return Number(segment.waitStartedAt) > 0
+      || Boolean(segment.failed)
+      || counts.reasoning > 0
+      || counts.progress > 0
+      || counts.tools > 0
+  }
+  const hasResume = segments.length > 0
+    ? segments.some(segmentHasVisibleContent)
+    : (() => {
+        const counts = runTimelineCounts(resumeTimeline, [])
+        return counts.progress > 0 || counts.tools > 0
+      })()
+  // 收口轮也是主链的一部分，思考/动作都要按真实发生计数；
+  // 否则头部写“1 段思考”、展开却能看到第二轮思考，口径会不一致。
+  const resumeCounts = segments.length > 0
+    ? segments.reduce((sum, segment) => {
+        const counts = runTimelineCounts(segment.timeline, normalizeRecoveredToolCalls(Array.isArray(segment.tools) ? segment.tools : []))
+        return {
+          reasoning: sum.reasoning + counts.reasoning,
+          progress: sum.progress + counts.progress,
+          tools: sum.tools + counts.tools,
+        }
+      }, { reasoning: 0, progress: 0, tools: 0 })
+    : { reasoning: 0, progress: 0, tools: 0 }
+  const resumeReasoning = resumeCounts.reasoning
+    + (active && Boolean(team) && (
+      Boolean(String(teamReasoning || '').trim())
+      || /正在(?:处理|整理).*(?:子 Agent|结果|汇总)|正在生成最终汇总/.test(String(team?.note || ''))
+    ) ? 1 : 0)
+  const teamWaiting = active && Boolean(team)
+  // 分支快照一旦存在，就以每条子 Agent 的真实状态为准；团队计数可能先到终态，
+  // 不能因此把仍在运行的分支头上写成“已返回”。
+  const livePendingCount = subflows.length > 0
+    ? subflows.filter((branch) => branch.status === 'running' || branch.status === 'waiting').length
+    : team
+      ? Math.max(0, (Number(team.total) || 0) - (Number(team.completed) || 0) - (Number(team.failed) || 0))
+      : Math.max(0, Number(teamPendingCount) || 0)
+  if (tools.length === 0 && planSteps.length === 0 && !hasFlow && subflows.length === 0 && !team && !hasResume) return ''
   const errorText = String(error || '').trim()
-  const hasError = status === 'error' || tools.some((trace) => trace.status === 'error')
+  const teamFailed = Number(team?.failed) > 0
+    ? Number(team?.failed)
+    : subflows.filter((branch) => branch.status === 'failed' || branch.status === 'stale').length
+  const hasError = status === 'error' || status === 'failed' || tools.some((trace) => trace.status === 'error')
   // 参照豆包运行态：任务卡默认收起，只留任务时钟和一条随执行推进的最新动作；
   // 用户主动展开后才看完整计划与真实轨迹。
   const defaultExpanded = false
   const isExpanded = expanded === null ? defaultExpanded : Boolean(expanded)
   const preciseDuration = Number(durationMs) > 0
   const fallbackDuration = tools.reduce((sum, trace) => sum + (Number(trace.durationMs) || 0), 0)
-  const shownDuration = preciseDuration ? Number(durationMs) : fallbackDuration
+  const baseDuration = preciseDuration ? Number(durationMs) : fallbackDuration
+  // “已处理”只认任务根起点；时序链里的思考、工具、派发、子 Agent 节点都不能改它。
+  const taskAnchor = Number(taskStartedAt) || Number(startedAt) || 0
+  const liveElapsed = active && taskAnchor > 0
+    ? Math.max(0, Date.now() - taskAnchor)
+    : 0
+  const shownDuration = active ? Math.max(baseDuration, liveElapsed) : baseDuration
   const durationPrefix = active ? '已处理' : preciseDuration ? '共用时' : '工具合计'
   const statusText = active
-    ? '执行中'
+    ? (team && ['watching', '待汇总'].includes(String(team.state || '')) ? '等待汇总' : '执行中')
     : status === 'waiting'
       ? '等待确认'
-      : hasError
-        ? '有失败'
-        : status === 'stopped'
-          ? '已停止'
-          : status === 'partial'
-            ? '未完成'
-            : '已完成'
+      : status === 'failed'
+        ? '未完成'
+        : teamFailed > 0
+          ? '有未完成'
+          : hasError
+            ? '有失败'
+            : status === 'stopped'
+              ? '已停止'
+              : status === 'partial'
+                ? '未完成'
+                : '已完成'
   // 没有显式计划标题时不再用“执行过程”占位，头部只留任务级时钟，保持工作记录感。
   const title = String(plan?.title || '').trim()
   const planDone = planSteps.filter((step) => step.status === 'done' || step.status === 'skipped').length
   const liveBranchCount = subflows.filter((branch) => branch.status === 'running' || branch.status === 'waiting').length
-  const countText = active && liveBranchCount > 1
+  const teamTotal = Number(team?.total) || subflows.length
+  const teamDone = Number.isFinite(Number(team?.completed))
+    ? Number(team.completed)
+    : subflows.filter((branch) => branch.status === 'succeeded').length
+  const teamText = teamTotal > 0
+    ? `团队 ${teamDone}/${teamTotal}`
+    : ''
+  const workText = active && liveBranchCount > 1
     ? `${liveBranchCount} 个任务并行`
     : planSteps.length > 0
       ? `${planDone}/${planSteps.length} 步`
       : [
-          flowCounts.reasoning > 0 ? `${flowCounts.reasoning} 段思考` : '',
-          flowCounts.progress > 0 ? `${flowCounts.progress} 段说明` : '',
-          (flowCounts.tools || tools.length) > 0 ? `${flowCounts.tools || tools.length} 个动作` : '',
+          (flowCounts.reasoning + resumeReasoning) > 0 ? `${flowCounts.reasoning + resumeReasoning} 段思考` : '',
+          (flowCounts.progress + resumeCounts.progress) > 0 ? `${flowCounts.progress + resumeCounts.progress} 段说明` : '',
+          flowCounts.clarify > 0 ? `${flowCounts.clarify} 次引导` : '',
+          (flowCounts.tools + resumeCounts.tools) > 0 ? `${flowCounts.tools + resumeCounts.tools} 个动作` : '',
         ].filter(Boolean).join(' · ')
+  const countText = [teamText, workText, teamFailed > 0 ? `${teamFailed} 个未完成` : ''].filter(Boolean).join(' · ')
+  const teamNote = team && active ? String(team.note || '').trim() : ''
   const phaseRail = runPhasesHtml(plan)
   const planHtml = runPlanHtml(plan)
-  const flowHtml = (hasFlow || subflows.length > 0)
-    ? runTimelineHtml(timeline, tools, { active, subflows, parentActive: active, parentStartedAt: startedAt })
+  const flowHtml = (hasFlow || subflows.length > 0 || hasResume || teamWaiting)
+    ? runTimelineHtml(timeline, tools, {
+        active,
+        subflows,
+        parentActive: active,
+        parentStartedAt: startedAt,
+        openSubflows,
+        resumeSegments,
+        resumeTimeline,
+        resumeAnswer,
+        teamWaiting,
+        teamNote,
+        teamReasoning,
+        waitStartedAt: teamWaitStartedAt,
+        waitFinishedAt: teamWaitFinishedAt,
+        waitCount: livePendingCount,
+      })
     : ''
   // 历史消息可能只有 tool traces、没有 timeline 事件；此时 flowHtml 为空，
   // 不能因为 hasFlow 为真就把整个执行记录区留白，直接回退到结构化工具步骤。
@@ -24728,13 +28976,14 @@ function runPanelHtml(toolsInput, { plan = null, timeline = [], subflows = [], a
   const headTip = `${isExpanded ? '收起任务执行过程' : '展开任务执行过程'}${errorText ? `；失败原因：${oneLinePreview(errorText, 160)}` : ''}`
   return `<div class="run-panel${active ? ' is-active' : ''}${hasError ? ' is-error' : ''}${status === 'partial' ? ' is-partial' : ''}${isExpanded ? '' : ' is-collapsed'}${runBodyHtml ? ' has-run-content' : ''}${collapsedPreviewHtml ? ' has-preview' : ''}" data-run-panel data-run-status="${esc(statusText)}">
     <button class="run-head" type="button" data-tip="${esc(headTip)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-label="${esc(headLabel)}">
-      <span class="run-meter"><span class="run-meter-prefix">${esc(durationPrefix)}</span><span class="run-duration-value" data-run-duration-value data-run-started-at="${active && startedAt ? Number(startedAt) : ''}" data-run-active="${active ? 'true' : 'false'}">${esc(formatRunDuration(shownDuration))}</span></span>
+      <span class="run-meter"><span class="run-meter-prefix">${esc(durationPrefix)}</span><span class="run-duration-value" data-run-duration-value data-run-started-at="${active && taskAnchor ? Number(taskAnchor) : ''}" data-run-duration-base="${active ? Math.round(shownDuration) : ''}" data-run-active="${active ? 'true' : 'false'}">${esc(formatRunDuration(shownDuration))}</span></span>
       ${title ? `<span class="run-sep" aria-hidden="true">·</span><span class="run-title">${esc(title)}</span>` : ''}
       <span class="run-state">${esc(statusText)}</span>
       <span class="run-count">${esc(countText)}</span>
       <span class="run-chevron" aria-hidden="true">⌄</span>
     </button>
     <span class="run-rule" aria-hidden="true"></span>
+    ${teamNote ? `<div class="run-team-note" data-run-team-note>${esc(oneLinePreview(teamNote, 180))}</div>` : ''}
     ${collapsedPreviewHtml}
     <div class="run-body">
       <div class="run-body-inner">${runBodyHtml}</div>
@@ -24923,7 +29172,7 @@ function replaceRunBodyAnimated(currentBody, nextBody, { animate = true } = {}) 
       continue
     }
     if (previous.status !== status) {
-      branch.querySelector('.run-subflow-orb')?.animate(
+      branch.querySelector('.run-subflow-avatar')?.animate(
         [
           { transform: 'scale(0.72)', opacity: 0.5 },
           { transform: 'scale(1.08)', opacity: 1 },
@@ -24944,7 +29193,7 @@ function replaceRunBodyAnimated(currentBody, nextBody, { animate = true } = {}) 
 }
 
 /** 原地更新任务卡，保留展开/收起和最新动作节点的连续性；结构缺失时才退回整块替换。 */
-function patchRunPanel(current, next) {
+function patchRunPanel(current, next, { animate = true } = {}) {
   const wasActive = current.classList.contains('is-active')
   const nowActive = next.classList.contains('is-active')
   const wasCollapsed = current.classList.contains('is-collapsed')
@@ -24985,7 +29234,9 @@ function patchRunPanel(current, next) {
   const currentBody = current.querySelector('.run-body-inner')
   const nextBody = next.querySelector('.run-body-inner')
   if (currentBody && nextBody) {
-    replaceRunBodyAnimated(currentBody, nextBody, { animate: !wasCollapsed })
+    // 子 Agent 思考增量会高频到达；对同一条任务卡做原地 patch 时必须关闭 FLIP，
+    // 否则每次事件都给已有行重播位移动画，整卡会持续抖动。
+    replaceRunBodyAnimated(currentBody, nextBody, { animate: animate && !wasCollapsed })
   }
 
   if (wasActive && !nowActive) {
@@ -25126,14 +29377,32 @@ function historyAiBubble(text, meta, rich, options = {}) {
   const reasoning = String(rich?.reasoning || '').trim()
   const tools = normalizeRecoveredToolCalls(Array.isArray(rich?.toolCalls) ? rich.toolCalls : [])
   const timeline = normalizeRunTimeline(rich?.timeline)
-  const displayTimeline = timeline.length > 0 || rich?.channel !== 'dingtalk'
-    ? timeline
-    : dingTalkHistoryTimeline(reasoning, tools)
+  const clarify = rich?.clarify && typeof rich.clarify === 'object' ? rich.clarify : null
+  const displayTimeline = (() => {
+    const base = timeline.length > 0 || rich?.channel !== 'dingtalk'
+      ? timeline
+      : dingTalkHistoryTimeline(reasoning, tools)
+    if (!clarify || base.some((item) => item.kind === 'clarify')) return base
+    return [
+      ...base,
+      clarifyTimelineItem(clarify, {
+        id: `clarify-history-${base.length + 1}`,
+        seq: base.length + 1,
+        atMs: Number(rich?.timing?.wallMs) || 0,
+        state: options.pendingClarify ? 'pending' : 'answered',
+      }),
+    ]
+  })()
   const hasTimeline = displayTimeline.length > 0
+  const resumeSegments = Array.isArray(rich?.resumeSegments) ? rich.resumeSegments : []
+  const resumeTimeline = normalizeRunTimeline(rich?.resumeTimeline)
+  const resumeAnswer = String(rich?.resumeAnswer || '').trim()
   const subflows = normalizeSubflows(rich?.subflows)
   const channel = channelTag(rich?.channel)
-  const clarify = rich?.clarify && typeof rich.clarify === 'object' ? rich.clarify : null
-  const metaText = historyMetaText(meta, text, rich)
+  // 等待子 Agent 的旧消息可能在正文里留过占位句；TCT 已经表达等待状态，历史正文不再重复。
+  const waitingPlaceholder = /^已派出子 Agent，正在等待结果/.test(String(text || '').trim())
+  const visibleText = waitingPlaceholder ? '' : text
+  const metaText = historyMetaText(meta, visibleText, rich)
   const metaTip = [
     rich?.channel === 'dingtalk' ? '来自钉钉渠道，和网页工作台共用同一份历史' : '',
     metaText ? `这条回答使用的模型与生成速度：${metaText}` : '',
@@ -25143,42 +29412,65 @@ function historyAiBubble(text, meta, rich, options = {}) {
   const progressValue = rich?.teamProgress && typeof rich.teamProgress === 'object'
     ? rich.teamProgress
     : (rich?.progress && typeof rich.progress === 'object' ? rich.progress : null)
-  const progressCard = progressValue ? teamProgressCardHtml(progressValue, progressValue.note || '') : ''
+  const inlineTeam = String(rich?.teamDisplay || '') === 'inline'
+  const progressCard = progressValue && !inlineTeam
+    ? teamProgressCardHtml(progressValue, progressValue.note || '')
+    : ''
   const memoryCard = `${longTermMemorySourceHtml(rich?.longTermMemoryRecall)}${memorySourceHtml(rich?.memoryHits, rich?.memoryScope)}`
   const plan = rich?.plan && typeof rich.plan === 'object' ? rich.plan : null
   const runDuration = Number(rich?.timing?.wallMs) || 0
-  const teamRunning = String(progressValue?.state || '') === 'running'
+  const teamRunning = teamProgressIsLive(progressValue) || String(rich?.turnState || '') === 'waiting_children'
   const storedPartial = Boolean(rich?.partial)
   const split = storedPartial
-    ? { timeline: displayTimeline, tail: text, inline: false }
-    : splitRunAnswerTimeline(displayTimeline, tools, text)
+    ? { timeline: displayTimeline, tail: visibleText, inline: false }
+    : splitRunAnswerTimeline(displayTimeline, tools, visibleText)
   // 历史消息没有 partial 元数据时，用“正文全部落在最后一个动作之前、没有尾部正文”兜底：
   // 这就是典型的工具轮次用满、没有最终结论；不能再显示“已完成”。
-  const inferredPartial = !storedPartial && (
+  // 等待子 Agent 的回合同样没有正文，但这不是失败，不能塞“未生成结论”的兜底文案。
+  const inferredPartial = !storedPartial && !teamRunning && (
     (split.inline && !split.tail.trim())
-    || (!String(text || '').trim() && tools.length > 0)
+    || (!String(visibleText || '').trim() && tools.length > 0)
   )
   const isPartial = storedPartial || inferredPartial
   const answerText = split.tail || (isPartial
     ? '工具已执行完成，但本轮没有生成最终结论。已保留上面的执行记录，请继续追问或缩小范围重试。'
     : '')
+  const answerDisplayText = String(rich?.turnState || '') === 'failed'
+    ? humanizeAgentFailureInline(answerText)
+    : answerText
   const restoredOpenSubflows = readRunSubflowOpen(options.messageId)
+  const clarifyPending = Boolean(clarify && options.pendingClarify)
   const runCard = runPanelHtml(tools, {
     plan,
     timeline: split.timeline,
     subflows,
+    teamProgress: inlineTeam ? progressValue : null,
     active: teamRunning,
+    expanded: clarifyPending ? true : null,
     durationMs: runDuration,
     startedAt: Number(rich?.runStartedAt) || 0,
-    status: isPartial ? 'partial' : plan?.status === 'failed' ? 'error' : '',
+    taskStartedAt: Number(rich?.runStartedAt) || 0,
+    status: clarifyPending ? 'waiting' : isPartial ? 'partial' : plan?.status === 'failed' ? 'error' : '',
     openSubflows: restoredOpenSubflows,
+    resumeSegments,
+    resumeTimeline,
+    resumeAnswer,
+    teamWaitStartedAt: Number(rich?.teamWaitStartedAt) || 0,
+    teamWaitFinishedAt: Number(rich?.teamWaitFinishedAt) || 0,
+    teamPendingCount: Number(rich?.teamPendingCount) || 0,
+    teamReasoning: String(rich?.teamWakeReasoning || ''),
   })
-  const showAnswerBody = Boolean(answerText) || !split.inline
-  const answerBody = clarify && options.pendingClarify
-    ? clarifyInlineNote()
-    : showAnswerBody
-      ? `<div class="answer-text">${renderAnswer(answerText, { omitCodeBlocks: writtenFileContentBlocks(tools) })}</div>`
-      : ''
+  // 澄清的问题和状态收在时序节点里；但同一条气泡续跑完成后，最终正文仍要显示。
+  // 之前用 !clarify 一刀切，导致合并后的根气泡只有时序链、正文为空。
+  const clarifyQuestion = String(clarify?.question || clarify?.questions?.[0]?.question || '').trim()
+  const normalizedAnswer = String(answerText || '').replace(/^第\s*\d+\s*\/\s*\d+\s*题：/, '').trim()
+  const answerIsClarifyQuestion = Boolean(clarifyQuestion && normalizedAnswer === clarifyQuestion)
+  const showAnswerBody = !clarifyPending
+    && !answerIsClarifyQuestion
+    && (Boolean(answerText) || !split.inline)
+  const answerBody = showAnswerBody
+    ? `<div class="answer-text">${renderAnswer(answerDisplayText, { omitCodeBlocks: writtenFileContentBlocks(tools) })}</div>`
+    : ''
   const sourceCard = kbSourcePanelHtml(rich?.citations)
   const attachmentStrip = answerAttachmentsHtml(rich?.attachments)
   const evidenceHtml = `${sourceCard}${attachmentStrip}`
@@ -25190,6 +29482,8 @@ function historyAiBubble(text, meta, rich, options = {}) {
       ${progressCard}
     </div>
     <div class="answer-block">
+      <div class="clarify-slot" hidden></div>
+      <div class="approval-slot" hidden></div>
       ${answerBody}
       <div class="answer-error" hidden></div>
       <div class="answer-evidence"${evidenceHtml ? '' : ' hidden'}>
@@ -25198,7 +29492,7 @@ function historyAiBubble(text, meta, rich, options = {}) {
         <div class="memory-slot" hidden>${memoryCard}</div>
       </div>
     </div>
-    ${metaText || channel ? `<span class="meta"${metaTip ? ` data-tip="${esc(metaTip)}"` : ''}>${channel}${metaText ? esc(metaText) : ''}</span>` : ''}`
+    ${!clarifyPending && (metaText || channel) ? `<span class="meta"${metaTip ? ` data-tip="${esc(metaTip)}"` : ''}>${channel}${metaText ? esc(metaText) : ''}</span>` : ''}`
 }
 
 function memoryStamp(value) {
@@ -25493,10 +29787,418 @@ function answerInterruptedStateHtml() {
   </div>`
 }
 
-/** AI 没有足够方向时给出的结构化问题：单选、多选、填空或多题题组。 */
+/** 对话式澄清：问题直接跟在 AI 气泡里，选项只作为可点的建议，不再做成必答表单。 */
+function clarifyChatHtml(clarify, options = {}) {
+  if (!clarify || typeof clarify !== 'object') return ''
+  const questions = Array.isArray(clarify.questions) ? clarify.questions : []
+  const total = questions.length > 1 ? questions.length : 0
+  const index = total > 0
+    ? Math.min(Math.max(0, Math.trunc(Number(clarify.index) || 0)), total - 1)
+    : 0
+  const current = total > 0 ? (questions[index] || {}) : clarify
+  let kind = current.kind === 'multiple' || current.kind === 'text' ? current.kind : 'single'
+  const question = String(current.question || '')
+    .trim()
+    .replace(/^第\s*\d+\s*(?:\/\s*\d+\s*)?(?:题)?\s*(?:（[^）]{1,10}）)?\s*[：:]\s*/, '')
+  const optionsList = Array.isArray(current.options) ? current.options.slice(0, 4) : []
+  // 没有给出选项的问题本身就是开放题；直接让用户回复，不要因为“选项不足”而整条不显示。
+  if (kind !== 'text' && optionsList.length < 2) kind = 'text'
+  if (!question) return ''
+  const intro = total > 0 && index > 0 ? '' : String(clarify.intro || '').trim()
+  const answerKey = String(index + 1)
+  const draft = total > 0 && clarify.answers && clarify.answers[answerKey]
+    ? clarify.answers[answerKey]
+    : null
+  const selectedLabels = Array.isArray(draft?.selected) ? draft.selected.map((value) => String(value)) : []
+  const chips = optionsList.map((option) => {
+    const label = String(option?.label || '').trim()
+    if (!label) return ''
+    const description = String(option?.description || '').trim()
+    const recommended = option?.recommended === true
+    const picked = selectedLabels.includes(label)
+    return `<button class="clarify-chat-chip${picked ? ' is-picked' : ''}${recommended ? ' is-recommended' : ''}" type="button"
+      data-clarify-answer="${esc(label)}" aria-pressed="${picked ? 'true' : 'false'}"
+      ${description ? `title="${esc(description)}"` : ''}>
+      <span>${esc(label)}</span>${recommended ? '<span class="clarify-chat-rec">推荐</span>' : ''}
+    </button>`
+  }).join('')
+  const note = kind === 'text'
+    ? '直接回复这条消息即可'
+    : kind === 'multiple'
+      ? `可多选，选好后发送${selectedLabels.length ? `（已选 ${selectedLabels.length} 项）` : ''}`
+      : '点选项直接发送，也可以直接回复'
+  const send = kind === 'multiple'
+    ? `<button class="clarify-chat-send" type="button" data-clarify-chat-send ${selectedLabels.length ? '' : 'hidden'}>发送</button>`
+    : ''
+  return `<div class="clarify-chat" data-clarify-kind="${kind}" data-clarify-total="${total}" data-clarify-index="${index}">
+    ${intro ? `<div class="clarify-chat-intro">${esc(intro)}</div>` : ''}
+    <div class="clarify-chat-q">${esc(question)}</div>
+    ${chips ? `<div class="clarify-chat-options">${chips}</div>` : ''}
+    <div class="clarify-chat-note">${esc(note)}${send}</div>
+  </div>`
+}
+
+/**
+ * 引导向导卡：固定在输入框上方，形状对齐豆包的分步引导。
+ * 一个节点里可以有 1～N 步，选项带描述，右上角翻页和关闭，底部可自定义描述。
+ */
+function clarifySuggestHtml(clarify, options = {}) {
+  if (!clarify || typeof clarify !== 'object') return ''
+  const questions = Array.isArray(clarify.questions) ? clarify.questions : []
+  const total = questions.length > 1 ? questions.length : 0
+  const index = total > 0
+    ? Math.min(Math.max(0, Math.trunc(Number(clarify.index) || 0)), total - 1)
+    : 0
+  const current = total > 0 ? (questions[index] || {}) : clarify
+  let kind = current.kind === 'multiple' || current.kind === 'text' ? current.kind : 'single'
+  const question = String(current.question || '')
+    .trim()
+    .replace(/^第\s*\d+\s*(?:\/\s*\d+\s*)?(?:[题步])?\s*[·：:]\s*/, '')
+    .replace(/\s*[（(]\s*(?:可)?多选\s*[）)]\s*$/, '')
+  const optionsList = Array.isArray(current.options) ? current.options.slice(0, 6) : []
+  if (kind !== 'text' && optionsList.length < 2) kind = 'text'
+  if (!question) return ''
+  const answerKey = String(index + 1)
+  const draft = total > 0 && clarify.answers && clarify.answers[answerKey]
+    ? clarify.answers[answerKey]
+    : null
+  const selectedLabels = Array.isArray(draft?.selected) ? draft.selected.map((value) => String(value)) : []
+  const draftText = String(draft?.text || '')
+  const multiple = kind === 'multiple'
+  const isQuiz = clarify.mode === 'quiz'
+  const unit = isQuiz ? '题' : '步'
+  const wizard = total > 1
+  const last = wizard && index === total - 1
+  const optionHtml = optionsList.map((option, optionIndex) => {
+    const label = String(option?.label || '').trim()
+    if (!label) return ''
+    const description = String(option?.description || '').trim()
+    const picked = selectedLabels.includes(label)
+    const recommended = option?.recommended === true || option?.recommended === 'true'
+    return `<button class="clarify-guide-option${picked ? ' is-picked' : ''}${recommended ? ' is-recommended' : ''}" type="button"
+      data-clarify-answer="${esc(label)}" aria-pressed="${picked ? 'true' : 'false'}">
+      <span class="clarify-guide-badge" aria-hidden="true">${picked ? '✓' : optionIndex + 1}</span>
+      <span class="clarify-guide-copy">
+        <strong class="clarify-guide-label">${esc(label)}${recommended ? '<span class="clarify-guide-rec">推荐</span>' : ''}</strong>
+        ${description ? `<span class="clarify-guide-desc">${esc(description)}</span>` : ''}
+      </span>
+    </button>`
+  }).join('')
+  const pagerHtml = wizard
+    ? `<button class="clarify-guide-arrow" type="button" data-clarify-suggest-prev ${index === 0 ? 'disabled' : ''} aria-label="上一${unit}">‹</button>
+      <span class="clarify-guide-count">${index + 1} / ${total}</span>
+      <button class="clarify-guide-arrow" type="button" data-clarify-suggest-next ${last ? 'disabled' : ''} aria-label="下一${unit}">›</button>`
+    : ''
+  const ready = multiple ? Boolean(selectedLabels.length || draftText.trim()) : Boolean(draftText.trim())
+  const sendVisible = ready
+  return `<div class="clarify-guide${wizard ? ' is-wizard' : ''}${multiple ? ' is-multiple' : ''}" data-clarify-kind="${kind}" data-clarify-total="${total}" data-clarify-index="${index}">
+    <div class="clarify-guide-head">
+      <div class="clarify-guide-q">${esc(question)}${multiple ? '<span class="clarify-guide-mode">（多选）</span>' : ''}</div>
+      <div class="clarify-guide-tools">
+        ${pagerHtml}
+        <button class="clarify-guide-close" type="button" data-clarify-guide-close aria-label="退出这次引导">×</button>
+      </div>
+    </div>
+    ${optionHtml ? `<div class="clarify-guide-list">${optionHtml}</div>` : ''}
+    <div class="clarify-guide-auto clarify-auto" id="clarify-auto" aria-live="polite" hidden></div>
+    <div class="clarify-guide-compose">
+      <input class="clarify-guide-text" type="text" maxlength="300" value="${esc(draftText)}"
+        placeholder="${esc(String(current.placeholder || '自定义描述...'))}" aria-label="补充自定义描述">
+      <button class="clarify-guide-send${ready ? ' is-ready' : ''}" type="button" data-clarify-suggest-send
+        ${sendVisible ? '' : 'hidden'} aria-label="提交这一步的答案">↑</button>
+    </div>
+  </div>`
+}
+
+/** 把当前一题画到输入框上方的建议条；气泡内的引导槽只清空，不再承载选项。 */
+function renderClarifyChat(node, clarify, options = {}) {
+  if (node) {
+    const slot = node.querySelector?.('.clarify-slot')
+    if (slot) {
+      slot.hidden = true
+      slot.innerHTML = ''
+    }
+  }
+  return renderClarifySuggest(clarify, options)
+}
+
+function renderClarifySuggest(clarify, options = {}) {
+  const dock = $('#clarify-dock')
+  const panel = $('#clarify-dock-panel')
+  if (!dock || !panel) return false
+  const content = clarifySuggestHtml(clarify, options)
+  if (!content) {
+    hideClarifyDockView({ immediate: true })
+    return false
+  }
+  clearClarifyDockHideTimer()
+  panel.innerHTML = content
+  dock.hidden = false
+  state.pendingClarify = clarify
+  if (state.clarifyFlow) state.clarifyFlow.dismissed = false
+  bindClarifySuggest(panel, clarify)
+  startClarifyAutoSelect(state.clarifyFlow)
+  window.requestAnimationFrame(() => {
+    dock.classList.add('is-open')
+  })
+  return true
+}
+
+/** 豆包式引导向导：单选自动翻页/最后一页提交；多选或自定义用右下角箭头继续。 */
+function bindClarifySuggest(container, clarify) {
+  const root = container?.querySelector?.('.clarify-guide')
+  if (!root || root.dataset.bound === 'true') return
+  root.dataset.bound = 'true'
+  const total = Math.max(0, Math.trunc(Number(root.dataset.clarifyTotal) || 0))
+  const index = Math.max(0, Math.trunc(Number(root.dataset.clarifyIndex) || 0))
+  const kind = root.dataset.clarifyKind || 'single'
+  const textInput = root.querySelector('.clarify-guide-text')
+  const sendButton = root.querySelector('[data-clarify-suggest-send]')
+  const selectedLabels = () => [...root.querySelectorAll('.clarify-guide-option.is-picked')]
+    .map((item) => String(item.dataset.clarifyAnswer || '').trim())
+    .filter(Boolean)
+  const draft = () => ({
+    selected: selectedLabels(),
+    text: String(textInput?.value || ''),
+  })
+  const saveDraft = () => {
+    if (total <= 0) return draft()
+    clarify.answers = clarify.answers || {}
+    clarify.answers[String(index + 1)] = draft()
+    clarify.index = index
+    startClarifyAutoSelect(state.clarifyFlow)
+    return draft()
+  }
+  const answerText = () => {
+    const value = draft()
+    const parts = []
+    if (value.selected.length) parts.push(value.selected.join('、'))
+    if (value.text.trim()) parts.push(value.text.trim())
+    return parts.join('；')
+  }
+  const refreshSend = () => {
+    if (!sendButton) return
+    const value = draft()
+    const ready = Boolean(value.selected.length || value.text.trim())
+    sendButton.classList.toggle('is-ready', ready)
+    sendButton.hidden = !ready
+  }
+  const commit = () => {
+    const text = answerText().trim()
+    if (!text) return
+    saveDraft()
+    if (total <= 1) {
+      advanceClarifyFlow(text)
+      return
+    }
+    if (index < total - 1) {
+      clarify.index = index + 1
+      rerenderClarifyChat()
+      return
+    }
+    submitClarifyAll(clarify)
+  }
+  for (const option of root.querySelectorAll('.clarify-guide-option')) {
+    option.addEventListener('click', () => {
+      const label = String(option.dataset.clarifyAnswer || '').trim()
+      if (!label) return
+      if (kind === 'multiple') {
+        const picked = option.classList.toggle('is-picked')
+        option.setAttribute('aria-pressed', picked ? 'true' : 'false')
+        const badge = option.querySelector('.clarify-guide-badge')
+        if (badge) badge.textContent = picked ? '✓' : String([...root.querySelectorAll('.clarify-guide-option')].indexOf(option) + 1)
+        saveDraft()
+        refreshSend()
+        return
+      }
+      for (const other of root.querySelectorAll('.clarify-guide-option')) {
+        other.classList.toggle('is-picked', other === option)
+        other.setAttribute('aria-pressed', other === option ? 'true' : 'false')
+        const badge = other.querySelector('.clarify-guide-badge')
+        if (badge) badge.textContent = other === option ? '✓' : String([...root.querySelectorAll('.clarify-guide-option')].indexOf(other) + 1)
+      }
+      saveDraft()
+      refreshSend()
+      window.setTimeout(() => {
+        if (root.isConnected) commit()
+      }, 180)
+    })
+  }
+  if (textInput) {
+    textInput.addEventListener('input', () => {
+      saveDraft()
+      refreshSend()
+    })
+    textInput.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || event.isComposing) return
+      event.preventDefault()
+      commit()
+    })
+  }
+  if (sendButton) {
+    sendButton.addEventListener('click', () => {
+      if (!answerText().trim()) return
+      commit()
+    })
+  }
+  const move = (direction) => {
+    saveDraft()
+    const target = index + (direction === 'prev' ? -1 : 1)
+    if (target < 0 || target >= total) return
+    clarify.index = target
+    rerenderClarifyChat()
+  }
+  const prev = root.querySelector('[data-clarify-suggest-prev]')
+  const next = root.querySelector('[data-clarify-suggest-next]')
+  const close = root.querySelector('[data-clarify-guide-close]')
+  if (prev) prev.addEventListener('click', () => move('prev'))
+  if (next) next.addEventListener('click', () => move('next'))
+  if (close) {
+    close.addEventListener('click', () => {
+      if (state.clarifyFlow) state.clarifyFlow.dismissed = true
+      stopClarifyAuto(state.clarifyFlow)
+      hideClarifyDockView()
+      const input = $('#input')
+      if (input) input.placeholder = DEFAULT_INPUT_PLACEHOLDER
+      banner('已收起这次引导，点时序链里的“去选择”可以继续', 'warn')
+    })
+  }
+  refreshSend()
+}
+
+/** 题组答案统一收口：不再需要“确认”按钮，最后一题答完直接续跑。 */
+function submitClarifyAll(clarify = state.pendingClarify, options = {}) {
+  const questions = Array.isArray(clarify?.questions) ? clarify.questions : []
+  if (!clarify || questions.length < 2) return false
+  const missing = questions.findIndex((question, questionIndex) => {
+    const draft = clarify.answers?.[String(questionIndex + 1)]
+    const isText = question?.kind === 'text'
+      || (question?.kind !== 'multiple' && (!Array.isArray(question?.options) || question.options.length < 2))
+    if (isText) return !String(draft?.text || '').trim()
+    return !(Array.isArray(draft?.selected) && draft.selected.length) && !String(draft?.text || '').trim()
+  })
+  if (missing >= 0) {
+    clarify.index = missing
+    rerenderClarifyChat()
+    banner(clarify.mode === 'quiz' ? '还有一题没答完，直接补上就行' : '还有一步没选完，直接补上就行', 'warn')
+    return false
+  }
+  const lines = questions.map((question, questionIndex) => {
+    const draft = clarify.answers?.[String(questionIndex + 1)] || { selected: [], text: '' }
+    const isText = question?.kind === 'text'
+      || (question?.kind !== 'multiple' && (!Array.isArray(question?.options) || question.options.length < 2))
+    const picked = Array.isArray(draft.selected) ? draft.selected.join('、') : ''
+    const custom = String(draft.text || '').trim()
+    const value = [picked, custom].filter(Boolean).join('；') || (isText ? '' : '')
+    return `- ${clarify.mode === 'quiz' ? `第${questionIndex + 1}题` : `第${questionIndex + 1}步`}（${question.question}）：${value}`
+  })
+  advanceClarifyFlow(`我确认了以下信息：\n${lines.join('\n')}`, options)
+  return true
+}
+
+function rerenderClarifyChat() {
+  const clarify = state.pendingClarify
+  if (!clarify) return
+  renderClarifyChat(state.clarifyFlow?.turn?.node || null, clarify)
+  window.requestAnimationFrame(() => focusClarifyDock())
+}
+
+/** 绑定气泡内的问题与建议选项：选项可点，但不是必须作答的表单。 */
+function bindClarifyChat(container, clarify) {
+  if (!container || container.dataset.clarifyChatBound === 'true') return
+  container.dataset.clarifyChatBound = 'true'
+  const root = container.querySelector('.clarify-chat') || container
+  const total = Math.max(0, Math.trunc(Number(root.dataset.clarifyTotal) || 0))
+  const index = Math.max(0, Math.trunc(Number(root.dataset.clarifyIndex) || 0))
+  const kind = root.dataset.clarifyKind || 'single'
+  const save = (draft) => {
+    if (total <= 0) return
+    clarify.answers = clarify.answers || {}
+    clarify.answers[String(index + 1)] = draft
+    clarify.index = index
+  }
+  const moveOn = () => {
+    if (total > 1 && index < total - 1) {
+      clarify.index = index + 1
+      rerenderClarifyChat()
+      return
+    }
+    if (total > 1) submitClarifyAll(clarify)
+  }
+  for (const chip of container.querySelectorAll('.clarify-chat-chip')) {
+    chip.addEventListener('click', () => {
+      const label = String(chip.dataset.clarifyAnswer || '').trim()
+      if (!label) return
+      if (kind === 'multiple') {
+        chip.classList.toggle('is-picked')
+        const picked = chip.classList.contains('is-picked')
+        chip.setAttribute('aria-pressed', picked ? 'true' : 'false')
+        const labels = [...container.querySelectorAll('.clarify-chat-chip.is-picked')]
+          .map((item) => String(item.dataset.clarifyAnswer || '').trim())
+          .filter(Boolean)
+        save({ selected: labels, text: '' })
+        const send = container.querySelector('[data-clarify-chat-send]')
+        if (send) send.hidden = labels.length === 0
+        const note = container.querySelector('.clarify-chat-note')
+        if (note) {
+          note.firstChild.textContent = `可多选，选好后发送${labels.length ? `（已选 ${labels.length} 项）` : ''}`
+        }
+        return
+      }
+      for (const other of container.querySelectorAll('.clarify-chat-chip')) {
+        other.classList.toggle('is-picked', other === chip)
+        other.setAttribute('aria-pressed', other === chip ? 'true' : 'false')
+      }
+      if (total <= 1) {
+        advanceClarifyFlow(label)
+        return
+      }
+      save({ selected: [label], text: '' })
+      window.setTimeout(moveOn, 160)
+    })
+  }
+  const send = container.querySelector('[data-clarify-chat-send]')
+  if (send) {
+    send.addEventListener('click', () => {
+      const labels = [...container.querySelectorAll('.clarify-chat-chip.is-picked')]
+        .map((item) => String(item.dataset.clarifyAnswer || '').trim())
+        .filter(Boolean)
+      if (!labels.length) return
+      save({ selected: labels, text: '' })
+      if (total <= 1) advanceClarifyFlow(labels.join('、'))
+      else moveOn()
+    })
+  }
+}
+
+/** 输入框里的自然回复也当作当前这题的答案；题组答完直接收口，不再要求点确认。 */
+function answerClarifyFromComposer(text, options = {}) {
+  const clarify = state.pendingClarify
+  if (!clarify) return false
+  const value = String(text || '').trim()
+  if (!value) return false
+  const questions = Array.isArray(clarify.questions) ? clarify.questions : []
+  if (questions.length < 2) {
+    advanceClarifyFlow(value, options)
+    return true
+  }
+  const index = Math.min(Math.max(0, Math.trunc(Number(clarify.index) || 0)), questions.length - 1)
+  clarify.answers = clarify.answers || {}
+  clarify.answers[String(index + 1)] = { selected: [], text: value }
+  clarify.index = index
+  if (index < questions.length - 1) {
+    clarify.index = index + 1
+    rerenderClarifyChat()
+    return true
+  }
+  submitClarifyAll(clarify, options)
+  return true
+}/** AI 没有足够方向时给出的结构化问题：单选、多选、填空或多题题组。 */
 function clarifyPanelHtml(clarify, options = {}) {
   if (!clarify || typeof clarify !== 'object') return ''
   const questions = Array.isArray(clarify.questions) ? clarify.questions : []
+  const isQuiz = clarify.mode === 'quiz'
+  const unit = isQuiz ? '题' : '步'
   const total = questions.length > 1 ? questions.length : 0
   const index = total > 0
     ? Math.min(Math.max(0, Math.trunc(Number(clarify.index) || 0)), total - 1)
@@ -25522,7 +30224,7 @@ function clarifyPanelHtml(clarify, options = {}) {
   const draftText = String(draft?.text || '')
   const stepLine = total > 0
     ? `<div class="clarify-stepline">
-        <span class="clarify-step">第 ${index + 1} / ${total} 题</span>
+        <span class="clarify-step">第 ${index + 1} / ${total} ${unit}</span>
         ${previous ? `<span class="clarify-prev">上一步：${esc(oneLinePreview(previous, 24))}</span>` : ''}
         ${exitable ? '<button class="clarify-exit" type="button" data-clarify-exit>退出引导</button>' : ''}
       </div>`
@@ -25535,25 +30237,33 @@ function clarifyPanelHtml(clarify, options = {}) {
       : ''
   const head =
     kind === 'text' ? '需要你填写答案' : kind === 'multiple' ? '本题可多选' : '需要你确认方向'
-  const optionHtml = optionsList.map((option) => {
-    const label = String(option?.label || '').trim()
-    const description = String(option?.description || '').trim()
-    if (!label) return ''
-    const selected = selectedLabels.includes(label)
-    return `<button class="clarify-option${kind === 'multiple' ? ' clarify-option-check' : ''}${selected ? ' is-selected' : ''}" type="button"
-      data-clarify-answer="${esc(label)}" aria-pressed="${selected ? 'true' : 'false'}">
-      ${kind === 'multiple' ? '<span class="clarify-check" aria-hidden="true">✓</span>' : ''}
-      <span class="clarify-option-label">${esc(label)}</span>
-      ${description ? `<span class="clarify-option-desc">${esc(description)}</span>` : ''}
-    </button>`
-  }).join('')
+  const optionHtmlFor = (questionItem, questionIndex, questionKind) => {
+    const list = Array.isArray(questionItem?.options) ? questionItem.options.slice(0, 4) : []
+    const draft = total > 0 && clarify.answers && clarify.answers[String(questionIndex + 1)]
+      ? clarify.answers[String(questionIndex + 1)]
+      : null
+    const picked = Array.isArray(draft?.selected) ? draft.selected.map((value) => String(value)) : []
+    return list.map((option) => {
+      const label = String(option?.label || '').trim()
+      const description = String(option?.description || '').trim()
+      const recommended = option?.recommended === true
+      if (!label) return ''
+      const selected = picked.includes(label)
+      return `<button class="clarify-option${questionKind === 'multiple' ? ' clarify-option-check' : ''}${recommended ? ' is-recommended' : ''}${selected ? ' is-selected' : ''}" type="button"
+        data-clarify-answer="${esc(label)}" aria-pressed="${selected ? 'true' : 'false'}">
+        ${questionKind === 'multiple' ? '<span class="clarify-check" aria-hidden="true">✓</span>' : ''}
+        <span class="clarify-option-label">${esc(label)}${recommended ? '<span class="clarify-recommend">推荐</span>' : ''}</span>
+        ${description ? `<span class="clarify-option-desc">${esc(description)}</span>` : ''}
+      </button>`
+    }).join('')
+  }
+  const optionHtml = optionHtmlFor(current, index, kind)
   const submitHtml = total > 0
-    ? index === total - 1
-      ? '<button class="clarify-send clarify-batch-submit" type="button" data-clarify-batch-submit>提交全部</button>'
-      : ''
+    ? ''
     : kind === 'multiple'
       ? '<button class="clarify-send clarify-multi-submit" type="button" data-clarify-multi-submit>提交多选</button>'
       : ''
+  const lastPage = total > 0 && index === total - 1
   const inputHtml = kind === 'text'
     ? `<div class="clarify-custom">
         <input class="clarify-input" type="text" maxlength="200" value="${esc(draftText)}" placeholder="${esc(placeholder)}" aria-label="填写答案">
@@ -25567,11 +30277,14 @@ function clarifyPanelHtml(clarify, options = {}) {
             <button class="clarify-send" type="button">发送</button>
           </div>`
       : ''
+  const firstUnit = isQuiz ? '题' : '步'
   const navHtml = total > 0
     ? `<div class="clarify-nav">
-        <button class="clarify-nav-btn" type="button" data-clarify-prev ${index === 0 ? 'disabled' : ''}>上一题</button>
+        <button class="clarify-nav-btn" type="button" data-clarify-prev ${index === 0 ? 'disabled' : ''}>上一${firstUnit}</button>
         <span class="clarify-nav-progress">${index + 1} / ${total}</span>
-        <button class="clarify-nav-btn" type="button" data-clarify-next ${index === total - 1 ? 'disabled' : ''}>下一题</button>
+        ${lastPage
+          ? `<button class="clarify-nav-btn is-submit" type="button" data-clarify-batch-submit aria-label="确认全部答案">${isQuiz ? '交卷' : '提交'}</button>`
+          : `<button class="clarify-nav-btn" type="button" data-clarify-next>下一${firstUnit}</button>`}
       </div>`
     : ''
   return `<div class="clarify-card${docked ? ' is-docked' : ''}" role="group" aria-label="${esc(head)}" data-clarify-kind="${kind}" data-clarify-total="${total}" data-clarify-index="${index}">
@@ -25581,7 +30294,8 @@ function clarifyPanelHtml(clarify, options = {}) {
     <div class="clarify-question">${esc(question)}</div>
     ${optionHtml ? `<div class="clarify-options${kind === 'multiple' ? ' is-multi' : ''}">
       ${optionHtml}
-    </div>${submitHtml}` : ''}
+    </div>` : ''}
+    ${submitHtml}
     <div class="clarify-auto" id="clarify-auto" hidden></div>
     ${inputHtml}
     ${navHtml}
@@ -25605,8 +30319,13 @@ function isStandaloneTeamProgressMessage(message) {
   if (message?.role !== 'assistant' || !meta || !meta.teamProgress || typeof meta.teamProgress !== 'object') {
     return false
   }
-  if (meta.backgroundWake !== true && meta.progress !== true) return false
-  return !Array.isArray(meta.toolCalls) || meta.toolCalls.length === 0
+  // 进度行即使携带工具痕迹，也只是内部状态载体，不能长成独立气泡。
+  if (meta.backgroundWake !== true || meta.progress !== true) return false
+  // 后台唤醒的“最终汇总”也带 teamProgress，但它有独立正文，不能再当成进度卡跳过；
+  // 否则 trailingPendingClarify 会越过最终回答，把上一问重新判成“等待选择”。
+  const text = String(message.text || '').trim()
+  const note = String(meta.teamProgress.note || '').trim()
+  return !text || text === note
 }
 
 function rememberPendingTeamProgress(message) {
@@ -25644,7 +30363,15 @@ function newClarifyFlowId() {
 /** 当前底部导引流程；历史刷新时用消息 meta 里的 flowId / step 续上同一个流程。 */
 function ensureClarifyFlow(meta) {
   const incomingId = String(meta?.clarifyFlowId || '').trim()
-  const incomingStep = Number(meta?.clarifyStep)
+  // meta.clarifyStep 是续跑轮次（用户答完第 1 题后请求带 2），不是题号；
+  // 题号以消息自己的 timeline 为准，否则会把“第 1 / 4 题”画成“第 2 / 4 题”。
+  const timelineSteps = Array.isArray(meta?.timeline)
+    ? meta.timeline
+        .filter((item) => item?.kind === 'clarify')
+        .map((item) => Number(item.step))
+        .filter((step) => Number.isFinite(step) && step > 0)
+    : []
+  const incomingStep = timelineSteps.length ? timelineSteps[timelineSteps.length - 1] : Number(meta?.clarifyStep)
   const step =
     Number.isFinite(incomingStep) && incomingStep > 0 ? Math.min(20, Math.trunc(incomingStep)) : 1
   if (state.clarifyFlow && (!incomingId || state.clarifyFlow.id === incomingId)) {
@@ -25671,6 +30398,10 @@ function ensureClarifyFlow(meta) {
     autoSelectMs: CLARIFY_AUTO_SELECT_MS,
     autoOptionLabel: '',
     lastAuto: false,
+    /** 本次引导是否已经提交过；防止自动计时器/重新渲染/刷新恢复重复提交。 */
+    submitted: false,
+    /** 用户点 × 收起后暂停自动选择；再点“去选择”重新打开时恢复。 */
+    dismissed: false,
   }
   return state.clarifyFlow
 }
@@ -25680,9 +30411,28 @@ function trailingPendingClarify(messages) {
   if (!Array.isArray(messages)) return null
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    if (message?.role === 'user') return null
-    if (message?.role === 'assistant') {
-      return message.meta?.clarify && typeof message.meta.clarify === 'object' ? message : null
+    if (!message) continue
+    // 独立进度卡只是父消息的进度快照，不算对话回合的终点。
+    if (isStandaloneTeamProgressMessage(message)) continue
+    if (message.role === 'user') {
+      // 隐藏的引导续跑输入只是模型上下文，不是普通用户发言。它可能排在根气泡之后，
+      // 不能因此把根气泡里仍 pending 的新一问判成“已经答过”。
+      if (isHiddenClarifyStep(message)) continue
+      // 普通用户消息说明上一问已经答复；后面的 AI 回复可能还在跑。
+      return null
+    }
+    if (message.role === 'assistant') {
+      const timeline = Array.isArray(message.meta?.timeline) ? message.meta.timeline : []
+      // 历史数据里 meta.clarify 可能一直挂在根气泡上；只有时序链里仍有 pending
+      // 节点时才算等待回答，否则已完成/正在续跑的旧问题会把同一组选项重新弹出。
+      if (timeline.length > 0) {
+        const hasPending = timeline.some((item) => item?.kind === 'clarify' && item.state === 'pending')
+        return hasPending ? message : null
+      }
+      if (message.meta?.clarify && typeof message.meta.clarify === 'object') return message
+      // 同一引导流的续跑回合（等待子 Agent / 输出中）也不是待答状态。
+      if (message.meta?.clarifyRootMessageId) return null
+      return null
     }
   }
   return null
@@ -25695,7 +30445,7 @@ function stopClarifyAuto(flow = state.clarifyFlow) {
   flow.autoTimer = 0
   flow.autoTick = 0
   flow.autoDeadline = 0
-  const hint = $('#clarify-auto')
+  const hint = $('#clarify-dock-panel .clarify-guide-auto') || $('#clarify-auto')
   if (hint) {
     hint.hidden = true
     hint.textContent = ''
@@ -25710,7 +30460,7 @@ function formatClarifyAutoWait(ms) {
 }
 
 function updateClarifyAutoHint(flow = state.clarifyFlow) {
-  const hint = $('#clarify-auto')
+  const hint = $('#clarify-dock-panel .clarify-guide-auto') || $('#clarify-auto')
   if (!hint) return
   if (!flow?.autoDeadline) {
     hint.hidden = true
@@ -25723,65 +30473,603 @@ function updateClarifyAutoHint(flow = state.clarifyFlow) {
     : '等待超时，正在自动选择…'
 }
 
-/** 用户迟迟不选时，等待一段时间后自动采用第一个方向，避免流程一直悬着。 */
+function clarifyAutoOptions(question) {
+  return (Array.isArray(question?.options) ? question.options : [])
+    .map((option) => ({
+      recommended: option?.recommended === true || option?.recommended === 'true',
+      label: String(option?.label || '').trim(),
+    }))
+    .filter((option) => option.label)
+}
+
+function clarifyAutoQuestionKind(question) {
+  const kind = question?.kind === 'multiple' || question?.kind === 'text' ? question.kind : 'single'
+  return kind !== 'text' && clarifyAutoOptions(question).length >= 2 ? kind : 'text'
+}
+
+/** 推荐项优先；多选没有推荐项时只取第一项，避免替用户多勾。 */
+function clarifyAutoLabels(question) {
+  if (clarifyAutoQuestionKind(question) === 'text') return []
+  const options = clarifyAutoOptions(question)
+  const recommended = options.filter((option) => option.recommended).map((option) => option.label)
+  if (recommended.length) return recommended
+  return options.slice(0, 1).map((option) => option.label)
+}
+
+/**
+ * 超时自动选择计划：已完成/已填写的步骤保持原样，只补未答步骤。
+ * 纯文本步骤无法替用户编造，遇到未填写的文本题就放弃自动选择。
+ */
+function buildClarifyAutoPlan(clarify) {
+  const questions = Array.isArray(clarify?.questions) ? clarify.questions : []
+  if (questions.length > 1) {
+    const unit = clarify.mode === 'quiz' ? '题' : '步'
+    const answers = {}
+    let filled = 0
+    for (let index = 0; index < questions.length; index += 1) {
+      const question = questions[index]
+      const key = String(index + 1)
+      const draft = clarify.answers?.[key]
+      const selected = Array.isArray(draft?.selected)
+        ? draft.selected.map((value) => String(value || '').trim()).filter(Boolean)
+        : []
+      const text = String(draft?.text || '')
+      if (selected.length || text.trim()) {
+        answers[key] = { selected, text }
+        continue
+      }
+      const labels = clarifyAutoLabels(question)
+      if (!labels.length) return null
+      answers[key] = { selected: labels, text: '' }
+      filled += 1
+    }
+    return {
+      batch: true,
+      answers,
+      filled,
+      label: filled === questions.length
+        ? `全部 ${questions.length} ${unit}推荐项`
+        : filled > 0
+          ? `剩余 ${filled} ${unit}推荐项`
+          : '推荐项',
+    }
+  }
+  if (clarifyAutoQuestionKind(clarify) === 'text') return null
+  const labels = clarifyAutoLabels(clarify)
+  if (!labels.length) return null
+  const answer = labels.join('、')
+  return { batch: false, answer, label: answer }
+}
+
+/** 用户迟迟不选时，按模型标记的推荐项自动续跑；没有推荐项时退回第一个方向。 */
 function startClarifyAutoSelect(flow = state.clarifyFlow) {
   const clarify = state.pendingClarify
-  if (!flow || !clarify || flow.busy) return
-  // 多选/填空没有唯一默认答案，自动替用户提交会污染答案，必须让用户自己确认。
-  if (clarify.kind === 'multiple' || clarify.kind === 'text') return
-  // 题组必须逐题作答后统一提交，不能自动选第一项。
-  if (Array.isArray(clarify.questions) && clarify.questions.length > 1) return
-  const optionsList = Array.isArray(clarify.options) ? clarify.options : []
-  const first = optionsList.map((option) => String(option?.label || '').trim()).find(Boolean)
-  if (!first) return
+  if (!flow || !clarify || flow.busy || flow.submitted || flow.dismissed) return
+  const plan = buildClarifyAutoPlan(clarify)
+  if (!plan) {
+    stopClarifyAuto(flow)
+    return
+  }
   stopClarifyAuto(flow)
   flow.autoSelectMs = Number(flow.autoSelectMs) > 0 ? flow.autoSelectMs : CLARIFY_AUTO_SELECT_MS
-  flow.autoOptionLabel = first
+  flow.autoOptionLabel = plan.label
   flow.autoDeadline = Date.now() + flow.autoSelectMs
   flow.autoTimer = window.setTimeout(() => {
     flow.autoTimer = 0
-    if (state.clarifyFlow !== flow || !state.pendingClarify || flow.busy) return
+    if (state.clarifyFlow !== flow || !state.pendingClarify || flow.busy || flow.submitted || flow.dismissed) return
     const runtime = runtimeFor(flow.sessionId ?? state.sessionId)
     if (runtime.sending) {
       startClarifyAutoSelect(flow)
       return
     }
     stopClarifyAuto(flow)
-    banner(`已等待 ${formatClarifyAutoWait(flow.autoSelectMs)}，自动选择：${first}`)
-    advanceClarifyFlow(first, { auto: true })
+    const label = plan.batch ? plan.label : `推荐方案：${plan.answer}`
+    banner(`已等待 ${formatClarifyAutoWait(flow.autoSelectMs)}，自动选择${label}`)
+    if (plan.batch) {
+      clarify.answers = clarify.answers || {}
+      for (const [key, draft] of Object.entries(plan.answers)) {
+        clarify.answers[key] = { selected: [...draft.selected], text: draft.text }
+      }
+      submitClarifyAll(clarify, { auto: true })
+      return
+    }
+    advanceClarifyFlow(plan.answer, { auto: true })
   }, flow.autoSelectMs)
   flow.autoTick = window.setInterval(() => updateClarifyAutoHint(flow), 1000)
   updateClarifyAutoHint(flow)
 }
 
-function hideClarifyDockView() {
-  const dock = $('#clarify-dock')
-  if (!dock) return
-  dock.hidden = true
-  dock.innerHTML = ''
+let clarifyDockHideTimer = 0
+
+function clearClarifyDockHideTimer() {
+  if (clarifyDockHideTimer) {
+    window.clearTimeout(clarifyDockHideTimer)
+    clarifyDockHideTimer = 0
+  }
 }
 
-/** 方向选项直接渲染进当前 AI 气泡；底部不再出现独立的引导浮层。 */
+/** 收起输入框上方的待答坞：先播完退场，再清空内容，避免下一帧又闪出来。 */
+function hideClarifyDockView({ immediate = false } = {}) {
+  const dock = $('#clarify-dock')
+  if (!dock) return
+  clearClarifyDockHideTimer()
+  dock.classList.remove('is-open')
+  const finish = () => {
+    if (dock.classList.contains('is-open')) return
+    dock.hidden = true
+    const panel = $('#clarify-dock-panel')
+    if (panel) panel.innerHTML = ''
+  }
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+  if (immediate || reduced) {
+    finish()
+    return
+  }
+  clarifyDockHideTimer = window.setTimeout(finish, 300)
+}
+
+function focusClarifyDock() {
+  const guide = document.querySelector('#clarify-dock:not([hidden]) .clarify-guide')
+  if (!guide && state.pendingClarify) {
+    const node = state.clarifyFlow?.turn?.node || null
+    renderClarifyChat(node, state.pendingClarify)
+    window.requestAnimationFrame(() => focusClarifyDock())
+    return
+  }
+  const first = guide?.querySelector('.clarify-guide-option, .clarify-guide-text, .clarify-guide-send:not([hidden])')
+  if (!guide || !first) {
+    $('#input')?.focus()
+    return
+  }
+  guide.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  first.focus({ preventScroll: true })
+}
+
+function clarifyNodeBox(node, step = 0) {
+  const boxes = [...(node?.querySelectorAll?.('[data-run-clarify]') || [])]
+  if (!boxes.length) return null
+  const targetStep = Number.isFinite(Number(step)) && Number(step) > 0 ? Math.trunc(Number(step)) : 0
+  if (targetStep) {
+    const matches = boxes.filter((box) => Number(box.dataset.clarifyStep) === targetStep)
+    if (matches.length) return matches[matches.length - 1]
+  }
+  return boxes[boxes.length - 1]
+}
+
+function setClarifyNodeState(node, state, step = 0) {
+  const box = clarifyNodeBox(node, step)
+  if (!box) return
+  const safe = state === 'answered' || state === 'cancelled' ? state : 'pending'
+  box.dataset.state = safe
+  const item = box.closest('.run-flow-item')
+  if (item) {
+    item.classList.remove('is-pending', 'is-answered', 'is-cancelled')
+    item.classList.add(`is-${safe}`)
+  }
+  const stateLabel = safe === 'answered' ? '已确认' : safe === 'cancelled' ? '已取消' : '正在询问用户'
+  const label = box.querySelector('.run-clarify-step')
+  if (label && label.textContent.trim() !== stateLabel) label.textContent = stateLabel
+  const jump = box.querySelector('[data-clarify-jump]')
+  if (jump) jump.hidden = safe !== 'pending'
+  // 气泡顶部状态和节点共用同一份状态：待答时不能让任务卡提前显示“已完成”。
+  const panel = box.closest('.msg')?.querySelector('.run-panel') || node?.querySelector?.('.run-panel')
+  const runState = panel?.querySelector('.run-state')
+  if (panel) panel.classList.toggle('is-clarify-waiting', safe === 'pending')
+  if (runState && runState.textContent.trim() !== stateLabel) {
+    runState.textContent = stateLabel
+    if (panel) panel.dataset.runStatus = stateLabel
+  }
+}
+
+/** 气泡内已经显示问题时，时序链不再重复同一句问题，也不再用“去选择”抢占视线。 */
+function setClarifyInlineVisible(box, visible) {
+  const item = box?.closest?.('.run-flow-item')
+  if (item) item.classList.toggle('has-inline-question', Boolean(visible))
+}
+
+function setClarifyNodeAnswer(node, answer, step = 0) {
+  const box = clarifyNodeBox(node, step)
+  if (!box) return
+  const slot = box.querySelector('[data-run-clarify-answer]')
+  if (!slot) return
+  const text = String(answer || '').trim()
+  if (!text) {
+    slot.hidden = true
+    slot.textContent = ''
+    return
+  }
+  slot.hidden = false
+  slot.innerHTML = '<span class="run-clarify-answer-label">你的选择</span><div class="run-clarify-answer-text"></div>'
+  const target = slot.querySelector('.run-clarify-answer-text')
+  if (target) target.textContent = formatClarifyAnswer(text)
+}
+
+/**
+ * 引导续跑在服务端仍是独立消息行（保留完整的 LLM 上下文），但展示上必须归并回
+ * 发起引导的那条 AI 消息：同一条气泡、同一条时序链、同一套计时。
+ */
+function clarifyDisplayFlow(message) {
+  if (message?.role !== 'assistant' || !message.meta || typeof message.meta !== 'object') return null
+  const flowId = typeof message.meta.clarifyFlowId === 'string' ? message.meta.clarifyFlowId.trim() : ''
+  const rootId = typeof message.meta.clarifyRootMessageId === 'string'
+    ? message.meta.clarifyRootMessageId.trim()
+    : ''
+  if (!flowId && !rootId) return null
+  return { flowId, rootId }
+}
+
+function mergeClarifyTimelineForDisplay(baseTimeline, nextTimeline, offsetMs = 0) {
+  const base = Array.isArray(baseTimeline) ? baseTimeline : []
+  const next = Array.isArray(nextTimeline) ? nextTimeline : []
+  const seeded = base.map((item) => (
+    item?.kind === 'clarify'
+      ? { ...item, state: item.state === 'pending' ? 'answered' : item.state }
+      : { ...item }
+  ))
+  const appended = next.map((item) => {
+    const at = Number(item?.atMs)
+    return {
+      ...item,
+      atMs: Number.isFinite(at) ? Math.max(0, offsetMs) + Math.max(0, at) : item?.atMs,
+    }
+  })
+  const merged = [...seeded, ...appended]
+  // 每个 clarify 节点自带自己的 step/total：多步向导是一个节点内部的 1/N，
+  // 不能把后续独立引导也按顺序累加，否则第二个向导会被画成“第 2 / 4 步”。
+  return merged.map((item, index) => {
+    if (item?.kind !== 'clarify') return { ...item, seq: index + 1 }
+    const rawText = String(item.text || '').replace(/^第\s*\d+\s*\/\s*\d+\s*[题步]：/, '').trim()
+    return {
+      ...item,
+      text: rawText,
+      seq: index + 1,
+    }
+  })
+}
+
+function mergeClarifyToolCalls(baseCalls, nextCalls) {
+  const merged = []
+  for (const item of [...(Array.isArray(baseCalls) ? baseCalls : []), ...(Array.isArray(nextCalls) ? nextCalls : [])]) {
+    if (!item || typeof item !== 'object') continue
+    const id = String(item.id || '').trim()
+    const existing = id ? merged.find((call) => String(call?.id || '') === id) : null
+    if (existing) Object.assign(existing, item)
+    else merged.push({ ...item })
+  }
+  return merged
+}
+
+function mergeClarifyDisplayMeta(baseMetaInput, nextMetaInput) {
+  const baseMeta = baseMetaInput && typeof baseMetaInput === 'object' ? baseMetaInput : {}
+  const nextMeta = nextMetaInput && typeof nextMetaInput === 'object' ? nextMetaInput : {}
+  const baseTiming = baseMeta.timing && typeof baseMeta.timing === 'object' ? baseMeta.timing : {}
+  const nextTiming = nextMeta.timing && typeof nextMeta.timing === 'object' ? nextMeta.timing : {}
+  const baseWall = Math.max(0, Number(baseTiming.wallMs) || 0)
+  const nextWall = Math.max(0, Number(nextTiming.wallMs) || 0)
+  const baseTokens = baseMeta.tokens && typeof baseMeta.tokens === 'object' ? baseMeta.tokens : {}
+  const nextTokens = nextMeta.tokens && typeof nextMeta.tokens === 'object' ? nextMeta.tokens : {}
+  const mergedTokens = (baseTokens.prompt || baseTokens.completion || nextTokens.prompt || nextTokens.completion)
+    ? {
+        prompt: (Number(baseTokens.prompt) || 0) + (Number(nextTokens.prompt) || 0),
+        completion: (Number(baseTokens.completion) || 0) + (Number(nextTokens.completion) || 0),
+      }
+    : null
+  return {
+    ...baseMeta,
+    ...nextMeta,
+    clarifyFlowId: nextMeta.clarifyFlowId || baseMeta.clarifyFlowId || null,
+    clarifyRootMessageId: baseMeta.clarifyRootMessageId || nextMeta.clarifyRootMessageId || null,
+    clarifyStep: nextMeta.clarifyStep || baseMeta.clarifyStep || 1,
+    timeline: mergeClarifyTimelineForDisplay(baseMeta.timeline, nextMeta.timeline, baseWall),
+    timing: {
+      ...baseTiming,
+      ...nextTiming,
+      ttftMs: Number(baseTiming.ttftMs) || Number(nextTiming.ttftMs) || 0,
+      genMs: (Number(baseTiming.genMs) || 0) + (Number(nextTiming.genMs) || 0),
+      wallMs: baseWall + nextWall,
+    },
+    tokens: mergedTokens,
+    toolCalls: mergeClarifyToolCalls(baseMeta.toolCalls, nextMeta.toolCalls),
+    reasoning: [baseMeta.reasoning, nextMeta.reasoning].filter((part) => String(part || '').trim()).join('\n\n'),
+    rounds: (Number(baseMeta.rounds) || 0) + (Number(nextMeta.rounds) || 0),
+    runStartedAt: Number(baseMeta.runStartedAt) || Number(nextMeta.runStartedAt) || null,
+    runFinishedAt: Number(nextMeta.runFinishedAt) || Number(baseMeta.runFinishedAt) || null,
+  }
+}
+
+function mergeClarifyDisplayMessage(root, next) {
+  root.meta = mergeClarifyDisplayMeta(root.meta, next.meta)
+  root.text = String(next.text || '').trim() ? next.text : root.text
+  root.modelName = next.modelName || root.modelName
+  root.modelId = next.modelId || root.modelId
+  return root
+}
+
+/**
+ * 把一次引导流里的 assistant 中间行合并成一条展示消息。返回的新列表只用于渲染，
+ * 原始消息 id 仍全部保留在 historyMessageIds 中，删除/去重仍按真实数据走。
+ */
+function collectClarifyAnswers(messages, rootMap = new Map()) {
+  const byFlow = new Map()
+  const firstByRoot = new Map()
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.role !== 'user' || !message.meta || typeof message.meta !== 'object') continue
+    const flowId = String(message.meta.clarifyFlowId || '').trim()
+    const rawRootId = String(message.meta.clarifyRootMessageId || '').trim()
+    const rootId = rawRootId ? String(rootMap.get(rawRootId) || rawRootId) : ''
+    const nextStep = Number(message.meta.clarifyStep)
+    if (!flowId || !Number.isFinite(nextStep) || nextStep <= 0) continue
+    const targetStep = Math.max(1, Math.trunc(nextStep) - 1)
+    const answer = String(message.text || '').trim()
+    if (!answer) continue
+    const at = Date.parse(message.createdAt) || 0
+    const flowKey = `${flowId}::${targetStep}`
+    if (!byFlow.has(flowKey)) byFlow.set(flowKey, { answer, at })
+    const rootKey = `${rootId || flowId}::${targetStep}`
+    const existingRoot = firstByRoot.get(rootKey)
+    if (!existingRoot || (at && (!existingRoot.at || at < existingRoot.at))) {
+      firstByRoot.set(rootKey, { answer, at })
+    }
+  }
+  return { byFlow, firstByRoot }
+}
+
+/** 用户答案只存在于隐藏续跑消息时，回填到根消息的时序链；刷新后不再回到“等待选择”。 */
+function applyClarifyAnswersToMessages(messages) {
+  const source = Array.isArray(messages) ? messages : []
+  // 旧数据的中断续跑可能把中间追问行当成 root；先把所有 assistant id 归到同一条根。
+  const rootMap = new Map()
+  for (const message of source) {
+    if (message?.role !== 'assistant') continue
+    const rootId = String(message.meta?.clarifyRootMessageId || message.id || '').trim()
+    if (message.id) rootMap.set(String(message.id), rootId)
+    if (rootId) rootMap.set(rootId, rootId)
+  }
+  const { byFlow, firstByRoot } = collectClarifyAnswers(source, rootMap)
+  const seqByRoot = new Map()
+  return source.map((message) => {
+    const timeline = Array.isArray(message.meta?.timeline) ? message.meta.timeline : null
+    if (!timeline?.length || message.role !== 'assistant') return message
+    const flowId = String(message.meta?.clarifyFlowId || '').trim()
+    const rawRootId = String(message.meta?.clarifyRootMessageId || message.id || '').trim()
+    const rootId = rawRootId ? String(rootMap.get(rawRootId) || rawRootId) : ''
+    const clarifyIntro = String(message.meta?.clarify?.intro || '').trim()
+    let changed = false
+    const nextTimeline = timeline.map((item) => {
+      if (item?.kind !== 'clarify') return item
+      // 答案按“同一根下第几个引导节点”落位；节点自己的 step/total 是向导内部的
+      // 第几步/共几步，不能被外层的节点序号改写。
+      const stepKey = rootId || flowId || String(message.id || '')
+      const ordinal = (seqByRoot.get(stepKey) || 0) + 1
+      seqByRoot.set(stepKey, ordinal)
+      const originalStep = Math.max(1, Number(item.step) || 1)
+      const itemFlow = String(item.flowId || flowId || '').trim()
+      const answerByRoot = firstByRoot.get(`${rootId}::${ordinal}`)
+        || firstByRoot.get(`${rootId}::${originalStep}`)
+      const exact = itemFlow ? byFlow.get(`${itemFlow}::${ordinal}`) : null
+      const answer = answerByRoot || exact
+      const total = Math.max(1, Number(item.total) || 1)
+      const rawText = String(item.text || '').replace(/^第\s*\d+\s*(?:\/\s*\d+\s*)?[题步]：/, '').trim()
+      const text = rawText
+      const intro = item.mode === 'quiz' && originalStep === 1 ? clarifyIntro : ''
+      // 已经落库的回答原样保留；只补空节点，不覆盖后续答案。
+      const needAnswer = answer && !String(item.answer || '').trim()
+      const needIntro = intro && !String(item.intro || '').trim()
+      const needText = text !== String(item.text || '')
+      if (!needAnswer && !needIntro && !needText) return item
+      changed = true
+      return {
+        ...item,
+        text,
+        ...(needIntro ? { intro } : {}),
+        ...(needAnswer
+          ? {
+              state: 'answered',
+              answer: answer.answer,
+              answeredAt: Number(answer.at) || Number(item.answeredAt) || 0,
+            }
+          : {}),
+      }
+    })
+    if (!changed) return message
+    return {
+      ...message,
+      meta: { ...message.meta, timeline: nextTimeline },
+    }
+  })
+}
+
+function mergeClarifyDisplayMessages(messages, pendingRaw = null) {
+  const output = []
+  const roots = new Map()
+  const pendingId = String(pendingRaw?.id || '').trim()
+  const isPending = (message) => Boolean(pendingRaw && (message === pendingRaw || (pendingId && message?.id === pendingId)))
+  /** 旧数据只在续跑消息上带 flowId，根消息没有；按“最近一个提问气泡”兜底归并。 */
+  let legacyClarifyRoot = null
+  /** 后台唤醒的最终汇总可能没带 rootId；它仍属于上一条 AI 气泡，不能长成新气泡。 */
+  let lastAssistantDisplay = null
+  /** 服务重启提示 + 紧随其后的续跑回答都属于上一张 AI 卡片，不能各自长一张。 */
+  let runtimeInterruptedRoot = null
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.role !== 'assistant') {
+      output.push(message)
+      // 换到新的用户回合后，上一条 AI 气泡不能再当唤醒轮的归并目标。
+      if (message?.role === 'user') lastAssistantDisplay = null
+      continue
+    }
+    // 独立进度卡只承载 teamProgress，不是可归并的 AI 正文。
+    // 若把它当作 lastAssistantDisplay，紧随其后的唤醒轮最终汇总会被并进进度行，
+    // 进度行又被渲染阶段跳过，最终回答就会整条消失。
+    if (isStandaloneTeamProgressMessage(message)) {
+      output.push(message)
+      continue
+    }
+    if (message.meta?.kind === 'runtime_interrupted') {
+      if (lastAssistantDisplay) {
+        runtimeInterruptedRoot = lastAssistantDisplay
+        continue
+      }
+    }
+    const flow = clarifyDisplayFlow(message)
+    if (!flow && runtimeInterruptedRoot) {
+      mergeClarifyDisplayMessage(runtimeInterruptedRoot, message)
+      if (isPending(message)) runtimeInterruptedRoot.__pendingClarify = true
+      runtimeInterruptedRoot = null
+      continue
+    }
+    if (
+      !flow
+      && message.meta?.backgroundWake === true
+      && !isStandaloneTeamProgressMessage(message)
+      && lastAssistantDisplay
+    ) {
+      mergeClarifyDisplayMessage(lastAssistantDisplay, message)
+      if (isPending(message)) lastAssistantDisplay.__pendingClarify = true
+      continue
+    }
+    let root = null
+    if (flow?.rootId) root = roots.get(`root:${flow.rootId}`) || null
+    if (!root && flow?.flowId) root = roots.get(`flow:${flow.flowId}`) || null
+    if (!root && flow?.flowId && legacyClarifyRoot) {
+      root = legacyClarifyRoot
+      roots.set(`flow:${flow.flowId}`, root)
+    }
+    if (root) {
+      mergeClarifyDisplayMessage(root, message)
+      if (isPending(message)) root.__pendingClarify = true
+      // 同一根下的续跑行可能各自带新的 flowId/rootId；把真实消息 id 也登记成该根的别名，
+      // 后续以“问题气泡 id”当根的旧客户端数据仍能并回同一张卡，不再长出多条小E。
+      if (message.id) roots.set(`root:${message.id}`, root)
+      if (flow?.rootId) roots.set(`root:${flow.rootId}`, root)
+      if (flow?.flowId) roots.set(`flow:${flow.flowId}`, root)
+      runtimeInterruptedRoot = null
+      continue
+    }
+    const display = {
+      ...message,
+      meta: message.meta && typeof message.meta === 'object' ? { ...message.meta } : message.meta,
+    }
+    if (isPending(message)) display.__pendingClarify = true
+    output.push(display)
+    lastAssistantDisplay = display
+    runtimeInterruptedRoot = null
+    if (display.id) roots.set(`root:${display.id}`, display)
+    if (flow?.flowId) roots.set(`flow:${flow.flowId}`, display)
+    if (display.meta?.clarify && typeof display.meta.clarify === 'object') legacyClarifyRoot = display
+  }
+  return output
+}
+
+
+function historyClarifyTurn(node) {
+  return {
+    node,
+    showClarifyPrompt(clarify, options = {}) {
+      const flow = state.clarifyFlow || ensureClarifyFlow()
+      const step = Number.isFinite(Number(options.step)) && Number(options.step) > 0
+        ? Math.trunc(Number(options.step))
+        : Number(flow?.step) || 1
+      const total = Math.max(1, Number(clarify?.questions?.length) || 1)
+      setClarifyNodeState(node, 'pending', step)
+      const box = clarifyNodeBox(node, step)
+      if (box) {
+        const question = box.querySelector('.run-clarify-question')
+        if (question) question.textContent = clarifyTimelineText(clarify, step, total)
+        const stepLabel = box.querySelector('.run-clarify-step')
+        if (stepLabel) stepLabel.textContent = '正在询问用户'
+        const introText = String(clarify?.intro || '').trim()
+        if (step === 1 && introText) {
+          let intro = box.querySelector('.run-clarify-intro')
+          if (!intro) {
+            intro = document.createElement('div')
+            intro.className = 'run-clarify-intro'
+            question?.before(intro)
+          }
+          intro.textContent = introText
+        }
+      }
+      renderClarifyChat(node, clarify, { step, previous: options.previous })
+      setClarifyInlineVisible(box, true)
+      return this
+    },
+    waitForReply() {
+      setClarifyNodeState(node, 'answered')
+      return this
+    },
+    clearClarifyPrompt() {
+      return this
+    },
+  }
+}
+
+/** 兼容旧调用：不再画输入框上方的待答坞，只把问题写回 AI 气泡。 */
+function paintClarifyDock(clarify, options = {}) {
+  const node = options.node || state.clarifyFlow?.turn?.node
+  if (!node?.isConnected) return false
+  return renderClarifyChat(node, clarify, options)
+}
+
+/** 输入框上方的待答坞是唯一交互面；节点只保留记录和“去选择”入口。 */
 function showClarifyDock(clarify, options = {}) {
-  const flow = ensureClarifyFlow(options.flowMeta)
+  let flowMeta = options.flowMeta && typeof options.flowMeta === 'object' ? options.flowMeta : {}
+  const nodeRootId = String(
+    options.node?.dataset?.clarifyRoot || options.node?.dataset?.messageId || options.messageId || '',
+  ).trim()
+  // 续跑追问的持久化行可能被服务端写成新 flowId，但 DOM 上仍是同一张根气泡；
+  // 以可见节点根为准复用现有 flow，避免用户每点一次就开出一条新流、长出新气泡。
+  const existingFlow = state.clarifyFlow
+  if (
+    existingFlow
+    && nodeRootId
+    && String(existingFlow.rootMessageId || '').trim() === nodeRootId
+  ) {
+    flowMeta = { ...flowMeta, clarifyFlowId: existingFlow.id, clarifyRootMessageId: nodeRootId }
+  }
+  const flow = ensureClarifyFlow(flowMeta)
+  const flowId = typeof flowMeta.clarifyFlowId === 'string' ? flowMeta.clarifyFlowId.trim() : ''
+  if (flowId && flow.answers.length === 0) flow.id = flowId
+  if (nodeRootId) {
+    // 节点上已经有明确的根气泡时，不能被中间行 id 覆盖。
+    flow.rootMessageId = nodeRootId
+  } else if (!flow.rootMessageId) {
+    flow.rootMessageId = String(
+      options.messageId || options.node?.dataset?.messageId || options.node?.dataset?.clarifyRoot || '',
+    ).trim()
+  }
+  if (!flow.rootStartedAt) flow.rootStartedAt = Number(flowMeta.runStartedAt) || 0
+  if (!flow.rootDurationMs) flow.rootDurationMs = Number(flowMeta.timing?.wallMs) || 0
+  if (!Array.isArray(flow.rootTimeline) && Array.isArray(flowMeta.timeline)) {
+    flow.rootTimeline = flowMeta.timeline.map((item) => ({ ...item }))
+  }
   const step = Number(options.step)
   if (Number.isFinite(step) && step > 0) flow.step = Math.max(flow.step, Math.trunc(step))
   const previous = flow.answers.length
     ? flow.answers[flow.answers.length - 1].answer
     : String(options.previous || '').trim()
-  if (!clarifyPanelHtml(clarify, { docked: false, step: flow.step, previous, exitable: true })) return
-  let turn = flow.turn?.node?.isConnected ? flow.turn : null
-  if (!turn) {
-    turn = createAiTurn({ append: true })
-    flow.turn = turn
+  if (!clarifySuggestHtml(clarify)) return
+  let turn = null
+  if (options.node?.isConnected) {
+    // 历史/跨设备待答消息：只把节点标成待答，不新建 AI 气泡。
+    turn = flow.turn?.node === options.node ? flow.turn : historyClarifyTurn(options.node)
+  } else if (flow.turn?.node?.isConnected) {
+    turn = flow.turn
   }
-  hideClarifyDockView()
+  state.pendingClarify = clarify
+  if (turn) {
+    flow.turn = turn
+    const rootId = String(flow.rootMessageId || options.messageId || turn.node?.dataset?.messageId || '').trim()
+    if (rootId && turn.node) turn.node.dataset.clarifyRoot = rootId
+    if (flow.id && turn.node) turn.node.dataset.clarifyFlow = flow.id
+    turn.showClarifyPrompt(clarify, { step: flow.step, previous, auto: options.auto })
+  } else {
+    renderClarifyChat(options.node, clarify)
+  }
   const input = $('#input')
-  if (input) input.placeholder = '也可以直接输入你的回答或补充，Enter 发送…'
-  turn.showClarifyPrompt(clarify, { step: flow.step, previous, auto: options.auto })
+  if (input) input.placeholder = '也可以直接输入你的回答，Enter 发送…'
 }
 
-function showClarifyBusy(flow, answer, options = {}) {  stopClarifyAuto(flow)
+function showClarifyBusy(flow, answer, options = {}) {
+  stopClarifyAuto(flow)
   hideClarifyDockView()
   const turn = flow.turn?.node?.isConnected ? flow.turn : null
   if (turn?.waitForReply) {
@@ -25789,18 +31077,28 @@ function showClarifyBusy(flow, answer, options = {}) {  stopClarifyAuto(flow)
   }
   const input = $('#input')
   if (input) input.placeholder = '正在等待回复…'
+  // 待答坞收起后要立刻把“等待回复”推到视野里，否则用户会以为点击选项后没反应。
+  if (threadScrollPinned !== false) {
+    window.requestAnimationFrame(() => scrollThreadToBottomInstant())
+  }
 }
 
 function clearClarifyDock(options = {}) {
+  const turn = state.clarifyFlow?.turn
   stopClarifyAuto(state.clarifyFlow)
-  state.clarifyFlow?.turn?.clearClarifyPrompt?.()
+  if (options.cancel) setClarifyNodeState(turn?.node, 'cancelled')
+  turn?.clearClarifyPrompt?.()
   if (options.abort && state.clarifyFlow?.controller) state.clarifyFlow.controller.abort()
   state.pendingClarify = null
   state.clarifyFlow = null
   hideClarifyDockView()
   const input = $('#input')
-  if (input) input.placeholder = DEFAULT_INPUT_PLACEHOLDER
+  if (input) {
+    input.placeholder = DEFAULT_INPUT_PLACEHOLDER
+    if (options.focus) input.focus()
+  }
 }
+
 
 /** 题组模式下，从当前卡片读取本题草稿；选项统一存标签，提交时直接拼给模型。 */
 function clarifyDraftFromCard(card, question) {
@@ -25835,11 +31133,18 @@ function saveClarifyBatchDraft(card, index) {
 function rerenderClarifyBatch() {
   const clarify = state.pendingClarify
   const flow = state.clarifyFlow
-  if (!clarify || !flow?.turn?.showClarifyPrompt) return
-  const previous = flow.answers.length
+  if (!clarify) return
+  const previous = Array.isArray(flow?.answers) && flow.answers.length
     ? flow.answers[flow.answers.length - 1].answer
     : ''
-  flow.turn.showClarifyPrompt(clarify, { step: flow.step, previous, exitable: true })
+  // 刷新后的历史引导没有活动 turn，直接把同一题重绘到气泡内的引导槽。
+  if (!flow?.turn?.showClarifyPrompt) {
+    renderClarifyChat(flow?.turn?.node, clarify, { step: flow?.step || 1, previous })
+    window.requestAnimationFrame(() => focusClarifyDock())
+    return
+  }
+  flow.turn.showClarifyPrompt(clarify, { step: flow.step, previous })
+  window.requestAnimationFrame(() => focusClarifyDock())
 }
 
 /** 多题统一提交：校验每一题都有答案，再拼成一条完整答卷。 */
@@ -25856,15 +31161,14 @@ function submitClarifyBatch(card, index) {
     banner(`第 ${missing + 1} 题还没有作答，请先完成`, 'warn')
     return
   }
+  const unit = clarify.mode === 'quiz' ? '题' : '步'
   const lines = questions.map((question, questionIndex) => {
     const draft = clarify.answers?.[String(questionIndex + 1)] || { selected: [], text: '' }
     const value = String(question.kind === 'text' ? draft.text : draft.selected.join('、')).trim()
-    return `第${questionIndex + 1}题（${question.question}）：${value}`
+    return `第${questionIndex + 1}${unit}（${question.question}）：${value}`
   })
-  const flow = ensureClarifyFlow()
-  // 题组最终提交只续跑一次模型；step 直接推到总题数，下一轮 meta 即为 N+1。
-  flow.step = questions.length
-  advanceClarifyFlow(`我完成了以下 ${questions.length} 道题：\n${lines.join('\n')}`)
+  // 题组最终提交只续跑一次模型；节点本身仍是一条引导/题组，不能把 step 推到总题数。
+  advanceClarifyFlow(`我完成了以下 ${questions.length} ${clarify.mode === 'quiz' ? '道题' : '步引导'}：\n${lines.join('\n')}`)
 }
 
 /** 题组翻页：保存当前页草稿并切换本地页，不产生模型请求；允许空答案先浏览后面的题。 */
@@ -25896,6 +31200,7 @@ function bindClarifyPanel(node) {
       // 题组：点选项只记本地草稿，翻页/最后一页“提交全部”才产生请求。
       for (const option of card.querySelectorAll('.clarify-option')) {
         option.addEventListener('click', () => {
+          stopClarifyAuto(state.clarifyFlow)
           if (kind === 'multiple') {
             const selected = option.classList.toggle('is-selected')
             option.setAttribute('aria-pressed', selected ? 'true' : 'false')
@@ -25905,7 +31210,7 @@ function bindClarifyPanel(node) {
             other.classList.toggle('is-selected', other === option)
             other.setAttribute('aria-pressed', other === option ? 'true' : 'false')
           }
-          // 单选点完自动进入下一题；最后一页不自动提交，留给“提交全部”。
+          // 单选点完自动进入下一题；最后一页不自动提交，留给“提交”按钮收口。
           if (batchIndex < batchTotal - 1) {
             const from = batchIndex
             const pendingTimer = Number(card.dataset.clarifyAutoNextTimer || '')
@@ -25927,6 +31232,7 @@ function bindClarifyPanel(node) {
       const batchInput = card.querySelector('.clarify-input')
       if (batchInput) {
         batchInput.addEventListener('keydown', (event) => {
+          stopClarifyAuto(state.clarifyFlow)
           if (event.key === 'Enter' && !event.isComposing) {
             event.preventDefault()
             if (batchIndex >= batchTotal - 1) submitClarifyBatch(card, batchIndex)
@@ -25937,7 +31243,7 @@ function bindClarifyPanel(node) {
       const batchExit = card.querySelector('[data-clarify-exit]')
       if (batchExit) {
         batchExit.addEventListener('click', () => {
-          clearClarifyDock()
+          clearClarifyDock({ cancel: true, focus: true })
           banner('已退出这次引导，之后可以直接发消息继续', 'warn')
         })
       }
@@ -25948,6 +31254,7 @@ function bindClarifyPanel(node) {
       // 多选：先本地勾选，点“提交多选”再一次性发回，避免每勾一项都触发 Agent。
       for (const option of card.querySelectorAll('.clarify-option')) {
         option.addEventListener('click', () => {
+          stopClarifyAuto(state.clarifyFlow)
           const selected = option.classList.toggle('is-selected')
           option.setAttribute('aria-pressed', selected ? 'true' : 'false')
         })
@@ -25984,7 +31291,7 @@ function bindClarifyPanel(node) {
     const exit = card.querySelector('[data-clarify-exit]')
     if (exit) {
       exit.addEventListener('click', () => {
-        clearClarifyDock()
+        clearClarifyDock({ cancel: true, focus: true })
         banner('已退出这次引导，之后可以直接发消息继续', 'warn')
       })
     }
@@ -25997,7 +31304,18 @@ function advanceClarifyFlow(answer, options = {}) {
   const clarify = state.pendingClarify
   if (!text || !clarify) return
   const flow = ensureClarifyFlow()
-  if (flow.busy) return
+  if (flow.submitted) return
+  const runtime = runtimeFor(flow.sessionId ?? state.sessionId)
+  // 同一会话还有回复在跑时，别把引导答案吞掉：保留待答坞并明确提示。
+  if (runtime.sending) {
+    banner('当前回复还在生成，完成后再继续选择', 'warn')
+    return
+  }
+  if (flow.busy) {
+    // 上一次续跑异常退出可能留下 busy 标记；没有真实请求在跑时允许重新提交。
+    flow.busy = false
+    flow.controller = null
+  }
   stopClarifyAuto(flow)
   flow.sessionId = flow.sessionId || state.sessionId
   flow.modelId = flow.modelId || state.selected || null
@@ -26005,6 +31323,7 @@ function advanceClarifyFlow(answer, options = {}) {
   flow.answers.push({ question: String(clarify.question || ''), answer: text })
   flow.voiceConversation = options.voiceConversation === true
   flow.busy = true
+  flow.submitted = true
   flow.lastAuto = options.auto === true
   if (flow.sessionId) {
     markSessionActive(flow.sessionId)
@@ -26014,10 +31333,28 @@ function advanceClarifyFlow(answer, options = {}) {
   void runClarifyStep(flow, text, clarify)
 }
 
+/** 按根消息 id 找回可见的 AI 气泡，避免历史重渲染后 flow.turn 指向已脱离 DOM 的旧节点。 */
+function findClarifyRootNode(rootMessageId) {
+  const rootId = String(rootMessageId || '').trim()
+  if (!rootId) return null
+  const thread = $('#thread')
+  if (!thread) return null
+  return Array.from(thread.querySelectorAll('.msg.ai')).find((node) => (
+    node.dataset.messageId === rootId || node.dataset.clarifyRoot === rootId
+  )) || null
+}
+
 /** 把一页答案作为隐藏续跑发给 Agent，下一页仍回到同一个 AI 气泡内的引导区。 */
 async function runClarifyStep(flow, answer, answeredClarify) {
   const runtime = runtimeFor(flow.sessionId ?? state.sessionId)
-  if (runtime.sending) return
+  if (runtime.sending) {
+    flow.busy = false
+    flow.submitted = false
+    if (flow.answers.length > 0) flow.answers.pop()
+    showClarifyDock(answeredClarify, { step: flow.step })
+    banner('当前回复还在生成，完成后再继续选择', 'warn')
+    return
+  }
   const controller = new AbortController()
   flow.controller = controller
   runtime.controller = controller
@@ -26031,18 +31368,84 @@ async function runClarifyStep(flow, answer, answeredClarify) {
   const selectionAt = new Date(startedAt).toISOString()
   let turn = null
   if (targetSessionId === state.sessionId || targetSessionId === null) {
-    if (flow.turn?.node?.isConnected) {
+    const rootMessageId = String(flow.rootMessageId || '').trim()
+    const existingNode = flow.turn?.node?.isConnected
+      ? flow.turn.node
+      : findClarifyRootNode(rootMessageId)
+    const waitingText = flow.lastAuto ? '等待超时，已自动选择，等待回复中…' : '等待回复中…'
+    if (existingNode && flow.turn?.node === existingNode && typeof flow.turn.reset === 'function') {
       turn = flow.turn
       turn.reset({
         createdAt: selectionAt,
-        waitingText: flow.lastAuto ? '等待超时，已自动选择，等待回复中…' : '等待回复中…',
+        waitingText,
+        messageId: rootMessageId,
+        completedDurationMs: flow.rootDurationMs,
+        clarifyAnswer: answer,
+        clarifyStep: flow.step,
+      })
+    } else if (existingNode) {
+      // 页面刷新/历史恢复后，原气泡只有历史渲染能力，没有实时 turn 闭包。
+      // 不新开第二条 AI 消息：在原位置换成可续跑的 live 气泡，并带回完整时序链。
+      turn = createAiTurn({
+        append: false,
+        createdAt: selectionAt,
+        timeline: flow.rootTimeline,
+        completedDurationMs: flow.rootDurationMs,
+      })
+      if (rootMessageId) {
+        turn.node.dataset.messageId = rootMessageId
+        turn.node.dataset.clarifyRoot = rootMessageId
+        turn.node.chatMessage = {
+          id: rootMessageId,
+          role: 'assistant',
+          text: '',
+          createdAt: selectionAt,
+        }
+      }
+      const parent = existingNode.parentNode
+      if (parent) parent.replaceChild(turn.node, existingNode)
+      else $('#thread')?.appendChild(turn.node)
+      bindToolToggles(turn.node)
+      flow.turn = turn
+      turn.reset({
+        createdAt: selectionAt,
+        waitingText,
+        messageId: rootMessageId,
+        completedDurationMs: flow.rootDurationMs,
+        clarifyAnswer: answer,
+        clarifyStep: flow.step,
       })
     } else {
-      turn = createAiTurn({ append: true, createdAt: selectionAt })
+      turn = createAiTurn({
+        append: true,
+        createdAt: selectionAt,
+        timeline: flow.rootTimeline,
+        completedDurationMs: flow.rootDurationMs,
+      })
+      if (rootMessageId) {
+        turn.node.dataset.messageId = rootMessageId
+        turn.node.dataset.clarifyRoot = rootMessageId
+        turn.node.chatMessage = {
+          id: rootMessageId,
+          role: 'assistant',
+          text: '',
+          createdAt: selectionAt,
+        }
+      }
       flow.turn = turn
-      turn.waitForReply(flow.lastAuto ? '等待超时，已自动选择，等待回复中…' : '等待回复中…')
+      turn.reset({
+        createdAt: selectionAt,
+        waitingText,
+        messageId: rootMessageId,
+        completedDurationMs: flow.rootDurationMs,
+        clarifyAnswer: answer,
+        clarifyStep: flow.step,
+      })
     }
     runtime.turn = turn
+    // 续跑换回 live 气泡后，上一轮“已完成”的状态可能还挂在同一张卡上。
+    // 这里再显式置为等待态：用户点了选项要立刻看到“正在思考中”，而不是以为没收到。
+    if (typeof turn.waitForReply === 'function') turn.waitForReply(waitingText)
     scrollThreadToBottomInstant()
   }
   const turnStartedLive = Boolean(turn)
@@ -26068,8 +31471,11 @@ async function runClarifyStep(flow, answer, answeredClarify) {
         sessionId: targetSessionId,
         spaceKind: state.spaceKind,
         spaceId: state.spaceId,
+        environment: state.environment,
+        deviceId: state.deviceId,
         clarifyFlowId: flow.id,
         clarifyStep: nextStep,
+        clarifyRootMessageId: flow.rootMessageId || '',
         activeFile: activePreviewFilePayload(),
       },
       (event, data) => {
@@ -26079,7 +31485,12 @@ async function runClarifyStep(flow, answer, answeredClarify) {
             state.localLiveMessageIds.add(messageId)
             state.historyMessageIds.add(messageId)
             if (turn) {
-              turn.node.dataset.messageId = messageId
+              const rootId = String(flow.rootMessageId || turn.node.dataset.messageId || '').trim()
+              if (rootId) {
+                turn.node.dataset.messageId = rootId
+                turn.node.dataset.clarifyRoot = rootId
+              }
+              turn.node.dataset.latestMessageId = messageId
               state.liveTurns.set(messageId, {
                 turn,
                 sessionId: data.sessionId || runtime.sessionId,
@@ -26153,6 +31564,8 @@ async function runClarifyStep(flow, answer, answeredClarify) {
 
     if (buffered.clarify) {
       flow.busy = false
+      // 新一页/新一段引导回到待答状态，允许下一次提交。
+      flow.submitted = false
       flow.step = nextStep
       state.pendingClarify = buffered.clarify
       state.clarifyFlow = flow
@@ -26162,9 +31575,16 @@ async function runClarifyStep(flow, answer, answeredClarify) {
           doneData.text || buffered.clarify.question || buffered.content || '',
         )
         if (messageId) {
-          turn.node.dataset.messageId = messageId
+          // 首次引导落库时 messageId 才是真正的根；不能拿本地乐观 turn id 当根，
+          // 否则下一次续跑会把新 assistant 行当成第二张卡。
+          const rootId = String(flow.rootMessageId || messageId || turn.node.dataset.messageId || '').trim()
+          if (rootId) flow.rootMessageId = rootId
+          turn.node.dataset.messageId = rootId
+          turn.node.dataset.clarifyRoot = rootId
+          turn.node.dataset.latestMessageId = messageId
+          if (flow.id) turn.node.dataset.clarifyFlow = flow.id
           turn.node.chatMessage = {
-            id: messageId,
+            id: rootId,
             role: 'assistant',
             text: questionText,
             createdAt: doneData.createdAt || new Date().toISOString(),
@@ -26174,6 +31594,9 @@ async function runClarifyStep(flow, answer, answeredClarify) {
           refreshMessageActions(turn.node)
         }
         turn.finish({ ...doneData, text: questionText, clarify: null })
+        // 下一问仍在同一张卡上继续：把累计耗时和完整链路带回引导流。
+        flow.rootDurationMs = typeof turn.duration === 'function' ? turn.duration() : flow.rootDurationMs
+        flow.rootTimeline = typeof turn.timelineSnapshot === 'function' ? turn.timelineSnapshot() : flow.rootTimeline
         if (messageId) state.liveTurns.delete(messageId)
         if (flow.voiceConversation && questionText) {
           if (voiceStream) endVoiceSpeechStream(voiceStream, questionText)
@@ -26198,9 +31621,12 @@ async function runClarifyStep(flow, answer, answeredClarify) {
       runtime.turn = turn
     }
     if (turn && messageId) {
-      turn.node.dataset.messageId = messageId
+      const rootId = String(flow.rootMessageId || turn.node.dataset.messageId || messageId).trim()
+      turn.node.dataset.messageId = rootId
+      turn.node.dataset.clarifyRoot = rootId
+      turn.node.dataset.latestMessageId = messageId
       turn.node.chatMessage = {
-        id: messageId,
+        id: rootId,
         role: 'assistant',
         text: String(buffered.done?.text || buffered.content || ''),
         createdAt: buffered.done?.createdAt || new Date().toISOString(),
@@ -26237,6 +31663,7 @@ async function runClarifyStep(flow, answer, answeredClarify) {
     }
     if (state.clarifyFlow === flow) {
       flow.busy = false
+      flow.submitted = false
       flow.controller = null
       if (flow.answers.length > 0) flow.answers.pop()
       if (aborted) {
@@ -26284,6 +31711,7 @@ function bindToolToggles(node) {
         : panel.classList.toggle('is-collapsed')
       if (isRunPanel) setRunPanelCollapsed(panel, collapsed)
       if (isRunPanel) {
+        panel.dataset.userToggled = '1'
         const runTip = collapsed ? '展开任务执行过程' : '收起任务执行过程'
         for (const toggle of panel.querySelectorAll('.run-head, .run-collapsed')) {
           toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true')
@@ -26306,26 +31734,35 @@ function bindToolToggles(node) {
       }
     })
   }
-  // 侧枝是原生 <details>，不经过按钮；单独监听展开/收起，把状态写回这条父消息。
+  // 侧枝是原生 <details>，不经过按钮。只在用户真实点击 summary 后记录：
+  // `<details>.open = true` 也会触发 toggle，用 toggle 持久化会把“运行中自动展开”
+  // 写进 storage，团队完成后又被旧 key 撑开，所以这里以 click 为准。
   for (const branch of node.querySelectorAll('.run-subflow')) {
     if (branch.dataset.openBound === 'true') continue
     branch.dataset.openBound = 'true'
-    branch.addEventListener('toggle', (event) => {
-      const messageId = String(node.dataset.messageId || '').trim()
-      if (!messageId) return
-      // 用户手动展开时让分支内容淡入；程序化恢复 open 状态不重复播。
-      if (branch.open && event.isTrusted && !runMotionReduced()) {
-        branch.querySelector('.run-subflow-body')?.animate(
-          [{ opacity: 0, transform: 'translateY(-2px)' }, { opacity: 1, transform: 'translateY(0)' }],
-          { duration: 200, easing: 'cubic-bezier(.16,1,.3,1)' },
+    branch.querySelector('summary')?.addEventListener('click', (event) => {
+      if (!event.isTrusted) return
+      setTimeout(() => {
+        const messageId = String(node.dataset.messageId || '').trim()
+        if (!messageId) return
+        if (branch.open) {
+          branch.dataset.userOpen = '1'
+          delete branch.dataset.autoOpen
+          // 用户手动展开时让分支内容淡入；程序化恢复 open 状态不重复播。
+          if (!runMotionReduced()) {
+            branch.querySelector('.run-subflow-body')?.animate(
+              [{ opacity: 0, transform: 'translateY(-2px)' }, { opacity: 1, transform: 'translateY(0)' }],
+              { duration: 200, easing: 'cubic-bezier(.16,1,.3,1)' },
+            )
+          }
+        }
+        const openKeys = new Set(
+          [...node.querySelectorAll('.run-subflow[open]:not([data-auto-open="true"])')].map((item) => (
+            `${item.dataset.subflowKey || ''}#${item.dataset.subflowAttempt || '0'}`
+          )),
         )
-      }
-      const openKeys = new Set(
-        [...node.querySelectorAll('.run-subflow[open]')].map((item) => (
-          `${item.dataset.subflowKey || ''}#${item.dataset.subflowAttempt || '0'}`
-        )),
-      )
-      writeRunSubflowOpen(messageId, openKeys)
+        writeRunSubflowOpen(messageId, openKeys)
+      }, 0)
     })
   }
 }
@@ -26918,6 +32355,13 @@ function appendMessage(role, text, meta, attachments, rich, options = {}) {
   const node = document.createElement('div')
   node.className = `msg ${role === 'me' ? 'me' : 'ai'}`
   node.chatMemory = memoryReferenceFromRich(rich || {})
+  node.chatMeta = meta && typeof meta === 'object' ? meta : {}
+  node.chatRich = rich && typeof rich === 'object' ? rich : {}
+  if (node.chatRich.clarifyFlowId) node.dataset.clarifyFlow = String(node.chatRich.clarifyFlowId)
+  if (node.chatRich.clarifyRootMessageId) node.dataset.clarifyRoot = String(node.chatRich.clarifyRootMessageId)
+  // 团队事件用父 runId 兜底定位气泡；消息 id 在派发早于父消息落库时还可能不存在。
+  const teamRunId = String(node.chatRich.runId || node.chatMeta?.runId || node.chatRich.parentRunId || node.chatMeta?.parentRunId || '')
+  if (teamRunId) node.dataset.runId = teamRunId
   if (options.messageId) {
     node.dataset.messageId = String(options.messageId)
     node.chatMessage = {
@@ -26968,7 +32412,7 @@ function createAiTurn(options = {}) {
   const append = options.append !== false
   if (append) setEmptyVisible(false)
   const node = document.createElement('div')
-  node.className = 'msg ai'
+  node.className = 'msg ai is-live-turn'
   node.innerHTML = `${aiWhoMarkup()}<div class="msg-body"><div class="bubble ai-turn">
     <div class="process-stack">
       <div class="run-slot" hidden></div>
@@ -26978,7 +32422,6 @@ function createAiTurn(options = {}) {
         </button>
         <div class="think-body"></div>
       </div>
-      <div class="ai-team-progress" hidden></div>
     </div>
     <div class="answer-block">
       <div class="ai-status"><span class="ai-status-dot"></span><span class="ai-status-text">正在思考中…</span></div>
@@ -27011,7 +32454,6 @@ function createAiTurn(options = {}) {
   const toolPanel = node.querySelector('.run-slot')
   const status = node.querySelector('.ai-status')
   const statusText = node.querySelector('.ai-status-text')
-  const teamProgress = node.querySelector('.ai-team-progress')
   const memorySlot = node.querySelector('.memory-slot')
   const answer = node.querySelector('.answer-text')
   const answerEvidence = node.querySelector('.answer-evidence')
@@ -27024,6 +32466,8 @@ function createAiTurn(options = {}) {
   const waiting = node.querySelector('.ai-waiting')
   const waitingText = node.querySelector('.ai-waiting-text')
   let startedAt = Date.now()
+  /** 任务根起点只有“用户确认后续跑”才会前移；节点执行、子 Agent 汇报、重绘一律不动它。 */
+  let taskStartedAt = startedAt
   let reasoningStartedAt = 0
   let firstAnswerAt = 0
   let rawAnswer = ''
@@ -27038,7 +32482,70 @@ function createAiTurn(options = {}) {
   const toolTraces = []
   /** 本轮思考段和工具动作的真实到达顺序；完成时用服务端最终 timeline 覆盖。 */
   let workTimeline = []
+  /**
+   * 引导续跑前已经完成的时序链。续跑时保留整条链（不只是引导节点），
+   * 新回合的节点接在后面；完成收尾时也不能把它冲掉。
+   */
+  let carriedRunTimeline = normalizeRunTimeline(options.timeline)
   let timelineReasoningId = ''
+  let completedDurationMs = Math.max(0, Number(options.completedDurationMs) || 0)
+  if (carriedRunTimeline.length > 0) {
+    workTimeline = carriedRunTimeline.map((item) => (
+      item.kind === 'clarify' && item.state === 'pending'
+        ? { ...item, state: 'answered' }
+        : { ...item }
+    ))
+    carriedRunTimeline = workTimeline.map((item) => ({ ...item }))
+  }
+  /** 当前待答澄清节点；同一次题组翻页复用，提交后改 answered，不能整块消失。 */
+  const upsertClarifyTimeline = (clarify, options = {}) => {
+    const total = Math.max(1, Array.isArray(clarify?.questions) ? clarify.questions.length : 1)
+    const step = Math.min(total, Math.max(1, Number(options.step) || 1))
+    const existing = [...workTimeline].reverse().find((item) => item.kind === 'clarify' && item.state === 'pending')
+    const text = clarifyTimelineText(clarify, step, total)
+    if (existing) {
+      existing.text = text
+      existing.step = step
+      existing.total = total
+      existing.state = 'pending'
+      existing.intro = String(clarify?.intro || existing.intro || '').trim()
+      existing.atMs = Math.max(0, Date.now() - startedAt)
+      return existing
+    }
+    const item = clarifyTimelineItem(clarify, {
+      id: `clarify-live-${workTimeline.length + 1}`,
+      seq: workTimeline.length + 1,
+      atMs: Math.max(0, Date.now() - startedAt),
+      state: 'pending',
+      step,
+      total,
+      flowId: state.clarifyFlow?.id || '',
+    })
+    workTimeline.push(item)
+    return item
+  }
+  const markPendingClarifyAnswered = (state = 'answered', answer = '', step = 0) => {
+    const targetStep = Number.isFinite(Number(step)) && Number(step) > 0 ? Math.trunc(Number(step)) : 0
+    const pending = workTimeline.filter((item) => item.kind === 'clarify' && item.state === 'pending')
+    const target = targetStep
+      ? [...pending].reverse().find((item) => Number(item.step) === targetStep) || null
+      : pending[pending.length - 1] || null
+    if (target) {
+      target.state = state
+      const text = String(answer || '').trim()
+      if (text) {
+        target.answer = text
+        target.answeredAt = Date.now()
+      }
+    }
+    setClarifyNodeState(node, state, targetStep || Number(target?.step) || 0)
+    setClarifyNodeAnswer(node, String(answer || target?.answer || '').trim(), targetStep || Number(target?.step) || 0)
+    setClarifyInlineVisible(
+      clarifyNodeBox(node, targetStep || Number(target?.step) || 0),
+      state === 'pending',
+    )
+    return Boolean(target)
+  }
   /** 父任务卡下挂的子 Agent 分支；SSE subflow 事件与 done 快照都会更新。 */
   let subflowView = []
   /** 父回合结束后后台子 Agent 可能仍在跑；用它让任务头保持“执行中”而不是提前完成。 */
@@ -27051,11 +32558,14 @@ function createAiTurn(options = {}) {
   let runClock = 0
   /** 工具结束到下一轮首字之间的真实阶段；只在实时回合存在，不落最终时间线。 */
   let livePhase = null
-  const runDurationMs = () => (
-    runFinishedDuration > 0
-      ? runFinishedDuration
-      : (runStatus === 'running' ? Math.max(0, Date.now() - startedAt) : 0)
-  )
+  const runDurationMs = () => {
+    // 任务级总时长只从根起点算；parentTeamProgressView、子分支、单节点状态都不参与重锚。
+    const totalElapsed = Math.max(0, Date.now() - taskStartedAt)
+    if (runStatus === 'running' || teamProgressIsLive(parentTeamProgressView)) {
+      return Math.max(runFinishedDuration, totalElapsed)
+    }
+    return runFinishedDuration > 0 ? runFinishedDuration : totalElapsed
+  }
   const stopRunClock = () => {
     if (runClock) {
       clearInterval(runClock)
@@ -27063,12 +32573,12 @@ function createAiTurn(options = {}) {
     }
   }
   const tickRunClock = () => {
-    if (runStatus !== 'running' || !node.isConnected) {
+    if ((runStatus !== 'running' && !teamProgressIsLive(parentTeamProgressView)) || !node.isConnected) {
       stopRunClock()
       return
     }
-    const value = toolPanel?.querySelector('[data-run-duration-value][data-run-active="true"]')
-    if (value) value.textContent = formatRunDuration(Math.max(0, Date.now() - startedAt))
+    // 总时长交给全局秒表统一推进；这里只负责等待行和阶段行的秒数。
+
     // 工具动作结束后等待正文时，让“已等待 N 秒”持续变化；比只跳总耗时更容易看出还在工作。
     const waitingPreview = toolPanel?.querySelector('.run-collapsed[data-run-wait-since]')
     if (waitingPreview) {
@@ -27092,7 +32602,9 @@ function createAiTurn(options = {}) {
   }
   const startRunClock = () => {
     stopRunClock()
-    if (runStatus !== 'running') return
+    // 父回合先结束时子 Agent 可能还在跑，此时 runStatus 已是 done，
+    // 但团队进度仍是 live，时钟必须继续按秒走，不能等团队收口后一次性补时长。
+    if (runStatus !== 'running' && !teamProgressIsLive(parentTeamProgressView)) return
     runClock = setInterval(tickRunClock, 1000)
   }
   /** 真实 token 到达后，阶段行必须立即让位，不能和思考/正文同时留着。 */
@@ -27140,24 +32652,14 @@ function createAiTurn(options = {}) {
     }, 120)
   }
   const setParentTeamProgress = (progressInput) => {
-    if (!teamProgress) return
     const progress = normalizeTeamProgress(progressInput)
     parentTeamProgressView = progress
-    if (!progress) {
-      teamProgress.hidden = true
-      teamProgress.innerHTML = ''
-      if (hasRunRecord()) renderRunPanel(runStatus === 'running')
-      return
-    }
-    // 父消息里显示与团队面板、独立进度卡完全同构的完整卡，而不是另一套简化条。
-    let card = teamProgress.querySelector('.team-progress-card')
-    if (!card) {
-      teamProgress.innerHTML = teamProgressCardHtml(progress)
-      card = teamProgress.querySelector('.team-progress-card')
-    }
-    if (card) applyTeamProgressCard(card, progress)
-    teamProgress.hidden = false
-    if (hasRunRecord()) renderRunPanel(runStatus === 'running' || progress.state === 'running')
+    // 团队统计只进任务卡头部，不再另起一张独立进度卡；一条提问始终只有一个气泡。
+    if (hasRunRecord()) renderRunPanel(runStatus === 'running' || teamProgressIsLive(progress))
+    // 父回合已经结束后，子 Agent 进度事件到达时要把秒表重新拉起来；
+    // 团队收口且父回合不在运行时再停表，避免空转。
+    if (teamProgressIsLive(progress)) startRunClock()
+    else if (runStatus !== 'running') stopRunClock()
   }
   const updateEvidence = () => {
     if (!answerEvidence) return
@@ -27238,8 +32740,8 @@ function createAiTurn(options = {}) {
   const renderRunPanel = (active) => {
     const planSteps = Array.isArray(planView?.steps) ? planView.steps.length : 0
     const flowCounts = runTimelineCounts(workTimeline, toolTraces)
-    const hasFlow = flowCounts.reasoning > 0 || flowCounts.progress > 0 || flowCounts.tools > 0
-    if (toolTraces.length === 0 && planSteps === 0 && !hasFlow) {
+    const hasFlow = flowCounts.reasoning > 0 || flowCounts.progress > 0 || flowCounts.clarify > 0 || flowCounts.tools > 0
+    if (toolTraces.length === 0 && planSteps === 0 && !hasFlow && subflowView.length === 0 && !parentTeamProgressView) {
       toolPanel.hidden = true
       toolPanel.innerHTML = ''
       stopRunClock()
@@ -27247,37 +32749,54 @@ function createAiTurn(options = {}) {
     }
     const current = toolPanel.querySelector('.run-panel')
     const wasExpanded = current ? !current.classList.contains('is-collapsed') : null
+    // 自动展开的分支不写入用户偏好；完成后按默认收起，用户手动的选择才持久保留。
     const openSubflows = new Set(
-      [...toolPanel.querySelectorAll('.run-subflow[open]')].map((node) => (
+      [...toolPanel.querySelectorAll('.run-subflow[open]:not([data-auto-open="true"])')].map((node) => (
         `${node.dataset.subflowKey || ''}#${node.dataset.subflowAttempt || '0'}`
       )),
     )
     // 页面刷新后历史气泡已经按 storage 打开；这里补上用户本轮新展开的分支，重绘时一起带回。
     for (const key of readRunSubflowOpen(node.dataset.messageId) || []) openSubflows.add(key)
-    const defaultExpanded = false
-    const expanded = wasExpanded === null ? defaultExpanded : wasExpanded
+    const teamRunning = teamProgressIsLive(parentTeamProgressView)
+    const userToggled = current?.dataset.userToggled === '1'
+    // 引导待答/刚答复的任务卡保持展开：节点和选项卡是同一条时序的内容，
+    // 收起后用户只能看到一行摘要，容易误以为问题被换成了另一条回复。
+    const hasClarifyNode = workTimeline.some((item) => item.kind === 'clarify')
+    // 任务卡默认保持收起，子 Agent 出现或运行状态变化都不自动展开；
+    // 只有用户点击过任务卡或分支后，才按用户的选择保留展开状态。
+    const expanded = userToggled ? Boolean(wasExpanded) : hasClarifyNode
     toolPanel.hidden = false
     const answerSplit = splitRunAnswerTimeline(workTimeline, toolTraces, rawAnswer)
-    const teamRunning = parentTeamProgressView?.state === 'running'
     const nextHtml = runPanelHtml(toolTraces, {
       plan: planView,
       timeline: answerSplit.timeline,
       subflows: subflowView,
+      teamProgress: parentTeamProgressView,
       active: (active && runStatus === 'running') || teamRunning,
       expanded,
       durationMs: runDurationMs(),
       startedAt,
+      taskStartedAt,
       status: runStatus,
       error: runStatusError,
       openSubflows,
       livePhase,
+      resumeSegments: Array.isArray(node.chatRich?.resumeSegments) ? node.chatRich.resumeSegments : [],
+      resumeTimeline: normalizeRunTimeline(node.chatRich?.resumeTimeline),
+      resumeAnswer: String(node.chatRich?.resumeAnswer || ''),
+      teamWaitStartedAt: Number(node.chatRich?.teamWaitStartedAt) || 0,
+      teamWaitFinishedAt: Number(node.chatRich?.teamWaitFinishedAt) || 0,
+      teamPendingCount: Number(node.chatRich?.teamPendingCount) || 0,
+      teamReasoning: String(node.chatRich?.teamWakeReasoning || ''),
     })
     if (nextHtml) {
       const template = document.createElement('template')
       template.innerHTML = nextHtml
       const nextPanel = template.content.firstElementChild
-      if (current && nextPanel) patchRunPanel(current, nextPanel)
-      else if (nextPanel) toolPanel.replaceChildren(nextPanel)
+      if (current && nextPanel) {
+        patchRunPanel(current, nextPanel, { animate: !teamRunning && runStatus !== 'running' })
+        if (userToggled) current.dataset.userToggled = '1'
+      } else if (nextPanel) toolPanel.replaceChildren(nextPanel)
     } else {
       toolPanel.innerHTML = ''
     }
@@ -27288,7 +32807,23 @@ function createAiTurn(options = {}) {
         if (openSubflows.has(key)) node.open = true
       })
     }
-    if (runStatus === 'running') startRunClock()
+    // 团队回合收口后，运行中自动展开的侧枝要跟着收起；用户自己点开的分支保留。
+    if (!teamRunning && runStatus !== 'running') {
+      toolPanel.querySelectorAll('.run-subflow[data-auto-open="true"]:not([data-user-open="1"])').forEach((branch) => {
+        branch.open = false
+      })
+      const messageId = String(node.dataset.messageId || '').trim()
+      if (messageId) {
+        const openKeys = new Set(
+          [...toolPanel.querySelectorAll('.run-subflow[open]:not([data-auto-open="true"])')].map((item) => (
+            `${item.dataset.subflowKey || ''}#${item.dataset.subflowAttempt || '0'}`
+          )),
+        )
+        writeRunSubflowOpen(messageId, openKeys)
+      }
+    }
+    // 父回合结束后子 Agent 仍在跑时，任何一次任务卡重绘都不能把秒表停掉。
+    if (runStatus === 'running' || teamProgressIsLive(parentTeamProgressView)) startRunClock()
     else stopRunClock()
     scroll()
   }
@@ -27341,14 +32876,28 @@ function createAiTurn(options = {}) {
   const mergeDoneDetails = (data) => {
     if (data?.plan && typeof data.plan === 'object') setPlan(data.plan)
     if (Array.isArray(data?.subflows)) subflowView = normalizeSubflows(data.subflows)
+    // 后台唤醒轮写回的是同一张父消息，timeline 仍是初始链；真正的后续节点
+    // 在 resumeSegments 里。再把它当新 timeline 拼到 workTimeline 会造成重复节点和错位。
+    const backgroundWake = data?.backgroundWake === true
     const doneTimeline = normalizeRunTimeline(data?.timeline)
-    if (doneTimeline.length > 0) {
-      workTimeline = doneTimeline
+    if (doneTimeline.length > 0 && !backgroundWake) {
+      // 续跑前已完成的时序链要留在前面；服务端本回合的 timeline 接在后面。
+      const carried = (carriedRunTimeline.length > 0 ? carriedRunTimeline : [])
+        .map((item, index) => ({ ...item, seq: index + 1 }))
+      const carriedIds = new Set(carried.map((item) => item.id))
+      workTimeline = [
+        ...carried,
+        ...doneTimeline.map((item, index) => {
+          const next = { ...item, seq: carried.length + index + 1 }
+          if (item.kind === 'clarify' && carriedIds.has(item.id)) next.id = `${item.id}-${carried.length + index + 1}`
+          return next
+        }),
+      ]
       timelineReasoningId = ''
       if (workTimeline.some((item) => item.kind === 'reasoning')) think.hidden = true
     }
     const doneReasoning = String(data?.reasoning || '').trim()
-    if (doneReasoning && !workTimeline.some((item) => item.kind === 'reasoning') && think.hidden) {
+    if (!backgroundWake && doneReasoning && !workTimeline.some((item) => item.kind === 'reasoning') && think.hidden) {
       think.hidden = false
       think.classList.add('is-active')
       if (!reasoningStartedAt) reasoningStartedAt = startedAt
@@ -27356,7 +32905,7 @@ function createAiTurn(options = {}) {
       thinkTitle.textContent = '思考中'
       setThinkPreview(doneReasoning)
     }
-    const calls = Array.isArray(data?.toolCalls) ? data.toolCalls : []
+    const calls = !backgroundWake && Array.isArray(data?.toolCalls) ? data.toolCalls : []
     for (const item of calls) {
       const id = String(item?.id || '').trim()
       if (!id) continue
@@ -27434,7 +32983,11 @@ function createAiTurn(options = {}) {
   const hideWaiting = () => {
     waiting.hidden = true
   }
-  const showWaiting = (text = '等待回复中…') => {
+  const showWaiting = (text = '等待回复中…', answer = '', clarifyStep = 0) => {
+    // 用户已提交引导答案：待答坞收起，节点保留并改成“已答复”并带上本次选择，
+    // 让这一轮仍然是同一条时序链，而不是换成一个全新气泡。
+    hideClarifyDockView()
+    markPendingClarifyAnswered('answered', answer, clarifyStep)
     clarifySlot.hidden = true
     clarifySlot.innerHTML = ''
     answer.hidden = true
@@ -27447,6 +33000,8 @@ function createAiTurn(options = {}) {
     setStatus('正在思考中…')
     waiting.hidden = false
     waitingText.textContent = text
+    // 续跑/唤醒会先停掉上一段时钟；这里必须重新拉起，否则任务卡会停在收口时的秒数。
+    startRunClock()
     scroll()
   }
   const showClarifyPrompt = (clarify, options = {}) => {
@@ -27456,22 +33011,17 @@ function createAiTurn(options = {}) {
       ? Math.trunc(Number(options.step))
       : Number(flow?.step) || 1
     const previous = String(options.previous || '').trim()
-    const content = clarifyPanelHtml(clarify, {
-      docked: false,
-      step,
-      previous,
-      exitable: true,
-    })
-    if (!content) return
+    if (!clarifySuggestHtml(clarify, { step, previous })) return
     setStatus('')
     hideWaiting()
     collapseThink(true)
-    if (hasRunRecord()) {
-      runStatus = 'waiting'
-      runFinishedDuration = runFinishedDuration || Math.max(0, Date.now() - startedAt)
-      stopRunClock()
-      renderRunPanel(false)
-    }
+    // 问题直接作为 AI 气泡里的一句话出现；选项只是可点的建议，不强制填表。
+    upsertClarifyTimeline(clarify, { step })
+    runStatus = 'waiting'
+    runFinishedDuration = runFinishedDuration || Math.max(0, Date.now() - startedAt)
+    stopRunClock()
+    if (hasRunRecord()) renderRunPanel(false)
+    setClarifyNodeState(node, 'pending')
     rawAnswer = ''
     answer.innerHTML = ''
     answer.hidden = true
@@ -27481,17 +33031,22 @@ function createAiTurn(options = {}) {
       answerError.hidden = true
     }
     clearEvidence()
-    clarifySlot.innerHTML = content
-    clarifySlot.hidden = false
-    bindClarifyPanel(clarifySlot)
     state.pendingClarify = clarify
     if (state.clarifyFlow) state.clarifyFlow.turn = turn
-    if (options.auto) startClarifyAutoSelect(state.clarifyFlow)
+    renderClarifyChat(node, clarify, { step, previous })
+    setClarifyInlineVisible(clarifyNodeBox(node, flow.step), true)
     finalScroll()
   }
 
   turn = {
     node,
+    /** 当前卡片累计真实处理耗时（不含等待用户选择的时间）。 */
+    duration() {
+      return Math.max(0, Number(runFinishedDuration) || completedDurationMs)
+    },
+    timelineSnapshot() {
+      return workTimeline.map((item) => ({ ...item }))
+    },
     /** 在当前气泡内渲染方向选项，不再使用底部浮层。 */
     showClarifyPrompt(clarify, options = {}) {
       showClarifyPrompt(clarify, options)
@@ -27499,6 +33054,8 @@ function createAiTurn(options = {}) {
     },
     /** 选项已提交后，在当前气泡显示“正在思考中 / 等待回复中”。 */
     waitForReply(text = '等待回复中…') {
+      clarifySlot.hidden = true
+      clarifySlot.innerHTML = ''
       showWaiting(text)
       return this
     },
@@ -27507,7 +33064,7 @@ function createAiTurn(options = {}) {
       clarifySlot.innerHTML = ''
       return this
     },
-    /** 引导续跑时复用同一条 AI 气泡，清空上一问的内容但保留节点位置。 */
+    /** 引导续跑时复用同一条 AI 气泡，清空上一轮的流式态但保留整条时序链。 */
     reset(options = {}) {
       renderGeneration += 1
       if (answerRenderTimer) {
@@ -27515,7 +33072,14 @@ function createAiTurn(options = {}) {
         answerRenderTimer = 0
       }
       answerRenderQueued = false
-      startedAt = Date.now()
+      const keepMessageId = String(options.messageId || node.dataset.messageId || '').trim()
+      const finishBase = Number.isFinite(Number(options.completedDurationMs))
+        ? Math.max(0, Number(options.completedDurationMs))
+        : Math.max(0, Number(runFinishedDuration) || completedDurationMs)
+      completedDurationMs = finishBase
+      // 不把等待用户选择的时间算进“共用时”；续跑时从上一段真实处理耗时接着走。
+      startedAt = Date.now() - finishBase
+      taskStartedAt = startedAt
       reasoningStartedAt = 0
       firstAnswerAt = 0
       rawAnswer = ''
@@ -27532,8 +33096,26 @@ function createAiTurn(options = {}) {
       thinkPreview.textContent = ''
       thinkDivider.hidden = true
       thinkBody.textContent = ''
-      toolTraces.length = 0
-      workTimeline = []
+      // 上一轮的思考、工具和引导都属于同一条时序链，续跑不能抹掉；
+      // 只把本次作答的待答引导节点标成已答复并带回选择，后续节点继续往后排。
+      const clarifyAnswer = String(options.clarifyAnswer || '').trim()
+      const clarifyStep = Number(options.clarifyStep) || 0
+      const pendingClarifies = workTimeline.filter((item) => item.kind === 'clarify' && item.state === 'pending')
+      // 同一轮里模型可能连续追问多次，服务端给到的 step 可能相同；
+      // 当前被回答的永远是时序链里最早的那个待答节点，按时间顺序取，不能取最后一个。
+      const answeredClarify = pendingClarifies[0] || null
+      const carried = workTimeline.map((item) => (
+        item === answeredClarify
+          ? {
+              ...item,
+              state: 'answered',
+              answer: clarifyAnswer || item.answer || '',
+              answeredAt: Date.now(),
+            }
+          : { ...item }
+      ))
+      carriedRunTimeline = carried.map((item) => ({ ...item }))
+      workTimeline = carried
       timelineReasoningId = ''
       subflowView = []
       parentTeamProgressView = null
@@ -27543,7 +33125,7 @@ function createAiTurn(options = {}) {
       planView = null
       runStatus = 'running'
       runStatusError = ''
-      runFinishedDuration = 0
+      runFinishedDuration = finishBase
       if (answerError) {
         answerError.innerHTML = ''
         answerError.hidden = true
@@ -27552,11 +33134,24 @@ function createAiTurn(options = {}) {
       toolPanel.hidden = true
       clarifySlot.innerHTML = ''
       clarifySlot.hidden = true
+      if (workTimeline.length > 0) {
+        renderRunPanel(true)
+      }
       metaLine.hidden = true
       metaLine.textContent = ''
-      showWaiting(options.waitingText || '等待回复中…')
-      delete node.dataset.messageId
-      node.chatMessage = null
+      showWaiting(options.waitingText || '等待回复中…', clarifyAnswer, clarifyStep)
+      if (keepMessageId) {
+        node.dataset.messageId = keepMessageId
+        node.chatMessage = {
+          id: keepMessageId,
+          role: 'assistant',
+          text: '',
+          createdAt: options.createdAt || node.chatMessage?.createdAt || new Date().toISOString(),
+        }
+      } else {
+        delete node.dataset.messageId
+        node.chatMessage = null
+      }
       node.chatMemory = null
       hideMemoryPopover()
       setMessageTime(node, options.createdAt || Date.now())
@@ -27645,7 +33240,8 @@ function createAiTurn(options = {}) {
     /** 子 Agent 分支更新：父任务卡里的派发动作下面展开真实子过程。 */
     subflows(next) {
       if (!Array.isArray(next)) return
-      subflowView = normalizeSubflows(next)
+      // 增量快照只合并；SSE 乱序或 team_progress 带回旧计数时，不能让已完成分支回退成进行中。
+      subflowView = mergeSubflowSnapshots(subflowView, next)
       if (hasRunRecord()) renderRunPanel(runStatus === 'running')
     },
     content(text) {
@@ -27815,6 +33411,32 @@ function createAiTurn(options = {}) {
     approval(request) {
       const id = String(request?.id || '')
       if (!id) return
+      // 刷新后恢复出来的审批卡可能挂在历史气泡上，SSE 决定事件不能再新建一张。
+      // 找到已有卡就原地收口；已写过“原回合中断”的说明不要被覆盖。
+      const existing = document.querySelector(`.approval-card[data-approval-id="${CSS.escape(id)}"]`)
+      if (existing) {
+        if (request.status && request.status !== 'pending') {
+          existing.classList.add('is-decided')
+          const actions = existing.querySelector('.approval-actions')
+          const stateLine = existing.querySelector('.approval-state')
+          if (actions) actions.hidden = true
+          if (stateLine) {
+            stateLine.hidden = false
+            if (!stateLine.textContent) {
+              stateLine.textContent =
+                request.status === 'approved'
+                  ? '已允许执行。'
+                  : request.status === 'rejected'
+                    ? '已拒绝执行。'
+                    : request.status === 'expired'
+                      ? '审批已过期，命令未执行。'
+                      : String(request.reason || request.status)
+            }
+          }
+        }
+        setStatus('')
+        return
+      }
       let card = approvalSlot.querySelector(`[data-approval-id="${CSS.escape(id)}"]`)
       if (!card) {
         card = document.createElement('div')
@@ -27887,19 +33509,48 @@ function createAiTurn(options = {}) {
     },
     finish(data) {
       setStatus('')
+      node.classList.remove('is-live-turn')
       if (data?.teamProgress) setParentTeamProgress(data.teamProgress)
+      // 后台唤醒轮的最终消息会携带 resumeSegments；先落到气泡上，
+      // mergeDoneDetails 才能按同一份段数据重绘，而不是把唤醒轮 timeline 当初始链再拼一遍。
+      if (Array.isArray(data?.resumeSegments)) {
+        node.chatRich = {
+          ...(node.chatRich || {}),
+          resumeSegments: data.resumeSegments,
+          resumeTimeline: data.resumeTimeline,
+          resumeAnswer: String(data.resumeAnswer || ''),
+          teamWaitStartedAt: data.teamWaitStartedAt,
+          teamWaitFinishedAt: data.teamWaitFinishedAt,
+          teamPendingCount: data.teamPendingCount,
+          ...(Array.isArray(data.subflows) ? { subflows: data.subflows } : {}),
+        }
+      }
       if (data?.createdAt) setMessageTime(node, data.createdAt)
       refreshMessageActions(node)
       if (data?.plan) setPlan(data.plan)
       mergeDoneDetails(data)
       collapseThink(true)
       runStatus = data?.clarify ? 'waiting' : data?.partial ? 'partial' : 'done'
-      runFinishedDuration = Number(data?.timing?.wallMs) || Math.max(0, Date.now() - startedAt)
+      const currentWallMs = Number(data?.timing?.wallMs) || Math.max(0, Date.now() - startedAt - completedDurationMs)
+      // 服务端 wallMs 是整轮任务的绝对墙钟时长，completedDurationMs 是同一段已累计值；
+      // 两者只能取较大值，不能再相加，否则最终“共用时”会翻倍。
+      runFinishedDuration = Math.max(
+        completedDurationMs,
+        currentWallMs,
+        Math.max(0, Date.now() - taskStartedAt),
+        runFinishedDuration,
+      )
+      completedDurationMs = runFinishedDuration
       stopRunClock()
       if (hasRunRecord()) renderRunPanel(false)
+      if (runStatus === 'running' || teamProgressIsLive(parentTeamProgressView)) startRunClock()
       if (data?.clarify) {
         if (state.clarifyFlow) state.clarifyFlow.turn = turn
-        showClarifyPrompt(data.clarify)
+        showClarifyDock(data.clarify, {
+          flowMeta: data,
+          node,
+          messageId: node.dataset.messageId,
+        })
       } else {
         hideWaiting()
         if (answerError) {
@@ -27941,6 +33592,12 @@ function createAiTurn(options = {}) {
           }
         } else if (!answer.textContent) answer.textContent = '（没有返回内容）'
       }
+      if (data?.clarify && state.clarifyFlow) {
+        // 下一次选择时从当前气泡继续：记住累计耗时和完整链路，刷新恢复也能接着走。
+        state.clarifyFlow.rootStartedAt = state.clarifyFlow.rootStartedAt || startedAt
+        state.clarifyFlow.rootDurationMs = runFinishedDuration
+        state.clarifyFlow.rootTimeline = workTimeline.map((item) => ({ ...item }))
+      }
       const citations = data.citations && data.citations.length ? ` · 引用 ${data.citations.length} 条` : ''
       const speed = tokenSpeedText(data.tokens, data.timing, `${data.reasoning || ''}${data.text || ''}`)
       const thinking = think.hidden ? '' : ` · 思考 ${formatElapsed((firstAnswerAt || Date.now()) - (reasoningStartedAt || startedAt))}`
@@ -27964,10 +33621,11 @@ function createAiTurn(options = {}) {
       node.dataset.answerState = 'done'
       finalScroll()
       if (node.isConnected) settleFileDock()
-      if (data?.clarify) startClarifyAutoSelect(state.clarifyFlow)
+      // 不再在收到引导时启动自动选择；待答状态必须由用户自己收口。
     },
     fail(message, meta, info = {}) {
       setStatus('')
+      node.classList.remove('is-live-turn')
       hideWaiting()
       clarifySlot.hidden = true
       clarifySlot.innerHTML = ''
@@ -28005,6 +33663,7 @@ function createAiTurn(options = {}) {
     },
     stop() {
       setStatus('')
+      node.classList.remove('is-live-turn')
       hideWaiting()
       clarifySlot.hidden = true
       clarifySlot.innerHTML = ''
@@ -29551,8 +35210,8 @@ async function transcribeVoice(blob, options = {}) {
     updateSendState()
     state.voiceConversation.phase = 'thinking'
     setVoiceDockStatus('thinking', '正在思考回答…', `已识别：“${text.length > 26 ? `${text.slice(0, 26)}…` : text}”`)
-    if (state.clarifyFlow && state.pendingClarify) {
-      advanceClarifyFlow(text, { voiceConversation: true })
+    if (!state.messageEdit && state.clarifyFlow && state.pendingClarify) {
+      answerClarifyFromComposer(text, { voiceConversation: true })
       return
     }
     await send({ voiceInput: true, voiceConversation: true })
@@ -29580,13 +35239,13 @@ async function send(options = {}) {
     return
   }
   // 引导式澄清还开着时，底部输入框里的内容也算当前这一步的回答；
-  // 直接续跑同一个澄清流程，不落成普通用户消息。
-  if (!options.retryOf && state.clarifyFlow && state.pendingClarify && state.attachments.length === 0) {
+  // 但“编辑后重发”优先，不能把编辑内容误当成澄清答案吞掉。
+  if (!options.retryOf && !state.messageEdit && state.clarifyFlow && state.pendingClarify && state.attachments.length === 0) {
     if (state.clarifyFlow.busy) return
     input.value = ''
     input.style.height = '44px'
     updateSendState()
-    advanceClarifyFlow(text, { voiceConversation: options.voiceConversation === true })
+    answerClarifyFromComposer(text, { voiceConversation: options.voiceConversation === true })
     return
   }
   // 只要用户真正发了消息（包括带附件），底部澄清就完成使命。
@@ -29701,6 +35360,9 @@ async function send(options = {}) {
     sessionId: state.sessionId,
     // 未落库草稿：把草稿类型（对话 / 任务）带给后端，首条消息落库时保留。
     projectMode: state.sessionId ? null : (state.draftSession?.mode === 'task' ? 'task' : 'chat'),
+    // 未落库草稿还要带执行位置；已有会话以库内值为准。
+    environment: state.sessionId ? null : state.environment,
+    deviceId: state.sessionId ? null : state.deviceId,
     // 草稿首条消息落库时带上用户当前选的终端审批方式；已有会话以库内为准。
     terminalApprovalMode: normalizeTerminalApprovalMode(state.terminalApprovalMode),
     runtimeKey: runtime.key,
@@ -29806,6 +35468,8 @@ async function drainQueue(runtime = currentRuntime()) {
         spaceKind: item.spaceKind,
         spaceId: item.spaceId,
         projectMode: item.projectMode,
+        environment: item.environment,
+        deviceId: item.deviceId,
         terminalApprovalMode: item.terminalApprovalMode,
         // 右侧正在预览的文件：让模型知道「这个文件」指谁；面板没开就不传。
         activeFile: activePreviewFilePayload(),
@@ -29899,6 +35563,7 @@ async function drainQueue(runtime = currentRuntime()) {
           event === 'tool_delta' ||
           event === 'tool_result' ||
           event === 'phase' ||
+          event === 'status' ||
           event === 'plan'
         ) {
           /**
@@ -29915,6 +35580,7 @@ async function drainQueue(runtime = currentRuntime()) {
           else if (event === 'tool_delta') turn.toolDelta(data)
           else if (event === 'plan') turn.plan(data.plan)
           else if (event === 'phase') turn.phase(data.phase, data.text)
+          else if (event === 'status') turn.phase(data.state || 'waiting_model', data.text)
           else turn.toolResult(data)
         } else if (event === 'agent') {
           updateAgentEvent(data)
@@ -29932,9 +35598,13 @@ async function drainQueue(runtime = currentRuntime()) {
             turn = liveEntry.turn
             runtime.turn = turn
           } else if (id && state.historyMessageIds.has(id) && !liveEntry) {
-            // EventSource 已先收到最终消息并完成渲染，POST 只做收尾，不再画第二个气泡。
-            if (turn.node.isConnected) turn.node.remove()
-            turn = liveEntry?.turn || turn
+            // EventSource 已先收到最终消息并铺了一条历史气泡。不能把 POST 正在渲染的
+            // 节点删掉，否则 flow.turn 指向已脱离文档的节点，用户一选择引导就只好新开气泡。
+            // 这里保留 POST 节点，只移除同 ID 的历史副本，后续收尾仍画在同一个气泡里。
+            const rendered = Array.from($('#thread')?.querySelectorAll('.msg') || [])
+              .find((item) => item.dataset.messageId === id)
+            if (rendered && rendered !== turn.node) rendered.remove()
+            if (!turn.node.isConnected && typeof turn.appendToThread === 'function') turn.appendToThread()
           }
           if (id) {
             state.historyMessageIds.add(id)
@@ -29958,8 +35628,24 @@ async function drainQueue(runtime = currentRuntime()) {
             if (state.sessionId === null || state.sessionId === data.sessionId) {
               state.sessionId = data.sessionId
               persistChatLocation()
+              // 空白任务在这里真正落库，任务头/详情从此按这个会话解析，不再依赖独立任务列表。
+              if (state.mode === 'task') {
+                emitTaskContext({
+                  sessionId: data.sessionId,
+                  projectMode: 'task',
+                  spaceKind: state.spaceKind,
+                  environment: state.environment,
+                  deviceId: state.deviceId,
+                  projectId: state.spaceKind === 'local' ? state.localProject?.id ?? null : null,
+                  projectName: state.spaceKind === 'local' ? state.localProject?.name ?? null : null,
+                })
+              }
             }
           }
+          emitTaskUpdated({
+            taskId: data.taskId || data.task?.id || null,
+            sessionId: data.sessionId || state.sessionId,
+          })
           if (data.attachments && item.node) {
             const merged = mergeDoneAttachments(item.attachmentMeta, data.attachments)
             item.attachmentMeta = merged
@@ -30221,6 +35907,7 @@ function showSettings() {
   renderChatSendModeSetting()
   renderVoiceSettings()
   void loadVoiceSettings()
+  if (desktopBrowserHost) void refreshDesktopServerHint()
 }
 
 function hideSettings(options = {}) {
@@ -30320,6 +36007,23 @@ function bindSettings() {
   })
   const desktopDownloadEntry = $('#side-bottom')
   if (desktopDownloadEntry) desktopDownloadEntry.hidden = Boolean(desktopBrowserHost)
+  const settingsClientGroup = $('#settings-client-group')
+  if (settingsClientGroup) settingsClientGroup.hidden = !desktopBrowserHost
+  if (desktopBrowserHost) {
+    void refreshDesktopServerHint()
+    $('#settings-server')?.addEventListener('click', async () => {
+      if (typeof desktopBrowserHost.openServerSettings !== 'function') {
+        banner('当前桌面客户端不支持修改服务地址，请更新桌面版后重试', 'warn')
+        return
+      }
+      try {
+        const result = await desktopBrowserHost.openServerSettings()
+        if (result && result.opened === false) banner('桌面窗口暂时不可用，请重启客户端后重试', 'bad')
+      } catch (err) {
+        banner(err.message || '打开服务连接设置失败', 'bad')
+      }
+    })
+  }
   const desktopDownloadButton = $('#open-desktop-download')
   if (desktopDownloadButton) {
     desktopDownloadButton.addEventListener('click', () => {
@@ -31086,26 +36790,27 @@ function splitBounds(teamMode, contentWidth, webMode = false) {
 function applySplitRatio(ratio, options = {}) {
   const main = $('.chat-main')
   if (!main) return
-  const teamMode = Boolean(options.team)
-  const webMode = Boolean(options.web)
-  const varName = webMode ? '--web-split' : teamMode ? '--team-split' : '--file-split'
-  const fallback = webMode ? 0.64 : teamMode ? 0.56 : 0.5
   const geometry = fileSplitContentWidth(main)
   let value = Number(ratio)
-  if (!Number.isFinite(value) || value <= 0) value = fallback
+  if (!Number.isFinite(value) || value <= 0) value = workbenchSplitRatioCache || 0.56
   if (geometry.contentWidth > 1) {
-    const bounds = splitBounds(teamMode, geometry.contentWidth, webMode)
+    // 所有标签共用同一个宽度：按最宽松的网页栏边界夹取，避免切到团队时又被 440px 下限顶回去。
+    const bounds = splitBounds(false, geometry.contentWidth, true)
     value = Math.max(bounds.minRatio, Math.min(bounds.maxRatio, value))
   }
-  main.style.setProperty(varName, `${(value * 100).toFixed(2)}%`)
+  const percent = `${(value * 100).toFixed(2)}%`
+  // 三个历史变量同步写同一个值，CSS 里团队 / 网页 / 文件三种网格都能复用。
+  // --workbench-split 是唯一真相，旧变量保留给尚未迁移的选择器做兼容。
+  main.style.setProperty('--workbench-split', percent)
+  for (const name of ['--file-split', '--team-split', '--web-split']) {
+    main.style.setProperty(name, percent)
+  }
+  workbenchSplitRatioCache = value
   const resizer = $('#file-split-resizer')
   if (resizer) resizer.setAttribute('aria-valuenow', String(Math.round(value * 100)))
   if (options.persist !== false) {
     try {
-      localStorage.setItem(
-        webMode ? WEB_SPLIT_RATIO_KEY : teamMode ? TEAM_SPLIT_RATIO_KEY : FILE_SPLIT_RATIO_KEY,
-        String(value),
-      )
+      localStorage.setItem(WORKBENCH_SPLIT_RATIO_KEY, String(value))
     } catch {
       /* 忽略本地存储失败 */
     }
@@ -31124,38 +36829,89 @@ function applyWebSplitRatio(ratio, options = {}) {
   applySplitRatio(ratio, { ...options, web: true })
 }
 
-function restoreFileSplitRatio() {
-  let ratio = 0.5
-  try {
-    const saved = Number(localStorage.getItem(FILE_SPLIT_RATIO_KEY))
-    if (Number.isFinite(saved) && saved >= 0.2 && saved <= 0.8) ratio = saved
-  } catch {
-    ratio = 0.5
-  }
-  applyFileSplitRatio(ratio, { persist: false })
+/** 摘要栏宽度上下限：保证对话至少 520，摘要本身 260–520。 */
+function summaryPaneWidthBounds(main) {
+  const { contentWidth } = fileSplitContentWidth(main)
+  const min = 260
+  const max = Math.max(min, Math.min(520, contentWidth - 520 - 12))
+  return { min, max }
 }
 
-/** 团队栏宽度也记住：默认对话 56% / 团队 44% */
-function restoreTeamSplitRatio() {
-  let ratio = 0.56
-  try {
-    const saved = Number(localStorage.getItem(TEAM_SPLIT_RATIO_KEY))
-    if (Number.isFinite(saved) && saved >= 0.25 && saved <= 0.75) ratio = saved
-  } catch {
-    ratio = 0.56
+/** 摘要栏按像素宽度拖动；返回值是实际生效的宽度。 */
+function applySummaryPaneWidth(width, options = {}) {
+  const main = $('.chat-main')
+  if (!main) return 0
+  const bounds = summaryPaneWidthBounds(main)
+  let value = Number(width)
+  if (!Number.isFinite(value) || value <= 0) value = 300
+  value = Math.round(Math.max(bounds.min, Math.min(bounds.max, value)))
+  main.style.setProperty('--summary-pane-width', `${value}px`)
+  const resizer = $('#file-split-resizer')
+  if (resizer) {
+    resizer.setAttribute('aria-valuenow', String(value))
+    resizer.setAttribute('aria-valuemin', String(bounds.min))
+    resizer.setAttribute('aria-valuemax', String(Math.round(bounds.max)))
   }
-  applyTeamSplitRatio(ratio, { persist: false })
+  if (options.persist) {
+    try {
+      localStorage.setItem(SUMMARY_PANE_WIDTH_KEY, String(value))
+    } catch {
+      /* 忽略本地存储失败 */
+    }
+  }
+  return value
+}
+
+function restoreSummaryPaneWidth() {
+  let saved = 0
+  try {
+    saved = Number(localStorage.getItem(SUMMARY_PANE_WIDTH_KEY))
+  } catch {
+    saved = 0
+  }
+  if (Number.isFinite(saved) && saved >= 240 && saved <= 540) applySummaryPaneWidth(saved)
+}
+
+/**
+ * 工作台宽度只认一个值：第一次展开的标签决定宽度，之后切换标签、切类型都保持不变。
+ * 首次升级时优先迁移网页标签的旧宽度，没有旧值再用 56%（右栏约 44%）。
+ */
+function restoreWorkbenchSplitRatio() {
+  let saved = workbenchSplitRatioCache
+  let shouldPersist = false
+  if (!(Number.isFinite(saved) && saved >= 0.2 && saved <= 0.8)) {
+    try {
+      saved = Number(localStorage.getItem(WORKBENCH_SPLIT_RATIO_KEY))
+    } catch {
+      saved = 0
+    }
+  }
+  if (!(Number.isFinite(saved) && saved >= 0.2 && saved <= 0.8)) {
+    let legacy = 0
+    try {
+      legacy = Number(localStorage.getItem(WEB_SPLIT_RATIO_KEY))
+        || Number(localStorage.getItem(TEAM_SPLIT_RATIO_KEY))
+        || Number(localStorage.getItem(FILE_SPLIT_RATIO_KEY))
+        || 0
+    } catch {
+      legacy = 0
+    }
+    saved = Number.isFinite(legacy) && legacy >= 0.2 && legacy <= 0.8 ? legacy : 0.56
+    shouldPersist = true
+  }
+  applySplitRatio(saved, { persist: shouldPersist })
+}
+
+function restoreFileSplitRatio() {
+  restoreWorkbenchSplitRatio()
+}
+
+function restoreTeamSplitRatio() {
+  restoreWorkbenchSplitRatio()
 }
 
 function restoreWebSplitRatio() {
-  let ratio = 0.64
-  try {
-    const saved = Number(localStorage.getItem(WEB_SPLIT_RATIO_KEY))
-    if (Number.isFinite(saved) && saved >= 0.25 && saved <= 0.7) ratio = saved
-  } catch {
-    ratio = 0.64
-  }
-  applyWebSplitRatio(ratio, { persist: false })
+  restoreWorkbenchSplitRatio()
 }
 
 /** 团队栏内部的列表/预览分界线：像左侧对话/文件一样可拖，宽度记在本地。 */
@@ -31288,7 +37044,9 @@ function bindFileSplitResizer() {
   const onWindowPointerMove = (event) => {
     if (!drag || event.pointerId !== drag.pointerId) return
     const x = event.clientX - drag.rect.left - drag.padLeft
-    const bounds = splitBounds(drag.team, drag.contentWidth, drag.web)
+    // 统一宽度后，拖拽也按同一套宽松边界计算；否则在团队标签里拖动会被 440px
+    // 下限立刻夹小，切换标签时又变成另一个宽度。
+    const bounds = splitBounds(false, drag.contentWidth, true)
     const ratio = Math.max(bounds.minRatio, Math.min(bounds.maxRatio, x / drag.contentWidth))
     applySplitRatio(ratio, { team: drag.team, web: drag.web, persist: false })
     event.preventDefault()
@@ -31316,8 +37074,8 @@ function bindFileSplitResizer() {
     const main = $('.chat-main')
     const varName = drag.web ? '--web-split' : drag.team ? '--team-split' : '--file-split'
     const ratio = Number.parseFloat(main?.style.getPropertyValue(varName) || '') / 100
-    const activePointerId = drag.pointerId
     if (Number.isFinite(ratio)) applySplitRatio(ratio, { team: drag.team, web: drag.web })
+    const activePointerId = drag.pointerId
     drag = null
     detachWindowDragListeners()
     try {
@@ -31335,7 +37093,15 @@ function bindFileSplitResizer() {
     const geometry = fileSplitContentWidth(main)
     const web = isWebSplitMode(main)
     const team = !web && isTeamSplitMode(main)
-    drag = { pointerId: event.pointerId, ...geometry, team, web }
+    drag = {
+      pointerId: event.pointerId,
+      ...geometry,
+      team,
+      web,
+      startX: event.clientX,
+      startWidth: 0,
+      lastWidth: 0,
+    }
     detachWindowDragListeners()
     window.addEventListener('pointermove', onWindowPointerMove, { capture: true, passive: false })
     window.addEventListener('pointerup', onWindowPointerEnd, true)
@@ -31380,6 +37146,7 @@ function bindFileSplitResizer() {
 }
 
 async function boot() {
+  startLiveRunDurationTicker()
   const as = currentAs()
   $('#login-form').addEventListener('submit', doLogin)
 
@@ -31394,7 +37161,9 @@ async function boot() {
   bindSideSectionResizer()
   bindWorkspaceFilePane()
   bindWorkbenchTabs()
+  bindChatHeadControls()
   bindPermissionPane()
+  bindRuntimePicker()
   bindSpacePicker()
   bindTerminalApprovalPicker()
   bindComposerOverflow()
@@ -31491,7 +37260,7 @@ async function boot() {
     renderAttachments()
     $('#demo-pill').hidden = !models.models.every((model) => model.provider === 'demo')
     await ensureDesktopInfo()
-    await Promise.all([loadSessions(), loadLocalProjects()])
+    await Promise.all([loadSessions(), loadLocalProjects(), loadDesktopDevices()])
     void syncDesktopProjectBindings()
     setupChatEvents()
     await loadActiveRuns()
@@ -31828,6 +37597,31 @@ async function boot() {
   $('#project-cloud-pick')?.addEventListener('click', () => openCloudPicker({ target: 'draft' }))
   $('#cloud-pick-close')?.addEventListener('click', closeCloudPicker)
   $('#cloud-pick-confirm')?.addEventListener('click', applyCloudPick)
+  $('#local-file-close')?.addEventListener('click', closeLocalFilePreview)
+  $('#local-file-done')?.addEventListener('click', closeLocalFilePreview)
+  $('#local-file-copy')?.addEventListener('click', async () => {
+    const path = $('#local-file-modal')?.dataset.absPath || $('#local-file-meta')?.textContent || ''
+    if (!path) return
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(path)
+      else if (!fallbackCopyText(path)) throw new Error('clipboard unavailable')
+      banner('文件路径已复制', 'ok')
+    } catch {
+      banner(path, 'info')
+    }
+  })
+  $('#local-file-download')?.addEventListener('click', () => {
+    const fileId = $('#local-file-modal')?.dataset.fileId || ''
+    if (!fileId) return
+    window.location.href = `/api/workspace/files/${encodeURIComponent(fileId)}/download`
+  })
+  $('#local-file-modal')?.addEventListener('click', (event) => {
+    if (event.target === $('#local-file-modal')) closeLocalFilePreview()
+  })
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return
+    if ($('#local-file-modal')?.hidden === false) closeLocalFilePreview()
+  })
   $('#project-modal')?.addEventListener('click', (event) => {
     if (event.target === $('#project-modal')) closeProjectModal()
   })
@@ -31846,10 +37640,31 @@ async function boot() {
   $('#session-menu').addEventListener('click', (event) => {
     const action = event.target.closest('[data-act]')
     if (!action) return
-    const sessionId = $('#session-menu').dataset.session
+    const menu = $('#session-menu')
+    const sessionId = menu.dataset.session
     const session = sessionById(sessionId)
+    if (action.dataset.act === 'more-sub') {
+      event.preventDefault()
+      const submenu = menu.querySelector('.session-menu-submenu')
+      if (!submenu) return
+      submenu.hidden = !submenu.hidden
+      action.classList.toggle('is-open', !submenu.hidden)
+      action.setAttribute('aria-expanded', submenu.hidden ? 'false' : 'true')
+      if (menu.dataset.surface === 'chat-head') {
+        placeSessionMenu($('#chat-more')?.getBoundingClientRect() || menu._anchorRect || menu.getBoundingClientRect())
+      } else if (menu._anchorRect) {
+        placeSessionMenu(menu._anchorRect)
+      }
+      return
+    }
     hideSessionMenu()
-    if (action.dataset.act === 'rename') renameSession(sessionId, session?.title)
+    if (action.dataset.act === 'theme') document.querySelector('.chat-head .theme-toggle')?.click()
+    else if (action.dataset.act === 'share') void copyCurrentChatLink()
+    else if (action.dataset.act === 'rename') renameSession(sessionId, session?.title)
+    else if (action.dataset.act === 'task') void showTaskDetailForSession(sessionId)
+    else if (action.dataset.act === 'copy-workdir') void copySessionWorkdir(session)
+    else if (action.dataset.act === 'open-workdir') openSessionWorkdir(session)
+    else if (action.dataset.act === 'branch') void continueInNewChat($('#thread'))
     else if (action.dataset.act === 'delete') deleteSession(sessionId)
   })
   $('#file-menu').addEventListener('click', (event) => {
@@ -32067,4 +37882,74 @@ watchThreadTitles()
 bindWorkspaceKindSwitch()
 bindWorkspacePage()
 bindPluginsPage()
+
+/**
+ * 任务工作区桥：任务模块只管任务展示，会话切换、发送、产物打开仍走 chat 自己的链路。
+ * 这样暂停/继续、审批和流式回答都复用同一套会话锁与运行状态。
+ */
+window.addEventListener('eab:task-deleted', (event) => {
+  const sessionId = String(event.detail?.sessionId || '')
+  if (sessionId && state.sessionId === sessionId) closeTaskPane()
+})
+
+window.addEventListener('eab:task-updated', () => {
+  // 任务状态变化后，左侧会话行的状态点和进度要跟着刷新；任务列表本身不单独加载。
+  scheduleSessionRefresh()
+  if (!$('#summary-pane')?.hidden) {
+    clearTimeout(state.sessionSummaryRefreshTimer)
+    state.sessionSummaryRefreshTimer = setTimeout(() => void loadSessionSummary(state.sessionId, { force: true }), 800)
+  }
+})
+
+window.addEventListener('eab:task-pane', (event) => {
+  const open = event.detail?.open !== false
+  const sessionId = String(event.detail?.sessionId || state.sessionId || '')
+  if (open) {
+    if (sessionId && sessionId !== state.sessionId) void showTaskDetailForSession(sessionId)
+    else openTaskPane()
+  } else {
+    closeTaskPane()
+  }
+})
+
+window.addEventListener('eab:task-open-session', (event) => {
+  const sessionId = String(event.detail?.sessionId || '')
+  const taskId = String(event.detail?.taskId || '')
+  if (!sessionId) return
+  void (async () => {
+    await openSession(sessionId)
+    window.dispatchEvent(new CustomEvent('eab:task-pane', { detail: { open: true, sessionId } }))
+    if (taskId) window.EABTaskWorkspace?.openTask?.(taskId)
+  })()
+})
+
+window.addEventListener('eab:task-send', (event) => {
+  const detail = event.detail || {}
+  const sessionId = String(detail.sessionId || '')
+  const text = String(detail.text || '').trim()
+  if (!text) return
+  void (async () => {
+    if (sessionId && state.sessionId !== sessionId) await openSession(sessionId)
+    if (sessionId && state.sessionId !== sessionId) {
+      banner('任务所属对话没有打开成功，请从左侧任务列表重试', 'warn')
+      return
+    }
+    if (sessionReplyBusy()) {
+      banner('这一轮还在生成，结束后再继续任务', 'warn')
+      return
+    }
+    await send({ text })
+  })()
+})
+
+window.addEventListener('eab:task-open-artifact', (event) => {
+  const fileId = String(event.detail?.fileId || '')
+  if (fileId) void openWorkspaceFile(fileId, { opener: event.detail?.opener })
+})
+
+window.addEventListener('eab:task-open-local', (event) => {
+  const relPath = String(event.detail?.relPath || '')
+  if (relPath) openLocalProjectFile(relPath, String(event.detail?.projectId || ''))
+})
+
 boot()

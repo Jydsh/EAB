@@ -206,6 +206,8 @@ interface ModelRow {
   max_output_tokens?: number | null
   context_compression?: number | null
   embedding_dim?: number | null
+  input_price_micros_per_million?: number | null
+  output_price_micros_per_million?: number | null
   config_json?: string | null
 }
 
@@ -251,6 +253,17 @@ function optionalIntField(value: unknown, field: string): number | null | undefi
   const number = Number(value)
   if (!Number.isFinite(number) || number <= 0) throw new EabError(EC.VALIDATION, `${field} 必须是正整数`)
   return Math.trunc(number)
+}
+
+/** 单价允许 0（表示未配置）；负数和非整数一律拒绝，避免页面填出负数成本。 */
+function nonNegativeIntField(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined
+  if (value === null || value === '') return 0
+  const number = Number(value)
+  if (!Number.isFinite(number) || !Number.isInteger(number) || number < 0) {
+    throw new EabError(EC.VALIDATION, `${field} 必须是 0 或正整数`)
+  }
+  return number
 }
 
 /**
@@ -4340,7 +4353,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         `SELECT m.id, m.provider_id, m.name, m.model_key, m.tags, m.roles, m.priority, m.enabled,
                 m.capabilities, m.endpoint_kind, m.input_modalities, m.output_modalities,
                 m.max_context, m.max_output_tokens, m.context_compression,
-                m.embedding_dim, m.config_json,
+                m.embedding_dim, m.input_price_micros_per_million, m.output_price_micros_per_million,
+                m.config_json,
                 p.kind AS provider_kind, p.name AS provider_name, p.status AS provider_status
            FROM models m
            JOIN model_providers p ON p.id = m.provider_id
@@ -4380,6 +4394,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         maxOutputTokens: model.maxOutputTokens,
         contextCompression: model.contextCompression,
         embeddingDim: null,
+        inputPriceMicrosPerMillion: Number((model as { inputPriceMicrosPerMillion?: number }).inputPriceMicrosPerMillion ?? 0),
+        outputPriceMicrosPerMillion: Number((model as { outputPriceMicrosPerMillion?: number }).outputPriceMicrosPerMillion ?? 0),
         config: {},
         thinking: model.thinking,
         roles: model.roles,
@@ -4428,6 +4444,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
           ? true
           : Number(row.context_compression) !== 0,
         embeddingDim: row.embedding_dim ?? null,
+        inputPriceMicrosPerMillion: Number(row.input_price_micros_per_million ?? 0) || 0,
+        outputPriceMicrosPerMillion: Number(row.output_price_micros_per_million ?? 0) || 0,
         config: parseObject(row.config_json),
         thinking: thinkingConfigOf(parseObject(row.config_json)),
         roles: parseList(row.roles),
@@ -4461,6 +4479,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       maxOutputTokens?: number | null
       contextCompression?: boolean
       embeddingDim?: number | null
+      inputPriceMicrosPerMillion?: number
+      outputPriceMicrosPerMillion?: number
       config?: Record<string, unknown>
       roles?: string[]
       priority?: number
@@ -4521,6 +4541,14 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     assertModelTokenLimits(maxContext, maxOutputTokens, endpointKind)
     const contextCompression = req.body?.contextCompression === false ? 0 : 1
     const embeddingDim = optionalIntField(req.body?.embeddingDim, 'embeddingDim') ?? null
+    const inputPriceMicrosPerMillion = nonNegativeIntField(
+      req.body?.inputPriceMicrosPerMillion,
+      'inputPriceMicrosPerMillion',
+    ) ?? 0
+    const outputPriceMicrosPerMillion = nonNegativeIntField(
+      req.body?.outputPriceMicrosPerMillion,
+      'outputPriceMicrosPerMillion',
+    ) ?? 0
     const config = normalizeModelConfig(
       req.body?.config && typeof req.body.config === 'object' ? req.body.config : {},
     )
@@ -4534,8 +4562,9 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         `INSERT INTO models
            (id, company_id, provider_id, name, model_key, tags, capabilities, endpoint_kind,
             input_modalities, output_modalities, max_context, max_output_tokens, context_compression,
-            embedding_dim, config_json, roles, priority, enabled, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            embedding_dim, input_price_micros_per_million, output_price_micros_per_million,
+            config_json, roles, priority, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -4552,6 +4581,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         maxOutputTokens,
         contextCompression,
         embeddingDim,
+        inputPriceMicrosPerMillion,
+        outputPriceMicrosPerMillion,
         JSON.stringify(config),
         JSON.stringify(roles.map(String)),
         Math.trunc(priority),
@@ -4576,6 +4607,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         maxOutputTokens,
         contextCompression: contextCompression !== 0,
         embeddingDim,
+        inputPriceMicrosPerMillion,
+        outputPriceMicrosPerMillion,
         config,
         thinking: thinkingConfigOf(config),
         priority: Math.trunc(priority),
@@ -4596,6 +4629,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       maxOutputTokens?: number | null
       contextCompression?: boolean
       embeddingDim?: number | null
+      inputPriceMicrosPerMillion?: number
+      outputPriceMicrosPerMillion?: number
       config?: Record<string, unknown>
       roles?: string[]
       priority?: number
@@ -4610,7 +4645,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       .prepare(
         `SELECT id, provider_id, name, model_key, tags, capabilities, endpoint_kind,
                 input_modalities, output_modalities, max_context, max_output_tokens,
-                context_compression, embedding_dim, config_json,
+                context_compression, embedding_dim,
+                input_price_micros_per_million, output_price_micros_per_million, config_json,
                 roles, priority, enabled
            FROM models WHERE id = ? AND company_id = ? AND deleted_at IS NULL`,
       )
@@ -4629,6 +4665,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
           max_output_tokens: number | null
           context_compression: number | null
           embedding_dim: number | null
+          input_price_micros_per_million: number | null
+          output_price_micros_per_million: number | null
           config_json: string | null
           roles: string | null
           priority: number
@@ -4699,6 +4737,14 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       req.body?.embeddingDim === undefined
         ? row.embedding_dim ?? null
         : optionalIntField(req.body.embeddingDim, 'embeddingDim') ?? null
+    const inputPriceMicrosPerMillion =
+      req.body?.inputPriceMicrosPerMillion === undefined
+        ? Number(row.input_price_micros_per_million ?? 0) || 0
+        : nonNegativeIntField(req.body.inputPriceMicrosPerMillion, 'inputPriceMicrosPerMillion') ?? 0
+    const outputPriceMicrosPerMillion =
+      req.body?.outputPriceMicrosPerMillion === undefined
+        ? Number(row.output_price_micros_per_million ?? 0) || 0
+        : nonNegativeIntField(req.body.outputPriceMicrosPerMillion, 'outputPriceMicrosPerMillion') ?? 0
     const config = normalizeModelConfig(
       req.body?.config && typeof req.body.config === 'object'
         ? req.body.config
@@ -4714,6 +4760,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
             SET provider_id = ?, name = ?, model_key = ?, tags = ?, capabilities = ?, endpoint_kind = ?,
                 input_modalities = ?, output_modalities = ?, max_context = ?, max_output_tokens = ?,
                 context_compression = ?, embedding_dim = ?,
+                input_price_micros_per_million = ?, output_price_micros_per_million = ?,
                 config_json = ?, roles = ?, priority = ?, enabled = ?, updated_at = ?
           WHERE id = ?`,
       )
@@ -4730,6 +4777,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         maxOutputTokens,
         contextCompression ? 1 : 0,
         embeddingDim,
+        inputPriceMicrosPerMillion,
+        outputPriceMicrosPerMillion,
         JSON.stringify(config),
         JSON.stringify(roles),
         Math.trunc(priority),
@@ -4754,6 +4803,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         maxOutputTokens,
         contextCompression,
         embeddingDim,
+        inputPriceMicrosPerMillion,
+        outputPriceMicrosPerMillion,
         config,
         thinking: thinkingConfigOf(config),
         priority: Math.trunc(priority),

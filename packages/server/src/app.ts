@@ -35,8 +35,10 @@ import { registerAuthRoutes } from './routes/auth.js'
 import { registerBootRoutes } from './routes/boot.js'
 import { registerBrowserRoutes } from './routes/browser.js'
 import { registerDesktopDownloadRoutes } from './routes/desktop-download.js'
+import { registerConsoleDesktopReleaseRoutes } from './routes/console-desktop-releases.js'
 import { registerChannelRoutes } from './routes/channel.js'
 import { registerChatRoutes } from './routes/chat.js'
+import { registerWorkTaskRoutes } from './routes/work-tasks.js'
 import { registerContentRoutes } from './routes/content.js'
 import { registerLocalProjectRoutes } from './routes/local-projects.js'
 import { registerDesktopBridgeRoutes } from './routes/desktop-bridge.js'
@@ -115,7 +117,7 @@ function isPath(path: string, prefixes: string[]): boolean {
 function installSurfaceGuard(app: FastifyInstance, surface: AppSurface): void {
   if (surface === 'all') return
   const consoleOnly = ['/admin', '/admin.html', '/app.js', '/api/console']
-  const chatOnly = ['/chat', '/chat.html', '/chat.js', '/chat.css', '/api/chat', '/api/browser', '/api/content', '/api/memories', '/api/workspace', '/api/local-projects', '/api/desktop/bridge', '/api/schedules', '/api/auth']
+  const chatOnly = ['/chat', '/chat.html', '/chat.js', '/chat.css', '/api/chat', '/api/work-tasks', '/api/browser', '/api/content', '/api/memories', '/api/workspace', '/api/local-projects', '/api/desktop/bridge', '/api/schedules', '/api/auth']
   app.addHook('onRequest', async (req, reply) => {
     const path = (req.raw.url ?? '').split('?')[0] ?? ''
     if (surface === 'chat' && isPath(path, consoleOnly)) {
@@ -146,6 +148,8 @@ function installBodyBudgetGuard(app: FastifyInstance, deps: ServerDeps): void {
   const reservations = new WeakMap<FastifyRequest, () => void>()
 
   app.addHook('onRequest', async (req, reply) => {
+    // 桌面安装包是流式直写磁盘，不进入内存预算；其它 JSON / 附件上传仍按原预算限制。
+    if (req.method === 'POST' && req.url.startsWith('/api/console/desktop-releases')) return
     const header = req.headers['content-length']
     if (header === undefined) return
     const bytes = Number(Array.isArray(header) ? header[0] : header)
@@ -393,6 +397,7 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     app.get('/chat', async (_req, reply) => servePublic('chat.html', reply))
     app.get('/chat.html', async (_req, reply) => servePublic('chat.html', reply))
     app.get('/chat.js', async (_req, reply) => servePublic('chat.js', reply))
+  app.get('/task-workspace.js', async (_req, reply) => servePublic('task-workspace.js', reply))
     // AudioWorklet 模块必须由同源脚本 URL 加载，不能塞进普通 JS 闭包。
     app.get('/voice-pcm-player-worklet.js', async (_req, reply) =>
       servePublic('voice-pcm-player-worklet.js', reply),
@@ -504,6 +509,7 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerPermissionRoutes(app, deps)
   registerKbRoutes(app, deps)
   registerChatRoutes(app, bridgeDeps)
+  registerWorkTaskRoutes(app, bridgeDeps)
   registerLocalProjectRoutes(app, bridgeDeps)
   registerDesktopBridgeRoutes(app, bridgeDeps)
   if (surface !== 'console') registerContentRoutes(app, runtimeDeps)
@@ -517,6 +523,7 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerConsoleA2ARoutes(app, deps)
   registerConsoleOnlyOfficeRoutes(app, deps)
   registerConsoleScheduleRoutes(app, deps)
+  registerConsoleDesktopReleaseRoutes(app, deps)
   registerAdminRoutes(app, deps)
   registerQuotaRoutes(app, deps)
   registerSettingsRoutes(app, deps)

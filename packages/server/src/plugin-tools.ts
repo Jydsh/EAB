@@ -15,7 +15,11 @@ import { KeyedSemaphore, LockAbortedError, SemaphoreQueueFullError, SemaphoreTim
 import { acquireCoordinationSlot, coordinationStatus, readCapacityCount } from './backends/coordination.js'
 import { getBackendRuntime } from './backends/runtime.js'
 import { beginToolInflight } from './tool-inflight.js'
+import { endSpan, startSpan } from './runtime-trace.js'
+import { classifyRuntimeError } from './error-classifier.js'
 import { listActorPluginInstances, pluginInstanceKey, type PluginScope } from './plugin-scope.js'
+import type { PluginToolSandboxSpec } from './plugin-sandbox.js'
+import { invalidatePluginSandboxWorkers, runPluginToolInSandbox } from './plugin-sandbox.js'
 import {
   pluginToolAccessId,
   readToolRoleAccessMap,
@@ -43,6 +47,8 @@ export interface PluginToolRegistration {
   readonly description: string
   readonly parameters: Record<string, unknown>
   readonly execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => unknown
+  /** 有值时工具 execute 走独立子进程；没有时沿用主进程执行。 */
+  readonly sandbox?: PluginToolSandboxSpec
 }
 
 interface PromptEntry {
@@ -63,6 +69,11 @@ export interface PluginToolExecOptions {
   /** 执行超时毫秒；默认 60 秒 */
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
+  /** 传了 db + traceId 时记录一条 plugin span；不传不影响执行。 */
+  readonly db?: Db
+  readonly traceId?: string
+  readonly parentSpanId?: string | null
+  readonly runId?: string | null
 }
 
 function safeToolName(raw: unknown): string {
@@ -117,6 +128,7 @@ export function registerPluginTool(
   scope: PluginScope,
   nameOrDefinition: unknown,
   maybeDefinition?: unknown,
+  options?: { readonly sandbox?: PluginToolSandboxSpec },
 ): { ok: boolean; name: string; dispose: () => void; reason?: string } {
   const parsed = definitionsOf(nameOrDefinition, maybeDefinition)
   if (!parsed) return { ok: false, name: '', dispose: () => undefined, reason: '工具定义缺少 name' }
@@ -139,6 +151,7 @@ export function registerPluginTool(
     description: String(definition.description ?? definition.title ?? name),
     parameters: normalizeParameters(definition),
     execute: definition.execute as PluginToolRegistration['execute'],
+    ...(options?.sandbox ? { sandbox: options.sandbox } : {}),
   }
   list.set(name, registration)
   toolsByInstance.set(instanceKey, list)
@@ -163,6 +176,11 @@ export function unregisterPluginTool(instanceKey: string, name: unknown): void {
   clearPluginToolSpecsCache()
 }
 
+/** 子进程 runner 用：按实例键和工具名取当前注册项，不经过员工安装/角色过滤。 */
+export function pluginToolRegistration(instanceKey: string, name: unknown): PluginToolRegistration | null {
+  return toolsByInstance.get(instanceKey)?.get(safeToolName(name)) ?? null
+}
+
 /** 注册插件对系统提示的贡献（如「什么时候该发钉钉卡片」） */
 export function registerPluginPrompt(instanceKey: string, entry: unknown): void {
   if (!entry || typeof entry !== 'object') return
@@ -183,6 +201,8 @@ export function registerPluginPrompt(instanceKey: string, entry: unknown): void 
 export function clearPluginContributions(instanceKey: string): void {
   toolsByInstance.delete(instanceKey)
   promptsByInstance.delete(instanceKey)
+  // 插件热重载/停用后，常驻 worker 里还是旧模块，必须一起回收。
+  invalidatePluginSandboxWorkers(instanceKey)
   clearPluginToolSpecsCache()
 }
 
@@ -516,23 +536,61 @@ export async function executePluginTool(
     throw error
   }
 
+  // 默认走常驻子进程；排障时可显式关闭，退回主进程执行（不再有崩溃/死循环隔离）。
+  const useSandbox = Boolean(tool.sandbox) && process.env.EAB_PLUGIN_TOOL_SANDBOX !== 'off'
+  const traceSpanId = options.db && options.traceId
+    ? startSpan(options.db, {
+        traceId: options.traceId,
+        parentSpanId: options.parentSpanId ?? null,
+        runId: options.runId ?? null,
+        kind: 'plugin',
+        name: `${tool.pluginId}:${tool.name}`,
+        toolId: tool.name,
+        attrs: { pluginId: tool.pluginId, instanceKey: tool.instanceKey, sandbox: useSandbox },
+      })
+    : null
+  let pluginError: unknown = null
   let timer: ReturnType<typeof setTimeout> | null = null
+  let sandboxRun: ReturnType<typeof runPluginToolInSandbox> | null = null
+  let abortListener: (() => void) | null = null
   try {
+    const execution = useSandbox && tool.sandbox
+      ? (sandboxRun = runPluginToolInSandbox(tool.name, args, exec, tool.sandbox)).promise
+      : Promise.resolve().then(() => tool.execute(args, exec))
+    if (sandboxRun && options.signal) {
+      abortListener = () => sandboxRun?.cancel()
+      if (options.signal.aborted) abortListener()
+      else options.signal.addEventListener('abort', abortListener, { once: true })
+    }
     return await Promise.race([
-      Promise.resolve(tool.execute(args, exec)),
+      execution,
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
+          sandboxRun?.cancel()
           reject(
             new EabError(EC.UPSTREAM, `插件工具「${tool.name}」执行超时（${Math.round(timeoutMs / 1000)} 秒）`, {
-              details: { pluginId: tool.pluginId, tool: tool.name, timeoutMs },
+              details: { pluginId: tool.pluginId, tool: tool.name, timeoutMs, sandbox: useSandbox },
             }),
           )
         }, timeoutMs)
       }),
     ])
+  } catch (error) {
+    pluginError = error
+    throw error
   } finally {
     if (timer) clearTimeout(timer)
+    if (abortListener && options.signal) options.signal.removeEventListener('abort', abortListener)
     release?.()
+    if (traceSpanId && options.db) {
+      const category = pluginError
+        ? classifyRuntimeError(pluginError, { kind: 'tool', effect: 'external' }).category
+        : null
+      endSpan(options.db, traceSpanId, {
+        status: pluginError ? 'error' : 'ok',
+        errorClass: category,
+      })
+    }
   }
 }
 

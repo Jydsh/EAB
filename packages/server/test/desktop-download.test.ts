@@ -37,7 +37,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-function makeApp(withLocalRelease = true) {
+function makeApp(withLocalRelease = true, surface: 'chat' | 'console' | 'all' = 'chat') {
   const dir = mkdtempSync(join(tmpdir(), 'eab-desktop-download-'))
   dirs.push(dir)
   previousHomes.push(process.env.EAB_HOME)
@@ -47,6 +47,7 @@ function makeApp(withLocalRelease = true) {
   const releaseDir = join(dir, 'desktop-release')
   process.env.EAB_DESKTOP_RELEASE_DIR = releaseDir
   mkdirSync(releaseDir, { recursive: true })
+  if (!withLocalRelease) process.env.EAB_DESKTOP_RELEASE_URL = 'http://127.0.0.1:9'
 
   if (withLocalRelease) {
     const exe = Buffer.from('fake-eab-setup')
@@ -76,7 +77,7 @@ function makeApp(withLocalRelease = true) {
     dbPath: ':memory:',
     companyId: 'c1',
     devAuth: true,
-    consoleToken: '',
+    consoleToken: 'test-console-token',
     adminUser: 'admin',
     adminPassword: 'test-admin-password',
     logLevel: 'silent',
@@ -87,11 +88,201 @@ function makeApp(withLocalRelease = true) {
     tmpDir: join(dir, 'tmp'),
     agentWorkerIdleMs: 60_000,
   } as ServerConfig
-  const deps = { db, config, companyId: 'c1', migrations: [], consoleToken: '' } as ServerDeps
-  const app = buildApp(deps, 'chat')
+  const deps = { db, config, companyId: 'c1', migrations: [], consoleToken: 'test-console-token' } as ServerDeps
+  const app = buildApp(deps, surface)
   apps.push(app)
   return { app, releaseDir, dir }
 }
+
+function installerRequest(
+  app: ReturnType<typeof buildApp>,
+  meta: { platform: string; arch: string; version: string; channel?: string; notes?: string },
+  fileName: string,
+  content: Buffer,
+) {
+  const boundary = '----EABDesktopReleaseTest'
+  const parts = [
+    `--${boundary}\r\n`,
+    `Content-Disposition: form-data; name="file"; filename="${fileName}"\r\n`,
+    'Content-Type: application/octet-stream\r\n\r\n',
+  ].join('')
+  const body = Buffer.concat([Buffer.from(parts, 'utf8'), content, Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8')])
+  const query = new URLSearchParams({
+    platform: meta.platform,
+    arch: meta.arch,
+    version: meta.version,
+    channel: meta.channel || 'stable',
+    notes: meta.notes || '',
+  })
+  return app.inject({
+    method: 'POST',
+    url: `/api/console/desktop-releases?${query.toString()}`,
+    headers: {
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+      'content-length': String(body.length),
+      'x-eab-console': '1',
+      'x-eab-console-token': 'test-console-token',
+    },
+    payload: body,
+  })
+}
+
+describe('桌面安装包后台分发', () => {
+  it('上传 Windows 安装包后优先本机分发，并可从公开地址下载', async () => {
+    const { app } = makeApp(false, 'console')
+    await app.ready()
+    const installer = Buffer.from('uploaded-eab-setup-2026.11.30')
+    const uploaded = await installerRequest(
+      app,
+      { platform: 'win32', arch: 'x64', version: '2026.11.30', notes: '后台上传测试' },
+      'EAB-Setup-2026.11.30-x64.exe',
+      installer,
+    )
+    expect(uploaded.statusCode).toBe(200)
+    const release = uploaded.json().data.release
+    expect(release).toMatchObject({ platform: 'win32', arch: 'x64', version: '2026.11.30', enabled: true })
+    expect(release.downloadUrl).toBe(`/download/desktop/artifact/${release.id}`)
+
+    const artifact = await app.inject({ method: 'GET', url: release.downloadUrl })
+    expect(artifact.statusCode).toBe(200)
+    expect(artifact.body).toBe(installer.toString())
+
+    const update = await app.inject({ method: 'GET', url: '/api/desktop/update?currentVersion=2026.11.28' })
+    expect(update.statusCode).toBe(200)
+    expect(update.json()).toMatchObject({ data: { version: '2026.11.30', hasUpdate: true } })
+
+    const setup = await app.inject({ method: 'GET', url: '/download/desktop/setup' })
+    expect(setup.statusCode).toBe(200)
+    expect(setup.body).toBe(installer.toString())
+    expect(setup.headers['content-disposition']).toContain('EAB-Setup-2026.11.30-x64.exe')
+  })
+
+  it('同平台同架构同版本重复上传时覆盖旧包，仅保留一个槽位', async () => {
+    const { app } = makeApp(false, 'console')
+    await app.ready()
+    const first = await installerRequest(
+      app,
+      { platform: 'win32', arch: 'x64', version: '2026.11.30' },
+      'EAB-Setup-first.exe',
+      Buffer.from('first-installer'),
+    )
+    const firstRelease = first.json().data.release
+    const second = await installerRequest(
+      app,
+      { platform: 'win32', arch: 'x64', version: '2026.11.30' },
+      'EAB-Setup-second.exe',
+      Buffer.from('second-installer'),
+    )
+    expect(second.statusCode).toBe(200)
+    expect(second.json().data.replaced).toBe(firstRelease.id)
+    expect((await app.inject({ method: 'GET', url: firstRelease.downloadUrl })).statusCode).toBe(404)
+
+    const list = await app.inject({
+      method: 'GET',
+      url: '/api/console/desktop-releases',
+      headers: { 'x-eab-console': '1', 'x-eab-console-token': 'test-console-token' },
+    })
+    expect(list.statusCode).toBe(200)
+    const items = list.json().data.items
+    expect(items).toHaveLength(1)
+    expect(items[0].fileName).toBe('EAB-Setup-second.exe')
+    expect(list.json().data.limits.targets.map((target: { id: string }) => target.id)).toEqual([
+      'windows-x64',
+      'windows-arm64',
+      'macos-arm64',
+      'macos-intel',
+      'linux-x64',
+      'android',
+      'ios',
+      'harmony',
+    ])
+  })
+
+  it('拒绝下载页没有承接位的平台与架构组合', async () => {
+    const { app } = makeApp(false, 'console')
+    await app.ready()
+    const rejected = await installerRequest(
+      app,
+      { platform: 'win32', arch: 'universal', version: '2026.11.30' },
+      'EAB-Setup-2026.11.30-universal.exe',
+      Buffer.from('universal-installer'),
+    )
+    expect(rejected.statusCode).toBe(400)
+  })
+
+  it('停用后公开地址不可下载，下载页不再把该平台标成可下载', async () => {
+    const { app } = makeApp(false, 'console')
+    await app.ready()
+    const installer = Buffer.from('mac-installer')
+    const uploaded = await installerRequest(
+      app,
+      { platform: 'darwin', arch: 'arm64', version: '2026.11.30' },
+      'EAB-2026.11.30-arm64.dmg',
+      installer,
+    )
+    const release = uploaded.json().data.release
+    const page = await app.inject({ method: 'GET', url: '/download/desktop' })
+    expect(page.statusCode).toBe(200)
+    expect(page.body).toContain('EAB-2026.11.30-arm64.dmg')
+
+    const disabled = await app.inject({
+      method: 'PATCH',
+      url: `/api/console/desktop-releases/${release.id}`,
+      headers: {
+        'content-type': 'application/json',
+        'x-eab-console': '1',
+        'x-eab-console-token': 'test-console-token',
+      },
+      payload: { enabled: false },
+    })
+    expect(disabled.statusCode).toBe(200)
+    expect(disabled.json().data.release.enabled).toBe(false)
+    expect((await app.inject({ method: 'GET', url: release.downloadUrl })).statusCode).toBe(404)
+  })
+
+  it('上传超过全局 multipart 50MB 限制的安装包仍按单次上限接收', async () => {
+    const { app } = makeApp(false, 'console')
+    await app.ready()
+    const installer = Buffer.alloc(52 * 1024 * 1024, 0x45)
+    const uploaded = await installerRequest(
+      app,
+      { platform: 'win32', arch: 'x64', version: '2026.12.01' },
+      'EAB-Setup-2026.12.01-x64.exe',
+      installer,
+    )
+    expect(uploaded.statusCode).toBe(200)
+    const artifact = await app.inject({ method: 'GET', url: uploaded.json().data.release.downloadUrl })
+    expect(artifact.statusCode).toBe(200)
+    expect(artifact.rawPayload.length).toBe(installer.length)
+  }, 20_000)
+
+  it('拒绝不匹配平台扩展名的文件，并支持删除记录与文件', async () => {
+    const { app } = makeApp(false, 'console')
+    await app.ready()
+    const wrong = await installerRequest(
+      app,
+      { platform: 'win32', arch: 'x64', version: '2026.11.30' },
+      'EAB-Setup-2026.11.30-x64.txt',
+      Buffer.from('wrong-extension'),
+    )
+    expect(wrong.statusCode).toBe(400)
+
+    const uploaded = await installerRequest(
+      app,
+      { platform: 'linux', arch: 'x64', version: '2026.11.30' },
+      'EAB-2026.11.30-x64.AppImage',
+      Buffer.from('linux-installer'),
+    )
+    const release = uploaded.json().data.release
+    const deleted = await app.inject({
+      method: 'DELETE',
+      url: `/api/console/desktop-releases/${release.id}`,
+      headers: { 'x-eab-console': '1', 'x-eab-console-token': 'test-console-token' },
+    })
+    expect(deleted.statusCode).toBe(200)
+    expect((await app.inject({ method: 'GET', url: release.downloadUrl })).statusCode).toBe(404)
+  })
+})
 
 describe('桌面版下载发布目录', () => {
   it('优先读数据目录并返回与网页一致的版本清单', async () => {

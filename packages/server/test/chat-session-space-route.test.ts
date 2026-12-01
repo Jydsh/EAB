@@ -93,19 +93,34 @@ describe('会话归属接口', () => {
     })
     expect(moved.statusCode).toBe(200)
     const movedData = moved.json() as {
-      data: { moved: boolean; session: { spaceKind: string; spaceId: string; project: { name: string } } }
+      data: {
+        moved: boolean
+        session: {
+          spaceKind: string
+          spaceId: string
+          environment: string
+          deviceId: string
+          project: { name: string; deviceId: string }
+        }
+      }
     }
     expect(movedData.data.moved).toBe(true)
     expect(movedData.data.session.spaceKind).toBe('local')
     expect(movedData.data.session.spaceId).toBe(project.id)
+    expect(movedData.data.session.environment).toBe('local')
+    expect(movedData.data.session.deviceId).toBe('dev_test')
     expect(movedData.data.session.project.name).toBe('demo-project')
 
-    const row = db.prepare('SELECT space_kind, space_id FROM chat_sessions WHERE id = ?').get(sessionId) as {
+    const row = db.prepare('SELECT space_kind, space_id, environment, device_id FROM chat_sessions WHERE id = ?').get(sessionId) as {
       space_kind: string
       space_id: string | null
+      environment: string
+      device_id: string | null
     }
     expect(row.space_kind).toBe('local')
     expect(row.space_id).toBe(project.id)
+    expect(row.environment).toBe('local')
+    expect(row.device_id).toBe('dev_test')
 
     const back = await app.inject({
       method: 'PATCH',
@@ -113,12 +128,16 @@ describe('会话归属接口', () => {
       payload: { spaceKind: 'cloud' },
     })
     expect(back.statusCode).toBe(200)
-    const after = db.prepare('SELECT space_kind, space_id FROM chat_sessions WHERE id = ?').get(sessionId) as {
+    const after = db.prepare('SELECT space_kind, space_id, environment, device_id FROM chat_sessions WHERE id = ?').get(sessionId) as {
       space_kind: string
       space_id: string | null
+      environment: string
+      device_id: string | null
     }
     expect(after.space_kind).toBe('cloud')
     expect(after.space_id).toBeNull()
+    expect(after.environment).toBe('none')
+    expect(after.device_id).toBeNull()
   })
 
   it('拒绝不存在的项目和不存在的会话', async () => {

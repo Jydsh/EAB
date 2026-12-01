@@ -94,6 +94,17 @@ export function registerDesktopBridgeRoutes(app: FastifyInstance, deps: ServerDe
     return ok({ received: true })
   })
 
+  /**
+   * 当前账号可用于远程执行的工作电脑。
+   * 只返回在线设备，且只限同公司、同员工；网页端和桌面端共用。
+   */
+  app.get('/api/desktop/devices', async (req) => {
+    const { actor, companyId, userId } = ownerOf(deps, req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_READ)
+    const devices = deps.desktopBridge?.listOnlineDevices(companyId, userId) ?? []
+    return ok({ devices })
+  })
+
   app.get<{ Querystring: { deviceId?: string } }>('/api/desktop/bridge/status', async (req) => {
     const { actor, companyId, userId } = ownerOf(deps, req)
     requireScope(actor.subject, SC.LOCAL_SPACE_READ)

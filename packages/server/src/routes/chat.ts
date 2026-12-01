@@ -10,10 +10,13 @@ import type { FastifyInstance } from 'fastify'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { EC, EabError, SC, scopeAllows, resolveVisibleCollections, chartCatalogPrompt, chartCatalogSummary, type ChartChannel } from '@eab/domain'
-import { appendAudit, loadKbCollectionAcls, type Db } from '@eab/storage'
+import { appendAudit, loadKbCollectionAcls, withTransaction, type Db } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { isDesktopOrigin } from '../desktop-bridge.js'
-import type { ToolApprovalRequest } from '../tool-approval.js'
+import {
+  listPendingToolApprovalsForSession,
+  type ToolApprovalRequest,
+} from '../tool-approval.js'
 import { ok } from '../http.js'
 import { resolveActor, actorFor, findActivePerson, type RequestActor } from '../session.js'
 import { notifyDingTalkClarifyFromWeb } from '../dingtalk-clarify-sync.js'
@@ -76,6 +79,11 @@ import {
   type PromptSectionId,
 } from '../prompt-compiler.js'
 import { createExecutionController, executionStopNotice, type ExecutionStop } from '../execution-controller.js'
+import { resolveRuntimePolicy, runtimePolicyForMeta, type RuntimePolicy } from '../runtime-policy.js'
+import { createProgressWatchdog } from '../progress-watchdog.js'
+import { classifyRuntimeError } from '../error-classifier.js'
+import { endSpan, finishTrace, startSpan, startTrace } from '../runtime-trace.js'
+import { breakerKey, runtimeBreaker } from '../breaker-registry.js'
 import { parseChatDocument } from '../chat-attachment-document.js'
 import { ocrImageWithModel } from '../kb-ocr.js'
 import {
@@ -110,6 +118,23 @@ import { agentCardBrief, listAgentCards, resolveAgentTaskPolicy, type AgentTaskP
 import { a2aPeerBrief } from '../a2a-registry.js'
 import { artifactManifest, parseTaskBudget, protocolStatusOf, type AgentArtifactRef, type TaskBudget, type TaskPhase } from '../agent-protocol.js'
 import { getCurrentAgentPlan, type AgentPlanView } from '../agent-plan.js'
+import {
+  appendWorkTaskEvent,
+  beginWorkTaskRun,
+  ensureWorkTask,
+  finishWorkTaskRun,
+  getWorkTaskDetail,
+  getWorkTaskSessionSummaries,
+  listWorkTasksBySession,
+  recordWorkTaskTool,
+  renameConversationSession,
+  softDeleteWorkTaskForSession,
+  syncWorkTaskPlan,
+  updateActiveWorkTaskRuntime,
+  workTaskPromptBlock,
+  type WorkTask,
+} from '../work-tasks.js'
+import { requestWorkTaskCancel, takeWorkTaskStopIntent } from '../work-task-runtime.js'
 import {
   buildAgentTimeline,
   type AgentTimelineItem,
@@ -168,14 +193,24 @@ import {
   settleSubflows,
   type ChatSubflowBranch,
 } from '../chat-subflows.js'
-import { assertChatQuota } from '../quota.js'
-import { createChatCapacity } from '../chat-capacity.js'
+import { assertChatQuota, companyDayCostMicros, dayNow, formatCostMicros, loadQuota } from '../quota.js'
+import {
+  costYuanToMicros,
+  estimateCostMicros,
+  exceedsTurnCostBudget,
+  modelPriceOf,
+  recordTurnUsage,
+  type ModelPrice,
+} from '../usage-cost.js'
+import { createChatCapacity, type ChatSlot } from '../chat-capacity.js'
 import { SqliteChatReadSource } from '../backends/chat-read.js'
 import type { ActiveSpace } from '../space.js'
 import { getLocalProjectForSession, touchLocalProject } from '../local-project.js'
 import {
   acquireAgentSessionLock,
+  beginAgentStep,
   checkpointAgentRun,
+  finishAgentStep,
   forceFailAgentRun,
   recordAgentRunFormation,
   recordAgentRunSpawnedAgents,
@@ -255,6 +290,13 @@ export function releaseTurn(sessionId: string, token: string): void {
   activeTurns.delete(sessionId)
 }
 
+/** 长回合心跳：模型还在生成时不能因为超过 stale 阈值被后来的回合接管。 */
+export function touchTurn(sessionId: string, token: string): void {
+  const entry = activeTurns.get(sessionId)
+  if (!entry || entry.token !== token) return
+  entry.heldAt = Date.now()
+}
+
 export interface ModelDefinition {
   readonly id: string
   readonly name: string
@@ -273,6 +315,10 @@ export interface ModelDefinition {
   readonly maxOutputTokens?: number | null
   /** 上下文超限时是否压缩较早历史，默认 true */
   readonly contextCompression?: boolean
+  /** 输入单价（微元 / 百万 token）；0 表示未配置 */
+  readonly inputPriceMicrosPerMillion?: number
+  /** 输出单价（微元 / 百万 token）；0 表示未配置 */
+  readonly outputPriceMicrosPerMillion?: number
   /** 模型开放给员工选择的思考档位；null 表示不显示思考选择器 */
   readonly thinking?: ThinkingConfig | null
 }
@@ -368,6 +414,8 @@ interface CatalogRow {
   max_context: number | null
   max_output_tokens: number | null
   context_compression: number | null
+  input_price_micros_per_million: number | null
+  output_price_micros_per_million: number | null
   config_json: string | null
 }
 
@@ -383,6 +431,7 @@ function buildRawModelCatalog(db: Db, companyId: string, userId?: string): RawMo
     .prepare(
       `SELECT m.id, m.name, m.model_key, m.tags, m.capabilities, m.endpoint_kind, m.roles, m.priority,
               m.max_context, m.max_output_tokens, m.context_compression, m.config_json,
+              m.input_price_micros_per_million, m.output_price_micros_per_million,
               p.kind AS provider_kind, p.name AS provider_name
          FROM models m
          JOIN model_providers p ON p.id = m.provider_id
@@ -407,6 +456,8 @@ function buildRawModelCatalog(db: Db, companyId: string, userId?: string): RawMo
       maxContext: row.max_context === null ? null : Number(row.max_context),
       maxOutputTokens: row.max_output_tokens === null ? null : Number(row.max_output_tokens),
       contextCompression: row.context_compression === null || Number(row.context_compression) !== 0,
+      inputPriceMicrosPerMillion: Number(row.input_price_micros_per_million ?? 0) || 0,
+      outputPriceMicrosPerMillion: Number(row.output_price_micros_per_million ?? 0) || 0,
       thinking: thinkingConfigOf(parseObject(row.config_json)),
     })),
     pluginModels: listPluginModels(companyId, userId),
@@ -648,12 +699,65 @@ interface SessionRow {
   space_kind: string | null
   space_id: string | null
   project_mode?: string | null
+  environment?: string | null
+  device_id?: string | null
   model_id?: string | null
   created_at: number
   updated_at: number
   last_message_at: number | null
   last_read_at?: number | null
+  pinned_at?: number | null
   unread?: number | boolean
+}
+
+type SessionEnvironment = 'none' | 'local' | 'cloud'
+
+function normalizeSessionEnvironment(value: unknown): SessionEnvironment | null {
+  const text = String(value ?? '').trim()
+  return text === 'none' || text === 'local' || text === 'cloud' ? text : null
+}
+
+/** 旧会话没有 environment 列时，按原有字段推导；新会话以库内值为准。 */
+function sessionEnvironmentOf(row: {
+  project_mode?: string | null
+  space_kind?: string | null
+  environment?: string | null
+}): SessionEnvironment {
+  const stored = normalizeSessionEnvironment(row.environment)
+  if (stored) return stored
+  if (row.project_mode === 'task') return row.space_kind === 'local' ? 'local' : 'cloud'
+  return row.space_kind === 'local' ? 'local' : 'none'
+}
+
+/**
+ * 本次请求要使用的桌面设备。
+ * 桌面端可用请求头声明本机；网页端按用户选择的 deviceId 远程绑定。
+ * 两种来源都必须落在这个公司、这个员工、当前在线的设备注册表里。
+ */
+function executionDeviceIdForRequest(
+  deps: ServerDeps,
+  actor: RequestActor,
+  headers: Record<string, unknown>,
+  requestedDeviceId?: string | null,
+  required = false,
+): string | null {
+  const headerDeviceId = isDesktopOrigin(headers)
+    ? String(headers['x-eab-desktop-device'] ?? '').trim()
+    : ''
+  const deviceId = String(requestedDeviceId ?? '').trim() || headerDeviceId
+  if (!deviceId) {
+    if (required) {
+      throw new EabError(EC.VALIDATION, '请选择一台在线电脑', {
+        hint: '网页端可以选择同账号在线的 EAB 桌面电脑；没有在线设备时请先打开目标电脑的桌面端。',
+      })
+    }
+    return null
+  }
+  if (!deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, deviceId)) {
+    if (required) throw new EabError(EC.CONFLICT, '这台电脑当前离线，暂时不能作为执行位置')
+    return null
+  }
+  return deviceId
 }
 
 interface MessageRow {
@@ -1107,6 +1211,8 @@ function compileSystemPrompt(opts: {
   projectDeviceLinked?: boolean
   /** 本地项目内的会话类型：普通对话或工作任务 */
   projectMode?: 'chat' | 'task'
+  /** 当前 WorkTask 的标题、目标、计划步骤、产物和上次验收未通过项；普通对话为空。 */
+  workTaskContext?: string
   /** 桌面右侧浏览器最近上报的标签页摘要；用于让模型知道用户现在开着哪些网页。 */
   desktopBrowserTabs?: {
     activePageId: string
@@ -1135,7 +1241,7 @@ function compileSystemPrompt(opts: {
   /** 当前对话渠道；决定图表能力清单与钉钉原生渲染约束，默认网页。 */
   channel?: ChartChannel
 }): CompiledPrompt {
-  const { actor, chatTools, memories, memoryProfile = '', memoryHits = [], memoryCrossSession = false, sessionSummary = '', conversationReferences = [], userQuestion, kbMode, hits, hasAttachments, hasBatchAttachments = false, pluginPrompts = [], skillPrompts = [], spaceLabel, spaceKind, projectInstructions = '', projectCloudRefs = [], projectDeviceLinked = false, projectMode = 'chat', desktopBrowserTabs = null, intentHint = '', activeFile, teamRoster = '', agentCapabilities = '', remoteAgents = '', availableModels = [], currentModelId = null, channel = 'web' } = opts
+  const { actor, chatTools, memories, memoryProfile = '', memoryHits = [], memoryCrossSession = false, sessionSummary = '', conversationReferences = [], userQuestion, kbMode, hits, hasAttachments, hasBatchAttachments = false, pluginPrompts = [], skillPrompts = [], spaceLabel, spaceKind, projectInstructions = '', projectCloudRefs = [], projectDeviceLinked = false, projectMode = 'chat', workTaskContext = '', desktopBrowserTabs = null, intentHint = '', activeFile, teamRoster = '', agentCapabilities = '', remoteAgents = '', availableModels = [], currentModelId = null, channel = 'web' } = opts
   // 这一轮是不是在要实时数据/需要核实的结论。命中时记忆与摘要都要降级为“只作线索”。
   const dataTurn = wantsBusinessDataAnswer(String(userQuestion || ''))
   const nowLabel = new Intl.DateTimeFormat('zh-CN', {
@@ -1221,6 +1327,7 @@ function compileSystemPrompt(opts: {
   const promptBlocks: (string | false)[] = [
     `你是「${actor.person.companyName}」的企业智能助手 EAB（Enterprise Agent Base），当前用户是 ${actor.person.name}（${actor.person.deptName}）。`,
     taskAndSourceBoundary(userQuestion),
+    workTaskContext,
     `当前时间：${nowLabel}（Asia/Shanghai）。用户说“今天/现在/本周”时以此为准；需要精确到秒、换算日程或时区时再调用 time_now，不要靠心算日期和星期。`,
     availableModels.length > 0
       ? [
@@ -1250,7 +1357,7 @@ function compileSystemPrompt(opts: {
           '1. 需要多步执行、工程实现、批量处理、深度调研或测试验证时，第一轮直接 agent_spawn（background:true），不要先 tool_search、workspace.list 或自己读文件试探；拆 1–4 个纵向切片，能拆就派 2–4 个，确实只有一个主线才派 1 个。名字由服务端按岗位序号分配：前 12 个用十二生肖（子鼠、丑牛、寅虎……亥猪），第 13–22 个用十天干；title 用「名字（职责）」，如「子鼠（资料检索）」「丑牛（接口实现）」；key 用稳定英文短名，同一职责并行时用 build-1 / build-2。',
           '2. 拆出的切片必须自包含，开工就能独立完成，不要派“等别人产出后再汇总”的依赖任务；不要把整个任务压成一个“总包”子任务，也不要单独派汇总、整理或总结岗位，串联和汇总由你在最终收口。',
           '3. 工程任务按互不冲突的文件/模块所有权切片，多个 builder 不能同时改同一文件；每个 builder 必须完成实现、运行测试/构建、失败自行修复并复测，验收标准写具体命令或可观察结果。没有测试/构建证据的交付会被标为 failed，不得当成功汇总。',
-          '4. 子 Agent 用 agent_ask_parent 提问或用 agent_consult 申请协作时，你必须同轮用 agent_task 发回明确决策：判断是什么、下一步做什么、不要做什么、怎么验收。',
+          '4. 子 Agent 用 agent_ask_parent 提问或用 agent_consult 申请协作时，你必须直接给出明确决策：判断是什么、下一步做什么、不要做什么、怎么验收。父子对话由你拍板，不要把子 Agent 的问题转给用户等确认；外部权限缺失时直接给降级路径或终止条件。',
           '5. 执行中的子 Agent 只用 agent_message 追加约束；空闲/等待回答/已注销才用 agent_task。不要对同一 key 连续试两种工具；同一个 key 的上下文会保留，不要重复开同类岗位。',
           '6. 前台回合绝对不要 agent_wait：等待会占住会话，用户下一条消息发不出去。后台任务完成、提问或失败时系统会自动唤醒你；服务重启后 failed 的任务先用 agent_resume 从检查点继续。',
           '7. 团队每会话最多 8 个活跃岗位；满了会先软注销最老的空闲非固定岗位。不再需要的岗位用 agent_retire 收掉，保留期内仍可 agent_task 复活。',
@@ -1290,7 +1397,7 @@ function compileSystemPrompt(opts: {
             : '当前工具列表只是常用工具，不是全部。需要文件/图片发送、重命名、删除、容量、定时任务列表、计算、插件等未直接列出的能力时，先调用 tool_search，query 写用户原话或中文/英文能力词；工具结果返回后，命中的工具会自动加载为可调用工具，直接继续调用即可，不要向用户解释工具加载机制，也不要因为当前列表里没有就直接说做不到。'
       : '',
     chatTools.some((tool) => tool.function.name === 'ask_user')
-      ? '如果用户没有说明目标、方向或范围（例如“帮我看看”“随便给点建议”“我不知道从哪开始”），不要靠猜直接长篇回答；必须先调用 ask_user 提一个简短问题。普通澄清用 kind=single，给出 2–4 个具体方向，并保留用户自己补充的入口；需要用户多选时用 kind=multiple；需要用户直接填写答案时用 kind=text 和 placeholder。用户要求出题、测验、刷题、考试、答题闯关或让用户做题时，也必须调用 ask_user，不能只把题目写成正文；每出一道新题都要重新调用一次，不能上一题用卡片、下一题又退回正文。用户说“出 N 道题/来一套题/我来做/引导模式/引导对话/带我做题”时，默认都把整组题放进 questions 一次下发，卡片会一题一页并带上一题/下一题；“引导模式”不等于“一次只出一题”，不要沿用历史里把引导模式理解成单题的旧说法。只有用户本轮明确说“一次一题、答完即判、不要一次全出”时，才逐题下发。用户要求整组题、可回看、上一题/下一题或最后统一交卷时，把所有题放进同一个 questions 数组一次下发，最后统一提交。用户明确要求“一次一题、答完即判”时，每次只下发当前一题，用户答完后再调用 ask_user 出下一题。只把问题写在正文、没有调用 ask_user，用户就看不到结构化交互，视为没有完成澄清或题目下发。任何时候只要你的回复需要用户在多个方案中选择、确认继续/等待/取消/转发、采用哪个方案、是否执行下一步，或需要用户拍板后才能继续，就必须调用 ask_user 把选项做成可点击卡片；即使任务背景已经清楚、你已经能继续执行，也不能只在正文写“选项 A/B/C”“请告诉我您的决定”“您想怎么做”。纯信息性方案对比、总结或不需要用户作答的说明不强制调用。用户已经说明明确任务、且不需要用户作答时直接执行或回答，不要为了问而问；单次回复最多调用一次 ask_user。用户回答后如果仍缺少关键信息，可以继续用 ask_user 递进确认，不要重复已经回答的内容。'
+      ? '对话要像豆包：能用一句自然的话问清，就直接在正文问，不要弹结构化表单，也不要让用户为了让你继续而填写任务说明、验收示例或“写一句话”。只有两种情况适合调用 ask_user：一是用户明确要可点击的选项，二是确实有一个必须由用户拍板才能继续的分支。普通澄清用 kind=single，给 2–4 个具体方向；需要多选时用 kind=multiple；尽量不用 kind=text，开放式补充直接在正文问。用户要求出题、测验、刷题、考试时仍调用 ask_user，按用户要求逐题或整组下发；只出题面、不写正文替代。用户已经说明明确任务、且不需要用户作答时直接执行，不要为了问而问；单次回复最多调用一次 ask_user。用户回答后如果仍缺少关键信息，能提前预判的合并进同一次提问，只有后一问必须依赖前一问答案时才递进确认。需要多步引导时，把所有能预先确定的步骤一次性放进 questions 数组（1～N 步，按实际需要），由卡片一页一页展示，不能每答一步再发一次 ask_user；每一步都要给 2–4 个具体方向选项，每个选项带 label 和一句 description，不要整组都是填空题；只有后一步必须依赖前一步的具体答案、确实无法预先列出时，才允许分次下发。每个单选问题给一个 recommended=true 的推荐项；多选问题也尽量给 1–2 个 recommended=true 的推荐项，用户长时间不选时会按推荐项自动继续。'
       : '',
     chatTools.some((tool) => tool.function.name === 'memory_propose')
       ? '团队学习：当对话中形成可复用的规则或经验（尤其是用户纠正了你的做法，或用户说了“以后/统一/必须/不要/都按这个”），主动提炼成一条规则并调用 memory_propose 提交为团队学习候选，不必等用户明确说分享；同一规则不要重复提交。只提交提炼后的规则，不要提交原始聊天、密码、手机号、身份证号、客户隐私或一次性任务。提交后告诉用户“已进入待审核，管理员确认后对全公司生效”，不要声称已经全公司生效。'
@@ -1401,11 +1508,11 @@ function compileSystemPrompt(opts: {
   const promptSections: PromptSection[] = [
     promptSection('identity', promptBlocks.slice(0, 5)),
     // 本轮口径与上下文：回答风格、文件空间、右侧文件、意图提示、附件说明。
-    promptSection('task', [promptBlocks[5], promptBlocks[6], promptBlocks[12], promptBlocks[13], attachmentBlock, chartCapabilityBlock]),
-    // 工具清单、工具级规则、插件/技能说明，以及数据回合规则。
-    promptSection('tools', [...promptBlocks.slice(14, 34), employeePiiRuleBlock, dataTurnBlock]),
-    // 多 Agent、团队岗位与任务计划。
-    promptSection('execution', [promptBlocks[7], promptBlocks[8], promptBlocks[9], promptBlocks[10], promptBlocks[11]]),
+    promptSection('task', [promptBlocks[6], promptBlocks[7], promptBlocks[13], promptBlocks[14], attachmentBlock, chartCapabilityBlock]),
+    // 模型切换、工具清单、工具级规则、插件/技能说明，以及数据回合规则。
+    promptSection('tools', [promptBlocks[5], ...promptBlocks.slice(16, 35), employeePiiRuleBlock, dataTurnBlock]),
+    // 多 Agent、团队岗位、右侧浏览器与能力清单。
+    promptSection('execution', [promptBlocks[8], promptBlocks[9], promptBlocks[10], promptBlocks[11], promptBlocks[12]]),
     // 结构化画像、长期记忆、会话摘要、历史片段、引用对话与知识库。
     promptSection('memory', [
       profileBlock,
@@ -1445,6 +1552,8 @@ function ensureSession(
     spaceKind?: 'cloud' | 'none' | 'local'
     spaceId?: string | null
     projectMode?: 'chat' | 'task'
+    environment?: 'none' | 'local' | 'cloud'
+    deviceId?: string | null
     terminalApprovalMode?: 'always' | 'smart' | 'allow'
   },
 ): string {
@@ -1472,13 +1581,19 @@ function ensureSession(
   const id = `chat_${randomUUID()}`
   const draftKind = draftSpace?.spaceKind === 'local' ? 'local' : draftSpace?.spaceKind === 'none' ? 'none' : 'cloud'
   const draftProjectMode = draftSpace?.projectMode === 'task' ? 'task' : 'chat'
+  const draftEnvironment: SessionEnvironment =
+    normalizeSessionEnvironment(draftSpace?.environment)
+    ?? (draftProjectMode === 'task' ? (draftKind === 'local' ? 'local' : 'cloud') : draftKind === 'local' ? 'local' : 'none')
+  const draftDeviceId = draftEnvironment === 'local'
+    ? String(draftSpace?.deviceId ?? '').trim() || null
+    : null
   const draftTerminalApprovalMode =
     draftSpace?.terminalApprovalMode === 'always' || draftSpace?.terminalApprovalMode === 'allow'
       ? draftSpace.terminalApprovalMode
       : 'smart'
   db.prepare(
-    `INSERT INTO chat_sessions (id, company_id, user_id, title, space_kind, space_id, project_mode, terminal_approval_mode, created_at, updated_at, last_message_at, references_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO chat_sessions (id, company_id, user_id, title, space_kind, space_id, project_mode, environment, device_id, terminal_approval_mode, created_at, updated_at, last_message_at, references_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     actor.subject.companyId,
@@ -1487,6 +1602,8 @@ function ensureSession(
     draftKind,
     draftKind === 'local' ? String(draftSpace?.spaceId || '') : null,
     draftProjectMode,
+    draftEnvironment,
+    draftDeviceId,
     draftTerminalApprovalMode,
     now,
     now,
@@ -2407,6 +2524,8 @@ export interface ClarifyOption {
   id: string
   label: string
   description?: string
+  /** 推荐项；单选最多一个，长时间不选时自动执行。 */
+  recommended?: boolean
 }
 
 export type ClarifyKind = 'single' | 'multiple' | 'text'
@@ -2426,6 +2545,8 @@ export interface ClarifyRequest extends ClarifyQuestion {
   intro?: string
   /** 多题模式：一次 ask_user 下发整组题，卡片逐页作答后统一提交。 */
   questions?: ClarifyQuestion[]
+  /** 引导分步向导（guide）与测验题组（quiz）共用 questions，但文案和节点标签不同。 */
+  mode?: 'guide' | 'quiz'
 }
 
 /** 独立于业务工具注册表的对话交互工具；在 Agent 循环里拦截，不执行真实副作用。 */
@@ -2436,7 +2557,7 @@ const CLARIFY_TOOL_SPEC: ChatToolSpec = {
   function: {
     name: CLARIFY_TOOL_NAME,
     description:
-      '需要用户选择方向、确认/等待/取消、拍板后继续，或用户要求出题/测验/刷题时，发起结构化提问。不要把选项或题目只写在正文；单题用 question+kind+options，多题用 questions 一次下发，每轮最多一次。详细规则以系统提示为准。',
+      '可选的结构化提问：只在用户明确要可点击选项，或确实有一个必须由用户拍板才能继续的分支时使用。能一句自然问清的直接在正文问，不要用本工具收集开放式文字、任务说明或验收示例。单题用 question+kind+options，多题用 questions；不要为了问而问，每轮最多一次。每个单选给一个 recommended=true。详细规则以系统提示为准。',
     parameters: {
       type: 'object',
       properties: {
@@ -2458,6 +2579,10 @@ const CLARIFY_TOOL_SPEC: ChatToolSpec = {
             properties: {
               label: { type: 'string', description: '按钮文字，2–12 字。' },
               description: { type: 'string', description: '可选补充说明。' },
+              recommended: {
+                type: 'boolean',
+                description: '是否为推荐项。每个单选问题最多一个 true；长时间未选择时自动执行推荐项；多选可标多个推荐项。',
+              },
             },
             required: ['label'],
             additionalProperties: false,
@@ -2492,6 +2617,10 @@ const CLARIFY_TOOL_SPEC: ChatToolSpec = {
                   properties: {
                     label: { type: 'string', description: '按钮文字。' },
                     description: { type: 'string', description: '可选补充说明。' },
+                    recommended: {
+                      type: 'boolean',
+                      description: '是否为推荐项。每个单选问题最多一个 true；长时间未选择时自动执行推荐项；多选可标多个推荐项。',
+                    },
                   },
                   required: ['label'],
                   additionalProperties: false,
@@ -2585,7 +2714,9 @@ export type AgentEvent =
   | { type: 'reasoning'; text: string }
   | { type: 'content'; text: string }
   /** 模型/工具之间的短暂阶段提示：不写入最终时间线，只让界面知道“下一件事正在发生”。 */
-  | { type: 'phase'; phase: 'model_call' | 'tool_done' | 'finalize'; text: string }
+  | { type: 'phase'; phase: 'model_call' | 'tool_done' | 'finalize' | 'waiting'; text: string }
+  /** R1：模型/工具长时间没有进展时的显式状态；只用于界面提示，不写最终时间线。 */
+  | { type: 'status'; state: 'waiting_model' | 'waiting_tool' | 'recovering' | 'queued'; text: string }
   | { type: 'tool_delta'; index: number; id?: string; name?: string; argumentsDelta?: string }
   | { type: 'tool'; id: string; name: string; toolId: string; args: Record<string, unknown> }
   | { type: 'tool_result'; id: string; status: 'done' | 'error'; summary: string; durationMs: number; diff?: WorkspaceEditDiff; batch?: SavedBatch; view?: AgentToolView }
@@ -2603,6 +2734,10 @@ export interface AgentTurnResult {
   rounds: number
   promptTokens: number
   completionTokens: number
+  /** 本回合累计模型成本（微元）；未配置模型单价时为 0 */
+  costMicros?: number
+  /** 本回合实际计价使用的价格版本，便于控制台追溯 */
+  priceVersion?: string | null
   /** 本轮以澄清问题结束时存在；用户回答后作为下一条消息继续。 */
   clarify?: ClarifyRequest
   /** 本轮结束时子 Agent 向父 Agent 提出的问题；父 Agent 回答后用 agent_task 继续。 */
@@ -2618,6 +2753,8 @@ export interface AgentTurnResult {
   partial?: boolean
   /** partial 的原因：轮次用满、预算停止或收尾模型没有给出正文。 */
   stopReason?: string
+  /** 本轮实际使用的预算策略；写进 turn.meta，便于解释“为什么在这里停”。 */
+  runtimePolicy?: RuntimePolicy
 }
 
 export interface TurnTimingSnapshot {
@@ -3119,6 +3256,16 @@ function toolPayloadError(payload: unknown): string {
   return typeof detail === 'string' ? detail : JSON.stringify(detail).slice(0, 300)
 }
 
+/** 步骤账本只存输出指纹，不复制大结果；循环引用或不可序列化时降级为空。 */
+function toolOutputRef(payload: unknown): string | null {
+  if (payload === undefined) return null
+  try {
+    return createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 20)
+  } catch {
+    return null
+  }
+}
+
 /** 失败结果必须告诉模型下一步怎么自己修，而不是把错误原样丢给用户。 */
 function toolFailureHint(toolId: string, message: string): string {
   if (/参数不是合法 JSON|JSON|Unexpected token/i.test(message)) {
@@ -3193,6 +3340,19 @@ export function describeCompletedToolCall(call: CompletedToolCallForText): strin
   return null
 }
 
+/**
+ * 有些模型在后台唤醒轮里会把工具调用写成 `<tool_call>...` 正文。
+ * 如果整段回答就是这种伪调用，直接展示会把内部协议泄漏给用户；
+ * 剥掉后没有正文时给一句可读兜底，过程仍保留在 TCT 任务卡里。
+ */
+export function sanitizeModelAnswerText(text: string): string {
+  const raw = String(text ?? '').trim()
+  if (!/^<tool_call[\s>]/i.test(raw)) return raw
+  const visible = raw.replace(/<tool_call[\s\S]*?<\/tool_call>/gi, '').trim()
+  if (visible && !/^<tool_call[\s>]/i.test(visible)) return visible
+  return '模型没有生成可读的最终汇总，只返回了工具调用文本；可展开上方执行过程查看子 Agent 的汇报，或直接追问具体结论。'
+}
+
 /** 把模型给的题型和 options 统一成前端可渲染的单题结构。 */
 function parseClarifyQuestion(args: Record<string, unknown>, index = 0): ClarifyQuestion | null {
   const question = String(args.question ?? '').replace(/\s+/g, ' ').trim().slice(0, 240)
@@ -3241,15 +3401,24 @@ function parseClarifyQuestion(args: Record<string, unknown>, index = 0): Clarify
     const description = typeof item === 'object' && item !== null
       ? String((item as Record<string, unknown>).description ?? '').replace(/\s+/g, ' ').trim().slice(0, 120)
       : ''
+    const recommended = typeof item === 'object' && item !== null
+      && ((item as Record<string, unknown>).recommended === true
+        || (item as Record<string, unknown>).recommended === 'true')
     if (options.some((option) => option.label === label)) continue
+    if (recommended && kind === 'single' && options.some((option) => option.recommended)) continue
     options.push({
       id: `option-${options.length + 1}`,
       label: label.slice(0, 60),
       ...(description ? { description } : {}),
+      ...(recommended ? { recommended: true } : {}),
     })
     if (options.length >= 4) break
   }
   if (options.length < 2) return null
+  // 单选没有明确推荐时，把第一个方向作为默认推荐；卡片显示“推荐”，超时后自动执行。
+  if (kind === 'single' && !options.some((option) => option.recommended)) {
+    options[0].recommended = true
+  }
 
   return {
     id: `q${index + 1}`,
@@ -3880,6 +4049,8 @@ interface SubAgentResult {
   pauseReason?: Exclude<TaskPhase, 'none' | 'rejected'>
   promptTokens?: number
   completionTokens?: number
+  /** 子 Agent 实际模型成本（微元） */
+  costMicros?: number
   artifacts?: AgentArtifactRef[]
   toolCount: number
 }
@@ -4228,7 +4399,22 @@ function mergeEngineeringClosurePipeline(tasks: SubAgentTask[]): SubAgentTask[] 
   }]
 }
 
-function parseSubAgentTasks(raw: unknown): SubAgentTask[] {
+/** 模型写出的预算常常小到没有意义（例如 50 tokens / 1 轮）；抬到安全线而不是直接判死。 */
+function liftSubAgentBudgetToFloor(budget: TaskBudget, floor: TaskBudget): TaskBudget {
+  const next: TaskBudget = { ...budget }
+  if (next.maxTokens !== undefined && floor.maxTokens !== undefined) {
+    next.maxTokens = Math.max(next.maxTokens, floor.maxTokens)
+  }
+  if (next.maxDurationMs !== undefined && floor.maxDurationMs !== undefined) {
+    next.maxDurationMs = Math.max(next.maxDurationMs, floor.maxDurationMs)
+  }
+  if (next.maxRounds !== undefined && floor.maxRounds !== undefined) {
+    next.maxRounds = Math.max(next.maxRounds, floor.maxRounds)
+  }
+  return next
+}
+
+function parseSubAgentTasks(raw: unknown, budgetFloor: TaskBudget = {}): SubAgentTask[] {
   let value: unknown = raw
   // 模型有时把整个 tasks 数组再 JSON.stringify 一层，甚至把 { tasks: "..." } 当成
   // tasks 参数传进来；逐层剥开，避免合法编队被“不是 JSON 数组”直接打回。
@@ -4278,7 +4464,7 @@ function parseSubAgentTasks(raw: unknown): SubAgentTask[] {
     const parentKey = record.parentKey === undefined || record.parentKey === null
       ? null
       : String(record.parentKey).trim().slice(0, 40) || null
-    const budget = parseTaskBudget(record.budget)
+    const budget = liftSubAgentBudgetToFloor(parseTaskBudget(record.budget), budgetFloor)
     return {
       prompt,
       title: titleText || undefined,
@@ -4326,7 +4512,7 @@ export function formatAskParentMessage(input: {
 const SUB_AGENT_SYSTEM_PROMPT = [
   '你是父 Agent 分派的子 Agent，负责把交给你的子任务做完，然后把结果回报给父 Agent。',
   '用户不会直接看到你的过程，也不会直接回答你；不要假设用户已经知道上下文。',
-  '如果缺少关键信息、需要用户授权、或两个方向必须由用户拍板：先调用 agent_ask_parent，把你的问题、当前进度与卡点、可选方向、你的建议一起说清。本轮会暂停，父 Agent 会直接给出决策，或先去向用户确认，再用 agent_task 把答复发回给你。',
+  '如果缺少关键信息、需要用户授权、或两个方向必须由用户拍板：先调用 agent_ask_parent，把你的问题、当前进度与卡点、可选方向、你的建议一起说清。本轮会暂停，父 Agent 会直接拍板并用 agent_task 把明确决策发回给你；不要等用户确认。',
   '如果需要另一个同事已经掌握的数据、产出或判断：用 agent_consult 说明希望谁配合、要什么、你已经做到哪一步。主 Agent 会决定直接答复，还是先协调目标同事；不要自己硬猜，也不要绕过主 Agent 直接找同事。',
   '父 Agent 的答复会以新消息出现在同一个会话里，带着【主 Agent 决策】；接着做即可，不要重复已完成的工作。如果答复没有解决你的卡点，带着新证据再次提问，不要沉默等待或假装完成。',
   '你负责一个可独立验收的完整纵向切片：不只给建议或方案，要实际改代码、生成文件、运行验证。完成后回报“做了什么、改了哪些文件/产物、怎么验证、剩余风险”，不要只说“已完成”。',
@@ -4611,6 +4797,8 @@ function agentPolicyForTask(
     listAgentCards(deps.db, actor.subject.companyId),
     task.role,
     task.budget,
+    Date.now(),
+    { enforceTokenBudget: deps.config.agentTokenBudgetEnforced === true },
   )
 }
 
@@ -4633,6 +4821,9 @@ async function spawnSubAgents(opts: {
   desktopDeviceId?: string
   signal?: AbortSignal
   tasks: SubAgentTask[]
+  /** 根回合 trace；每个子 Agent 的 agent span 挂到父 turn span 下。 */
+  traceId?: string
+  traceParentSpanId?: string
   emit: (event: AgentEvent) => void
 }): Promise<{ ok: true; agents: SubAgentResult[] }> {
   const maxDepth = Math.max(1, opts.deps.config.agentMaxDepth ?? 2)
@@ -5074,6 +5265,8 @@ async function spawnSubAgents(opts: {
             agentId,
             agentTitle: title,
             depth: opts.depth + 1,
+            traceId: opts.traceId,
+            traceParentSpanId: opts.traceParentSpanId,
             sessionId: `agent:${runId}`,
             sessionLockKey: `agent:${runId}`,
             agentTaskId: task.taskId,
@@ -5140,7 +5333,13 @@ async function spawnSubAgents(opts: {
           // 任务级预算命中不是“部分成功”。必须先落失败告警，再返回 failed，
           // 否则父 Agent 会把半截结果当完成继续汇总。
           if (budgetController.signal.aborted) {
-            const error = `任务预算硬停：达到本任务时长上限（${Math.round((policy.budget.maxDurationMs ?? 0) / 1000)} 秒）`
+            const usedTokens = (result?.promptTokens ?? 0) + (result?.completionTokens ?? 0)
+            const error = subAgentStopUserMessage(
+              { reason: 'duration', message: '达到本任务时长上限' },
+              usedTokens,
+              result?.rounds ?? 1,
+              policy.budget.maxDurationMs,
+            )
             opts.team.recordEvent({
               workerKey,
               taskId: task.taskId ?? null,
@@ -5179,7 +5378,13 @@ async function spawnSubAgents(opts: {
           }
           if (result?.budgetStop) {
             const stop = result.budgetStop
-            const error = `任务预算硬停：${stop.message}（已用 ${result.promptTokens + result.completionTokens} tokens / ${result.rounds} 轮）`
+            const usedTokens = result.promptTokens + result.completionTokens
+            const error = subAgentStopUserMessage(
+              stop,
+              usedTokens,
+              result.rounds,
+              policy.budget.maxDurationMs,
+            )
             opts.team.recordEvent({
               workerKey,
               taskId: task.taskId ?? null,
@@ -5367,12 +5572,18 @@ async function spawnSubAgents(opts: {
             toolCount: result?.toolCalls.length ?? 0,
             promptTokens: result?.promptTokens ?? 0,
             completionTokens: result?.completionTokens ?? 0,
+            costMicros: result?.costMicros ?? 0,
             artifacts: currentArtifacts(),
           }
         } catch (error) {
           lastError = error instanceof EabError ? error.message : (error as Error)?.message ?? '子 Agent 执行失败'
           if (budgetController.signal.aborted) {
-            const errorText = `任务预算硬停：${policy.budget.maxDurationMs ? `达到本任务时长上限（${Math.round(policy.budget.maxDurationMs / 1000)} 秒）` : '任务被中止'}`
+            const errorText = subAgentStopUserMessage(
+              { reason: 'duration', message: policy.budget.maxDurationMs ? '达到本任务时长上限' : '任务被中止' },
+              0,
+              1,
+              policy.budget.maxDurationMs,
+            )
             opts.team.recordEvent({
               workerKey,
               taskId: task.taskId ?? null,
@@ -5503,7 +5714,23 @@ async function spawnSubAgentsWithTasks(opts: SpawnSubAgentsOptions): Promise<{ o
       opts.team.markTaskUsage(
         row.taskId,
         Number(agent.promptTokens ?? 0) + Number(agent.completionTokens ?? 0),
+        Number(agent.costMicros ?? 0),
       )
+      if (agent.promptTokens || agent.completionTokens || agent.costMicros) {
+        recordTurnUsage(opts.deps.db, {
+          companyId: opts.actor.subject.companyId,
+          userId: opts.actor.person.id,
+          sessionId: null,
+          runId: agent.runId,
+          parentRunId: opts.parentRunId,
+          agentId: agent.key,
+          modelId: agent.modelId,
+          inputTokens: agent.promptTokens ?? 0,
+          outputTokens: agent.completionTokens ?? 0,
+          costMicros: agent.costMicros ?? 0,
+          source: 'subagent',
+        })
+      }
     }
     return result
   } catch (error) {
@@ -5521,6 +5748,192 @@ async function spawnSubAgentsWithTasks(opts: SpawnSubAgentsOptions): Promise<{ o
 /** 团队进度卡固定挂在一个父运行上；重新派活只更新同一张卡，不新增气泡。 */
 function teamProgressMessageId(sessionId: string, parentRunId: string): string {
   return `msg_team_progress_${createHash('sha1').update(`${sessionId}:${parentRunId || 'team'}`).digest('hex').slice(0, 16)}`
+}
+
+/**
+ * 一个用户回合只对应一条可见 assistant 消息。
+ * 后台子 Agent 唤醒时优先找回这张父消息，把最终汇总原地写回，
+ * 不能再 INSERT 新气泡；进度卡只是父消息的内部状态载体。
+ */
+function teamTurnAnchorMessageId(
+  deps: ServerDeps,
+  sessionId: string,
+  parentRunId: string,
+): string {
+  if (!sessionId || !parentRunId) return ''
+  try {
+    const progressMeta = readMessageMeta(deps, teamProgressMessageId(sessionId, parentRunId))
+    return String(progressMeta?.parentMessageId || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+/** 父 run 是否还有没被父 Agent 收口的后台工作。 */
+function parentRunHasOutstandingTeamWork(team: AgentTeamStore, parentRunId: string): boolean {
+  if (!parentRunId) return false
+  const tasks = team.listTasks(100).filter((task) => task.parentRunId === parentRunId)
+  if (tasks.some((task) => task.status === 'queued' || task.status === 'running')) return true
+  return team.listTasksAwaitingWake(10).some((task) => task.parentRunId === parentRunId)
+}
+
+/** 把后台收口结果写到同一条父消息上；created_at 保持不变，气泡不会跳位。 */
+function updateTeamTurnAnchorMessage(opts: {
+  deps: ServerDeps
+  actor: RequestActor
+  sessionId: string
+  messageId: string
+  text: string
+  modelId: string
+  modelName: string
+  metaPatch: Record<string, unknown>
+  finishedAt: number
+}): boolean {
+  if (!opts.messageId) return false
+  const previous = readMessageMeta(opts.deps, opts.messageId)
+  if (!previous) return false
+  const startedAt = Number(previous.runStartedAt) || Number((previous.timing as Record<string, unknown> | undefined)?.startedAt) || 0
+  const timing = previous.timing && typeof previous.timing === 'object'
+    ? previous.timing as Record<string, unknown>
+    : {}
+  const wallMs = startedAt > 0 ? Math.max(0, opts.finishedAt - startedAt) : timing.wallMs
+  const meta = {
+    ...previous,
+    ...opts.metaPatch,
+    teamDisplay: 'inline',
+    turnState: opts.metaPatch.turnState ?? 'done',
+    runStartedAt: startedAt || opts.finishedAt,
+    runFinishedAt: opts.finishedAt,
+    timing: {
+      ...timing,
+      ...(Number.isFinite(Number(wallMs)) ? { wallMs: Number(wallMs) } : {}),
+    },
+  }
+  opts.deps.db.prepare(
+    `UPDATE chat_messages
+        SET text = ?, model_id = ?, model_name = ?, meta_json = ?
+      WHERE id = ? AND session_id = ?`,
+  ).run(
+    opts.text,
+    opts.modelId || null,
+    opts.modelName || null,
+    JSON.stringify(meta),
+    opts.messageId,
+    opts.sessionId,
+  )
+  const createdAt = Number(
+    (opts.deps.db.prepare('SELECT created_at FROM chat_messages WHERE id = ? AND session_id = ?')
+      .get(opts.messageId, opts.sessionId) as { created_at?: number } | undefined)?.created_at,
+  ) || opts.finishedAt
+  // 在线计数只用于判断是否补发钉钉，不能作为网页广播的开关：
+  // 页面可能仍连着 SSE，只是在线计数在某条通道上已释放，门控会让同一条消息
+  // 在库里已经更新、页面却停在旧状态。没有订阅者时发布本身没有副作用。
+  publishChatEvent({
+    type: 'message',
+    companyId: opts.actor.subject.companyId,
+    userId: opts.actor.person.id,
+    sessionId: opts.sessionId,
+    message: {
+      id: opts.messageId,
+      role: 'assistant',
+      text: opts.text,
+      modelId: opts.modelId || null,
+      modelName: opts.modelName || null,
+      meta,
+      createdAt: new Date(createdAt).toISOString(),
+    },
+  })
+  return true
+}
+
+/**
+ * 一轮后台唤醒在主链上形成一个可追加的 segment。
+ * 之前只存单个 resumeTimeline，只能接一次收口；这里按实际发生的每一轮追加，
+ * 中间继续等待、再次调度、继续用工具、最终回复都保留在同一条时间链上。
+ */
+function appendTeamResumeSegment(opts: {
+  deps: ServerDeps
+  actor: RequestActor
+  sessionId: string
+  messageId: string
+  text: string
+  modelId: string
+  modelName: string
+  finishedAt: number
+  wakeStartedAt: number
+  timeline?: readonly unknown[]
+  tools?: readonly unknown[]
+  answer?: string
+  note?: string
+  final: boolean
+  failed?: boolean
+  reason?: string
+  waitingCount?: number
+  waitStartedAt?: number
+  metaPatch?: Record<string, unknown>
+}): boolean {
+  const previous = readMessageMeta(opts.deps, opts.messageId)
+  if (!previous) return false
+  const baseStartedAt = Number(previous.runStartedAt) || 0
+  const offset = baseStartedAt > 0 ? Math.max(0, opts.wakeStartedAt - baseStartedAt) : 0
+  const existing = Array.isArray(previous.resumeSegments)
+    ? previous.resumeSegments.filter((item) => item && typeof item === 'object') as Record<string, unknown>[]
+    : []
+  const prefix = `wake-${existing.length + 1}-`
+  // 同一父消息会接多轮唤醒，事件和工具 id 必须按 segment 加前缀，避免 DOM 里重复键。
+  const timeline = (Array.isArray(opts.timeline) ? opts.timeline : []).map((item) => {
+    const record = item && typeof item === 'object' ? item as Record<string, unknown> : {}
+    return {
+      ...record,
+      ...(record.id ? { id: `${prefix}${String(record.id)}` } : {}),
+      atMs: Math.max(0, (Number(record.atMs) || 0) + offset),
+    }
+  })
+  const tools = (Array.isArray(opts.tools) ? opts.tools : []).map((item) => {
+    const record = item && typeof item === 'object' ? item as Record<string, unknown> : {}
+    return {
+      ...record,
+      ...(record.id ? { id: `${prefix}${String(record.id)}` } : {}),
+    }
+  })
+  const segment = {
+    id: `wake-${existing.length + 1}`,
+    startedAt: opts.wakeStartedAt,
+    finishedAt: opts.finishedAt,
+    waitStartedAt: Number(opts.waitStartedAt) || 0,
+    waitFinishedAt: Number(opts.waitStartedAt) > 0 ? opts.wakeStartedAt : 0,
+    waitingCount: Math.max(0, Number(opts.waitingCount) || 0),
+    timeline,
+    tools,
+    final: Boolean(opts.final),
+    ...(opts.answer ? { answer: opts.answer } : {}),
+    // 中间轮的“说明”只收真实模型进展；旧的“已派给子 Agent……”占位句不能进主链。
+    ...(opts.note && !/^(?:已派(?:出|给)子\s*Agent|正在等待(?:子\s*Agent)?结果)/i.test(String(opts.note).trim())
+      ? { note: opts.note }
+      : {}),
+    ...(opts.failed ? { failed: true, reason: String(opts.reason || '') } : {}),
+  }
+  const resumeSegments = [...existing, segment].slice(-8)
+  return updateTeamTurnAnchorMessage({
+    deps: opts.deps,
+    actor: opts.actor,
+    sessionId: opts.sessionId,
+    messageId: opts.messageId,
+    text: opts.text,
+    modelId: opts.modelId,
+    modelName: opts.modelName,
+    metaPatch: {
+      ...opts.metaPatch,
+      resumeSegments,
+      // 老前端仍读这两个字段；新前端优先读 resumeSegments，不会重复。
+      resumeTimeline: timeline,
+      resumeAnswer: opts.final ? String(opts.answer || '') : '',
+      teamWaitStartedAt: opts.final ? null : Date.now(),
+      teamPendingCount: opts.final ? 0 : Math.max(0, Number(opts.waitingCount) || 0),
+      teamWakeStartedAt: null,
+    },
+    finishedAt: opts.finishedAt,
+  })
 }
 
 type TeamProgressCounter = {
@@ -5623,10 +6036,14 @@ function syncTeamProgressMessage(opts: {
   modelName?: string
   note?: string
   final?: boolean
+  /** 汇总还在生成时强制保持 running，避免“全部结束”被误显示成已完成。 */
+  stateOverride?: 'running' | 'watching' | 'completed'
   /** 同一父回合里多次同步派活时，给每张卡一个稳定后缀，避免互相覆盖。 */
   progressIdKey?: string
   /** 同步续派没有 agent_tasks 记录，用显式计数画一张单任务卡。 */
   counters?: TeamProgressCounter
+  /** 本次事件刚算出的子分支快照；比进度卡里上一次的快照新，必须直接带出去。 */
+  subflows?: ChatSubflowBranch[]
 }): void {
   if (!opts.sessionId) return
   try {
@@ -5651,11 +6068,12 @@ function syncTeamProgressMessage(opts: {
       ? { ...opts.counters }
       : teamProgressCounters(tasks, opts.final === true)
     if (counters.total <= 0) return
-    const state = opts.final || (counters.remaining === 0 && counters.active === 0)
-      ? 'completed'
-      : counters.active > 0
-        ? 'running'
-        : 'watching'
+    const state = opts.stateOverride
+      || (opts.final || (counters.remaining === 0 && counters.active === 0)
+        ? 'completed'
+        : counters.active > 0
+          ? 'running'
+          : 'watching')
     const defaultNote = counters.done <= 0
       ? `已派发 ${counters.total} 个子 Agent，正在并行执行；完成后统一汇总。`
       : state === 'completed'
@@ -5664,6 +6082,11 @@ function syncTeamProgressMessage(opts: {
           ? `正在并行推进：已结束 ${counters.done} 个子任务；还有 ${counters.remaining} 个子 Agent 的结果待汇总，全部结束后我会统一汇总。`
           : `正在并行推进：已完成 ${counters.completed} 个子任务；还有 ${counters.remaining} 个子 Agent 的结果待汇总，全部结束后我会统一汇总。`
     const note = String(opts.note || defaultNote).trim()
+    const subflowSnapshot = Array.isArray(opts.subflows)
+      ? opts.subflows
+      : Array.isArray(previous.subflows)
+        ? previous.subflows as ChatSubflowBranch[]
+        : null
     const meta = {
       ...previous,
       backgroundWake: true,
@@ -5675,6 +6098,7 @@ function syncTeamProgressMessage(opts: {
         note,
         updatedAt: Date.now(),
       },
+      ...(subflowSnapshot ? { subflows: subflowSnapshot } : {}),
       taskIds: tasks.map((task) => task.id),
       runId: opts.parentRunId,
       parentRunId: opts.parentRunId,
@@ -5683,6 +6107,25 @@ function syncTeamProgressMessage(opts: {
     const parentMessageId = String(previous.parentMessageId || '')
     if (parentMessageId && meta.teamProgress) {
       syncParentTeamProgressMeta(opts.deps, parentMessageId, meta.teamProgress)
+    }
+    // 团队计数单独推送，不等 subagent 事件。子 Agent 的思考/工具事件可能被限流、
+    // 或早于父消息落库；进度卡头部仍要能从这条快照实时从 0/2 走到 2/2。
+    const progress = meta.teamProgress
+    const progressSignature = progress
+      ? `${progress.total}:${progress.active}:${progress.waiting}:${progress.completed}:${progress.failed}:${progress.done}:${progress.state}`
+      : ''
+    if (progress && progressSignature !== lastTeamProgressSignatures.get(opts.parentRunId)) {
+      lastTeamProgressSignatures.set(opts.parentRunId, progressSignature)
+      publishChatEvent({
+        type: 'team_progress',
+        companyId: opts.actor.subject.companyId,
+        userId: opts.actor.person.id,
+        sessionId: opts.sessionId,
+        runId: opts.parentRunId,
+        ...(parentMessageId ? { messageId: parentMessageId } : {}),
+        progress,
+        ...(subflowSnapshot ? { subflows: subflowSnapshot } : {}),
+      })
     }
     const createdAt = row?.created_at ?? Date.now()
     const modelName = opts.modelName || modelDisplayName(opts.deps.db, opts.actor.subject.companyId, opts.modelId)
@@ -5740,6 +6183,90 @@ function readMessageMeta(deps: ServerDeps, id: string): Record<string, unknown> 
   } catch {
     return {}
   }
+}
+
+function patchClarifyAnswerInMessage(
+  deps: ServerDeps,
+  messageId: string,
+  targetStep: number,
+  answer: string,
+  answeredAt: number,
+): boolean {
+  const meta = readMessageMeta(deps, messageId)
+  const timeline = Array.isArray(meta?.timeline) ? meta.timeline : null
+  if (!meta || !timeline?.length) return false
+  let changed = false
+  const next = timeline.map((raw) => {
+    if (!raw || typeof raw !== 'object') return raw
+    const item = raw as Record<string, unknown>
+    if (item.kind !== 'clarify' || item.state !== 'pending') return raw
+    if (Math.max(1, Number(item.step) || 1) !== targetStep) return raw
+    changed = true
+    return { ...item, state: 'answered', answer, answeredAt }
+  })
+  if (!changed) return false
+  writeMessageMetaPatch(deps, messageId, { timeline: next })
+  return true
+}
+
+function resolveClarifyRootMessageId(deps: ServerDeps, sessionId: string, flowId: string): string {
+  if (!flowId) return ''
+  try {
+    const row = deps.db
+      .prepare(
+        `SELECT id, meta_json FROM chat_messages
+         WHERE session_id = ? AND role = 'assistant'
+           AND json_extract(meta_json, '$.clarifyFlowId') = ?
+         ORDER BY created_at ASC LIMIT 1`,
+      )
+      .get(sessionId, flowId) as { id: string; meta_json: string | null } | undefined
+    if (!row?.id) return ''
+    let meta: Record<string, unknown> = {}
+    try {
+      meta = JSON.parse(row.meta_json || '{}') as Record<string, unknown>
+    } catch {
+      meta = {}
+    }
+    const root = String(meta.clarifyRootMessageId || '').trim()
+    return root || row.id
+  } catch {
+    return ''
+  }
+}
+
+function recordClarifyAnswer(
+  deps: ServerDeps,
+  sessionId: string,
+  rootMessageId: string,
+  flowId: string,
+  targetStep: number,
+  answer: string,
+  answeredAt: number,
+): void {
+  if (targetStep <= 0) return
+  const ids = new Set<string>()
+  if (rootMessageId) {
+    const rootMeta = readMessageMeta(deps, rootMessageId)
+    const rootFlow = String(rootMeta?.clarifyFlowId || '').trim()
+    // 多段引导可能复用同一个根气泡；根消息若属于上一段 flow，不能用本次答案覆盖旧题。
+    if (!rootFlow || !flowId || rootFlow === flowId) ids.add(rootMessageId)
+  }
+  if (flowId) {
+    try {
+      const rows = deps.db
+        .prepare(
+          `SELECT id FROM chat_messages
+           WHERE session_id = ? AND role = 'assistant'
+             AND json_extract(meta_json, '$.clarifyFlowId') = ?
+           ORDER BY created_at DESC LIMIT 4`,
+        )
+        .all(sessionId, flowId) as Array<{ id: string }>
+      for (const row of rows) if (row.id) ids.add(row.id)
+    } catch {
+      // 旧库不支持 json_extract 时仍回填根消息。
+    }
+  }
+  for (const id of ids) patchClarifyAnswerInMessage(deps, id, targetStep, answer, answeredAt)
 }
 
 function writeMessageMetaPatch(
@@ -5875,6 +6402,12 @@ function syncParentTeamProgressMeta(
       meta = {}
     }
     meta.teamProgress = teamProgress
+    // 等待行的“还剩几个”要跟着真实完成数走：派发时 2 个，完成 1 个后显示 1 个，
+    // 不能一直停在初始 total。
+    const total = Math.max(0, Number(teamProgress.total) || 0)
+    const completed = Math.max(0, Number(teamProgress.completed) || 0)
+    const failed = Math.max(0, Number(teamProgress.failed) || 0)
+    meta.teamPendingCount = Math.max(0, total - completed - failed)
     deps.db
       .prepare('UPDATE chat_messages SET meta_json = ? WHERE id = ?')
       .run(JSON.stringify(meta), parentMessageId)
@@ -5892,6 +6425,8 @@ function syncParentTeamProgressMeta(
  */
 const liveSubflowBranches = new Map<string, Map<string, ChatSubflowBranch>>()
 const liveSubflowRefs = new Map<string, number>()
+/** 已经推送过的团队进度签名；计数没变就不重复刷 SSE。 */
+const lastTeamProgressSignatures = new Map<string, string>()
 
 function releaseLiveSubflows(parentRunId: string): void {
   const refs = (liveSubflowRefs.get(parentRunId) ?? 1) - 1
@@ -5901,6 +6436,7 @@ function releaseLiveSubflows(parentRunId: string): void {
   }
   liveSubflowRefs.delete(parentRunId)
   liveSubflowBranches.delete(parentRunId)
+  lastTeamProgressSignatures.delete(parentRunId)
 }
 
 async function startBackgroundSubAgents(opts: {
@@ -5920,6 +6456,9 @@ async function startBackgroundSubAgents(opts: {
   desktopDeviceId?: string
   signal?: AbortSignal
   tasks: SubAgentTask[]
+  /** 根回合 trace；后台子 Agent 也挂到同一条 trace 树上。 */
+  traceId?: string
+  traceParentSpanId?: string
 }): Promise<{
   ok: true
   background: true
@@ -5990,7 +6529,7 @@ async function startBackgroundSubAgents(opts: {
     })
   }
 
-  const refreshProgress = (note?: string, final = false): void => {
+  const refreshProgress = (note?: string, final = false, subflows?: ChatSubflowBranch[]): void => {
     if (!progressSessionId) return
     syncTeamProgressMessage({
       deps: opts.deps,
@@ -6002,6 +6541,7 @@ async function startBackgroundSubAgents(opts: {
       modelName: opts.parentModelName,
       note,
       final,
+      ...(subflows ? { subflows } : {}),
     })
   }
 
@@ -6014,6 +6554,38 @@ async function startBackgroundSubAgents(opts: {
       subflowBranches.set(mapKey, branch)
     }
     liveSubflowBranches.set(opts.parentRunId, subflowBranches)
+  }
+  // 派发动作一出现就先种下两条“运行中”分支，不能等子 Agent 的第一条 assign/reasoning 事件。
+  // 否则模型排队、限流，或首个事件早于父消息落库时，时序链会只剩“派发/等待”，
+  // 子 Agent 节点要等全部完成后才一次性补出。
+  for (const entry of entries) {
+    const exists = [...subflowBranches.values()].some(
+      (branch) => branch.key === entry.workerKey && branch.attempt === 0,
+    )
+    if (exists) continue
+    applySubflowEvent(subflowBranches, {
+      action: 'assign',
+      key: entry.workerKey,
+      childId: entry.taskId,
+      title: entry.title,
+      parentKey: null,
+      status: 'running',
+    })
+  }
+  const initialSubflowSnapshot = serializeSubflows(subflowBranches)
+  if (progressSessionId && initialSubflowSnapshot.length > 0) {
+    noteChatRunSubflows(opts.parentRunId, initialSubflowSnapshot)
+    syncSubflowMeta(opts.deps, progressSessionId, opts.parentRunId, initialSubflowSnapshot)
+    const anchorMessageId = teamTurnAnchorMessageId(opts.deps, progressSessionId, opts.parentRunId)
+    publishChatEvent({
+      type: 'subflow',
+      companyId: opts.actor.subject.companyId,
+      userId: opts.actor.person.id,
+      sessionId: progressSessionId,
+      runId: opts.parentRunId,
+      ...(anchorMessageId ? { messageId: anchorMessageId } : {}),
+      subflows: initialSubflowSnapshot,
+    })
   }
   liveSubflowRefs.set(opts.parentRunId, (liveSubflowRefs.get(opts.parentRunId) ?? 0) + 1)
   let lastSubflowPushAt = 0
@@ -6032,12 +6604,14 @@ async function startBackgroundSubAgents(opts: {
       // 推理是逐 token 到达的；300ms 合并一次，工具开始/结束和收尾必须立刻可见。
       if (event.action !== 'reasoning' || now - lastSubflowPushAt >= 300) {
         lastSubflowPushAt = now
+        const teamMessageId = teamTurnAnchorMessageId(opts.deps, sessionId, opts.parentRunId)
         publishChatEvent({
           type: 'subflow',
           companyId: opts.actor.subject.companyId,
           userId: opts.actor.person.id,
           sessionId,
           runId: opts.parentRunId,
+          ...(teamMessageId ? { messageId: teamMessageId } : {}),
           subflows: subflowSnapshot,
         })
         syncSubflowMeta(opts.deps, sessionId, opts.parentRunId, subflowSnapshot)
@@ -6052,7 +6626,7 @@ async function startBackgroundSubAgents(opts: {
     }
     if (event.action === 'spawn' && event.runId) {
       opts.team.markTaskRunning(entry.taskId, event.runId)
-      refreshProgress()
+      refreshProgress(undefined, false, subflowSnapshot)
       return
     }
     if (event.action === 'question') {
@@ -6062,7 +6636,7 @@ async function startBackgroundSubAgents(opts: {
         entry.taskId,
         Number(event.promptTokens ?? 0) + Number(event.completionTokens ?? 0),
       )
-      opts.team.recordEvent({
+      const questionEvent = opts.team.recordEvent({
         workerKey: entry.workerKey,
         kind: 'question',
         taskId: entry.taskId,
@@ -6076,14 +6650,67 @@ async function startBackgroundSubAgents(opts: {
           modelName: event.modelName,
         },
       })
-      refreshProgress()
-      scheduleParentWake({
+      // 先消费问题事件，普通后台唤醒就不会和直连通道抢同一个问题；
+      // 直连失败时 restoreQuestion 会重新写回队列。
+      opts.team.consumeEvent(questionEvent.id)
+      refreshProgress(undefined, false, subflowSnapshot)
+      // 子 Agent 一提问就走父子直连：不再排队等上一轮后台唤醒释放会话锁。
+      // 父 Agent 的思考/答复实时写回同一个子分支，用户能看到完整的一问一答。
+      const parentEvent = (action: 'parent_reasoning' | 'parent_reply', text: string): void => {
+        const branch = subflowBranches.get(entry.workerKey)
+          ?? [...subflowBranches.values()].find((item) => item.key === entry.workerKey)
+        applySubflowEvent(subflowBranches, {
+          action,
+          childId: `${opts.teamId}:k:${entry.workerKey}`,
+          key: entry.workerKey,
+          title: String(event.title || branch?.title || entry.workerKey),
+          attempt: Number(branch?.attempt) || Number(event.attempt) || 0,
+          status: 'waiting',
+          text,
+        })
+        const snapshot = serializeSubflows(subflowBranches)
+        noteChatRunSubflows(opts.parentRunId, snapshot)
+        const teamMessageId = teamTurnAnchorMessageId(opts.deps, opts.teamId.replace(/^session:/, ''), opts.parentRunId)
+        publishChatEvent({
+          type: 'subflow',
+          companyId: opts.actor.subject.companyId,
+          userId: opts.actor.person.id,
+          sessionId: opts.teamId.replace(/^session:/, ''),
+          runId: opts.parentRunId,
+          ...(teamMessageId ? { messageId: teamMessageId } : {}),
+          subflows: snapshot,
+        })
+        syncSubflowMeta(opts.deps, opts.teamId.replace(/^session:/, ''), opts.parentRunId, snapshot)
+      }
+      void replyToWaitingChildQuestion({
         deps: opts.deps,
         actor: opts.actor,
-        parentRunId: opts.parentRunId,
         teamId: opts.teamId,
         team: opts.team,
+        parentRunId: opts.parentRunId,
         modelId: opts.parentModelId,
+        sessionId: opts.teamId.replace(/^session:/, ''),
+        taskId: entry.taskId,
+        workerKey: entry.workerKey,
+        title: String(event.title || entry.workerKey),
+        question: event.text ?? '',
+        onEvent: parentEvent,
+        restoreQuestion: () => {
+          opts.team.recordEvent({
+            workerKey: entry.workerKey,
+            kind: 'question',
+            taskId: entry.taskId,
+            payload: {
+              title: event.title,
+              text: event.text ?? '',
+              pauseReason,
+              runId: event.runId,
+              index: event.index,
+              modelId: event.modelId,
+              modelName: event.modelName,
+            },
+          })
+        },
       })
       return
     }
@@ -6120,7 +6747,7 @@ async function startBackgroundSubAgents(opts: {
           artifacts: (event.artifacts ?? []).slice(0, 6),
         },
       })
-      refreshProgress()
+      refreshProgress(undefined, false, subflowSnapshot)
       scheduleParentWake({
         deps: opts.deps,
         actor: opts.actor,
@@ -6193,6 +6820,8 @@ async function startBackgroundSubAgents(opts: {
     desktopDeviceId: opts.desktopDeviceId,
     signal: taskSignal,
     tasks: entries.map((entry) => ({ ...entry.task, taskId: entry.taskId })),
+    traceId: opts.traceId,
+    traceParentSpanId: opts.traceParentSpanId,
     emit: backgroundEmit,
   })
   void run
@@ -6253,6 +6882,173 @@ async function startBackgroundSubAgents(opts: {
 
 const backgroundWakeTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const backgroundWakeAttempts = new Map<string, number>()
+/** 正在走“父子直连答复”的任务；普通后台唤醒先跳过，避免同一问题被回答两遍。 */
+const parentQuestionReplies = new Set<string>()
+
+/**
+ * 子 Agent 提问时，父 Agent 不应等上一轮后台唤醒跑完再排队。
+ *
+ * 这条直连通道独立于父会话的主回合锁：收到 question 立即用父模型做一次
+ * 单轮决策，把思考实时写进子分支，再用 agent_task 把答复发回。普通唤醒轮
+ * 仍负责汇总完成结果，但不接管已经在直连中的问题。
+ */
+async function replyToWaitingChildQuestion(opts: {
+  deps: ServerDeps
+  actor: RequestActor
+  teamId: string
+  team: AgentTeamStore
+  parentRunId: string
+  modelId: string
+  sessionId: string
+  taskId: string
+  workerKey: string
+  title: string
+  question: string
+  onEvent: (action: 'parent_reasoning' | 'parent_reply', text: string) => void
+  /** 直连失败时把问题重新放回事件队列，由普通后台唤醒兜底。 */
+  restoreQuestion: () => void
+}): Promise<void> {
+  if (parentQuestionReplies.has(opts.taskId)) return
+  parentQuestionReplies.add(opts.taskId)
+  let started = false
+  try {
+    const task = opts.team.getTask(opts.taskId)
+    // 问题可能在排队期间已经被正常唤醒轮回答并收尾，直连通道不能再答一遍。
+    if (!task || task.status !== 'running') return
+    const worker = opts.team.findWorker(opts.workerKey)
+    const title = worker?.name || opts.title || opts.workerKey
+    const runId = randomUUID()
+    let reasoning = ''
+    let sentReasoning = 0
+    let reasoningTimer: ReturnType<typeof setTimeout> | undefined
+    const flushReasoning = (): void => {
+      const text = reasoning.slice(sentReasoning)
+      sentReasoning = reasoning.length
+      if (text.trim()) opts.onEvent('parent_reasoning', text)
+    }
+    const scheduleReasoning = (): void => {
+      if (reasoningTimer) return
+      reasoningTimer = setTimeout(() => {
+        reasoningTimer = undefined
+        flushReasoning()
+      }, 260)
+      reasoningTimer.unref?.()
+    }
+    const system = [
+      '你是 EAB 团队的主 Agent（父 Agent），正在和一名子 Agent 一对一对话。',
+      `子 Agent「${title}」在执行任务时暂停，向你提问或申请协作。你是它的直接上级。`,
+      '请基于它已经给出的事实，直接给出可执行决策，不要只回复“继续”，也不要把问题原样打回去。',
+      '你是最终决策者：子 Agent 的问题由你直接拍板，不要回复“请用户确认 / 等用户授权”。缺少权限时，直接给出当前可执行的降级路径或明确终止条件，并说明后续由你负责。',
+      '用不超过 300 字，按【判断】【下一步】【不要做什么】【验收】四段回答；如果外部授权确实缺失，给一句员工现在就能执行的安全动作，不要转成待用户确认。',
+      '不要调用任何工具。只输出给这名子 Agent 的答复正文，不要写给最终用户的汇报。',
+    ].join('\n')
+    const taskPrompt = String(task.prompt || '').trim()
+    const user = [
+      taskPrompt ? '【原子任务】' : '',
+      taskPrompt ? taskPrompt.slice(0, 1400) : '',
+      taskPrompt ? '' : '',
+      '【子 Agent 的提问】',
+      opts.question,
+    ].filter(Boolean).join('\n')
+    let turn: AgentTurnResult | null = null
+    const directTimeoutMs = Math.max(50, opts.deps.config.agentWakeTimeoutMs ?? 60_000)
+    const directAbort = new AbortController()
+    let directTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const directPromise = runAgentTurn({
+        deps: opts.deps,
+        actor: opts.actor,
+        modelId: opts.modelId,
+        runId,
+        parentRunId: opts.parentRunId,
+        agentId: 'eab-main',
+        agentTitle: '主 Agent',
+        sessionId: opts.sessionId,
+        space: { kind: 'cloud' },
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+        maxRounds: 1,
+        runtimeProfile: 'chat',
+        reasoningEffort: 'light',
+        allowAgentWait: false,
+        disableQuizRoute: true,
+        bufferModelEvents: true,
+        toolNameAllowlist: [],
+        modelTimeoutMs: directTimeoutMs,
+        maxDurationMs: directTimeoutMs,
+        signal: directAbort.signal,
+        emit: () => {},
+        onReasoningDelta: (text) => {
+          reasoning += text
+          scheduleReasoning()
+        },
+        onReasoningReset: () => {
+          reasoning = ''
+          sentReasoning = 0
+        },
+      })
+      directPromise.catch(() => {})
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        directTimer = setTimeout(() => {
+          const timeoutError = new Error(`父 Agent 直连答复 ${Math.round(directTimeoutMs / 1000)} 秒内未返回`)
+          directAbort.abort(timeoutError)
+          reject(timeoutError)
+        }, directTimeoutMs)
+        directTimer.unref?.()
+      })
+      turn = await Promise.race([directPromise, timeoutPromise])
+    } finally {
+      if (directTimer) clearTimeout(directTimer)
+      if (reasoningTimer) clearTimeout(reasoningTimer)
+      flushReasoning()
+    }
+    const answer = sanitizeModelAnswerText(turn?.text || '').trim()
+      || '先按当前任务目标和已确认约束继续；如果确实被外部权限或环境阻塞，停止重复重试，整理已完成部分、明确卡点和所需支持后回报，不要编造结果。'
+    // 先让父 Agent 的答复进入子 Agent 分支，再启动下一轮；用户能看到完整的一问一答。
+    opts.onEvent('parent_reply', answer)
+    const latest = opts.team.getTask(opts.taskId)
+    if (!latest || latest.status !== 'running') return
+    await startBackgroundSubAgents({
+      deps: opts.deps,
+      actor: opts.actor,
+      parentRunId: opts.parentRunId,
+      teamId: opts.teamId,
+      team: opts.team,
+      parentModelId: opts.modelId,
+      depth: 0,
+      space: { kind: 'cloud' },
+      tasks: [{
+        key: opts.workerKey,
+        title,
+        prompt: `【父 Agent 的决策】\n${answer}`,
+      }],
+    })
+    started = true
+    opts.team.markTaskCancelled(opts.taskId, '父 Agent 已直接答复，旧等待任务收尾')
+    console.info(`[eab] 父 Agent 已即时答复子 Agent ${opts.workerKey}`)
+  } catch (error) {
+    // 直连失败才把问题放回普通唤醒；成功派发后绝不能再让两套路径各答一次。
+    if (!started) opts.restoreQuestion()
+    console.warn(
+      `[eab] 父 Agent 即时答复子 Agent ${opts.workerKey} 失败，回退到后台唤醒：`,
+      error instanceof Error ? error.message : String(error),
+    )
+  } finally {
+    parentQuestionReplies.delete(opts.taskId)
+    // 直连只处理这一个问题；其他刚完成的任务仍交给普通唤醒轮汇总。
+    scheduleParentWake({
+      deps: opts.deps,
+      actor: opts.actor,
+      parentRunId: opts.parentRunId,
+      teamId: opts.teamId,
+      team: opts.team,
+      modelId: opts.modelId,
+    })
+  }
+}
+
 
 /** 后台任务结束后延迟合并一次，避免 3 个子 Agent 同时完成时唤醒 3 次父 Agent。 */
 function scheduleParentWake(opts: {
@@ -6294,6 +7090,8 @@ async function recoverWaitingWorkersAfterWakeFailure(opts: {
   team: AgentTeamStore
   teamId: string
   wakeRunId: string
+  /** 原始父 run，用来找回用户提问时那条 assistant 消息并原地收口。 */
+  parentRunId?: string
   sessionId: string
   modelId: string
   questions: Array<{ taskId: string; workerKey: string; question: string }>
@@ -6360,15 +7158,47 @@ async function recoverWaitingWorkersAfterWakeFailure(opts: {
     ? `子 Agent「${names}」提出的问题，我没能在时限内给出决策（${opts.reason}）。已让它停止等待并把当前进度和卡点回报；稍后可以重试，或切换到其它模型继续。`
     : `后台子 Agent 的结果，我没能在时限内完成汇总（${opts.reason}）。任务状态已保留，可以稍后重试，或切换到其它模型后再处理。`
   try {
-    const messageId = `msg_${randomUUID()}`
-    const createdAt = Date.now()
+    const finishedAt = Date.now()
+    const anchorId = opts.parentRunId
+      ? teamTurnAnchorMessageId(opts.deps, opts.sessionId, opts.parentRunId)
+      : ''
+    const teamProgress = opts.parentRunId
+      ? readTeamProgressForParent(opts.deps, opts.sessionId, opts.parentRunId)
+      : null
+    const anchorMeta = anchorId ? readMessageMeta(opts.deps, anchorId) : null
     const meta = {
       backgroundWake: true,
+      teamDisplay: 'inline',
+      turnState: 'failed',
       wakeFailure: true,
       taskIds: opts.pendingTaskIds,
       runId: opts.wakeRunId,
+      parentRunId: opts.parentRunId,
       reason: opts.reason,
+      ...(teamProgress ? { teamProgress: { ...teamProgress, note: `唤醒失败：${opts.reason}` } } : {}),
     }
+    const updatedInPlace = anchorId
+      ? appendTeamResumeSegment({
+          deps: opts.deps,
+          actor: opts.actor,
+          sessionId: opts.sessionId,
+          messageId: anchorId,
+          text: notice,
+          modelId: '',
+          modelName: '',
+          finishedAt,
+          wakeStartedAt: finishedAt,
+          waitStartedAt: Number(anchorMeta?.teamWaitStartedAt) || 0,
+          waitingCount: opts.pendingTaskIds.length || 1,
+          answer: notice,
+          final: true,
+          failed: true,
+          reason: opts.reason,
+          metaPatch: meta,
+        })
+      : false
+    if (updatedInPlace) return
+    const messageId = `msg_${randomUUID()}`
     opts.deps.db.prepare(
       `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
        VALUES (?, ?, ?, ?, 'assistant', ?, NULL, NULL, ?, ?)`,
@@ -6379,7 +7209,7 @@ async function recoverWaitingWorkersAfterWakeFailure(opts: {
       opts.actor.person.id,
       notice,
       JSON.stringify(meta),
-      createdAt,
+      finishedAt,
     )
     if (isChatUserOnline(opts.actor.subject.companyId, opts.actor.person.id)) {
       publishChatEvent({
@@ -6394,7 +7224,7 @@ async function recoverWaitingWorkersAfterWakeFailure(opts: {
           modelId: null,
           modelName: null,
           meta,
-          createdAt: new Date(createdAt).toISOString(),
+          createdAt: new Date(finishedAt).toISOString(),
         },
       })
     }
@@ -6418,6 +7248,7 @@ async function wakeParentForBackground(opts: {
   const sessionId = opts.teamId.startsWith('session:') ? opts.teamId.slice('session:'.length) : ''
   if (!sessionId) return
   const tasks = opts.team.listTasksAwaitingWake(10, opts.wakeTaskIds)
+    .filter((task) => !parentQuestionReplies.has(task.id))
   if (tasks.length === 0) {
     backgroundWakeAttempts.delete(opts.teamId)
     return
@@ -6435,6 +7266,7 @@ async function wakeParentForBackground(opts: {
       // 父回合超过配置的重试窗口仍未结束，等待中的子 Agent 不能再无限停在
       // 「等待主 Agent 回答」；按唤醒失败收口，让它回报已有产物和卡点。
       const pending = opts.team.listTasksAwaitingWake(10, opts.wakeTaskIds)
+        .filter((task) => !parentQuestionReplies.has(task.id))
       if (pending.length === 0) return
       const pendingEvents = opts.team.listPendingEvents(50)
       const questions = pending.flatMap((task) => {
@@ -6466,6 +7298,7 @@ async function wakeParentForBackground(opts: {
         team: opts.team,
         teamId: opts.teamId,
         wakeRunId: opts.parentRunId,
+        parentRunId: opts.parentRunId,
         sessionId,
         modelId: opts.modelId,
         questions,
@@ -6502,9 +7335,16 @@ async function wakeParentForBackground(opts: {
   let pendingTaskIds: string[] = []
   let wakeTimedOut = false
   const wakeRunId = randomUUID()
+  let turnHeartbeat: ReturnType<typeof setInterval> | undefined
+  let wakeProgressTimer: ReturnType<typeof setInterval> | undefined
   try {
+    // 唤醒轮可能持续几分钟（慢模型/长上下文）。只要它还在跑，就不能让后一个
+    // 完成事件因为 acquireTurn 的 120 秒 stale 阈值把同一会话的锁抢走并并发汇总。
+    turnHeartbeat = setInterval(() => touchTurn(sessionId, token), 30_000)
+    turnHeartbeat.unref?.()
     // 重新读一次，避免并发唤醒时两个实例都拿到同一批任务。
     const pending = opts.team.listTasksAwaitingWake(10, opts.wakeTaskIds)
+      .filter((task) => !parentQuestionReplies.has(task.id))
     if (pending.length === 0) {
       backgroundWakeAttempts.delete(opts.teamId)
       return
@@ -6644,10 +7484,194 @@ async function wakeParentForBackground(opts: {
       pending.every((task) => task.status === 'succeeded') &&
       activeTasksAtStart.length === 0 &&
       otherAwaitingAtStart.length === 0
-    const streamMessageId = `msg_${randomUUID()}`
-    const streamOnline = streamFinal
-      && isChatUserOnline(opts.actor.subject.companyId, opts.actor.person.id)
+    // 后端唤醒轮不产生新气泡：最终汇总和失败说明都写回用户提问时那条父消息。
+    const anchorMessageId = teamTurnAnchorMessageId(opts.deps, sessionId, opts.parentRunId)
+    const streamMessageId = anchorMessageId || `msg_${randomUUID()}`
+    // 实时工具节点的时间要按父任务根起点换算；等待起点同样取自父消息。
+    // 否则唤醒轮内 30 秒时发生的派发会被画成父任务的 00:30，和前面的等待节点错位。
+    const wakeAnchorMeta = anchorMessageId ? readMessageMeta(opts.deps, anchorMessageId) : null
+    const wakeParentStartedAt = Number(wakeAnchorMeta?.runStartedAt)
+      || Number((wakeAnchorMeta?.timing as Record<string, unknown> | undefined)?.startedAt)
+      || 0
+    const wakeWaitStartedAt = Number(wakeAnchorMeta?.teamWaitStartedAt) || 0
+    const userOnline = isChatUserOnline(opts.actor.subject.companyId, opts.actor.person.id)
+    const streamOnline = streamFinal && userOnline
+    // 思考实时显示不依赖“是否最终轮”：内部分流轮也要让用户看到模型正在读哪些结果。
+    const reasoningOnline = Boolean(anchorMessageId) && userOnline
+    // 工具/派发节点同样不依赖最终轮；只要网页在线，就实时补进父任务卡。
+    const liveTeamOnline = Boolean(anchorMessageId) && userOnline
     const streamModelName = modelDisplayName(opts.deps.db, opts.actor.subject.companyId, opts.modelId)
+    const wakeStartedAt = Date.now()
+    let wakeContent = ''
+    let lastWakeStreamAt = 0
+    let wakeReasoning = ''
+    let wakeReasoningTimer: ReturnType<typeof setTimeout> | undefined
+    let lastWakeReasoningAt = 0
+    const publishWakeReasoning = (force = false): void => {
+      if (!reasoningOnline || !anchorMessageId || !wakeReasoning.trim()) return
+      const now = Date.now()
+      if (!force && now - lastWakeReasoningAt < 220) return
+      lastWakeReasoningAt = now
+      publishChatEvent({
+        type: 'team_reasoning',
+        companyId: opts.actor.subject.companyId,
+        userId: opts.actor.person.id,
+        sessionId,
+        messageId: anchorMessageId,
+        text: wakeReasoning,
+      })
+    }
+    const scheduleWakeReasoning = (): void => {
+      if (wakeReasoningTimer) return
+      wakeReasoningTimer = setTimeout(() => {
+        wakeReasoningTimer = undefined
+        publishWakeReasoning(true)
+      }, 220)
+      wakeReasoningTimer.unref?.()
+    }
+    const resetWakeReasoning = (): void => {
+      if (wakeReasoningTimer) {
+        clearTimeout(wakeReasoningTimer)
+        wakeReasoningTimer = undefined
+      }
+      wakeReasoning = ''
+      lastWakeReasoningAt = 0
+      if (!reasoningOnline || !anchorMessageId) return
+      publishChatEvent({
+        type: 'team_reasoning',
+        companyId: opts.actor.subject.companyId,
+        userId: opts.actor.person.id,
+        sessionId,
+        messageId: anchorMessageId,
+        text: '',
+        reset: true,
+      })
+    }
+    const publishWakeContent = (force = false): void => {
+      if (!streamOnline || !anchorMessageId || !wakeContent) return
+      const now = Date.now()
+      // 增量不逐 token 重绘整条气泡；给用户“在写”的连续感即可。
+      if (!force && now - lastWakeStreamAt < 450) return
+      const text = sanitizeModelAnswerText(wakeContent)
+      if (!text) return
+      lastWakeStreamAt = now
+      publishChatEvent({
+        type: 'team_stream',
+        companyId: opts.actor.subject.companyId,
+        userId: opts.actor.person.id,
+        sessionId,
+        messageId: anchorMessageId,
+        text,
+      })
+    }
+    // 唤醒轮里真实发生的工具/派发动作：先缓冲成本轮的临时工具轨迹，
+    // 每个 tool/tool_result 都实时推给父气泡，最终落库的 resumeSegments 再接管。
+    const liveWakeTools = new Map<string, Record<string, unknown>>()
+    let liveWakeToolSeq = 0
+    const publishWakeTool = (event: AgentEvent): void => {
+      if (event.type !== 'tool' && event.type !== 'tool_result') return
+      if (!liveTeamOnline || !anchorMessageId) return
+      const atMs = wakeParentStartedAt > 0 ? Math.max(0, Date.now() - wakeParentStartedAt) : 0
+      if (event.type === 'tool') {
+        liveWakeToolSeq += 1
+        const trace = {
+          id: event.id,
+          name: event.name || event.toolId || '工具调用',
+          toolId: event.toolId || '',
+          args: event.args ?? {},
+          status: 'running',
+          summary: '',
+          durationMs: 0,
+          round: 0,
+          atMs,
+        }
+        liveWakeTools.set(event.id, trace)
+        publishChatEvent({
+          type: 'team_tool',
+          companyId: opts.actor.subject.companyId,
+          userId: opts.actor.person.id,
+          sessionId,
+          messageId: anchorMessageId,
+          wakeStartedAt,
+          waitStartedAt: wakeWaitStartedAt,
+          waitingCount: pending.length,
+          item: {
+            kind: 'tool',
+            id: event.id,
+            name: String(trace.name),
+            toolId: String(trace.toolId),
+            atMs,
+            seq: liveWakeToolSeq,
+          },
+          tool: {
+            id: event.id,
+            name: String(trace.name),
+            toolId: String(trace.toolId),
+            args: event.args ?? {},
+            status: 'running',
+            summary: '',
+            durationMs: 0,
+            round: 0,
+            atMs,
+          },
+        })
+        return
+      }
+      const previous = liveWakeTools.get(event.id)
+      if (!previous) return
+      const next: Record<string, unknown> = {
+        ...previous,
+        status: event.status,
+        summary: event.summary || '',
+        durationMs: Math.max(0, Number(event.durationMs) || 0),
+      }
+      liveWakeTools.set(event.id, next)
+      publishChatEvent({
+        type: 'team_tool',
+        companyId: opts.actor.subject.companyId,
+        userId: opts.actor.person.id,
+        sessionId,
+        messageId: anchorMessageId,
+        wakeStartedAt,
+        waitStartedAt: wakeWaitStartedAt,
+        waitingCount: pending.length,
+        tool: {
+          id: event.id,
+          name: String(next.name),
+          toolId: String(next.toolId),
+          args: (next.args && typeof next.args === 'object' ? next.args : {}) as Record<string, unknown>,
+          status: event.status,
+          summary: event.summary || '',
+          durationMs: Math.max(0, Number(event.durationMs) || 0),
+          round: Number(next.round) || 0,
+          atMs: Number(next.atMs) || 0,
+        },
+      })
+    }
+    const wakeProgressBase = questionEntries.length > 0
+      ? '主 Agent 正在回复子 Agent 提问'
+      : streamFinal
+        ? '主 Agent 正在生成最终汇总'
+        : '主 Agent 正在处理子 Agent 结果'
+    if (pending.length > 0) {
+      const tickWakeProgress = (): void => {
+        const seconds = Math.max(0, Math.round((Date.now() - wakeStartedAt) / 1000))
+        syncTeamProgressMessage({
+          deps: opts.deps,
+          actor: opts.actor,
+          sessionId,
+          parentRunId: opts.parentRunId,
+          team: opts.team,
+          modelId: opts.modelId,
+          modelName: streamModelName,
+          note: `${wakeProgressBase}（已用 ${seconds} 秒）`,
+          stateOverride: 'running',
+        })
+      }
+      tickWakeProgress()
+      wakeProgressTimer = setInterval(tickWakeProgress, 2000)
+      wakeProgressTimer.unref?.()
+    }
     const emitWake = (event: AgentEvent): void => {
       // 子 Agent 的派发、提问、回答、正文、工具和完成事件必须始终进团队面板。
       // 后台唤醒轮即使不向主对话推父 Agent 的正文增量，也不能吞掉员工的对话线程。
@@ -6661,20 +7685,16 @@ async function wakeParentForBackground(opts: {
         })
         return
       }
+      if (event.type === 'tool' || event.type === 'tool_result') {
+        publishWakeTool(event)
+        return
+      }
       if (!streamOnline) return
-      if (event.type !== 'content' && event.type !== 'reasoning') return
-      if (!event.text) return
-      publishChatEvent({
-        type: 'delta',
-        companyId: opts.actor.subject.companyId,
-        userId: opts.actor.person.id,
-        sessionId,
-        messageId: streamMessageId,
-        kind: event.type,
-        text: event.text,
-        modelId: opts.modelId,
-        modelName: streamModelName,
-      })
+      if (event.type === 'content' && event.text) {
+        // 最终汇总轮把正文增量写进原父气泡的 answer-text，保留任务卡和侧枝 DOM。
+        wakeContent += event.text
+        publishWakeContent()
+      }
     }
     const tools = toolSpecsForAgent(opts.deps.db, opts.actor, { kind: 'cloud' }, wakeText)
       .filter((tool) => wakeToolAllowlist.includes(tool.function.name))
@@ -6742,7 +7762,9 @@ async function wakeParentForBackground(opts: {
       ],
       sessionId,
       space: { kind: 'cloud' },
-      maxRounds: 4,
+      maxRounds: streamFinal ? 2 : 4,
+      // 最终汇总只做一次整合；深思档在 8B 模型上会把用户等待拉长到几分钟。
+      ...(streamFinal ? { reasoningEffort: 'light' as const } : {}),
       // 内部整合轮也不能等：它只判断“继续派活 / 已全部完成”，完成事件会再次唤醒。
       allowAgentWait: false,
       // 后台汇报不是出题；否则正文被出题路由压住，最后整段补发。
@@ -6750,8 +7772,14 @@ async function wakeParentForBackground(opts: {
       // 回答等待中的员工必须转入后台续跑，父回合才能结束并等来独立汇总轮。
       forceBackgroundReplies: questionEntries.length > 0,
       toolNameAllowlist: wakeToolAllowlist,
-      // 内部调度轮不向用户流式输出；先缓冲，首选模型半途失败时可以安全切备用模型。
-      bufferModelEvents: true,
+      // 最终汇总轮直接流式回写；非最终轮仍先缓冲，避免把内部调度话术推给用户。
+      // 思考走 onReasoningDelta 旁路，不受正文缓冲影响。
+      bufferModelEvents: !streamFinal,
+      onReasoningDelta: (text) => {
+        wakeReasoning += text
+        scheduleWakeReasoning()
+      },
+      onReasoningReset: resetWakeReasoning,
       fallbackModelIds,
       // 插件模型通道也按同一个截止时间主动中止，避免外层已经判超时、底层还挂着。
       modelTimeoutMs: wakeTimeoutMs,
@@ -6765,6 +7793,8 @@ async function wakeParentForBackground(opts: {
       turn = await Promise.race([turnPromise, timeoutPromise])
     } finally {
       if (wakeTimeoutTimer) clearTimeout(wakeTimeoutTimer)
+      // 本段思考已经结束；清空 live 思考，后续由落库 segment 接管。
+      resetWakeReasoning()
     }
     const rawText = turn?.text?.trim() || '（后台任务已结束，但没有生成新的汇总）'
     /**
@@ -6772,13 +7802,15 @@ async function wakeParentForBackground(opts: {
      * “（内部调度：乙已回报…甲、丙仍在执行，等待其完成后统一汇总）”。
      * 这类文本不是用户要的最终答复。若本批没有剩余待消费任务，就用真实任务结果
      * 生成一段可交付的汇总；若仍有任务，则上方进展分支已经 return，不会走到这里。
+     * 收尾模型返回空结论时也走同一份兜底，不能让用户只看到“本轮没有生成最终结论”。
      */
-    const text = /（内部调度|内部调度轮|已回报|仍在执行|等待其完成|等待剩余|统一汇总）/u.test(rawText)
+    const wakeNeedsFallback = /（内部调度|内部调度轮|已回报|仍在执行|等待其完成|等待剩余|统一汇总|本轮没有生成最终结论|工具已执行完成，但本轮|没有生成新的汇总）/u.test(rawText)
+    const text = wakeNeedsFallback
       ? `后台任务结果：\n${pending
           .map((task) => {
             const result = (task.resultText.trim() || task.error.trim() || '（没有文字回报）')
               .replace(/\s+/g, ' ')
-              .slice(0, 300)
+              .slice(0, 500)
             return `- ${task.workerKey}（${task.status}）：${result}`
           })
           .join('\n')}`
@@ -6861,9 +7893,66 @@ async function wakeParentForBackground(opts: {
         note: progressText,
       })
       console.info('[eab] 后台子 Agent 仍在运行，已刷新团队进度卡并等待剩余任务')
+      // 这一轮唤醒虽然还没到最终汇总，但它真实发生过的思考/工具/说明也要接进主链。
+      // 否则多轮唤醒时 TCT 只会留下最后一轮，用户看不到中间如何继续调度和等待。
+      if (anchorMessageId) {
+        const anchorMeta = readMessageMeta(opts.deps, anchorMessageId)
+        const waitStartedAt = Number(anchorMeta?.teamWaitStartedAt) || 0
+        const interimText = sanitizeModelAnswerText(text)
+        const interimProgress = readTeamProgressForParent(opts.deps, sessionId, opts.parentRunId)
+        const interimSubflows = readSubflowsForParent(opts.deps, sessionId, opts.parentRunId)
+        appendTeamResumeSegment({
+          deps: opts.deps,
+          actor: opts.actor,
+          sessionId,
+          messageId: anchorMessageId,
+          // 中间轮不写正文；过程说明只作为主链上的紧凑行。
+          text: '',
+          modelId: turn?.usedModelId ?? opts.modelId,
+          modelName: turn?.usedModelName ?? modelDisplayName(opts.deps.db, opts.actor.subject.companyId, opts.modelId),
+          finishedAt: Date.now(),
+          wakeStartedAt,
+          waitStartedAt,
+          waitingCount: remainingCount,
+          timeline: turn?.timeline ?? [],
+          tools: tracesForStorage(turn?.toolCalls ?? []),
+          note: interimText,
+          final: false,
+          metaPatch: {
+            backgroundWake: true,
+            teamDisplay: 'inline',
+            turnState: 'waiting_children',
+            taskIds: pending.map((task) => task.id),
+            runId: turn?.runId,
+            parentRunId: opts.parentRunId,
+            ...(interimProgress ? { teamProgress: interimProgress } : {}),
+            ...(interimSubflows.length > 0 ? { subflows: interimSubflows } : {}),
+          },
+        })
+      }
+      // 这一轮返回时，另一批完成事件可能已经在收件箱里，但没有新的 done 事件
+      // 再触发 scheduleParentWake（它们是在本轮运行期间结束的）。必须主动续调度，
+      // 否则要等到用户下一条消息或 restart 恢复才会继续汇总。
+      if (moreAwaiting && !stillActive) {
+        scheduleParentWake({
+          deps: opts.deps,
+          actor: opts.actor,
+          parentRunId: opts.parentRunId,
+          teamId: opts.teamId,
+          team: opts.team,
+          modelId: opts.modelId,
+        })
+      }
       return
     }
-    // 最终汇总前把同一张进度卡收尾到 100%，刷新后也不会停在旧计数。
+    // 最终汇总落库前先把内部进度卡收尾，父消息读取到的就是 completed 快照。
+    // 必须先停掉 2 秒计时器：它下一次 tick 会把刚写好的 completed 再覆盖成“正在汇总”。
+    const failedPending = pending.filter((task) => task.status === 'failed')
+    const allPendingFailed = pending.length > 0 && failedPending.length === pending.length
+    if (wakeProgressTimer) {
+      clearInterval(wakeProgressTimer)
+      wakeProgressTimer = undefined
+    }
     syncTeamProgressMessage({
       deps: opts.deps,
       actor: opts.actor,
@@ -6872,33 +7961,90 @@ async function wakeParentForBackground(opts: {
       team: opts.team,
       modelId: turn?.usedModelId ?? opts.modelId,
       modelName: turn?.usedModelName,
-      note: '全部子 Agent 已结束，主 Agent 正在整理最终汇总。',
+      note: allPendingFailed
+        ? `本批 ${pending.length} 个子 Agent 全部失败，已生成失败收口。`
+        : '全部子 Agent 已完成，最终汇总已生成。',
       final: true,
     })
-    const assistantId = streamOnline ? streamMessageId : `msg_${randomUUID()}`
+    const assistantId = anchorMessageId || (streamOnline ? streamMessageId : `msg_${randomUUID()}`)
+    // 后台唤醒轮偶尔把工具调用写成正文；这里再兜一层，用户看到的必须是一段正常汇总。
+    const visibleText = sanitizeModelAnswerText(text)
     const finishedAt = Date.now()
     const online = isChatUserOnline(opts.actor.subject.companyId, opts.actor.person.id)
-    const meta = {
+    const finalTeamProgress = readTeamProgressForParent(opts.deps, sessionId, opts.parentRunId)
+    const finalSubflows = readSubflowsForParent(opts.deps, sessionId, opts.parentRunId)
+    const failureReason = allPendingFailed
+      ? `本批 ${pending.length} 个子 Agent 全部执行失败：${failedPending
+          .map((task) => `${task.workerKey}${task.error ? `（${task.error.slice(0, 80)}）` : ''}`)
+          .join('、')}`
+      : ''
+    // 全部子 Agent 失败时，模型可能拿历史成功记录硬凑“已完成”；
+    // 最终正文必须服从本轮真实状态，不能让失败批次回填成成功。
+    const finalText = allPendingFailed
+      ? `本批 ${pending.length} 个子 Agent 均未成功完成。\n\n${failureReason}\n\n可以缩小任务范围、拆分任务或换模型后重试。`
+      : visibleText
+    const usedModelId = turn?.usedModelId ?? opts.modelId
+    const usedModelName = turn?.usedModelName ?? modelDisplayName(opts.deps.db, opts.actor.subject.companyId, opts.modelId)
+    // 每一轮唤醒都是主时序链上真实发生的一段，不能覆盖初始 timeline；
+    // 统一追加成 resumeSegments，前端按发生顺序接在并行分支后面。
+    const anchorMeta = anchorMessageId ? readMessageMeta(opts.deps, anchorMessageId) : null
+    const waitStartedAt = Number(anchorMeta?.teamWaitStartedAt) || 0
+    const finalMetaBase = {
       backgroundWake: true,
+      teamDisplay: 'inline',
+      turnState: allPendingFailed ? 'failed' : 'done',
       taskIds: pending.map((task) => task.id),
       runId: turn?.runId,
+      parentRunId: opts.parentRunId,
       channel: online ? 'web' : 'dingtalk',
       clarify: turn?.clarify ?? null,
+      ...(finalTeamProgress ? { teamProgress: finalTeamProgress } : {}),
+      ...(finalSubflows.length > 0 ? { subflows: finalSubflows } : {}),
     }
-    opts.deps.db.prepare(
-      `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-       VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
-    ).run(
-      assistantId,
-      opts.actor.subject.companyId,
-      sessionId,
-      opts.actor.person.id,
-      text,
-      turn?.usedModelId ?? opts.modelId,
-      turn?.usedModelName ?? modelDisplayName(opts.deps.db, opts.actor.subject.companyId, opts.modelId),
-      JSON.stringify(meta),
-      finishedAt,
-    )
+    const updatedInPlace = anchorMessageId
+      ? appendTeamResumeSegment({
+          deps: opts.deps,
+          actor: opts.actor,
+          sessionId,
+          messageId: anchorMessageId,
+          text: finalText,
+          modelId: usedModelId,
+          modelName: usedModelName,
+          finishedAt,
+          wakeStartedAt,
+          waitStartedAt,
+          waitingCount: Math.max(1, pending.length),
+          timeline: turn?.timeline ?? [],
+          tools: tracesForStorage(turn?.toolCalls ?? []),
+          answer: finalText,
+          final: true,
+          failed: allPendingFailed,
+          reason: failureReason,
+          metaPatch: finalMetaBase,
+        })
+      : false
+    const meta = {
+      ...finalMetaBase,
+      teamWaitStartedAt: null,
+      teamPendingCount: 0,
+      resumeAnswer: finalText,
+    }
+    if (!updatedInPlace) {
+      opts.deps.db.prepare(
+        `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
+         VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
+      ).run(
+        assistantId,
+        opts.actor.subject.companyId,
+        sessionId,
+        opts.actor.person.id,
+        finalText,
+        usedModelId,
+        usedModelName,
+        JSON.stringify(meta),
+        finishedAt,
+      )
+    }
     bumpUsage(
       opts.deps.db,
       opts.actor.subject.companyId,
@@ -6907,34 +8053,24 @@ async function wakeParentForBackground(opts: {
       turn?.completionTokens ?? 0,
     )
     // 最终汇总已经落库后再收尾一次，历史卡片显示“已生成”，不会停在“正在整理”。
-    syncTeamProgressMessage({
-      deps: opts.deps,
-      actor: opts.actor,
+    // 单锚点更新已经在 updateTeamTurnAnchorMessage 内广播同一 messageId；这里只处理首次落库。
+    // 广播不受在线计数门控，在线计数只决定是否补发钉钉。
+    if (!updatedInPlace) publishChatEvent({
+      type: 'message',
+      companyId: opts.actor.subject.companyId,
+      userId: opts.actor.person.id,
       sessionId,
-      parentRunId: opts.parentRunId || turn?.runId || '',
-      team: opts.team,
-      modelId: turn?.usedModelId ?? opts.modelId,
-      modelName: turn?.usedModelName,
-      note: '全部子 Agent 已完成，最终汇总已生成。',
-      final: true,
+      message: {
+        id: assistantId,
+        role: 'assistant',
+        text: finalText,
+        modelId: usedModelId,
+        modelName: usedModelName,
+        meta,
+        createdAt: new Date(finishedAt).toISOString(),
+      },
     })
-    if (online) {
-      publishChatEvent({
-        type: 'message',
-        companyId: opts.actor.subject.companyId,
-        userId: opts.actor.person.id,
-        sessionId,
-        message: {
-          id: assistantId,
-          role: 'assistant',
-          text,
-          modelId: turn?.usedModelId ?? opts.modelId,
-          modelName: turn?.usedModelName ?? modelDisplayName(opts.deps.db, opts.actor.subject.companyId, opts.modelId),
-          meta,
-          createdAt: new Date(finishedAt).toISOString(),
-        },
-      })
-    } else {
+    if (!online) {
       // 网页没有 SSE 在线时补发钉钉；会话历史照常保留，用户回来也能看到。
       try {
         dingTalkRecipientOf(opts.deps, opts.actor.subject.companyId, opts.actor.person.id)
@@ -6942,7 +8078,7 @@ async function wakeParentForBackground(opts: {
           companyId: opts.actor.subject.companyId,
           userId: opts.actor.person.id,
           title: '【EAB任务完成】',
-          text: `**【EAB任务完成】**\n\n${text}`,
+          text: `**【EAB任务完成】**\n\n${finalText}`,
         })
         console.info('[eab] 用户网页离线，最终汇报已通过钉钉发送')
       } catch (error) {
@@ -6953,6 +8089,10 @@ async function wakeParentForBackground(opts: {
       }
     }
   } catch (error) {
+    if (wakeProgressTimer) {
+      clearInterval(wakeProgressTimer)
+      wakeProgressTimer = undefined
+    }
     const reason = wakeTimedOut
       ? `模型上游超时（${Math.max(1, Math.round((opts.deps.config.agentWakeTimeoutMs ?? 300_000) / 1000))} 秒未返回）`
       : (error instanceof EabError ? error.message : (error as Error)?.message) || '父 Agent 模型调用失败'
@@ -6970,6 +8110,7 @@ async function wakeParentForBackground(opts: {
       team: opts.team,
       teamId: opts.teamId,
       wakeRunId,
+      parentRunId: opts.parentRunId,
       sessionId,
       modelId: opts.modelId,
       questions: questionEntries,
@@ -6977,6 +8118,14 @@ async function wakeParentForBackground(opts: {
       reason,
     })
   } finally {
+    if (turnHeartbeat) {
+      clearInterval(turnHeartbeat)
+      turnHeartbeat = undefined
+    }
+    if (wakeProgressTimer) {
+      clearInterval(wakeProgressTimer)
+      wakeProgressTimer = undefined
+    }
     if (token) releaseTurn(sessionId, token)
   }
 }
@@ -7260,6 +8409,30 @@ function thinkingCallPlan(
   return { effort, ...(wireEffort ? { wireEffort } : {}), maxTokens: baseMaxTokens }
 }
 
+/** 子 Agent 预算命中后写给用户看的原因：保留可核对用量，不把内部“硬停”术语直接抛出。 */
+function subAgentStopUserMessage(
+  stop: Pick<ExecutionStop, 'reason' | 'message'>,
+  usedTokens: number,
+  rounds: number,
+  maxDurationMs?: number,
+): string {
+  if (stop.reason === 'tokens') {
+    const usage = `已用 ${Math.max(0, usedTokens)} tokens / ${Math.max(1, rounds)} 轮`
+    if (usedTokens <= 0) {
+      return `子 Agent 未完成：可用预算连首轮输入都不够（${usage}），还没有产出可用结果。可以重试，或把任务拆小。`
+    }
+    return `子 Agent 未完成：执行预算不足（${usage}），已停止本轮。可以重试，或把任务拆小。`
+  }
+  if (stop.reason === 'duration') {
+    const seconds = Math.round(Math.max(0, Number(maxDurationMs) || 0) / 1000)
+    return `子 Agent 未完成：执行时长超过上限${seconds > 0 ? `（${seconds} 秒）` : ''}，已停止本轮。可以重试，或把任务拆小。`
+  }
+  if (stop.reason === 'rounds') {
+    return `子 Agent 未完成：可用轮次已用完（${Math.max(1, rounds)} 轮），还没形成最终结果。可以重试，或把任务拆小。`
+  }
+  return `子 Agent 未完成：${stop.message}。可以重试，或把任务拆小。`
+}
+
 /**
  * 对话 Agent 循环：模型可以多轮「思考 → 调工具 → 看结果 → 继续回答」，最多 4 轮工具调用。
  * 事件通过 emit 实时下发；最终文本、思考内容和工具轨迹一起落库，刷新后还能回看。
@@ -7276,6 +8449,8 @@ export async function runAgentTurn(opts: {
   reasoningEffort?: string
   /** 插件工具需要当前会话 id（例如钉卡片按 sessionId 找发卡对象） */
   sessionId?: string
+  /** 当前主 Agent 正在执行的 WorkTask；计划、事件和产物都挂到它上面。 */
+  workTaskId?: string
   /**
    * 渠道会话模型切换上下文。仅钉钉/飞书父 Agent 传入：
    * 工具只能改当前会话 model_id，且不暴露给网页模型选择器和子 Agent。
@@ -7287,6 +8462,12 @@ export async function runAgentTurn(opts: {
   signal?: AbortSignal
   /** 子 Agent 单次任务最多几个模型→工具循环；父 Agent 默认 4，子 Agent 可更长 */
   maxRounds?: number
+  /** 本回合最多几次工具调用；不传按 RuntimePolicy 的意图档默认值 */
+  maxToolCalls?: number
+  /** 本回合总墙钟预算；不传按 RuntimePolicy 的意图档默认值 */
+  maxDurationMs?: number
+  /** 意图档：普通对话/研究/工程/子 Agent；不传按 projectIntent 自动判 */
+  runtimeProfile?: 'chat' | 'research' | 'project' | 'agent'
   /** 独立验收员轮：额外下发 review.verdict，主 Agent 默认没有这个工具 */
   allowReviewTools?: boolean
   /** 每轮结束时保存长任务检查点；失败不阻断主流程 */
@@ -7312,6 +8493,13 @@ export async function runAgentTurn(opts: {
   turnId?: string
   /** 父 runId；子 Agent 必须指向派生它的父 run */
   parentRunId?: string
+  /**
+   * 根回合的 trace id。根回合不传时等于 runId；子 Agent 必须继承父回合的 traceId，
+   * 这样一条 trace 能串起 turn -> model / tool / plugin / agent。
+   */
+  traceId?: string
+  /** 父 span id；子 Agent 用它挂到父回合的 turn span 下。 */
+  traceParentSpanId?: string
   /** 运行树里的 Agent 标识与展示标题 */
   agentId?: string
   agentTitle?: string
@@ -7376,6 +8564,13 @@ export async function runAgentTurn(opts: {
    * 成功后再一次性下发，保证不会出现半截回答。网页默认关闭以保留流式体验。
    */
   bufferModelEvents?: boolean
+  /**
+   * 思考增量旁路：即使本轮开了 bufferModelEvents（失败时要丢掉半截输出），
+   * 也把 reasoning 实时交给调用方。后台唤醒轮用它把真实思考画进父任务卡。
+   */
+  onReasoningDelta?: (text: string) => void
+  /** 模型尝试失败、内容回滚时，清空已经旁路出去的思考。 */
+  onReasoningReset?: () => void
   /** 故障转移发生时通知调用方，用于提示用户并更新会话模型。 */
   onModelFailover?: (change: {
     fromModelId: string
@@ -7426,6 +8621,28 @@ export async function runAgentTurn(opts: {
   const { deps, actor, modelId, emit } = opts
   const runId = opts.runId ?? randomUUID()
   const depth = opts.depth ?? 0
+  // R3-2：根回合用 runId 作为 traceId；子 Agent 继承父回合 trace，不另起一条。
+  const traceId = opts.traceId ?? runId
+  if (depth === 0) {
+    startTrace(deps.db, {
+      traceId,
+      companyId: actor.subject.companyId,
+      rootRunId: runId,
+      sessionId: opts.sessionId ?? null,
+      userId: actor.person.id,
+      source: 'chat',
+      attrs: { modelId, depth },
+    })
+  }
+  const turnTraceSpanId = startSpan(deps.db, {
+    traceId,
+    parentSpanId: opts.traceParentSpanId ?? null,
+    runId,
+    kind: depth === 0 ? 'turn' : 'agent',
+    name: opts.agentTitle ?? (depth === 0 ? 'turn' : (opts.agentId ?? 'sub-agent')),
+    modelId,
+    attrs: { depth, parentRunId: opts.parentRunId ?? null },
+  })
   /**
    * 团队身份挂会话而不是挂单次 run：同一会话里前后几轮消息可以看到同一批子 Agent，
    * 空闲没任务的才会被注销。没有 sessionId（如定时任务）时退回按 run 隔离。
@@ -7445,8 +8662,13 @@ export async function runAgentTurn(opts: {
   let sessionRelease: (() => void) | null = null
   let runStatus: AgentRunStatus = 'succeeded'
   let runError: string | null = null
+  let runStopReason: string | null = null
+  let runPartial = false
   let promptTokens = 0
   let completionTokens = 0
+  let turnCostMicros = 0
+  let turnPriceVersion: string | null = null
+  let progressTimer: ReturnType<typeof setInterval> | null = null
   const run = startAgentRun(
     deps.db,
     {
@@ -7462,6 +8684,9 @@ export async function runAgentTurn(opts: {
     },
     opts.signal,
   )
+  // 根网页回合也必须落检查点；子 Agent 已由上层注入自己的保存逻辑，这里不覆盖。
+  const persistCheckpoint = opts.checkpoint
+    ?? ((state: unknown) => checkpointAgentRun(deps.db, runId, state))
   try {
     if (opts.sessionLockKey) {
       try {
@@ -7475,9 +8700,13 @@ export async function runAgentTurn(opts: {
     const turnResult = await runAgentTurnBody()
     if (turnResult?.partial) {
       runStatus = 'failed'
+      runStopReason = turnResult.stopReason ?? 'partial'
+      runPartial = true
       runError = turnResult.stopReason === 'max_rounds'
         ? '本轮达到最大执行轮次，未生成最终结论'
         : '本轮没有生成最终结论'
+    } else {
+      runStopReason = turnResult?.stopReason ?? null
     }
     return turnResult
   } catch (error) {
@@ -7485,8 +8714,29 @@ export async function runAgentTurn(opts: {
     runError = error instanceof Error ? error.message : 'Agent 执行失败'
     throw error
   } finally {
+    if (progressTimer) {
+      clearInterval(progressTimer)
+      progressTimer = null
+    }
     sessionRelease?.()
-    run.finish(runStatus, runError, promptTokens + completionTokens)
+    const traceStatus = runStatus === 'succeeded' ? 'ok' : runStatus === 'cancelled' ? 'cancelled' : 'error'
+    endSpan(deps.db, turnTraceSpanId, {
+      status: traceStatus,
+      errorClass: runStatus === 'cancelled' ? 'cancelled' : null,
+    })
+    if (depth === 0) {
+      finishTrace(deps.db, traceId, {
+        status: traceStatus,
+        inputTokens: promptTokens,
+        outputTokens: completionTokens,
+        costMicros: turnCostMicros,
+        errorClass: runStatus === 'cancelled' ? 'cancelled' : null,
+      })
+    }
+    run.finish(runStatus, runError, promptTokens + completionTokens, {
+      stopReason: runStopReason,
+      partial: runPartial,
+    })
     // 只有按 run 隔离的临时团队（如定时任务）在回合结束即注销；
     // 会话级团队保留身份，交给空闲超期自动注销，下一轮消息还能继续给同一个子 Agent 派活。
     if ((opts.depth ?? 0) === 0 && !opts.sessionId) team.clearTeam()
@@ -7697,6 +8947,42 @@ export async function runAgentTurn(opts: {
     /** 每一轮模型调用结束后才收一段思考；工具发生在哪一轮，就挂在哪一段后面。 */
     const reasoningSegments: AgentTimelineReasoningInput[] = []
     const timeline = () => buildAgentTimeline(reasoningSegments, traces, { maxReasoningChars: 8_000 })
+    /**
+     * 澄清是本回合的一个真实动作：它要进同一条时序思维链，而不是只发一个
+     * `clarify` 事件、让前端把回答气泡换成独立卡片。节点带上题号/总题数，
+     * 历史回放也能还原“AI 在这里停下来等用户作答”。
+     */
+    const withClarifyMode = (clarify: ClarifyRequest): ClarifyRequest => ({
+      ...clarify,
+      mode: quizRouteMode ? 'quiz' : 'guide',
+    })
+    const withClarifyTimeline = (clarify: ClarifyRequest): AgentTimelineItem[] => {
+      const base = timeline()
+      const total = Array.isArray(clarify.questions) && clarify.questions.length > 0
+        ? clarify.questions.length
+        : 1
+      const step = Math.min(total, Math.max(1, Number((clarify as ClarifyRequest & { index?: number }).index) + 1 || 1))
+      const question = String(clarify.question || clarify.questions?.[0]?.question || '').trim()
+      const quiz = clarify.mode === 'quiz'
+      return [
+        ...base,
+        {
+          kind: 'clarify',
+          id: `clarify-${base.length + 1}`,
+          seq: base.length + 1,
+          round: Math.max(0, rounds),
+          atMs: Math.max(0, Date.now() - bodyStartedAt),
+          answerOffset: 0,
+          text: total > 1 ? `第 ${step} / ${total} ${quiz ? '题' : '步'}：${question}` : question,
+          label: quiz ? '题组' : '引导',
+          state: 'pending',
+          step,
+          total,
+          mode: clarify.mode,
+        },
+      ]
+    }
+
     let stepSeq = 0
     let text = ''
     let reasoning = ''
@@ -7718,6 +9004,8 @@ export async function runAgentTurn(opts: {
     /** 同一轮里同一参数的 workspace.read 只允许生效一次，防止弱模型反复读同一文件空转。 */
     const repeatedReadCounts = new Map<string, number>()
     const repeatedDeniedToolCounts = new Map<string, number>()
+    /** 同一工具 + 同一参数 + 同一结果连续次数；第 3 次直接判原地打转。 */
+    const repeatedToolResultState = new Map<string, { signature: string; count: number }>()
     /**
      * 出题路由下模型常常先吐一整段“第 1 题…第 2 题…”再调用 ask_user。
      * 这段时间的正文不能实时下发，否则用户会先看到全部题面，后面再变卡片。
@@ -7781,28 +9069,81 @@ export async function runAgentTurn(opts: {
       /(项目|工程|开发|代码|脚本|构建|编译|测试|部署|启动|运行|服务|终端|命令行|依赖|安装|依赖包|npm|pnpm|yarn|git|报错|错误|bug|修复|前端|后端|接口|数据库|脚手架)/i.test(
         turnUserText,
       )
-    const maxRounds = Math.max(
-      1,
-      // 工程/运行意图不再被 32 轮硬截断；子 Agent 的工程任务按 2000 轮上限进入，
-      // 真正的停止条件仍是任务完成、任务总超时或用户取消。
-      Math.min(2_000, projectIntent ? Math.max(24, opts.maxRounds ?? 0) : (opts.maxRounds ?? 4)),
-    )
-
-    const turnTimeoutMs = Math.max(
-      5_000,
-      Number(
-        projectIntent
-          ? (deps.config.chatProjectTurnTimeoutMs ?? 30 * 60_000)
-          : (deps.config.chatTurnTimeoutMs ?? 180_000),
-      ) || 180_000,
-    )
+    const runtimeProfile = opts.runtimeProfile ?? (depth > 0 ? 'agent' : (projectIntent ? 'project' : 'chat'))
+    const configIntent = runtimeProfile === 'project'
+      ? {
+          maxToolCalls: deps.config.chatProjectTurnMaxToolCalls ?? 160,
+          maxDurationMs: deps.config.chatProjectTurnTimeoutMs ?? 1_800_000,
+          maxTokens: deps.config.chatProjectTurnMaxTokens
+            ? deps.config.chatProjectTurnMaxTokens
+            : undefined,
+          noProgressMs: deps.config.chatProjectNoProgressMs ?? 300_000,
+        }
+      : runtimeProfile === 'chat'
+        ? {
+            maxToolCalls: deps.config.chatTurnMaxToolCalls ?? 48,
+            maxDurationMs: deps.config.chatTurnTimeoutMs ?? 180_000,
+            maxTokens: deps.config.chatTurnMaxTokens ? deps.config.chatTurnMaxTokens : undefined,
+            firstTokenMs: deps.config.chatFirstTokenMs ?? 60_000,
+            noProgressMs: deps.config.chatNoProgressMs ?? 90_000,
+          }
+        : undefined
+    // 优先级：显式任务预算 > 岗位卡 > 意图档 > 系统默认；同名预算只收紧不放宽。
+    // 子 Agent 的岗位卡预算已经由调用方折算成 opts.maxRounds/maxTotalTokens，
+    // 这里作为显式层传入，避免被更宽的系统默认覆盖。
+    const runtimePolicy = resolveRuntimePolicy({
+      profile: runtimeProfile,
+      intent: configIntent,
+      explicit: {
+        maxRounds: opts.maxRounds,
+        maxToolCalls: opts.maxToolCalls,
+        maxDurationMs: opts.maxDurationMs,
+        maxTokens: opts.maxTotalTokens,
+        maxCost:
+          runtimeProfile === 'project'
+            ? deps.config.chatProjectTurnMaxCost || undefined
+            : deps.config.chatTurnMaxCost || undefined,
+      },
+    })
+    const maxRounds = runtimePolicy.maxRounds
+    const turnTimeoutMs = Math.max(5_000, runtimePolicy.maxDurationMs)
     const execution = createExecutionController({
       maxRounds,
       maxDurationMs: turnTimeoutMs,
-      maxToolCalls: Math.max(1, Number(deps.config.chatTurnMaxToolCalls) || 48),
-      maxReasoningCharsPerRound: Math.max(200, Number(deps.config.chatTurnMaxReasoningChars) || 4_000),
-      maxTokens: opts.maxTotalTokens,
+      maxToolCalls: Math.max(1, runtimePolicy.maxToolCalls),
+      maxReasoningCharsPerRound: Math.max(
+        200,
+        Number(deps.config.chatTurnMaxReasoningChars) || 4_000,
+      ),
+      maxTokens: runtimePolicy.maxTokens,
     })
+    // 进展时钟和总预算分开：总预算回答“最多做多久”，无进展回答“是不是卡住了”。
+    const progress = createProgressWatchdog({
+      firstTokenMs: runtimePolicy.firstTokenMs,
+      noProgressMs: runtimePolicy.noProgressMs,
+    })
+    let progressStop: string | null = null
+    // 默认 15 秒检查一次；测试/极端小阈值时按阈值的 1/4 收紧，但不低于 1 秒。
+    const progressTickMs = Math.max(
+      1_000,
+      Math.min(
+        15_000,
+        Math.floor(Math.min(runtimePolicy.firstTokenMs, runtimePolicy.noProgressMs) / 4),
+      ),
+    )
+    progressTimer = setInterval(() => {
+      const check = progress.check()
+      if (check.notice) {
+        emit({
+          type: 'status',
+          state: check.waitingFor === 'tool' ? 'waiting_tool' : 'waiting_model',
+          text: check.notice,
+        })
+      }
+      if (check.shouldStop) progressStop = check.stopReason
+    }, progressTickMs)
+    if (typeof progressTimer.unref === 'function') progressTimer.unref()
+    progress.start()
     let budgetStop: ExecutionStop | null = null
     let lastToolTextEnd = 0
     let lastRoundHadToolCalls = false
@@ -7816,6 +9157,29 @@ export async function runAgentTurn(opts: {
     for (let round = 0; round < maxRounds; round += 1) {
       budgetStop = execution.beginRound(round)
       if (budgetStop) break
+      if (progressStop) {
+        const snapshot = execution.snapshot()
+        budgetStop = {
+          reason: 'no_progress',
+          message: '长时间没有新的进展',
+          round: round + 1,
+          elapsedMs: snapshot.elapsedMs,
+          toolCalls: snapshot.toolCalls,
+        }
+        break
+      }
+      const routeProgress = progress.check()
+      if (routeProgress.shouldStop) {
+        budgetStop = {
+          reason: 'no_progress',
+          message: '长时间没有新的进展',
+          round: round + 1,
+          elapsedMs: routeProgress.elapsedMs,
+          toolCalls: execution.snapshot().toolCalls,
+        }
+        break
+      }
+      progress.touch('round_start')
       if (opts.signal?.aborted) {
         const abortError = new Error('用户停止了本轮回复')
         abortError.name = 'AbortError'
@@ -7853,6 +9217,13 @@ export async function runAgentTurn(opts: {
       )
       let result: CallResult | null | undefined
       let lastModelError: unknown = null
+      let lastCostBlocked: { estimatedCostMicros: number; maxCostMicros: number } | null = null
+      let acceptedModelPrice: ModelPrice | null = null
+      const companyQuota = loadQuota(deps.db, actor.subject.companyId, 'company', actor.subject.companyId)
+      const companyDayCost = companyQuota?.dailyCostMicros !== null
+        ? companyDayCostMicros(deps.db, actor.subject.companyId, dayNow())
+        : 0
+      const maxCostMicros = costYuanToMicros(runtimePolicy.maxCost)
       const roundTextBefore = text
       // 上一轮工具失败后，本轮模型很可能直接吐出“请再试一次”。先压住流式正文，
       // 确认它是要收口还是继续调用工具；收口则丢弃这段话并注入恢复指令。
@@ -7862,7 +9233,34 @@ export async function runAgentTurn(opts: {
       const holdStream = lastToolFailures.length > 0
       let publishHeldContent: ((chunk: string) => Promise<void>) | null = null
 
+      // R1：调用前粗估一次 Prompt 成本，已经明显放不下时不再发起模型调用。
+      // 精确 usage 仍以模型返回为准；这里只负责“明知超预算还继续打”的拦截。
+      if (runtimePolicy.maxTokens !== undefined) {
+        const estimatedPromptTokens = estimateTokens(JSON.stringify(messages))
+        if (promptTokens + completionTokens + estimatedPromptTokens >= runtimePolicy.maxTokens) {
+          budgetStop = {
+            reason: 'tokens',
+            message: '达到本任务 token 上限',
+            round: round + 1,
+            elapsedMs: execution.snapshot().elapsedMs,
+            toolCalls: execution.snapshot().toolCalls,
+          }
+          break
+        }
+      }
+
       for (const candidateId of candidateIds) {
+        const modelKey = breakerKey.model(candidateId, undefined, actor.subject.companyId)
+        const breakerDecision = runtimeBreaker.canAttempt(modelKey)
+        if (!breakerDecision.allowed) {
+          lastModelError = new EabError(EC.RATE_LIMITED, '该模型连续失败，正在熔断冷却', {
+            details: { modelId: candidateId, retryAfterMs: breakerDecision.retryAfterMs },
+          })
+          continue
+        }
+        progress.waitFor('model')
+        const attemptStartedAt = Date.now()
+        let attemptFirstTokenAt: number | null = null
         const attemptTextBefore = text
         const attemptReasoningBefore = reasoning
         let attemptEmitted = false
@@ -7871,12 +9269,17 @@ export async function runAgentTurn(opts: {
         const attemptQuizContentStart = quizSuppressedContent.length
         const bufferedEvents: ModelStreamEvent[] = []
         const publishEvent = (event: ModelStreamEvent): void => {
+          // 只有真实模型事件才算进展；空 token/心跳不会把看门狗骗过去。
+          if (event.type === 'content' || event.type === 'reasoning' || event.type === 'tool_delta') {
+            progress.touch(event.type)
+          }
           // 出题路由先把正文压住；如果模型最终没有 ask_user，再在收口时整体补发。
           if (quizRouteMode && event.type === 'content') {
             quizSuppressedContent += event.text
             return
           }
           attemptEmitted = true
+          if (event.type === 'reasoning' && event.text) opts.onReasoningDelta?.(event.text)
           if (opts.bufferModelEvents) bufferedEvents.push(event)
           else emit(event)
         }
@@ -7916,6 +9319,29 @@ export async function runAgentTurn(opts: {
             }).messages
         const candidateMessageTokens = candidateMessages.reduce((sum, message) => sum + messageTokens(message), 0)
         const candidatePromptTokens = candidateMessageTokens + candidateToolTokens
+        // 调用前成本闸：先按候选模型单价估「prompt + 本轮到输出上限」，
+        // 超过回合 maxCost 就不发请求；公司日成本上限同样在发请求前拦。
+        const candidatePrice = modelPriceOf(deps.db, actor.subject.companyId, candidateId)
+        const estimatedCostMicros = estimateCostMicros(candidatePromptTokens, callPlan.maxTokens, candidatePrice)
+        if (
+          exceedsTurnCostBudget({
+            spentCostMicros: turnCostMicros,
+            estimatedCostMicros,
+            maxCostMicros,
+          })
+        ) {
+          lastCostBlocked = { estimatedCostMicros, maxCostMicros: maxCostMicros ?? 0 }
+          continue
+        }
+        if (
+          companyQuota?.enabled
+          && companyQuota.mode === 'hard'
+          && companyQuota.dailyCostMicros !== null
+          && companyDayCost + estimatedCostMicros > companyQuota.dailyCostMicros
+        ) {
+          lastCostBlocked = { estimatedCostMicros, maxCostMicros: companyQuota.dailyCostMicros - companyDayCost }
+          continue
+        }
         if (candidatePromptTokens >= 40_000) {
           // 只记体积，不记内容：用于确认 109K prompt 到底花在历史、工具结果还是工具目录上。
           console.log(
@@ -7933,6 +9359,20 @@ export async function runAgentTurn(opts: {
             reason: lastModelError instanceof Error ? lastModelError.message : '模型暂时没有成功回复',
           })
         }
+        const modelTraceSpanId = startSpan(deps.db, {
+          traceId,
+          parentSpanId: turnTraceSpanId,
+          runId,
+          kind: 'model',
+          name: modelDisplayName(deps.db, actor.subject.companyId, candidateId),
+          modelId: candidateId,
+          attrs: {
+            round,
+            promptTokens: candidatePromptTokens,
+            maxOutputTokens: callPlan.maxTokens,
+            plugin: isPluginModelId(candidateId),
+          },
+        })
         const streamOptions = {
           tools,
           signal: opts.signal,
@@ -7942,6 +9382,9 @@ export async function runAgentTurn(opts: {
           ...(callPlan.wireEffort ? { reasoningWireEffort: callPlan.wireEffort } : {}),
           ...(callPlan.maxTokensCap ? { maxTokensCap: callPlan.maxTokensCap } : {}),
           onEvent: (event: ModelStreamEvent) => {
+            if (!attemptFirstTokenAt && (event.type === 'content' || event.type === 'reasoning')) {
+              attemptFirstTokenAt = Date.now()
+            }
             if (event.type === 'tool_delta') {
               // 工具参数增量只用于前端预览，不进入正文和工具轨迹。
               publishEvent(event)
@@ -7999,7 +9442,13 @@ export async function runAgentTurn(opts: {
             break
           }
           result = candidateResult
+          acceptedModelPrice = candidatePrice
+          endSpan(deps.db, modelTraceSpanId, {
+            status: 'ok',
+            ttftMs: attemptFirstTokenAt ? attemptFirstTokenAt - attemptStartedAt : null,
+          })
           sawModel = true
+          runtimeBreaker.noteSuccess(modelKey)
           activeProfile = candidateProfile
           activeMaxContext = candidateMaxContext
           activeMaxOutputTokens = callPlan.maxTokens
@@ -8029,6 +9478,8 @@ export async function runAgentTurn(opts: {
           if (opts.signal?.aborted) throw error
           text = attemptTextBefore
           reasoning = attemptReasoningBefore
+          // 失败尝试的思考已经通过旁路实时显示过，必须回滚，不能让用户看到上一个模型的半截思路。
+          opts.onReasoningReset?.()
           quizSuppressedContent = quizSuppressedContent.slice(0, attemptQuizContentStart)
           if (shouldMarkModelFailure(error) && isPluginModelId(candidateId)) {
             // 本地/自建供应商模型不把一次瞬时失败写进跨轮健康表：本轮已经通过
@@ -8040,6 +9491,13 @@ export async function runAgentTurn(opts: {
             )
           }
           failedModelIds.add(candidateId)
+          const errorClass = classifyRuntimeError(error, { kind: 'model' })
+          endSpan(deps.db, modelTraceSpanId, {
+            status: 'error',
+            errorClass: errorClass.category,
+            ttftMs: attemptFirstTokenAt ? attemptFirstTokenAt - attemptStartedAt : null,
+          })
+          runtimeBreaker.noteFailure(modelKey, errorClass.category)
           lastModelError = error
           // 模型连接超时会先静默十几秒，再换备用模型；阶段行要说明“不是卡死”，并继续计时。
           if (!opts.signal?.aborted && candidateIds.indexOf(candidateId) < candidateIds.length - 1) {
@@ -8051,6 +9509,16 @@ export async function runAgentTurn(opts: {
       }
 
       if (result === undefined) {
+        if (lastCostBlocked) {
+          budgetStop = {
+            reason: 'cost',
+            message: `达到本回合成本上限（预估 ${formatCostMicros(lastCostBlocked.estimatedCostMicros)}，可用 ${formatCostMicros(Math.max(0, lastCostBlocked.maxCostMicros))}）`,
+            round: round + 1,
+            elapsedMs: 0,
+            toolCalls: traces.filter((call) => call.status === 'done').length,
+          }
+          break
+        }
         if (!lastModelError) throw new EabError(EC.UPSTREAM, '当前没有可以调用的模型', {
           details: { modelIds: candidateIds },
         })
@@ -8076,6 +9544,10 @@ export async function runAgentTurn(opts: {
       }
       promptTokens += result.promptTokens
       completionTokens += result.completionTokens
+      if (acceptedModelPrice) {
+        turnCostMicros += estimateCostMicros(result.promptTokens, result.completionTokens, acceptedModelPrice)
+        turnPriceVersion = acceptedModelPrice.priceVersion ?? turnPriceVersion
+      }
       const tokenStop = execution.afterTokenUsage(promptTokens + completionTokens)
       if (tokenStop) {
         budgetStop = tokenStop
@@ -8147,17 +9619,19 @@ export async function runAgentTurn(opts: {
         if (directQuiz && directQuizFitsMode) {
           text = directQuiz.question
           reasoning = originalReasoning
-          emit({ type: 'clarify', clarify: directQuiz })
+          emit({ type: 'clarify', clarify: withClarifyMode(directQuiz) })
           return {
             runId,
             text: directQuiz.question,
             reasoning,
-            timeline: timeline(),
+            timeline: withClarifyTimeline(withClarifyMode(directQuiz)),
             toolCalls: traces,
             rounds,
             promptTokens,
             completionTokens,
-            clarify: directQuiz,
+            costMicros: turnCostMicros,
+            priceVersion: turnPriceVersion,
+            clarify: withClarifyMode(directQuiz),
             usedModelId: activeModelId,
             usedModelName: modelDisplayName(deps.db, actor.subject.companyId, activeModelId),
             fallbackFromModelId,
@@ -8168,17 +9642,19 @@ export async function runAgentTurn(opts: {
         if (choiceDecision) {
           text = choiceDecision.question
           reasoning = originalReasoning
-          emit({ type: 'clarify', clarify: choiceDecision })
+          emit({ type: 'clarify', clarify: withClarifyMode(choiceDecision) })
           return {
             runId,
             text: choiceDecision.question,
             reasoning,
-            timeline: timeline(),
+            timeline: withClarifyTimeline(withClarifyMode(choiceDecision)),
             toolCalls: traces,
             rounds,
             promptTokens,
             completionTokens,
-            clarify: choiceDecision,
+            costMicros: turnCostMicros,
+            priceVersion: turnPriceVersion,
+            clarify: withClarifyMode(choiceDecision),
             usedModelId: activeModelId,
             usedModelName: modelDisplayName(deps.db, actor.subject.companyId, activeModelId),
             fallbackFromModelId,
@@ -8246,17 +9722,19 @@ export async function runAgentTurn(opts: {
             if (clarify) {
               const clarifyWithIntro = withClarifyIntro(clarify, originalText)
               text = clarifyWithIntro.question
-              emit({ type: 'clarify', clarify: clarifyWithIntro })
+              emit({ type: 'clarify', clarify: withClarifyMode(clarifyWithIntro) })
               return {
                 runId,
                 text: clarifyWithIntro.question,
                 reasoning: originalReasoning,
-                timeline: timeline(),
+                timeline: withClarifyTimeline(withClarifyMode(clarifyWithIntro)),
                 toolCalls: traces,
                 rounds,
                 promptTokens,
                 completionTokens,
-                clarify: clarifyWithIntro,
+                costMicros: turnCostMicros,
+                priceVersion: turnPriceVersion,
+                clarify: withClarifyMode(clarifyWithIntro),
                 usedModelId: activeModelId,
                 usedModelName: modelDisplayName(deps.db, actor.subject.companyId, activeModelId),
                 fallbackFromModelId,
@@ -8276,17 +9754,19 @@ export async function runAgentTurn(opts: {
         if (fallback?.question) {
           text = fallback.question
           reasoning = originalReasoning
-          emit({ type: 'clarify', clarify: fallback })
+          emit({ type: 'clarify', clarify: withClarifyMode(fallback) })
           return {
             runId,
             text: fallback.question,
             reasoning,
-            timeline: timeline(),
+            timeline: withClarifyTimeline(withClarifyMode(fallback)),
             toolCalls: traces,
             rounds,
             promptTokens,
             completionTokens,
-            clarify: fallback,
+            costMicros: turnCostMicros,
+            priceVersion: turnPriceVersion,
+            clarify: withClarifyMode(fallback),
             usedModelId: activeModelId,
             usedModelName: modelDisplayName(deps.db, actor.subject.companyId, activeModelId),
             fallbackFromModelId,
@@ -8371,17 +9851,19 @@ export async function runAgentTurn(opts: {
         const clarify = parseClarifyRequest(parseToolArgs(clarifyCall.function.arguments))
         if (clarify) {
           const clarifyWithIntro = withClarifyIntro(clarify, result.text)
-          emit({ type: 'clarify', clarify: clarifyWithIntro })
+          emit({ type: 'clarify', clarify: withClarifyMode(clarifyWithIntro) })
           return {
             runId,
             text: clarifyWithIntro.question,
             reasoning,
-            timeline: timeline(),
+            timeline: withClarifyTimeline(withClarifyMode(clarifyWithIntro)),
             toolCalls: traces,
             rounds,
             promptTokens,
             completionTokens,
-            clarify: clarifyWithIntro,
+            costMicros: turnCostMicros,
+            priceVersion: turnPriceVersion,
+            clarify: withClarifyMode(clarifyWithIntro),
             usedModelId: activeModelId,
             usedModelName: modelDisplayName(deps.db, actor.subject.companyId, activeModelId),
             fallbackFromModelId,
@@ -8395,17 +9877,19 @@ export async function runAgentTurn(opts: {
             ? fallbackClarify(invalidText)
             : null
         if (invalidClarify) {
-          emit({ type: 'clarify', clarify: invalidClarify })
+          emit({ type: 'clarify', clarify: withClarifyMode(invalidClarify) })
           return {
             runId,
             text: invalidClarify.question,
             reasoning,
-            timeline: timeline(),
+            timeline: withClarifyTimeline(withClarifyMode(invalidClarify)),
             toolCalls: traces,
             rounds,
             promptTokens,
             completionTokens,
-            clarify: invalidClarify,
+            costMicros: turnCostMicros,
+            priceVersion: turnPriceVersion,
+            clarify: withClarifyMode(invalidClarify),
             usedModelId: activeModelId,
             usedModelName: modelDisplayName(deps.db, actor.subject.companyId, activeModelId),
             fallbackFromModelId,
@@ -8421,6 +9905,8 @@ export async function runAgentTurn(opts: {
           rounds,
           promptTokens,
           completionTokens,
+          costMicros: turnCostMicros,
+          priceVersion: turnPriceVersion,
           usedModelId: activeModelId,
           usedModelName: modelDisplayName(deps.db, actor.subject.companyId, activeModelId),
           fallbackFromModelId,
@@ -8429,6 +9915,34 @@ export async function runAgentTurn(opts: {
 
     messages.push({ role: 'assistant', content: result.text ?? '', tool_calls: calls })
     const failuresThisRound: Array<{ toolId: string; error: string }> = []
+    // 每完成一步就落检查点：进程在工具中途被杀时，恢复流程至少知道停在哪个回合。
+    const writeRoundCheckpoint = (): void => {
+      persistCheckpoint({
+        round: round + 1,
+        maxRounds,
+        turnId,
+        text: text.slice(-4_000),
+        pendingQuestion: pendingParentQuestion,
+        system: String(
+          messages.find((message) => message.role === 'system')?.content ?? '',
+        ).slice(0, 6_000),
+        prompt: String(
+          messages.find((message) => message.role === 'user')?.content ?? '',
+        ).slice(0, 6_000),
+        messages: messages.slice(-12).map((message) => ({
+          role: message.role,
+          content: typeof message.content === 'string'
+            ? message.content.slice(0, 1_500)
+            : JSON.stringify(message.content).slice(0, 1_500),
+          tool_call_id: message.tool_call_id,
+          tool_calls: message.tool_calls?.map((call) => ({
+            id: call.id,
+            type: call.type,
+            function: { name: call.function.name, arguments: call.function.arguments.slice(0, 1_000) },
+          })),
+        })),
+      })
+    }
     for (const call of calls) {
       const functionName = call.function.name
       const def = resolveToolByFunctionName(functionName)
@@ -8445,6 +9959,7 @@ export async function runAgentTurn(opts: {
       const toolName = def?.name
         ?? pluginTool?.name
         ?? (mcpTool ? `${mcpTool.tool.name}（${mcpTool.server.name}）` : functionName)
+      progress.waitFor('tool')
       const args = normalizeToolArgs(
         functionName,
         parseToolArgs(call.function.arguments),
@@ -8457,10 +9972,10 @@ export async function runAgentTurn(opts: {
         if (!asked) (args as { query?: string }).query = currentQuestion
         else if (!asked.includes(currentQuestion)) (args as { query?: string }).query = `${currentQuestion} ${asked}`
       }
-      const traceId = `${round + 1}-${call.id}`
+      const callTraceId = `${round + 1}-${call.id}`
       const started = Date.now()
       const trace: AgentToolTrace = {
-        id: traceId,
+        id: callTraceId,
         name: toolName,
         toolId,
         args,
@@ -8472,7 +9987,23 @@ export async function runAgentTurn(opts: {
         answerOffset: text.length,
       }
       traces.push(trace)
-      emit({ type: 'tool', id: traceId, name: toolName, toolId, args })
+      emit({ type: 'tool', id: callTraceId, name: toolName, toolId, args })
+      const stepEffectScope = def && (def.id.startsWith('a2a.') || def.id.startsWith('web.') || def.id === 'browser')
+        ? 'external'
+        : def && (def.concurrency !== 'write' && def.concurrency !== 'exclusive')
+          ? 'read'
+          : 'write'
+      const stepStartedAt = Date.now()
+      const stepId = beginAgentStep(deps.db, {
+        runId,
+        seq: stepSeq,
+        kind: 'tool',
+        toolId,
+        name: toolName,
+        status: 'running',
+        args,
+        effectScope: def ? stepEffectScope : null,
+      })
       let payload: unknown
       let toolPayloadFailure = ''
       try {
@@ -8570,7 +10101,11 @@ export async function runAgentTurn(opts: {
             concurrency: Number(args.concurrency ?? 3),
           })
         } else if (functionName === 'agent_spawn') {
-          const tasks = parseSubAgentTasks(args.tasks)
+          const tasks = parseSubAgentTasks(args.tasks, {
+            maxTokens: deps.config.agentMinTaskTokens ?? 8_000,
+            maxDurationMs: deps.config.agentMinTaskDurationMs ?? 120_000,
+            maxRounds: deps.config.agentMinTaskRounds ?? 4,
+          })
           // 网页前台不允许等待：无论模型是否显式写 background，都按后台派发处理。
           const background =
             args.background === true
@@ -8592,6 +10127,8 @@ export async function runAgentTurn(opts: {
               desktopDeviceId: opts.desktopDeviceId,
               signal: opts.signal,
               tasks,
+              traceId,
+              traceParentSpanId: turnTraceSpanId,
             })
             if (depth === 0) backgroundSpawned = true
           } else {
@@ -8610,6 +10147,8 @@ export async function runAgentTurn(opts: {
               desktopDeviceId: opts.desktopDeviceId,
               signal: opts.signal,
               tasks,
+              traceId,
+              traceParentSpanId: turnTraceSpanId,
               emit: (event) => emit(event),
             })
           }
@@ -8725,6 +10264,8 @@ export async function runAgentTurn(opts: {
               desktopDeviceId: opts.desktopDeviceId,
               signal: opts.signal,
               tasks: [reviveTask],
+              traceId,
+              traceParentSpanId: turnTraceSpanId,
             })
             // 网页前台不再等子 Agent：本轮直接收口成“已派活”，完成/失败由后台唤醒
             // 继续汇总。否则一次慢任务会让界面停在“工具调用中 · 执行中”好几分钟。
@@ -8789,6 +10330,8 @@ export async function runAgentTurn(opts: {
                 desktopDeviceId: opts.desktopDeviceId,
                 signal: opts.signal,
                 tasks: [reviveTask],
+                traceId,
+                traceParentSpanId: turnTraceSpanId,
                 emit: (event) => emit(event),
               })
               payload = spawned
@@ -8907,6 +10450,8 @@ export async function runAgentTurn(opts: {
                 desktopDeviceId: opts.desktopDeviceId,
                 signal: opts.signal,
                 tasks: [resumeTask],
+                traceId,
+                traceParentSpanId: turnTraceSpanId,
               })),
               resumed: true,
               fromTaskId: latestTask.id,
@@ -8929,6 +10474,8 @@ export async function runAgentTurn(opts: {
                 desktopDeviceId: opts.desktopDeviceId,
                 signal: opts.signal,
                 tasks: [resumeTask],
+                traceId,
+                traceParentSpanId: turnTraceSpanId,
                 emit: (event) => emit(event),
               })),
             }
@@ -9182,10 +10729,13 @@ export async function runAgentTurn(opts: {
               signal: opts.signal,
               turnId,
               traceId: runId,
+              runtimeTraceId: traceId,
+              traceParentId: turnTraceSpanId,
               activeFile: opts.activeFile,
               desktopDeviceId: opts.desktopDeviceId,
               desktopOrigin: opts.desktopOrigin === true,
               agentTaskId: opts.agentTaskId,
+              workTaskId: opts.workTaskId,
               agentTeam: team,
               approval: opts.approvalMode,
               messageId: opts.messageId,
@@ -9251,6 +10801,10 @@ export async function runAgentTurn(opts: {
               maxConcurrent: deps.config.pluginToolMaxConcurrent ?? 4,
               timeoutMs: deps.config.pluginToolTimeoutMs ?? 60_000,
               signal: opts.signal,
+              db: deps.db,
+              traceId,
+              parentSpanId: turnTraceSpanId,
+              runId,
             },
           )
           if (payload === undefined || payload === null) payload = { ok: true }
@@ -9329,17 +10883,26 @@ export async function runAgentTurn(opts: {
         }
       }
       trace.durationMs = Date.now() - started
-      recordAgentStep(deps.db, {
-        runId,
-        seq: stepSeq,
-        kind: 'tool',
-        toolId,
-        name: toolName,
-        status: trace.status === 'done' ? 'done' : 'error',
-        args,
-        resultSummary: trace.summary,
-        durationMs: trace.durationMs,
-      })
+      if (stepId) {
+        finishAgentStep(deps.db, stepId, {
+          status: trace.status === 'done' ? 'done' : 'error',
+          resultSummary: trace.summary,
+          outputRef: toolOutputRef(payload),
+          durationMs: Date.now() - stepStartedAt,
+        })
+      } else {
+        recordAgentStep(deps.db, {
+          runId,
+          seq: stepSeq,
+          kind: 'tool',
+          toolId,
+          name: toolName,
+          status: trace.status === 'done' ? 'done' : 'error',
+          args,
+          resultSummary: trace.summary,
+          durationMs: trace.durationMs,
+        })
+      }
       stepSeq += 1
       const rowStats = trace.status === 'done' && !toolPayloadFailure && payload ? summarizeRowStats(payload) : null
       if (trace.status === 'done' && !toolPayloadFailure && payload) {
@@ -9391,7 +10954,7 @@ export async function runAgentTurn(opts: {
       trace.batch = savedBatch ?? undefined
       emit({
         type: 'tool_result',
-        id: traceId,
+        id: callTraceId,
         status: trace.status === 'done' ? 'done' : 'error',
         summary: trace.summary,
         durationMs: trace.durationMs,
@@ -9399,6 +10962,7 @@ export async function runAgentTurn(opts: {
         ...(trace.batch ? { batch: trace.batch } : {}),
         ...(trace.view ? { view: trace.view } : {}),
       })
+      progress.touch('tool_result')
       if (
         trace.status === 'done'
         && (toolId === 'plan.write' || toolId === 'plan.step')
@@ -9518,11 +11082,36 @@ export async function runAgentTurn(opts: {
           failuresThisRound.push({ toolId, error: '重复读取被拒绝：你已经用相同参数读过这个文件，结果不会变化。请直接修改文件或运行验证，不要再读同一文件。' })
         }
       }
+      // 同一工具 + 同一参数 + 同一结果连续 3 次，说明不是“再查一下”，而是原地打转。
+      // 这条规则不只看工程验收：所有工具都算，读写都一样，避免换一个工具继续空转。
+      const writeLikeTool = def?.concurrency === 'write' || def?.concurrency === 'exclusive'
+      if (!writeLikeTool) {
+        const resultSignature = createHash('sha1')
+          .update(String(trace.status))
+          .update('|')
+          .update(JSON.stringify(args))
+          .update('|')
+          .update(trace.status === 'done' ? JSON.stringify(payload ?? null).slice(0, 8_000) : injectedToolText.slice(-8_000))
+          .digest('hex')
+          .slice(0, 16)
+        const previousRepeat = repeatedToolResultState.get(toolId)
+        const nextRepeat = previousRepeat?.signature === resultSignature
+          ? { signature: resultSignature, count: previousRepeat.count + 1 }
+          : { signature: resultSignature, count: 1 }
+        repeatedToolResultState.set(toolId, nextRepeat)
+        if (nextRepeat.count >= 3) {
+          const stopText = `同一工具「${toolName}」已用相同参数连续 3 次得到相同结果，停止原地打转。请换一种思路、换参数或换工具；如果换不了，直接说明卡点，不要继续重复调用。`
+          injectedToolText = toolResultBoundary + stopText
+          failuresThisRound.push({ toolId, error: stopText })
+        }
+      }
       messages.push({
         role: 'tool',
         tool_call_id: call.id,
         content: injectedToolText,
       })
+      // 每个工具结果落一次检查点；即使下一步模型调用卡死，重启后也能从工具后继续。
+      writeRoundCheckpoint()
     }
     lastToolFailures = failuresThisRound
     // 以这里为界，后面的正文才算“工具完成后的最终回答”。工具前的正文只是过程说明。
@@ -9534,33 +11123,7 @@ export async function runAgentTurn(opts: {
       break
     }
     // 子 Agent 已经提出问题：不要再用这个问题去调一次模型，直接结束本轮交给父 Agent。
-    if (opts.checkpoint) {
-      opts.checkpoint({
-        round: round + 1,
-        maxRounds,
-        turnId,
-        text: text.slice(-4_000),
-        pendingQuestion: pendingParentQuestion,
-        system: String(
-          messages.find((message) => message.role === 'system')?.content ?? '',
-        ).slice(0, 6_000),
-        prompt: String(
-          messages.find((message) => message.role === 'user')?.content ?? '',
-        ).slice(0, 6_000),
-        messages: messages.slice(-12).map((message) => ({
-          role: message.role,
-          content: typeof message.content === 'string'
-            ? message.content.slice(0, 1_500)
-            : JSON.stringify(message.content).slice(0, 1_500),
-          tool_call_id: message.tool_call_id,
-          tool_calls: message.tool_calls?.map((call) => ({
-            id: call.id,
-            type: call.type,
-            function: { name: call.function.name, arguments: call.function.arguments.slice(0, 1_000) },
-          })),
-        })),
-      })
-    }
+    writeRoundCheckpoint()
     if (pendingParentQuestion) break
     // 已经成功后台派发：前台任务到此为止，不再为了一句确认再调一次模型；
     // 直接返回固定确认语，子 Agent 完成/失败会通过后台唤醒汇总。
@@ -9575,10 +11138,23 @@ export async function runAgentTurn(opts: {
       finalAnswerOverride = String(lastProgress?.text || text).trim()
       break
     }
+    progress.touch('tools_complete')
   }
 
     // 命中执行预算时不再补收尾模型调用：那正是“继续空转”。把已有正文和
     // 可核对的工具结果收成一句明确的部分答复。
+    if (!budgetStop) {
+      const afterTools = progress.check()
+      if (afterTools.shouldStop) {
+        budgetStop = {
+          reason: 'no_progress',
+          message: '长时间没有新的进展',
+          round: Math.max(1, rounds),
+          elapsedMs: afterTools.elapsedMs,
+          toolCalls: execution.snapshot().toolCalls,
+        }
+      }
+    }
     if (budgetStop) {
       const notice = executionStopNotice(budgetStop, traces.filter((call) => call.status === 'done').length)
       const finalTail = text.slice(lastToolTextEnd).trim()
@@ -9639,6 +11215,7 @@ export async function runAgentTurn(opts: {
         ...(finalizePlan.wireEffort ? { reasoningWireEffort: finalizePlan.wireEffort } : {}),
         ...(finalizePlan.maxTokensCap ? { maxTokensCap: finalizePlan.maxTokensCap } : {}),
         onEvent: (event) => {
+          if (event.type === 'content' || event.type === 'reasoning') progress.touch('finalize')
           if (event.type === 'reasoning') emit({ type: 'reasoning', text: event.text })
           else if (event.type === 'content') {
             finalizeContentStreamed = true
@@ -9646,6 +11223,7 @@ export async function runAgentTurn(opts: {
           }
         },
       }
+      progress.waitFor('model')
       emit({ type: 'phase', phase: 'finalize', text: '工具已执行完 · 正在生成结论' })
       const callFinalize = async (gateMessage: string | null) => {
         const base = gateMessage
@@ -9731,6 +11309,8 @@ export async function runAgentTurn(opts: {
         rounds,
         promptTokens,
         completionTokens,
+        costMicros: turnCostMicros,
+        priceVersion: turnPriceVersion,
         question: pendingParentQuestion,
         usedModelId: activeModelId,
         usedModelName: modelDisplayName(deps.db, actor.subject.companyId, activeModelId),
@@ -9738,7 +11318,10 @@ export async function runAgentTurn(opts: {
       }
     }
 
-  if (!sawModel) return null
+  // 调用前预算/看门狗可能在首个模型调用之前就停止；这种“没有调模型但确有
+  // 明确停止原因”的回合仍要把 budgetStop 交回上层，不能退化成 null 让调用方
+  // 误以为没有发生任何事。
+  if (!sawModel && !budgetStop) return null
   flushQuizSuppressedContent()
   return {
     runId,
@@ -9749,14 +11332,248 @@ export async function runAgentTurn(opts: {
     rounds,
     promptTokens,
     completionTokens,
+    costMicros: turnCostMicros,
+    priceVersion: turnPriceVersion,
     partial: partialRun,
     stopReason: partialStopReason ?? undefined,
     usedModelId: activeModelId,
     usedModelName: modelDisplayName(deps.db, actor.subject.companyId, activeModelId),
     fallbackFromModelId,
     budgetStop: budgetStop ?? undefined,
+    runtimePolicy,
   }
   }
+}
+
+export function resumeMessagesFromCheckpoint(state: Record<string, unknown>): LlmMessage[] {
+  const raw = Array.isArray(state.messages) ? state.messages : []
+  const messages: LlmMessage[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const record = item as Record<string, unknown>
+    const role = String(record.role ?? '')
+    if (role !== 'system' && role !== 'user' && role !== 'assistant' && role !== 'tool') continue
+    const toolCalls = Array.isArray(record.tool_calls)
+      ? record.tool_calls.flatMap((call) => {
+          if (!call || typeof call !== 'object') return []
+          const rawCall = call as Record<string, unknown>
+          const fn = rawCall.function && typeof rawCall.function === 'object'
+            ? rawCall.function as Record<string, unknown>
+            : {}
+          const id = String(rawCall.id ?? '')
+          const name = String(fn.name ?? '')
+          if (!id || !name) return []
+          const argsText = String(fn.arguments ?? '{}')
+          let safeArgs = argsText
+          try {
+            const parsed = JSON.parse(argsText)
+            safeArgs = JSON.stringify(parsed)
+          } catch {
+            // 检查点只存 1000 字，长参数可能被截断；保留调用名，参数用空对象占位，
+            // 已有工具结果仍在历史里，模型只需要继续下一步，不会拿截断的 JSON 去执行。
+            safeArgs = '{}'
+          }
+          return [{
+            id,
+            type: 'function' as const,
+            function: { name, arguments: safeArgs },
+          }]
+        })
+      : undefined
+    messages.push({
+      role: role as LlmMessage['role'],
+      content: String(record.content ?? ''),
+      tool_call_id: record.tool_call_id ? String(record.tool_call_id) : undefined,
+      tool_calls: toolCalls?.length ? toolCalls : undefined,
+    })
+  }
+  // 最后一个 assistant 只写了工具调用、还没拿到结果时，不能原样回放，
+  // 否则模型会看到一条没有 tool 响应的 tool_calls。丢弃它，让模型重新决定这一步。
+  const last = messages[messages.length - 1]
+  if (last?.role === 'assistant' && last.tool_calls?.length) messages.pop()
+  messages.push({
+    role: 'user',
+    content: '上一轮在服务重启时中断。请从检查点继续完成原任务；已经成功的步骤不要重复执行，写操作前先确认当前状态。',
+  })
+  return messages
+}
+
+/**
+ * R2 边界：服务启动后从检查点接上被中断的根网页回合。
+ *
+ * 只处理 stop_reason=streaming、checkpoint_seq>0 且没有最终答案的根 run。
+ * 审批中 / 工具写操作未收口 / 非可续跑状态已经在 sweep 阶段分好类，不在这里猜。
+ * 续跑写一条普通 assistant 消息，不伪装成用户重新发言；没有 SSE 观众时也能在刷新后看到。
+ */
+export async function resumeInterruptedChatRuns(deps: ServerDeps, limit = 10): Promise<number> {
+  if (deps.config.multiInstance) return 0
+  const candidates = deps.db.prepare(
+    `SELECT r.id, r.company_id, r.user_id, r.session_id, r.model_id,
+            r.resume_state_json, r.resume_attempts, r.checkpoint_seq,
+            s.space_kind, s.space_id, s.model_id AS session_model_id, s.title
+       FROM agent_runs r
+       JOIN chat_sessions s ON s.id = r.session_id
+      WHERE r.parent_run_id IS NULL
+        AND r.status = 'interrupted'
+        AND r.stop_reason = 'streaming'
+        AND r.checkpoint_seq > 0
+        AND r.resume_attempts = 0
+        AND r.resume_state_json IS NOT NULL
+        AND s.deleted_at IS NULL
+      ORDER BY COALESCE(r.ended_at, r.started_at) ASC
+      LIMIT ?`,
+  ).all(limit) as unknown as Array<{
+    id: string
+    company_id: string
+    user_id: string
+    session_id: string
+    model_id: string | null
+    resume_state_json: string | null
+    resume_attempts: number
+    checkpoint_seq: number
+    space_kind: string | null
+    space_id: string | null
+    session_model_id: string | null
+    title: string
+  }>
+
+  let resumed = 0
+  for (const row of candidates) {
+    // 先占位再执行：即使续跑进程再次被杀，也不会在下次启动时无限重复同一条。
+    const claim = deps.db.prepare(
+      `UPDATE agent_runs SET resume_attempts = resume_attempts + 1, resumed_at = ?
+        WHERE id = ? AND resume_attempts = 0`,
+    ).run(Date.now(), row.id)
+    if (Number(claim.changes) !== 1) continue
+
+    const appendNotice = (text: string, extra: Record<string, unknown> = {}): void => {
+      const messageId = randomUUID()
+      deps.db.prepare(
+        `INSERT INTO chat_messages
+           (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
+         VALUES (?, ?, ?, ?, 'assistant', ?, ?, NULL, ?, ?)`,
+      ).run(
+        messageId,
+        row.company_id,
+        row.session_id,
+        row.user_id,
+        text,
+        row.model_id ?? row.session_model_id,
+        JSON.stringify({
+          channel: 'web',
+          runtimeResumed: true,
+          resumedFromRunId: row.id,
+          checkpointSeq: row.checkpoint_seq,
+          ...extra,
+        }),
+        Date.now(),
+      )
+      deps.db.prepare(
+        'UPDATE chat_sessions SET last_message_at = ?, updated_at = ? WHERE id = ?',
+      ).run(Date.now(), Date.now(), row.session_id)
+    }
+
+    if (row.space_kind === 'local') {
+      appendNotice('这一轮属于桌面项目，服务端不能代替桌面操作。请打开桌面端后继续这个会话。', {
+        resumeStatus: 'skipped_local_space',
+      })
+      continue
+    }
+    const modelId = row.model_id ?? row.session_model_id
+    if (!modelId) {
+      appendNotice('检查点已保留，但原模型已不可用，无法自动续跑。请在本会话里重新发送一次。', {
+        resumeStatus: 'skipped_model_missing',
+      })
+      continue
+    }
+    let state: Record<string, unknown>
+    try {
+      const parsed = JSON.parse(String(row.resume_state_json ?? '{}'))
+      state = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {}
+    } catch {
+      appendNotice('检查点内容已损坏，无法自动续跑。请重新发送一次。', { resumeStatus: 'skipped_bad_checkpoint' })
+      continue
+    }
+    let messages = resumeMessagesFromCheckpoint(state)
+    if (messages.length <= 1) {
+      appendNotice('检查点里没有可恢复的对话内容，请重新发送一次。', { resumeStatus: 'skipped_empty_checkpoint' })
+      continue
+    }
+    const person = findActivePerson(deps.db, row.user_id)
+    if (!person) {
+      appendNotice('原发起人当前不是启用状态，自动续跑已跳过。', { resumeStatus: 'skipped_user_inactive' })
+      continue
+    }
+    const actor = actorFor(deps.db, person)
+    const space: ActiveSpace = row.space_kind === 'cloud' ? { kind: 'cloud' } : { kind: 'none' }
+    try {
+      const result = await runAgentTurn({
+        deps,
+        actor,
+        modelId,
+        messages,
+        sessionId: row.session_id,
+        space,
+        approvalMode: 'defer',
+        emit: () => {},
+        hasUserAttachments: false,
+        hasBatchAttachments: false,
+        hasConversationReferences: false,
+        allowAgentWait: false,
+        // 启动续跑没有浏览器观众；审批需要用户处理时只生成待办，不阻塞在这里。
+        onToolApprovalPending: () => true,
+      })
+      if (!result?.text) {
+        appendNotice('已从检查点继续，但这一轮没有生成最终答案。请打开会话查看执行记录。', {
+          resumeStatus: 'empty_answer',
+          runId: result?.runId,
+        })
+      } else {
+        appendNotice(
+          result.partial ? `${result.text}\n\n（本轮未完全结束，可继续追问。）` : result.text,
+          {
+            resumeStatus: 'continued',
+            runId: result.runId,
+            partial: result.partial === true,
+            stopReason: result.stopReason ?? null,
+            timeline: result.timeline ?? [],
+            toolCalls: tracesForStorage(result.toolCalls ?? []),
+            tokens: { prompt: result.promptTokens, completion: result.completionTokens },
+          },
+        )
+      }
+      if (result?.runId) {
+        deps.db.prepare('UPDATE agent_runs SET resumed_from = ? WHERE id = ?').run(row.id, result.runId)
+      }
+      resumed += 1
+    } catch (error) {
+      appendNotice(
+        `自动续跑失败：${error instanceof Error ? error.message : '未知错误'}。请打开会话后重新发送。`,
+        { resumeStatus: 'failed', error: error instanceof Error ? error.message : String(error) },
+      )
+    }
+  }
+  return resumed
+}
+
+/**
+ * 会话列表变化只发“失效通知”，由各客户端重拉权威快照。
+ * 不在事件里携带标题、项目名或消息正文，避免个人数据跟着广播走。
+ */
+function publishSessionListEvent(
+  companyId: string,
+  userId: string,
+  sessionId: string,
+  action: 'created' | 'updated' | 'deleted' | 'read',
+): void {
+  publishChatEvent({
+    type: 'session',
+    companyId,
+    userId,
+    sessionId,
+    action,
+    occurredAt: Date.now(),
+  })
 }
 
 export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void {
@@ -9803,6 +11620,22 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
    * 只有拥有 approval:decide 的员工能点；普通员工点击会得到 403，
    * 前端提示「让管理员处理」。控制台仍是同一张 approvals 表，两边状态一致。
    */
+  /**
+   * 恢复审批卡：会话打开时按当前用户拉一次未过期的待审批。
+   * 服务重启、页面刷新、换设备都不会让审批卡消失；审批权限仍在 decide 接口校验。
+   */
+  app.get<{ Params: { id: string } }>(
+    '/api/chat/sessions/:id/tool-approvals',
+    async (req) => {
+      const { subject } = resolveActor(deps.db, deps.config, req, deps.companyId)
+      const sessionId = String(req.params.id ?? '')
+      if (!sessionId) throw new EabError(EC.VALIDATION, '缺少会话 id')
+      return ok({
+        approvals: listPendingToolApprovalsForSession(deps.db, subject, sessionId),
+      })
+    },
+  )
+
   app.post<{ Params: { id: string }; Body: { decision?: string; reason?: string } }>(
     '/api/chat/tool-approvals/:id/decide',
     async (req) => {
@@ -9875,6 +11708,16 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const targetUser = row.requester_user_id
     const targetSession = typeof payload.sessionId === 'string' ? payload.sessionId : ''
     const targetMessage = typeof payload.messageId === 'string' ? payload.messageId : ''
+    // 审批卡可以从重启后的页面重新画出来，但原回合的执行上下文已经结束。
+    // 这时候点“允许”只代表审批记录通过，不能假装命令还会在终端执行。
+    const originRunId = typeof payload.runId === 'string' ? payload.runId : ''
+    let orphaned = false
+    if (originRunId) {
+      const origin = deps.db.prepare('SELECT status FROM agent_runs WHERE id = ?').get(originRunId) as
+        | { status: string }
+        | undefined
+      orphaned = !origin || origin.status !== 'running'
+    }
     if (targetUser && targetSession && targetMessage) {
       publishChatEvent({
         type: 'approval',
@@ -9894,7 +11737,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         },
       })
     }
-    return ok({ id: row.id, status: decision })
+    return ok({ id: row.id, status: decision, orphaned: decision === 'approved' && orphaned })
     },
   )
 
@@ -10124,6 +11967,13 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
           limit: 50,
         })
     const rows = page.sessions as unknown as SessionRow[]
+    // 左侧历史只认会话，任务只是会话上的执行摘要；不要另起一套任务列表。
+    const workTaskSummaries = getWorkTaskSessionSummaries(
+      deps.db,
+      actor.subject.companyId,
+      actor.person.id,
+      rows.map((row) => row.id),
+    )
     // 左侧对话列表只展示真正发过用户消息的会话：预创建的空会话、
     // 历史遗留的无消息会话都先隐藏，等首条消息落库后才出现。
     const visibleIds = new Set<string>()
@@ -10147,6 +11997,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         const projectDeviceOnline = project
           ? Boolean(project.deviceId && deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, project.deviceId))
           : null
+        const environment = sessionEnvironmentOf(row)
         return {
           id: row.id,
           title: row.title,
@@ -10156,7 +12007,13 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
           spaceId: kind === 'local' ? row.space_id ?? null : null,
           projectName: project?.name ?? null,
           projectMode: row.project_mode === 'task' ? 'task' : 'chat',
+          environment,
+          deviceId: environment === 'local'
+            ? String(row.device_id ?? project?.deviceId ?? '').trim() || null
+            : null,
+          workTask: workTaskSummaries.get(row.id) ?? null,
           projectDeviceOnline,
+          pinnedAt: row.pinned_at ? new Date(Number(row.pinned_at)).toISOString() : null,
           createdAt: new Date(Number(row.created_at)).toISOString(),
           updatedAt: new Date(Number(row.last_message_at ?? row.updated_at)).toISOString(),
         }
@@ -10179,8 +12036,32 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       )
       .run(Date.now(), req.params.id, actor.subject.companyId, actor.person.id)
     if (Number(changed.changes) === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+    publishSessionListEvent(actor.subject.companyId, actor.person.id, req.params.id, 'read')
     return ok({ read: true })
   })
+
+  /** 置顶 / 取消置顶只影响会话在列表中的顺序，不改最后活动时间。 */
+  app.patch<{ Params: { id: string }; Body: { pinned?: boolean } }>(
+    '/api/chat/sessions/:id/pin',
+    async (req) => {
+      const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
+      if (!scopeAllows(actor.subject.scopes, SC.CHAT_USE)) {
+        throw new EabError(EC.SCOPE_DENIED, '当前身份没有对话权限（chat:use）')
+      }
+      const pinned = req.body?.pinned
+      if (typeof pinned !== 'boolean') throw new EabError(EC.VALIDATION, 'pinned 必须是布尔值')
+      const pinnedAt = pinned ? Date.now() : null
+      const changed = deps.db
+        .prepare(
+          `UPDATE chat_sessions SET pinned_at = ?
+            WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
+        )
+        .run(pinnedAt, req.params.id, actor.subject.companyId, actor.person.id)
+      if (Number(changed.changes) === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+      publishSessionListEvent(actor.subject.companyId, actor.person.id, req.params.id, 'updated')
+      return ok({ pinned, pinnedAt: pinnedAt ? new Date(pinnedAt).toISOString() : null })
+    },
+  )
 
   /** 页面刷新/重新登录后取仍在运行的回合，先补快照再接 EventSource。 */
   app.get('/api/chat/runs/active', async (req) => {
@@ -10388,6 +12269,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       spaceKind?: 'cloud' | 'none' | 'local'
       spaceId?: string | null
       projectMode?: 'chat' | 'task'
+      environment?: 'none' | 'local' | 'cloud'
+      deviceId?: string | null
       terminalApprovalMode?: 'always' | 'smart' | 'allow'
     }
   }>('/api/chat/sessions', async (req) => {
@@ -10402,6 +12285,15 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const spaceKind: 'cloud' | 'none' | 'local' =
       rawSpaceKind === 'local' ? 'local' : rawSpaceKind === 'none' ? 'none' : 'cloud'
     const projectMode: 'chat' | 'task' = req.body?.projectMode === 'task' ? 'task' : 'chat'
+    let environment: SessionEnvironment =
+      normalizeSessionEnvironment(req.body?.environment)
+      ?? (projectMode === 'task' ? (spaceKind === 'local' ? 'local' : 'cloud') : spaceKind === 'local' ? 'local' : 'none')
+    // 云电脑固定使用个人云空间；本地电脑允许没有项目，但不能沿用别的电脑的项目。
+    if (environment === 'cloud' && spaceKind === 'local') {
+      throw new EabError(EC.VALIDATION, '云电脑不能绑定本地项目')
+    }
+    if (projectMode === 'chat' && environment !== 'local') environment = 'none'
+    if (projectMode === 'task' && environment === 'none') environment = 'cloud'
     const terminalApprovalMode: 'always' | 'smart' | 'allow' =
       req.body?.terminalApprovalMode === 'always' || req.body?.terminalApprovalMode === 'allow'
         ? req.body.terminalApprovalMode
@@ -10415,6 +12307,12 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     if (localProject && !scopeAllows(actor.subject.scopes, SC.LOCAL_SPACE_READ)) {
       throw new EabError(EC.SCOPE_DENIED, '当前身份没有读取本地项目的权限（local-space:read）')
     }
+    const deviceId = environment === 'local'
+      ? String(req.body?.deviceId ?? localProject?.deviceId ?? '').trim() || null
+      : null
+    if (environment === 'local' && localProject?.deviceId && deviceId !== localProject.deviceId) {
+      throw new EabError(EC.VALIDATION, '本地项目不属于当前电脑')
+    }
     const referenceSpace = spaceKind === 'cloud' ? 'cloud' : 'none'
     const references = normalizeSessionReferences(deps, actor, req.body?.references ?? [], referenceSpace, null)
     const now = Date.now()
@@ -10426,8 +12324,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     deps.db
       .prepare(
         `INSERT INTO chat_sessions
-          (id, company_id, user_id, title, space_kind, space_id, project_mode, terminal_approval_mode, created_at, updated_at, last_message_at, references_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (id, company_id, user_id, title, space_kind, space_id, project_mode, environment, device_id, terminal_approval_mode, created_at, updated_at, last_message_at, references_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -10437,12 +12335,15 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         spaceKind,
         localProject?.id ?? null,
         projectMode,
+        environment,
+        deviceId,
         terminalApprovalMode,
         now,
         now,
         now,
         JSON.stringify(references),
       )
+    publishSessionListEvent(actor.subject.companyId, actor.person.id, id, 'created')
     return ok({
       session: {
         id,
@@ -10450,6 +12351,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         spaceKind,
         spaceId: localProject?.id ?? null,
         projectMode,
+        environment,
+        deviceId,
         terminalApprovalMode,
         project: localProject
           ? {
@@ -10503,7 +12406,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
     const session = deps.db
       .prepare(
-        'SELECT id, title, source, space_kind, space_id, project_mode, terminal_approval_mode, model_id, reasoning_effort, references_json FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
+        'SELECT id, title, source, space_kind, space_id, project_mode, environment, device_id, terminal_approval_mode, model_id, reasoning_effort, references_json FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
       )
       .get(req.params.id, actor.subject.companyId, actor.person.id) as
       | {
@@ -10513,6 +12416,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
           space_kind: string | null
           space_id: string | null
           project_mode: string | null
+          environment: string | null
+          device_id: string | null
           terminal_approval_mode: string | null
           model_id: string | null
           reasoning_effort: string | null
@@ -10600,6 +12505,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       deps.db
         .prepare('UPDATE chat_sessions SET last_read_at = ? WHERE id = ? AND user_id = ?')
         .run(Date.now(), session.id, actor.person.id)
+      publishSessionListEvent(actor.subject.companyId, actor.person.id, session.id, 'read')
     }
     const metas: unknown[] = page.map((row) => (row.meta_json ? JSON.parse(row.meta_json) : null))
       .map((meta) => reconcileCompletedTeamProgress(deps, session.id, meta))
@@ -10637,6 +12543,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         spaceKind: session.space_kind === 'none' ? 'none' : localProject ? 'local' : session.space_kind === 'local' ? 'none' : 'cloud',
         spaceId: localProject?.id ?? null,
         projectMode: session.project_mode === 'task' ? 'task' : 'chat',
+        environment: sessionEnvironmentOf(session),
+        deviceId: String(session.device_id ?? localProject?.deviceId ?? '').trim() || null,
         project: localProject
           ? {
               id: localProject.id,
@@ -10931,13 +12839,16 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
       const title = String(req.body?.title ?? '').trim().slice(0, 60)
       if (!title) throw new EabError(EC.VALIDATION, '标题不能为空')
-      const result = deps.db
-        .prepare(
-          'UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
-        )
-        .run(title, Date.now(), req.params.id, actor.subject.companyId, actor.person.id)
-      if (Number(result.changes) === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
-      return ok({ renamed: true })
+      const renamed = renameConversationSession(
+        deps.db,
+        actor.subject.companyId,
+        actor.person.id,
+        req.params.id,
+        title,
+      )
+      if (!renamed.renamed) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+      publishSessionListEvent(actor.subject.companyId, actor.person.id, req.params.id, 'updated')
+      return ok({ renamed: true, taskId: renamed.taskId })
     },
   )
 
@@ -10963,6 +12874,147 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
   )
 
   /**
+   * 切换整条会话的执行位置：对话 / 云端 / 某台在线电脑（桌面本机或网页远程设备）。
+   * 不新建草稿、不改消息：历史保留，从下一条消息起按新环境运行。
+   * 运行中的任务要暂停或停止后才能切换，服务端再做一次兜底。
+   */
+  app.patch<{
+    Params: { id: string }
+    Body: { target?: 'chat' | 'local' | 'cloud'; projectId?: string | null; deviceId?: string | null }
+  }>('/api/chat/sessions/:id/runtime', async (req) => {
+    const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
+    if (!scopeAllows(actor.subject.scopes, SC.CHAT_USE)) {
+      throw new EabError(EC.SCOPE_DENIED, '当前身份没有对话权限（chat:use）')
+    }
+    const target = req.body?.target
+    if (target !== 'chat' && target !== 'local' && target !== 'cloud') {
+      throw new EabError(EC.VALIDATION, 'target 只能是 chat / local / cloud')
+    }
+    const session = deps.db
+      .prepare(
+        `SELECT id, title, space_kind, space_id, project_mode, environment, device_id
+           FROM chat_sessions
+          WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
+      )
+      .get(req.params.id, actor.subject.companyId, actor.person.id) as
+      | {
+          id: string
+          title: string
+          space_kind: string | null
+          space_id: string | null
+          project_mode: string | null
+          environment: string | null
+          device_id: string | null
+        }
+      | undefined
+    if (!session) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+
+    const currentTarget: 'chat' | 'local' | 'cloud' = session.project_mode === 'task'
+      ? sessionEnvironmentOf(session) === 'local' ? 'local' : 'cloud'
+      : 'chat'
+    const requestedProjectId = req.body?.projectId !== undefined
+      ? (String(req.body.projectId ?? '').trim() || null)
+      : target === 'cloud'
+        ? null
+        : session.space_id
+    const localProject = requestedProjectId
+      ? getLocalProjectForSession(deps.db, actor.subject.companyId, actor.person.id, requestedProjectId)
+      : null
+    if (requestedProjectId && !localProject) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
+    if (localProject && !scopeAllows(actor.subject.scopes, SC.LOCAL_SPACE_READ)) {
+      throw new EabError(EC.SCOPE_DENIED, '当前身份没有读取本地项目的权限（local-space:read）')
+    }
+    const deviceId = target === 'local'
+      ? executionDeviceIdForRequest(
+          deps,
+          actor,
+          req.headers as Record<string, unknown>,
+          req.body?.deviceId,
+          true,
+        )
+      : localProject?.deviceId ?? null
+    if (target === 'local' && localProject && deviceId !== localProject.deviceId) {
+      throw new EabError(EC.VALIDATION, '这个项目不属于所选电脑，请选择这台电脑上的项目')
+    }
+
+    const busyTask = deps.db
+      .prepare(
+        `SELECT id, status FROM work_tasks
+          WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL
+            AND status IN ('planning', 'waiting_plan_confirm', 'running', 'waiting_user', 'waiting_approval')
+          ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get(actor.subject.companyId, actor.person.id, session.id) as { id: string; status: string } | undefined
+    const projectChanged = String(requestedProjectId ?? '') !== String(session.space_id ?? '')
+    if (busyTask && (target !== currentTarget || projectChanged)) {
+      throw new EabError(EC.CONFLICT, '任务正在运行，先暂停或停止后再切换执行位置', {
+        details: { taskId: busyTask.id, status: busyTask.status },
+      })
+    }
+
+    const nextProjectMode: 'chat' | 'task' = target === 'chat' ? 'chat' : 'task'
+    const nextEnvironment: SessionEnvironment = target === 'chat'
+      ? (localProject ? 'local' : 'none')
+      : target === 'local' ? 'local' : 'cloud'
+    const nextSpaceKind: 'cloud' | 'local' = localProject ? 'local' : 'cloud'
+    const nextDeviceId = target === 'local' ? deviceId : localProject?.deviceId ?? null
+    const now = Date.now()
+    withTransaction(deps.db, () => {
+      deps.db
+        .prepare(
+          `UPDATE chat_sessions
+              SET project_mode = ?, environment = ?, device_id = ?, space_kind = ?, space_id = ?, updated_at = ?
+            WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
+        )
+        .run(
+          nextProjectMode,
+          nextEnvironment,
+          nextDeviceId,
+          nextSpaceKind,
+          localProject?.id ?? null,
+          now,
+          session.id,
+          actor.subject.companyId,
+          actor.person.id,
+        )
+      if (nextProjectMode === 'task') {
+        updateActiveWorkTaskRuntime(deps.db, actor.subject.companyId, actor.person.id, session.id, {
+          environment: nextEnvironment === 'local' ? 'local' : 'cloud',
+          deviceId: nextDeviceId,
+          projectId: localProject?.id ?? null,
+        })
+      }
+    })
+
+    publishSessionListEvent(actor.subject.companyId, actor.person.id, session.id, 'updated')
+    return ok({
+      moved: true,
+      session: {
+        id: session.id,
+        title: session.title,
+        projectMode: nextProjectMode,
+        environment: nextEnvironment,
+        deviceId: nextDeviceId,
+        spaceKind: nextSpaceKind,
+        spaceId: localProject?.id ?? null,
+        project: localProject
+          ? {
+              id: localProject.id,
+              name: localProject.name,
+              rootPath: localProject.rootPath,
+              mode: localProject.mode,
+              deviceId: localProject.deviceId,
+              deviceOnline: Boolean(
+                localProject.deviceId &&
+                deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, localProject.deviceId),
+              ),
+            }
+          : null,
+      },
+    })
+  })
+
+  /**
    * 把已有会话重新归入某个文件空间：云空间 / 不使用文件 / 本地项目。
    * 只改归属，不动消息、标题和最近更新时间；前端项目选择器直接调用。
    */
@@ -10981,11 +13033,11 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const spaceKind = raw as 'cloud' | 'none' | 'local'
     const session = deps.db
       .prepare(
-        `SELECT id, title, project_mode FROM chat_sessions
+        `SELECT id, title, project_mode, environment, device_id FROM chat_sessions
           WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
       )
       .get(req.params.id, actor.subject.companyId, actor.person.id) as
-      | { id: string; title: string; project_mode: string | null }
+      | { id: string; title: string; project_mode: string | null; environment: string | null; device_id: string | null }
       | undefined
     if (!session) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
 
@@ -11001,13 +13053,41 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       }
       touchLocalProject(deps.db, localProject.id, actor.subject.companyId, actor.person.id)
     }
+    // 项目归属跟着执行电脑：项目变了，设备跟着项目；本地任务没项目时保留原电脑，
+    // 普通对话取消项目后不再假装还绑着电脑。
+    const existingEnvironment = sessionEnvironmentOf(session)
+    const nextEnvironment: SessionEnvironment = localProject
+      ? 'local'
+      : session.project_mode === 'task' && existingEnvironment === 'local'
+        ? 'local'
+        : session.project_mode === 'task'
+          ? 'cloud'
+          : 'none'
+    const nextDeviceId = localProject?.deviceId
+      ?? (nextEnvironment === 'local' ? String(session.device_id ?? '').trim() || null : null)
     deps.db
       .prepare(
-        `UPDATE chat_sessions SET space_kind = ?, space_id = ?
+        `UPDATE chat_sessions SET space_kind = ?, space_id = ?, environment = ?, device_id = ?
           WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
       )
-      .run(spaceKind, localProject?.id ?? null, session.id, actor.subject.companyId, actor.person.id)
+      .run(
+        spaceKind,
+        localProject?.id ?? null,
+        nextEnvironment,
+        nextDeviceId,
+        session.id,
+        actor.subject.companyId,
+        actor.person.id,
+      )
+    if (session.project_mode === 'task') {
+      updateActiveWorkTaskRuntime(deps.db, actor.subject.companyId, actor.person.id, session.id, {
+        environment: nextEnvironment === 'local' ? 'local' : 'cloud',
+        deviceId: nextDeviceId,
+        projectId: localProject?.id ?? null,
+      })
+    }
 
+    publishSessionListEvent(actor.subject.companyId, actor.person.id, session.id, 'updated')
     return ok({
       moved: true,
       session: {
@@ -11016,6 +13096,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         spaceKind,
         spaceId: localProject?.id ?? null,
         projectMode: session.project_mode === 'task' ? 'task' : 'chat',
+        environment: nextEnvironment,
+        deviceId: nextDeviceId,
         project: localProject
           ? {
               id: localProject.id,
@@ -11121,6 +13203,31 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     }
     const now = Date.now()
     let purgedCount = 0
+    let taskDeleted = false
+    let deletedTaskId: string | null = null
+    let deletedTaskIds: string[] = []
+    const sessionTasks = listWorkTasksBySession(
+      deps.db,
+      actor.subject.companyId,
+      actor.person.id,
+      req.params.id,
+      { limit: 500 },
+    )
+    // 删除项目会话时，会话下所有任务都要先停：不能让未选中的任务继续跑。
+    for (const task of sessionTasks) {
+      try {
+        requestWorkTaskCancel(
+          deps.db,
+          actor.subject.companyId,
+          actor.person.id,
+          task.id,
+          '用户删除了任务',
+        )
+        if (!task.activeChatRunId) takeWorkTaskStopIntent(task.id)
+      } catch (error) {
+        console.warn('[eab] 删除任务前停止失败，继续删除会话：', (error as Error).message)
+      }
+    }
     deps.db.exec('BEGIN IMMEDIATE')
     try {
       const result = deps.db
@@ -11129,10 +13236,39 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         )
         .run(now, now, req.params.id, actor.subject.companyId, actor.person.id)
       if (Number(result.changes) === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+      const deletedTask = softDeleteWorkTaskForSession(
+        deps.db,
+        actor.subject.companyId,
+        actor.person.id,
+        req.params.id,
+        '用户删除了任务',
+        now,
+      )
+      taskDeleted = Boolean(deletedTask.taskId)
+      deletedTaskId = deletedTask.taskId
+      deletedTaskIds = deletedTask.taskIds
       /**
        * 网页与钉钉共用同一份会话：删除必须是“两边都读不到”，
        * 因此消息正文从库里物理删除，不只是给会话打 deleted_at。
+       * 消息评价/举报对 chat_messages 有外键约束，必须随消息一起清，
+       * 否则开启 foreign_keys 的库会在删除消息时抛 500。
        */
+      deps.db
+        .prepare(
+          `DELETE FROM chat_message_feedback
+            WHERE company_id = ? AND message_id IN (
+              SELECT id FROM chat_messages WHERE session_id = ?
+            )`,
+        )
+        .run(actor.subject.companyId, req.params.id)
+      deps.db
+        .prepare(
+          `DELETE FROM chat_message_reports
+            WHERE company_id = ? AND message_id IN (
+              SELECT id FROM chat_messages WHERE session_id = ?
+            )`,
+        )
+        .run(actor.subject.companyId, req.params.id)
       const purged = deps.db.prepare('DELETE FROM chat_messages WHERE session_id = ?').run(req.params.id)
       purgedCount = Number(purged.changes)
       deps.db.exec('COMMIT')
@@ -11150,7 +13286,15 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       ip: req.ip,
       channel: 'web',
     })
-    return ok({ deleted: true, messagesPurged: purgedCount })
+    publishSessionListEvent(actor.subject.companyId, actor.person.id, req.params.id, 'deleted')
+    return ok({
+      deleted: true,
+      messagesPurged: purgedCount,
+      taskDeleted,
+      taskId: deletedTaskId,
+      taskIds: deletedTaskIds,
+      artifactsRetained: taskDeleted,
+    })
   })
 
   app.get<{ Params: { id: string }; Querystring: { format?: string } }>(
@@ -11217,6 +13361,9 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       spaceKind?: 'cloud' | 'none' | 'local'
       /** local 时必填：本地项目 id */
       spaceId?: string | null
+      /** 执行位置：对话 none / 本地电脑 local / 云电脑 cloud；已有会话以库内为准 */
+      environment?: 'none' | 'local' | 'cloud'
+      deviceId?: string | null
       /** 草稿会话首条消息落库时保留的类型：普通对话 / 工作任务 */
       projectMode?: 'chat' | 'task'
       /** 草稿会话首条消息落库时保留的终端审批方式；已有会话忽略，以库内为准 */
@@ -11225,6 +13372,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       clarifyFlowId?: string
       /** 多页引导式澄清：当前页序号，用于前端显示“第 N 步” */
       clarifyStep?: number
+      /** 引导流根 assistant 消息 id；续跑消息靠它归并回同一条气泡 */
+      clarifyRootMessageId?: string
       /** 本轮思考档位；不传时沿用会话保存的档位 */
       reasoningEffort?: string | null
       /**
@@ -11258,14 +13407,21 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     if (text.length > 4000) throw new EabError(EC.VALIDATION, '单条消息最多 4000 字')
     // 引导式澄清的后续页：用户选择作为隐藏的续跑消息写入，不作为普通聊天消息展示。
     // flowId 只用于把同一组多页澄清串起来，step 用于前端显示“第 N 步”。
-    const clarifyFlowId =
+    let clarifyFlowId =
       typeof req.body?.clarifyFlowId === 'string' ? req.body.clarifyFlowId.trim().slice(0, 80) : ''
     const clarifyStepRaw = Number(req.body?.clarifyStep)
     const clarifyStep =
       Number.isFinite(clarifyStepRaw) && clarifyStepRaw > 0
         ? Math.min(20, Math.trunc(clarifyStepRaw))
         : 0
-    const clarifyTrace = clarifyFlowId ? { clarifyFlowId, clarifyStep } : {}
+    let clarifyRootMessageId =
+      typeof req.body?.clarifyRootMessageId === 'string'
+        && /^msg_[A-Za-z0-9-]{8,80}$/.test(req.body.clarifyRootMessageId.trim())
+        ? req.body.clarifyRootMessageId.trim()
+        : ''
+    let clarifyTrace = clarifyFlowId
+      ? { clarifyFlowId, clarifyStep, ...(clarifyRootMessageId ? { clarifyRootMessageId } : {}) }
+      : {}
     const rawAttachments = req.body?.attachments
     if (rawAttachments !== undefined && !Array.isArray(rawAttachments)) {
       throw new EabError(EC.VALIDATION, 'attachments 必须是数组')
@@ -11286,10 +13442,10 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const existingSessionSpace = req.body?.sessionId
       ? (deps.db
           .prepare(
-            'SELECT space_kind, space_id, project_mode FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
+            'SELECT space_kind, space_id, project_mode, environment, device_id FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
           )
           .get(req.body.sessionId, actor.subject.companyId, actor.person.id) as
-          | { space_kind: string | null; space_id: string | null; project_mode: string | null }
+          | { space_kind: string | null; space_id: string | null; project_mode: string | null; environment: string | null; device_id: string | null }
           | undefined)
       : undefined
     const sessionSpaceKind =
@@ -11326,6 +13482,36 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       : null
     if (spaceKind === 'local' && !localProject) {
       throw new EabError(EC.NOT_FOUND, '本地项目不存在或已删除；请重新选择项目')
+    }
+    const effectiveProjectMode: 'chat' | 'task' = existingSessionSpace
+      ? sessionProjectMode
+      : requestedProjectMode
+    const environment: SessionEnvironment = existingSessionSpace
+      ? sessionEnvironmentOf(existingSessionSpace)
+      : normalizeSessionEnvironment(req.body?.environment)
+        ?? (effectiveProjectMode === 'task'
+          ? (localProject ? 'local' : 'cloud')
+          : localProject ? 'local' : 'none')
+    const deviceId = environment === 'local'
+      ? String(
+          existingSessionSpace?.device_id
+          ?? req.body?.deviceId
+          ?? localProject?.deviceId
+          ?? '',
+        ).trim() || null
+      : null
+    if (environment === 'local' && localProject?.deviceId && deviceId !== localProject.deviceId) {
+      throw new EabError(EC.VALIDATION, '本地项目不属于当前执行电脑')
+    }
+    // 工作任务要真正占用一台电脑：无论是桌面本机还是网页选中的同账号在线电脑，
+    // 设备都必须在线。网页端不再被“必须来自桌面端”卡住，但也不能绑定离线设备。
+    if (effectiveProjectMode === 'task' && environment === 'local') {
+      if (!deviceId) {
+        throw new EabError(EC.VALIDATION, '本地电脑任务需要先选择一台在线电脑')
+      }
+      if (!deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, deviceId)) {
+        throw new EabError(EC.CONFLICT, '这台电脑当前离线，任务无法继续')
+      }
     }
     if (localProject) {
       if (!scopeAllows(actor.subject.scopes, SC.LOCAL_SPACE_READ)) {
@@ -11511,12 +13697,12 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     ).map((item) => item.id)
     let failoverNote = ''
 
-    const capacitySlot = await capacity.acquire(actor.person.id, {
-      companyId: actor.subject.companyId,
-      modelId: model.id,
-    })
     let sessionId = ''
     let turnToken: string | null = null
+    let capacitySlot: ChatSlot | null = null
+    let activeWorkTask: WorkTask | null = null
+    let activeWorkTaskRunId: string | null = null
+    let finishedWorkTask: WorkTask | null = null
     try {
     sessionId = ensureSession(
       deps.db,
@@ -11524,8 +13710,52 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       req.body?.sessionId,
       text || attachments[0]?.name || '新对话',
       sessionReferences,
-      { spaceKind, spaceId: localProject?.id ?? null, projectMode: requestedProjectMode, terminalApprovalMode: requestedTerminalApprovalMode },
+      { spaceKind, spaceId: localProject?.id ?? null, projectMode: requestedProjectMode, environment, deviceId, terminalApprovalMode: requestedTerminalApprovalMode },
     )
+    // 工作任务从会话标签升级成真实 WorkTask：首条任务消息在本事务后立即创建；
+    // 普通对话不创建任何任务对象，避免轻量问答被任务状态机拖重。
+    if (effectiveProjectMode === 'task') {
+      const taskTitle = (text.split(/\r?\n/)[0] || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 60)
+      activeWorkTask = ensureWorkTask(deps.db, {
+        companyId: actor.subject.companyId,
+        userId: actor.person.id,
+        sessionId,
+        title: taskTitle || attachments[0]?.name || '新工作任务',
+        goal: text || attachments.map((item) => item.name).join('、'),
+        environment: environment === 'local' ? 'local' : 'cloud',
+        permissionMode: requestedTerminalApprovalMode,
+        projectId: localProject?.id ?? null,
+        // 本地任务的实际执行设备是会话绑定的电脑，不一定是项目所在设备；
+        // 没有项目时仍保留整台电脑的能力，只关闭本地项目文件工具。
+        deviceId: environment === 'local' ? deviceId : null,
+      })
+    }
+    // 旧客户端或刷新瞬间可能只带 flowId、没带 rootId；必须按 flow 找回最早的根气泡，
+    // 否则本次回答会把新 assistant 行当成根，前端就会出现第二条“小E”气泡。
+    if (clarifyFlowId) {
+      // 根气泡以该 flow 在库内最早的 assistant 行为准。客户端在刷新/续跑瞬间可能把
+      // 中间追问行当成根传上来；不校正会让下一次问答长成第二张 AI 卡片。
+      clarifyRootMessageId = resolveClarifyRootMessageId(deps, sessionId, clarifyFlowId) || clarifyRootMessageId
+    }
+    // 同一张根气泡只能属于一条引导流。若客户端因为刷新生成了新 flowId，但根仍指向
+    // 已有的旧流，回退到根气泡自己的 flow，避免同一次引导被拆成多条 AI 消息。
+    if (clarifyFlowId && clarifyRootMessageId) {
+      const rootMeta = readMessageMeta(deps, clarifyRootMessageId)
+      const rootFlowId = String(rootMeta?.clarifyFlowId || '').trim()
+      if (rootFlowId && rootFlowId !== clarifyFlowId) {
+        const canonicalRootId = resolveClarifyRootMessageId(deps, sessionId, rootFlowId)
+        if (canonicalRootId) {
+          clarifyFlowId = rootFlowId
+          clarifyRootMessageId = canonicalRootId
+        }
+      }
+    }
+    clarifyTrace = clarifyFlowId
+      ? { clarifyFlowId, clarifyStep, ...(clarifyRootMessageId ? { clarifyRootMessageId } : {}) }
+      : {}
     // 兼容已存在但尚未保存过引用的会话（例如刚通过 POST /sessions 创建后直接发首条消息）；
     // 已有引用时不回写，避免排队的旧消息把用户刚删除的引用恢复。
     if (req.body?.sessionId && rawReferences !== undefined && storedReferences.length === 0 && sessionReferences.length > 0) {
@@ -11548,6 +13778,95 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         sessionId,
       )
     turnToken = await acquireTurn(sessionId)
+    // 同一引导流、同一页只允许提交一次。同一会话的并发请求会被 acquireTurn 串行化，
+    // 后到的请求在这里能看到先到请求已落库的隐藏 user 行，直接返回已有根消息，
+    // 不再创建第二条 user 记录、不再跑第二个模型回合。
+    if (clarifyFlowId && clarifyStep > 0 && clarifyRootMessageId) {
+      const previousSubmission = deps.db
+        .prepare(
+          `SELECT id, created_at FROM chat_messages
+            WHERE session_id = ? AND role = 'user'
+              AND json_extract(meta_json, '$.clarifyFlowId') = ?
+              AND json_extract(meta_json, '$.clarifyStep') = ?
+            ORDER BY created_at ASC LIMIT 1`,
+        )
+        .get(sessionId, clarifyFlowId, clarifyStep) as { id: string; created_at: number } | undefined
+      const rootMeta = readMessageMeta(deps, clarifyRootMessageId)
+      const rootFinishedAt = Number(rootMeta?.runFinishedAt) || 0
+      if (previousSubmission && rootFinishedAt >= previousSubmission.created_at) {
+        const rootRow = deps.db
+          .prepare('SELECT id, text, created_at FROM chat_messages WHERE id = ? AND session_id = ?')
+          .get(clarifyRootMessageId, sessionId) as { id: string; text: string; created_at: number } | undefined
+        if (rootRow) {
+          const runId = String(rootMeta?.runId || `run_reused_${clarifyFlowId}_${clarifyStep}`)
+          const createdAt = new Date(rootRow.created_at).toISOString()
+          const donePayload = {
+            sessionId,
+            messageId: rootRow.id,
+            userMessageId: previousSubmission.id,
+            runId,
+            text: rootRow.text,
+            modelId: rootMeta?.modelId ?? null,
+            modelName: rootMeta?.modelName ?? null,
+            autoSelected: Boolean(rootMeta?.autoSelected),
+            clarifyFlowId,
+            clarifyRootMessageId,
+            clarifyStep,
+            citations: rootMeta?.citations ?? [],
+            reasoning: rootMeta?.reasoning ?? '',
+            timeline: rootMeta?.timeline ?? [],
+            toolCalls: rootMeta?.toolCalls ?? [],
+            clarify: null,
+            partial: false,
+            reused: true,
+            createdAt,
+          }
+          if (req.body?.stream === true) {
+            reply.hijack()
+            reply.raw.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-cache',
+              connection: 'keep-alive',
+              'x-accel-buffering': 'no',
+              'content-encoding': 'identity',
+            })
+            reply.raw.socket?.setNoDelay(true)
+            reply.raw.flushHeaders?.()
+            reply.raw.write(
+              `event: meta\ndata: ${JSON.stringify({
+                seq: 1,
+                sessionId,
+                messageId: rootRow.id,
+                userMessageId: previousSubmission.id,
+                runId,
+              })}\n\n`,
+            )
+            reply.raw.write(
+              `id: 2\nevent: done\ndata: ${JSON.stringify({ seq: 2, ...donePayload })}\n\n`,
+            )
+            if (!reply.raw.destroyed) reply.raw.end()
+            return reply
+          }
+          return ok({
+            sessionId,
+            reused: true,
+            message: {
+              id: rootRow.id,
+              role: 'assistant',
+              text: rootRow.text,
+              modelId: donePayload.modelId,
+              modelName: donePayload.modelName,
+              autoSelected: donePayload.autoSelected,
+              clarifyFlowId,
+              clarifyRootMessageId,
+              clarifyStep,
+              timeline: donePayload.timeline,
+              createdAt,
+            },
+          })
+        }
+      }
+    }
     // 网页工作台的逐题/统一提交也同步到同一会话的钉钉 A2UI 卡片：
     // 卡片切到“已作答”，不再停留在旧选项上等用户重复点。
     if (clarifyFlowId && clarifyStep > 0 && text) {
@@ -11721,7 +14040,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const chatTools = [
       ...toolSpecsForAgent(deps.db, actor, space, text, {
         activeFile: activeFile ? { name: activeFile.name } : undefined,
-        desktopOrigin: isDesktopOrigin(req.headers as Record<string, unknown>),
+        desktopOrigin: isDesktopOrigin(req.headers as Record<string, unknown>)
+          || Boolean(environment === 'local' && deviceId),
       }),
       CLARIFY_TOOL_SPEC,
       ...(hasBatchAttachments ? [BATCH_READ_TOOL_SPEC, BATCH_ANALYZE_TOOL_SPEC] : []),
@@ -11751,9 +14071,16 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       projectInstructions: space.kind === 'local' ? space.instructions : '',
       projectCloudRefs: space.kind === 'local' ? space.cloudRefs : [],
       projectDeviceLinked: space.kind === 'local' && Boolean(space.deviceId),
-      projectMode: req.body?.sessionId
-        ? (space.kind === 'local' ? sessionProjectMode : 'chat')
-        : requestedProjectMode,
+      projectMode: effectiveProjectMode,
+      workTaskContext: activeWorkTask
+        ? workTaskPromptBlock(getWorkTaskDetail(
+            deps.db,
+            actor.subject.companyId,
+            actor.person.id,
+            activeWorkTask.id,
+            { eventsLimit: 24, runsLimit: 8 },
+          ))
+        : '',
       desktopBrowserTabs: deps.desktopBridge?.browserTabsFor(
         actor.subject.companyId,
         actor.person.id,
@@ -11812,6 +14139,10 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         JSON.stringify(userMeta),
         now,
       )
+    // 引导答案同时回填根气泡的时序链：答案只在隐藏续跑消息里时，刷新后会丢失“已答复 + 选择”。
+    if (clarifyFlowId && clarifyRootMessageId && clarifyStep > 1) {
+      recordClarifyAnswer(deps, sessionId, clarifyRootMessageId, clarifyFlowId, clarifyStep - 1, userText, now)
+    }
     // 用户消息也要进入全局事件流：桌面端/网页端同时在线时，另一端不能只看到
     // 助手回答却看不到提问，必须刷新才能补齐。
     publishChatEvent({
@@ -11830,7 +14161,20 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       },
     })
 
-    const assistantMessageId = `msg_${randomUUID()}`
+    // 引导式澄清的续跑不是新一轮聊天：答案提交后仍写回同一个根 assistant 消息。
+    // 前端虽然会把新 assistant 行画回根气泡，但库里若每次 INSERT 新行，刷新后仍会
+    // 出现两条消息（只是被历史合并藏起来）。这里直接复用根消息 id，持久化改为 UPDATE。
+    const reuseClarifyAssistant = Boolean(
+      clarifyFlowId
+      && clarifyStep > 0
+      && clarifyRootMessageId
+      && deps.db
+        .prepare('SELECT 1 FROM chat_messages WHERE id = ? AND session_id = ? AND role = ?')
+        .get(clarifyRootMessageId, sessionId, 'assistant'),
+    )
+    const assistantMessageId = reuseClarifyAssistant
+      ? clarifyRootMessageId
+      : `msg_${randomUUID()}`
     const chatRunId = `run_${randomUUID()}`
     const streaming = req.body?.stream === true
     if (streaming) {
@@ -11845,6 +14189,20 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         autoSelected,
         controller: abortController,
       })
+    }
+    if (activeWorkTask) {
+      const taskRun = beginWorkTaskRun(deps.db, activeWorkTask.id, {
+        chatRunId: streaming ? chatRunId : null,
+        chatMessageId: assistantMessageId,
+        modelId: model.id,
+        budget: {
+          maxDurationMs: deps.config.chatProjectTurnTimeoutMs ?? 1_800_000,
+          maxToolCalls: deps.config.chatProjectTurnMaxToolCalls ?? 160,
+          runtimeProfile: 'project',
+        },
+      })
+      activeWorkTask = taskRun.task
+      activeWorkTaskRunId = taskRun.run.id
     }
     let seq = 0
     const emitSse = (event: string, data: Record<string, unknown>) => {
@@ -11891,9 +14249,27 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     }
 
     let agent: AgentTurnResult | null = null
+    const activeTaskTools = new Map<string, { toolId: string; name: string }>()
     const turnStartedAt = Date.now()
     const turnTiming = createTurnTimingTracker(turnStartedAt)
     try {
+      capacitySlot = await capacity.acquire(actor.person.id, {
+        companyId: actor.subject.companyId,
+        modelId: model.id,
+      }, {
+        priority: 'interactive',
+        signal: abortController.signal,
+        onQueue: (info) => {
+          if (!info) {
+            emitSse('status', { state: 'waiting_model', text: '已排到，正在启动回答' })
+            return
+          }
+          emitSse('status', {
+            state: 'queued',
+            text: info.position === 1 ? '排队中 · 下一位就是你' : `排队中 · 第 ${info.position} 位`,
+          })
+        },
+      })
       agent = await runAgentTurn({
         deps,
         actor,
@@ -11911,10 +14287,23 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         messages,
         sessionId,
         space,
+        workTaskId: activeWorkTask?.id,
+        ...(activeWorkTask
+          ? {
+              runtimeProfile: 'project' as const,
+              maxDurationMs: deps.config.chatProjectTurnTimeoutMs ?? 1_800_000,
+              maxToolCalls: deps.config.chatProjectTurnMaxToolCalls ?? 160,
+            }
+          : {}),
         approvalMode: streaming ? 'wait' : 'defer',
         messageId: assistantMessageId,
-        desktopDeviceId: String((req.headers as Record<string, unknown>)['x-eab-desktop-device'] ?? '').trim() || undefined,
-        desktopOrigin: isDesktopOrigin(req.headers as Record<string, unknown>),
+        // 网页端选中远程电脑时，会话绑定的 deviceId 优先于请求头；
+        // 终端、桌面浏览器等工具都按这台设备精确派发，不能回退到“最近在线的任意电脑”。
+        desktopDeviceId: deviceId
+          || String((req.headers as Record<string, unknown>)['x-eab-desktop-device'] ?? '').trim()
+          || undefined,
+        desktopOrigin: isDesktopOrigin(req.headers as Record<string, unknown>)
+          || Boolean(environment === 'local' && deviceId),
         // 右侧预览文件只影响工具参数兜底，不进提示之外的任何持久化。
         activeFile: activeFile ? { id: activeFile.fileId, relPath: activeFile.relPath } : undefined,
         signal: streaming ? abortController.signal : undefined,
@@ -11926,6 +14315,22 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         // 审批卡除了广播给全局事件流，还要直接写回当前 POST 流：
         // 前台回合进行中时全局流会主动丢弃同一条消息，只靠广播会让卡片永远不出现。
         onToolApprovalPending: (request) => {
+          if (activeWorkTask) {
+            try {
+              deps.db.prepare(
+                'UPDATE approvals SET work_task_id = ?, work_task_run_id = ? WHERE id = ?',
+              ).run(activeWorkTask.id, activeWorkTaskRunId, request.approvalId)
+              appendWorkTaskEvent(deps.db, activeWorkTask.id, 'task.approval.pending', {
+                approvalId: request.approvalId,
+                toolId: request.toolId,
+                toolName: request.toolName,
+                risk: request.risk,
+                argsSummary: request.argsSummary,
+              }, activeWorkTaskRunId)
+            } catch (taskError) {
+              console.warn('[eab] 任务审批事件写入失败：', (taskError as Error).message)
+            }
+          }
           if (!streaming) return true
           emitSse('approval', {
             approval: {
@@ -11960,6 +14365,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
             })
           } else if (event.type === 'tool') {
             turnTiming.boundary()
+            activeTaskTools.set(event.id, { toolId: event.toolId, name: event.name })
             emitSse('tool', { id: event.id, name: event.name, toolId: event.toolId, args: event.args })
             noteChatRunTool(chatRunId, event)
           } else if (event.type === 'clarify') {
@@ -11977,12 +14383,41 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
               ...(event.view ? { view: event.view } : {}),
             })
             noteChatRunToolResult(chatRunId, event)
+            if (activeWorkTask) {
+              const tool = activeTaskTools.get(event.id)
+              try {
+                recordWorkTaskTool(deps.db, activeWorkTask.id, activeWorkTaskRunId, {
+                  toolId: tool?.toolId ?? '',
+                  name: tool?.name ?? '',
+                  status: event.status,
+                  summary: event.summary,
+                })
+              } catch (taskError) {
+                console.warn('[eab] 任务工具事件写入失败：', (taskError as Error).message)
+              }
+            }
           } else if (event.type === 'plan') {
             // 计划是主 Agent 的编排状态，只更新右侧计划板，不混入回答正文。
             emitSse('plan', { plan: event.plan })
+            if (activeWorkTask) {
+              try {
+                const synced = syncWorkTaskPlan(
+                  deps.db,
+                  activeWorkTask.id,
+                  event.plan,
+                  activeWorkTaskRunId,
+                )
+                activeWorkTask = synced
+              } catch (taskError) {
+                console.warn('[eab] 任务计划同步失败：', (taskError as Error).message)
+              }
+            }
           } else if (event.type === 'phase') {
             // 工具结束到下一轮首字之间的等待是真实存在的；显式下发阶段，界面才能即时推进。
             emitSse('phase', { phase: event.phase, text: event.text })
+          } else if (event.type === 'status') {
+            // R1：无进展不是“错误”，先给状态；2 倍阈值才在回合层停止。
+            emitSse('status', { state: event.state, text: event.text })
           } else if (event.type === 'agent') {
             // 子 Agent 的独立窗口事件透传给前端，不进入父回答正文。
             turnTiming.boundary()
@@ -11993,6 +14428,27 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       turnTiming.finish()
     } catch (error) {
       if (turnToken) releaseTurn(sessionId, turnToken)
+      if (activeWorkTask) {
+        try {
+          const stopIntent = takeWorkTaskStopIntent(activeWorkTask.id)
+          const failed = finishWorkTaskRun(deps.db, activeWorkTask.id, {
+            outcome: stopIntent === 'cancel'
+              ? 'cancelled'
+              : abortController.signal.aborted
+                ? 'stopped'
+                : 'error',
+            stopReason: stopIntent === 'cancel'
+              ? '用户取消了任务'
+              : abortController.signal.aborted
+                ? '用户停止了本轮回复'
+                : '回合异常结束',
+            runId: activeWorkTaskRunId,
+          })
+          finishedWorkTask = failed.task
+        } catch (taskError) {
+          console.warn('[eab] 任务收尾失败：', (taskError as Error).message)
+        }
+      }
       if (abortController.signal.aborted) {
         finishChatRun(chatRunId, 'stopped')
         // 用户主动停止：不写失败审计、不再往断开的连接写事件。
@@ -12065,10 +14521,10 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
      */
     const turnNotice = failoverNote
 
-    let answerText = agent ? `${turnNotice}${agent.text.trim()}` : ''
+    let answerText = agent ? `${turnNotice}${sanitizeModelAnswerText(agent.text)}` : ''
     if (agent?.partial) {
       // partial 不能用中间过程话充当答案；text 已经是服务端收口后的“未完成”说明。
-      answerText = `${turnNotice}${agent.text.trim() || '本轮没有生成最终结论。已保留上面的执行记录，请继续追问或缩小范围重试。'}`
+      answerText = `${turnNotice}${sanitizeModelAnswerText(agent.text) || '本轮没有生成最终结论。已保留上面的执行记录，请继续追问或缩小范围重试。'}`
     } else if (!agent) {
       answerText = demoEcho
       if (streaming) {
@@ -12108,6 +14564,31 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
           ? readSubflowsForParent(deps, sessionId, agent.runId)
           : settleSubflows(readSubflowsForParent(deps, sessionId, agent.runId)))
       : []
+    /**
+     * 父回合结束时如果还有后台子 Agent 没被收口，不能把当前正文当成最终答案。
+     * 这条消息只保留一个“等待汇总”的单锚点，后台唤醒后原地替换成最终汇总。
+     */
+    const parentTeam = agent?.runId
+      ? new AgentTeamStore({
+          db: deps.db,
+          teamId: `session:${sessionId}`,
+          companyId: actor.subject.companyId,
+          userId: actor.person.id,
+        })
+      : null
+    const parentPendingTeamWork = Boolean(
+      agent?.runId && parentTeam && parentRunHasOutstandingTeamWork(parentTeam, agent.runId),
+    )
+    // 等待子 Agent 的状态由时序思维链承担，正文只放最终回答。
+    // 旧逻辑把一句占位话写进正文，收口后又会换成汇总，导致用户先看到重复说明。
+    const recordedAnswerText = parentPendingTeamWork ? '' : answerText
+    const messageTeamProgress = parentPendingTeamWork && parentTeamProgress
+      ? {
+          ...parentTeamProgress,
+          state: 'watching',
+          note: '子 Agent 结果已回收，主 Agent 正在整理最终汇总。',
+        }
+      : parentTeamProgress
     const usedPlan = (agent?.toolCalls ?? []).some((call) => {
       const name = String(call.name || '')
       const toolId = String(call.toolId || '')
@@ -12120,17 +14601,96 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
           sessionId,
         })
       : null
+    if (activeWorkTask) {
+      try {
+        // 非流式回合不会注册 chatRun，暂停/取消无法从聊天运行侧中止；
+        // 用户意图已经落在 stopIntents 里，收尾时必须优先消费，不能被 agent_done 覆盖成 completed。
+        const stopIntent = takeWorkTaskStopIntent(activeWorkTask.id)
+        const stoppedByUser = stopIntent === 'pause' || stopIntent === 'cancel'
+        const result = finishWorkTaskRun(deps.db, activeWorkTask.id, {
+          outcome: stopIntent === 'cancel'
+            ? 'cancelled'
+            : stoppedByUser
+              ? 'stopped'
+              : agent?.clarify
+                ? 'waiting_user'
+                : 'agent_done',
+          answerText: recordedAnswerText || answerText,
+          summary: agent?.clarify?.question || recordedAnswerText || answerText,
+          stopReason: stoppedByUser
+            ? stopIntent === 'cancel'
+              ? '用户取消了任务'
+              : '用户暂停了任务'
+            : agent?.stopReason || (parentPendingTeamWork ? '等待子 Agent 收口' : ''),
+          toolCalls: agent?.toolCalls ?? [],
+          runId: activeWorkTaskRunId,
+          budget: {
+            maxDurationMs: deps.config.chatProjectTurnTimeoutMs ?? 1_800_000,
+            maxToolCalls: deps.config.chatProjectTurnMaxToolCalls ?? 160,
+            rounds: agent?.rounds ?? 0,
+            promptTokens: agent?.promptTokens ?? 0,
+            completionTokens: agent?.completionTokens ?? 0,
+          },
+        })
+        finishedWorkTask = result.task
+      } catch (taskError) {
+        console.warn('[eab] 任务验收失败：', (taskError as Error).message)
+      }
+    }
     const turnTimingSnapshot = turnTiming.snapshot()
+    const activeClarifyFlowId = clarifyFlowId || (agent?.clarify ? `cf_${assistantMessageId}` : '')
+    const activeClarifyRootMessageId =
+      clarifyRootMessageId || (agent?.clarify ? assistantMessageId : '')
+    // 多页引导续跑的 agent 本地 timeline 每次都从 clarify-1 开始；按本次 clarifyStep
+    // 校正题号，否则刷新后多个“第 1 题”会覆盖同一个待答节点。
+    const storedTimeline = Array.isArray(agent?.timeline)
+      ? agent.timeline.map((item) => {
+          if (item.kind !== 'clarify' || !activeClarifyFlowId || clarifyStep <= 1) return item
+          const total = Math.max(clarifyStep, Math.max(1, Number(item.total) || 1))
+          const question = String(item.text || '').replace(/^第\s*\d+\s*\/\s*\d+\s*题：/, '').trim()
+          return {
+            ...item,
+            step: clarifyStep,
+            total,
+            text: question,
+          }
+        })
+      : []
+    // 续跑沿用同一个 assistant 消息时，agent 新回合只会给出新的 reasoning/tool 节点，
+    // 不能把上一回合已经生成的引导链冲掉。保留原有完整时序链（含已回答的 clarify 节点），
+    // 再接上本次续跑节点，这样刷新前后都是同一条消息里的同一条时序链。
+    const previousTimeline = reuseClarifyAssistant
+      ? (Array.isArray(readMessageMeta(deps, assistantMessageId)?.timeline)
+          ? (readMessageMeta(deps, assistantMessageId)?.timeline as unknown as Array<Record<string, unknown>>)
+          : [])
+      : []
+    const preservedTimeline = previousTimeline
+    let mergedTimeline: Array<Record<string, unknown>> = storedTimeline as unknown as Array<Record<string, unknown>>
+    if (reuseClarifyAssistant && preservedTimeline.length > 0) {
+      const preservedIds = new Set(preservedTimeline.map((item) => String(item.id || '')))
+      mergedTimeline = [
+        ...preservedTimeline,
+        ...storedTimeline.map((item, index) => ({
+          ...item,
+          seq: preservedTimeline.length + index + 1,
+          id: preservedIds.has(String(item.id || '')) ? `${String(item.id)}-${chatRunId}` : item.id,
+        })),
+      ].map((item, index) => ({ ...item, seq: index + 1 }))
+    }
     const meta = {
       channel: 'web',
       ...clarifyTrace,
+      clarifyFlowId: activeClarifyFlowId || null,
+      clarifyRootMessageId: activeClarifyRootMessageId || null,
+      clarifyStep: activeClarifyFlowId ? (clarifyStep || 1) : null,
       autoSelected,
       fallbackFromModelId: agent?.fallbackFromModelId ?? null,
       attachments: attachmentMeta(attachments),
       citations: answerCitations(hits, agent?.toolCalls ?? []),
       tokens: agent ? { prompt: agent.promptTokens, completion: agent.completionTokens } : null,
+      runtimePolicy: runtimePolicyForMeta(agent?.runtimePolicy),
       reasoning: capReasoningForStorage(agent?.reasoning ?? ''),
-      timeline: agent?.timeline ?? [],
+      timeline: mergedTimeline,
       toolCalls: tracesForStorage(agent?.toolCalls ?? []),
       memoryHits: memoryHitsForMeta(memoryHits),
       memoryScope: memoryQuery ? (memoryCrossSession ? 'history' : 'session') : 'off',
@@ -12180,12 +14740,25 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         pluginPrompts: { count: pluginPrompts.length, chars: pluginPrompts.join('').length },
         skillPrompts: { count: skillPrompts.length, chars: skillPrompts.join('').length },
       },
-      teamProgress: parentTeamProgress,
+      teamDisplay: 'inline',
+      turnState: parentPendingTeamWork ? 'waiting_children' : 'done',
+      // 父回合让出后，主链要能显示“等待中”；这里记录等待起点和等待规模。
+      // 后续每一轮唤醒 segment 会带上自己的 waitStartedAt / waitFinishedAt。
+      teamWaitStartedAt: parentPendingTeamWork ? Date.now() : null,
+      teamPendingCount: parentPendingTeamWork
+        ? (Number(parentTeamProgress?.total) || parentSubflows.length || 1)
+        : 0,
+      // 等待后台结果时，模型这一轮的正文只作草稿保存，不写进可见正文。
+      ...(parentPendingTeamWork ? { draftAnswer: answerText, draftPartial: Boolean(agent?.partial) } : {}),
+      // 等待后台结果时，这一轮只是父 Agent 的中间回合：既不能把过程草稿当正文，
+      // 也不能把“本轮未生成最终结论”的 partial 兜底打到主气泡上。
+      ...(parentPendingTeamWork ? { draftAnswer: answerText, draftPartial: Boolean(agent?.partial) } : {}),
+      teamProgress: messageTeamProgress,
       subflows: parentSubflows,
       clarify: agent?.clarify ?? null,
       rounds: agent?.rounds ?? 0,
-      partial: Boolean(agent?.partial),
-      stopReason: agent?.stopReason ?? null,
+      partial: parentPendingTeamWork ? false : Boolean(agent?.partial),
+      stopReason: parentPendingTeamWork ? null : (agent?.stopReason ?? null),
       runId: chatRunId,
       runStartedAt: turnStartedAt,
       runFinishedAt: turnStartedAt + turnTimingSnapshot.wallMs,
@@ -12194,22 +14767,47 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       planKey: currentPlan?.planKey ?? null,
       timing: turnTimingSnapshot,
     }
-    deps.db
-      .prepare(
-        `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-         VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        assistantMessageId,
-        actor.subject.companyId,
-        sessionId,
-        actor.person.id,
-        answerText,
-        model.id,
-        model.name,
-        JSON.stringify(meta),
-        Date.now(),
-      )
+    const previousAssistantRow = reuseClarifyAssistant
+      ? (deps.db
+          .prepare('SELECT created_at FROM chat_messages WHERE id = ?')
+          .get(assistantMessageId) as { created_at: number } | undefined)
+      : undefined
+    const assistantCreatedAt = previousAssistantRow?.created_at ?? Date.now()
+    if (reuseClarifyAssistant) {
+      // 同一条 assistant 消息原地更新：时间线里的引导节点从 pending 变成 answered，
+      // 正文继续由同一个根气泡承接；不新增 user/assistant 消息行。
+      deps.db
+        .prepare(
+          `UPDATE chat_messages
+              SET text = ?, model_id = ?, model_name = ?, meta_json = ?
+            WHERE id = ? AND session_id = ? AND role = 'assistant'`,
+        )
+        .run(
+          recordedAnswerText,
+          model.id,
+          model.name,
+          JSON.stringify(meta),
+          assistantMessageId,
+          sessionId,
+        )
+    } else {
+      deps.db
+        .prepare(
+          `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
+           VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          assistantMessageId,
+          actor.subject.companyId,
+          sessionId,
+          actor.person.id,
+          recordedAnswerText,
+          model.id,
+          model.name,
+          JSON.stringify(meta),
+          assistantCreatedAt,
+        )
+    }
     invalidateModelSpeedStats(actor.subject.companyId)
     if (agent?.runId && parentSubflows.length > 0) {
       // 父消息已落库，先把收口后的分支写回进度卡和父消息；随后 link 只复制同一份快照。
@@ -12233,21 +14831,30 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         message: {
           id: assistantMessageId,
           role: 'assistant',
-          text: answerText,
+          text: recordedAnswerText,
           modelId: model.id,
           modelName: model.name,
           meta,
-          createdAt: new Date().toISOString(),
+          createdAt: new Date(assistantCreatedAt).toISOString(),
         },
       })
     }
-    bumpUsage(
-      deps.db,
-      actor.subject.companyId,
-      actor.person.id,
-      agent?.promptTokens ?? 0,
-      agent?.completionTokens ?? 0,
-    )
+    recordTurnUsage(deps.db, {
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      sessionId,
+      turnId: assistantMessageId,
+      runId: agent?.runId ?? null,
+      agentId: 'eab-main',
+      modelId: model.id,
+      modelName: model.name,
+      provider: typeof model.provider === 'string' ? model.provider : null,
+      inputTokens: agent?.promptTokens ?? 0,
+      outputTokens: agent?.completionTokens ?? 0,
+      costMicros: agent?.costMicros ?? 0,
+      priceVersion: agent?.priceVersion ?? null,
+      source: 'chat',
+    })
     appendAudit(deps.db, {
       companyId: actor.subject.companyId,
       actorUserId: actor.person.id,
@@ -12305,6 +14912,9 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         modelId: model.id,
         modelName: model.name,
         autoSelected,
+        clarifyFlowId: meta.clarifyFlowId,
+        clarifyRootMessageId: meta.clarifyRootMessageId,
+        clarifyStep: meta.clarifyStep,
         fallbackFromModelId: agent?.fallbackFromModelId ?? null,
         citations: meta.citations,
         reasoning: meta.reasoning,
@@ -12323,11 +14933,22 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         plan: meta.plan,
         planId: meta.planId,
         planKey: meta.planKey,
+        task: finishedWorkTask
+          ? {
+              id: finishedWorkTask.id,
+              title: finishedWorkTask.title,
+              status: finishedWorkTask.status,
+              acceptanceStatus: finishedWorkTask.acceptanceStatus,
+              acceptance: finishedWorkTask.acceptance,
+              resultSummary: finishedWorkTask.resultSummary,
+            }
+          : null,
+        taskId: finishedWorkTask?.id ?? activeWorkTask?.id ?? null,
         runStartedAt: meta.runStartedAt,
         runFinishedAt: meta.runFinishedAt,
         // 本地消息先按上传信息渲染；done 再回填服务端生成的 batchId，用户消息里的数据接管卡才完整。
         attachments: attachmentMeta(attachments),
-        createdAt: new Date().toISOString(),
+        createdAt: new Date(assistantCreatedAt).toISOString(),
       })
       if (!reply.raw.destroyed) {
         try {
@@ -12348,6 +14969,9 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         modelId: model.id,
         modelName: model.name,
         autoSelected,
+        clarifyFlowId: meta.clarifyFlowId,
+        clarifyRootMessageId: meta.clarifyRootMessageId,
+        clarifyStep: meta.clarifyStep,
         fallbackFromModelId: agent?.fallbackFromModelId ?? null,
         attachments: meta.attachments,
         citations: meta.citations,
@@ -12365,6 +14989,17 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         plan: meta.plan,
         planId: meta.planId,
         planKey: meta.planKey,
+        task: finishedWorkTask
+          ? {
+              id: finishedWorkTask.id,
+              title: finishedWorkTask.title,
+              status: finishedWorkTask.status,
+              acceptanceStatus: finishedWorkTask.acceptanceStatus,
+              acceptance: finishedWorkTask.acceptance,
+              resultSummary: finishedWorkTask.resultSummary,
+            }
+          : null,
+        taskId: finishedWorkTask?.id ?? activeWorkTask?.id ?? null,
         runStartedAt: meta.runStartedAt,
         runFinishedAt: meta.runFinishedAt,
         createdAt: new Date().toISOString(),
@@ -12374,7 +15009,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       // 无论成功、模型失败还是客户端中断，都要把全局名额和会话锁还回去；
       // 否则一次异常就会永久占住一个并发槽，直到进程重启。
       if (turnToken) releaseTurn(sessionId, turnToken)
-      capacitySlot.release()
+      capacitySlot?.release()
     }
   })
 }
+

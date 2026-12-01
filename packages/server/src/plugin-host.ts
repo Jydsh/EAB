@@ -32,6 +32,16 @@ import {
 } from './plugins.js'
 import { dshCompatRoot, dshImCredentials, prepareDshImCompat, type DshImOptions } from './dsh-im-compat.js'
 import { clearPluginContributions, registerPluginPrompt, registerPluginTool, unregisterPluginTool } from './plugin-tools.js'
+import type { PluginToolSandboxSpec } from './plugin-sandbox.js'
+import { pluginSandboxWorkerStats, pluginSandboxOsMode, pluginSandboxPoolStats, schedulePluginSandboxInstanceStateCleanup } from './plugin-sandbox.js'
+import { appContainerStagingRootForDb, sweepWindowsAppContainerStaging } from './plugin-sandbox-appcontainer.js'
+import { pluginSandboxCapacity } from './plugin-sandbox-capacity.js'
+import {
+  pluginSandboxPolicyForRecord,
+  pluginSandboxPolicyObservation,
+  type PluginSandboxPolicy,
+  type PluginSandboxPolicyObservation,
+} from './plugin-sandbox-policy.js'
 import {
   companyScope,
   listEnabledPluginInstances,
@@ -77,6 +87,12 @@ export interface PluginHostStatus {
   readonly state: 'pending' | 'active' | 'failed' | 'disposed'
   readonly pendingServices: readonly string[]
   readonly hostEntry: string | null
+  /** 清单声明的运行能力；沙箱启用后将按此收紧文件/网络/子进程边界。 */
+  readonly capabilities: PluginRecord['capabilities']
+  /** R3-6a 只观测预检：能力声明映射后的真实允许根；未声明时为 null。 */
+  readonly policy: PluginSandboxPolicy | null
+  /** 已经发生的工具调用中，按策略本应拒绝的统计；尚未运行为 null。 */
+  readonly policyObservation: PluginSandboxPolicyObservation | null
   readonly startedAt: number | null
   readonly error: string | null
   readonly routes: readonly string[]
@@ -87,6 +103,28 @@ export interface PluginHostStatus {
   readonly logs: readonly string[]
   readonly llmProviders: number
   readonly llmModels: number
+  /** 插件工具执行方式：子进程隔离 / 主进程内联 / 没有 host 入口 */
+  readonly toolExecution: 'process' | 'inline' | 'none'
+  /** 该实例当前的常驻 worker 数；inline / none 时恒为 0 */
+  readonly sandboxWorkers: { readonly idle: number; readonly busy: number; readonly total: number; readonly queued: number }
+  /** worker 的 OS 限额：AppContainer 文件/网络边界、Windows Job Object，或不隔离 */
+  readonly osSandbox: 'windows-appcontainer' | 'windows-job' | 'none'
+  /** 强制文件边界覆盖的根；未声明能力时 inherited 表示继承服务账号权限 */
+  readonly fileBoundary: 'plugin-data-temp' | 'inherited' | 'none'
+  /** Windows Job Object 的进程树内存上限；非 windows-job 时为 0 */
+  readonly sandboxMemoryMb: number
+  /** Windows Job Object 的进程树 CPU 时间上限（秒）；非 windows-job 时为 0 */
+  readonly sandboxCpuSeconds: number
+  /** Windows Job Object 的活动进程数上限；非 windows-job 时为 0 */
+  readonly sandboxProcessLimit: number
+  /** 自动容量：机器/容器规格与最终 worker 上限，供控制台核对服务器上的实际口径 */
+  readonly sandboxCapacity: {
+    readonly mode: 'auto' | 'fixed'
+    readonly vcpu: number
+    readonly totalMemoryMb: number
+    readonly maxWorkers: number
+    readonly maxInstanceWorkers: number
+  }
 }
 
 export interface HostInstance {
@@ -1264,8 +1302,33 @@ function makeControllerServices(
   }
 }
 
-function markHostGap(instance: HostInstance, code: string, message: string): void {
-  const index = instance.hostGaps.findIndex((gap) => gap.code === code && gap.message === message)
+/**
+ * 工具子进程需要的最小插件坐标。主进程 host 仍保留路由、模型适配和页面；
+ * 只有 execute 会拿着这份坐标去子进程里重新 apply 一次插件。
+ */
+function pluginToolSandboxSpec(
+  instance: HostInstance,
+  options: DshImOptions | null,
+): PluginToolSandboxSpec | null {
+  const dbPath = (options?.dbPath || loadedOptions?.dbPath || '').trim()
+  const hostEntry = instance.record.dsh?.hostEntry
+  // 内存库/不存在的库无法给子进程再开一份真实状态，宁可退回内联也不要假隔离子进程。
+  if (!dbPath || dbPath === ':memory:' || !existsSync(dbPath) || !hostEntry || !instance.record.dir) return null
+  return {
+    dbPath,
+    dataRoot: instance.dataRoot,
+    instanceKey: instance.instanceKey,
+    companyId: instance.companyId,
+    scope: instance.scope,
+    record: instance.record as unknown as Record<string, unknown>,
+    hostEntry,
+    policy: pluginSandboxPolicyForRecord(instance.record, instance.dataRoot),
+    databaseRead: instance.record.capabilities.database.declared ? instance.record.capabilities.database.read : null,
+    databaseWrite: instance.record.capabilities.database.declared ? instance.record.capabilities.database.write : null,
+  }
+}
+
+function markHostGap(instance: HostInstance, code: string, message: string): void {  const index = instance.hostGaps.findIndex((gap) => gap.code === code && gap.message === message)
   const gap: PluginHostGap = { code, message, at: Date.now() }
   if (index >= 0) {
     instance.hostGaps[index] = gap
@@ -1360,6 +1423,7 @@ export function makeContext(db: Db, instance: HostInstance, options: DshImOption
         instance.scope,
         nameOrDefinition,
         maybeDefinition,
+        { sandbox: pluginToolSandboxSpec(instance, options) ?? undefined },
       )
       if (!result.ok) {
         logger.warn(`插件工具注册失败 ${result.name || '(未命名)'}：${result.reason ?? '未知原因'}`)
@@ -2346,7 +2410,9 @@ async function startHostInstance(
     // Windows 的 TEMP 可能返回 8.3 短路径（CI 上是 C:\Users\RUNNER~1\...），
     // 动态 import 解析短路径会报 "Does the file exist"。先用真实长路径再做 URL，
     // 否则插件在短路径工作目录下永远起不来。
-    const realFull = realpathSync.native(full)
+    // AppContainer 令牌不能读盘符根和祖先目录，realpathSync 会 EPERM；沙箱内直接
+    // 用 install 记录的绝对路径，Node 已带 --preserve-symlinks 跳过解析。
+    const realFull = process.env.EAB_PLUGIN_SANDBOX_CHILD === '1' ? full : realpathSync.native(full)
     const url = `${pathToFileURL(realFull).href}?v=${statSync(realFull).mtimeMs}&scope=${encodeURIComponent(pluginScopeKey(instance.scope))}&reload=${++hostImportSequence}`
     const mod = (await import(url)) as Record<string, unknown>
     const plugin = normalizePluginModule(mod)
@@ -2484,15 +2550,65 @@ function disposeAll(): void {
 }
 
 /**
+ * 重新扫描后清理已经不在列表里的 AppContainer 状态。
+ *
+ * 还有 worker 在跑时只针对被移除的实例延迟清理；整个池都空闲时再做一次
+ * 全量清扫，覆盖服务上次异常退出留下的 staging/profile。
+ */
+function cleanupSandboxStates(previousKeys: ReadonlySet<string>): void {
+  if (process.platform !== 'win32') return
+  const activeKeys = new Set(instances.keys())
+  const stagingRoot = appContainerStagingRootForDb(
+    loadedOptions?.dbPath,
+    loadedOptions?.dshHomeDir,
+  )
+  for (const key of previousKeys) {
+    if (!activeKeys.has(key)) schedulePluginSandboxInstanceStateCleanup(key, stagingRoot)
+  }
+  if (pluginSandboxPoolStats().total > 0) return
+  const result = sweepWindowsAppContainerStaging(activeKeys, { stagingRoot })
+  for (const failure of result.failed) {
+    console.warn(`[eab] AppContainer 清扫未完成：${failure}`)
+  }
+}
+
+/**
  * 单个插件包变化时只重启这个插件的公司/个人实例，不动其他插件。
  *
  * 公司实例读共享包，个人实例优先读自己的独立包；按实例分别解析，
  * 不能再假设同一个 id 的所有实例都看到同一份物理目录。
  */
+/**
+ * 子进程 runner 专用：在独立进程里只启动一个插件实例，不复用主进程全局实例表。
+ * 返回的 instance 只在当前子进程里有效；父进程拿到的是工具结果，不共享 fiber。
+ */
+export async function startPluginHostForSandbox(input: {
+  db: Db
+  record: PluginRecord
+  companyId: string
+  scope: PluginScope
+  dataRoot: string
+  dbPath: string
+}): Promise<HostInstance> {
+  loadedDb = input.db
+  loadedOptions = {
+    dbPath: input.dbPath,
+    dshHomeDir: input.dataRoot,
+    companyId: input.companyId,
+  }
+  prepareDshImCompat(input.db, loadedOptions)
+  const instance = createHostInstance(input.record, loadedOptions, input.companyId, input.scope)
+  await startHostInstance(input.db, instance, loadedOptions)
+  return instance
+}
+
 export async function reloadPluginHost(id: string, db: Db, options?: DshImOptions): Promise<void> {
   loadedDb = db
   if (options) loadedOptions = options
   pluginActiveCache.clear()
+  const previousKeys = new Set(
+    [...instances.values()].filter((instance) => instance.id === id).map((instance) => instance.instanceKey),
+  )
   for (const instance of [...instances.values()]) {
     if (instance.id === id) disposeInstance(instance)
   }
@@ -2512,6 +2628,7 @@ export async function reloadPluginHost(id: string, db: Db, options?: DshImOption
     }
     await startHostInstance(db, instance, loadedOptions)
   }
+  cleanupSandboxStates(previousKeys)
 }
 
 /**
@@ -2527,14 +2644,21 @@ export async function reloadPluginHostInstance(
   if (options) loadedOptions = options
   const existing = instances.get(instanceKey)
   if (!existing) return
+  const previousKeys = new Set([instanceKey])
   const { id, companyId, scope } = existing
   disposeInstance(existing)
   const record = readPluginForInstance(companyId, id, scope)
-  if (!record || !record.valid || record.format !== 'dsh' || !record.dsh?.hasHost) return
+  if (!record || !record.valid || record.format !== 'dsh' || !record.dsh?.hasHost) {
+    cleanupSandboxStates(previousKeys)
+    return
+  }
   const stillEnabled = enabledInstancesOf(db, id).some(
     (item) => pluginInstanceKey(item.companyId, id, item.scope) === instanceKey,
   )
-  if (!stillEnabled) return
+  if (!stillEnabled) {
+    cleanupSandboxStates(previousKeys)
+    return
+  }
   const instance = createHostInstance(record, loadedOptions, companyId, scope)
   const dependencyErrors = await preparePluginDependencies([instance])
   const dependencyError = dependencyErrors.get(instance.record.dir)
@@ -2542,9 +2666,11 @@ export async function reloadPluginHostInstance(
     instance.error = `依赖安装失败：${dependencyError}`
     clearPluginContributions(instance.instanceKey)
     makeLogger(instance).error(instance.error)
+    cleanupSandboxStates(previousKeys)
     return
   }
   await startHostInstance(db, instance, loadedOptions)
+  cleanupSandboxStates(previousKeys)
 }
 
 /** 启动/重扫 DSH 插件 host：公司装一个实例，每个成员个人安装各跑一个独立 Context */
@@ -2556,6 +2682,7 @@ export async function reloadPluginHosts(db: Db, options?: DshImOptions): Promise
   stopPluginWatcher()
   // 先准备 dsh-im 兼容文件树：公司实例的 DSH_HOME 就是它；个人实例另起子目录。
   if (loadedOptions) prepareDshImCompat(db, loadedOptions)
+  const previousKeys = new Set(instances.keys())
   disposeAll()
   const targets: Array<{ record: PluginRecord; companyId: string; scope: PluginScope }> = []
   for (const enabled of listEnabledPluginInstances(db)) {
@@ -2578,6 +2705,7 @@ export async function reloadPluginHosts(db: Db, options?: DshImOptions): Promise
     await startHostInstance(db, instance, loadedOptions)
   }
   startPluginWatcher(db, options ?? loadedOptions ?? undefined)
+  cleanupSandboxStates(previousKeys)
 }
 
 /**
@@ -2836,6 +2964,11 @@ export function pluginHostStatus(
   const pendingServices = instance.fiber
     ? Object.keys(instance.fiber.inject ?? {}).filter((name) => !instance.root?.get(name, true))
     : []
+  const capacity = pluginSandboxCapacity()
+  const policy = pluginSandboxPolicyForRecord(instance.record, instance.dataRoot)
+  const osMode = pluginSandboxOsMode(policy)
+  const appContainer = osMode === 'windows-appcontainer'
+  const limited = appContainer || osMode === 'windows-job'
   return {
     id,
     companyId: instance.companyId,
@@ -2846,6 +2979,9 @@ export function pluginHostStatus(
     state,
     pendingServices,
     hostEntry: instance.record.dsh?.hostEntry ?? null,
+    capabilities: instance.record.capabilities,
+    policy,
+    policyObservation: pluginSandboxPolicyObservation(instance.instanceKey),
     startedAt: instance.startedAt,
     error: instance.error,
     routes: [...instance.routes.keys()],
@@ -2858,6 +2994,26 @@ export function pluginHostStatus(
     logs: [...instance.logs].slice(-40),
     llmProviders: instance.llmProviders,
     llmModels: instance.llmModels,
+    sandboxWorkers: pluginSandboxWorkerStats(instance.instanceKey),
+    osSandbox: limited ? (appContainer ? 'windows-appcontainer' : 'windows-job') : 'none',
+    fileBoundary: appContainer ? 'plugin-data-temp' : policy ? 'inherited' : 'none',
+    sandboxMemoryMb: limited ? capacity.workerMemoryMb : 0,
+    sandboxCpuSeconds: limited ? capacity.cpuSeconds : 0,
+    sandboxProcessLimit: limited
+      ? (appContainer && policy && !policy.childProcess ? 1 : capacity.processLimit)
+      : 0,
+    sandboxCapacity: {
+      mode: capacity.mode,
+      vcpu: capacity.vcpu,
+      totalMemoryMb: capacity.totalMemoryMb,
+      maxWorkers: capacity.maxWorkers,
+      maxInstanceWorkers: capacity.maxInstanceWorkers,
+    },
+    toolExecution: !instance.record.dsh?.hostEntry
+      ? 'none'
+      : process.env.EAB_PLUGIN_TOOL_SANDBOX === 'off' || !loadedOptions?.dbPath || loadedOptions.dbPath === ':memory:' || !existsSync(loadedOptions.dbPath)
+        ? 'inline'
+        : 'process',
   }
 }
 

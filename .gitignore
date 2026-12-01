@@ -5,6 +5,8 @@ coverage/
 .eab-dev/
 packages/desktop/release/
 packages/desktop/installer/generated/
+packages/server/.build/
+packages/server/public/debug-css.html
 .EAB_HOME/
 workspaces/
 plugins/

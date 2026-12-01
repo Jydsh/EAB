@@ -5,7 +5,7 @@
  * 数据库只保存可回看的轨迹（agent_runs / agent_steps）；进程内 Map 负责正在运行的
  * AbortController、父子关系和取消传播。
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Db } from '@eab/storage'
 import type { TeamFormationDecision } from './agent-team-formation.js'
 import { toolSlowThresholdMs } from './tool-metrics.js'
@@ -17,8 +17,9 @@ import {
   markRunAlive,
 } from './backends/coordination.js'
 
-export type AgentRunStatus = 'running' | 'suspended' | 'succeeded' | 'failed' | 'cancelled'
+export type AgentRunStatus = 'running' | 'suspended' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
 export type AgentStepKind = 'tool' | 'agent' | 'model'
+export type AgentStepEffect = 'read' | 'write' | 'external'
 
 export interface AgentRunInput {
   readonly id?: string
@@ -33,11 +34,16 @@ export interface AgentRunInput {
   readonly startedAt?: number
 }
 
+export interface AgentRunFinishOptions {
+  readonly stopReason?: string | null
+  readonly partial?: boolean
+}
+
 export interface AgentRunHandle {
   readonly id: string
   readonly signal: AbortSignal
   /** 结束时调用：更新数据库状态并解除进程内登记。 */
-  finish(status: AgentRunStatus, error?: string | null, spentTokens?: number): void
+  finish(status: AgentRunStatus, error?: string | null, spentTokens?: number, options?: AgentRunFinishOptions): void
 }
 
 export interface AgentStepInput {
@@ -48,8 +54,20 @@ export interface AgentStepInput {
   readonly name?: string | null
   readonly status: 'running' | 'done' | 'error' | 'cancelled'
   readonly args?: unknown
+  readonly inputHash?: string | null
+  readonly outputRef?: string | null
+  readonly effectScope?: AgentStepEffect | null
   readonly resultSummary?: string | null
   readonly durationMs?: number
+  readonly committedAt?: number | null
+}
+
+export interface AgentStepFinishInput {
+  readonly status: 'done' | 'error' | 'cancelled'
+  readonly resultSummary?: string | null
+  readonly outputRef?: string | null
+  readonly durationMs?: number
+  readonly committedAt?: number | null
 }
 
 export interface AgentRunFormation extends TeamFormationDecision {
@@ -179,25 +197,141 @@ export function cancelAgentRunTree(db: Db, rootRunId: string, reason = '任务�
 
 /**
  * 启动时清理僵尸 run：库里还是 running、但心跳已经不存在的行，说明对应的进程
- * 已经退出（或重启前没来得及收尾），统一标成 cancelled。
+ * 已经退出（或重启前没来得及收尾）。
  *
- * 多实例部署时，其它实例正在跑的 run 有心跳，不会被误杀。
+ * - 根网页回合标 `interrupted`，并在原会话里补一条可见提示，不再静默当作 cancelled；
+ * - 子 run 由父级团队任务收尾，仍标 cancelled；
+ * - 多实例部署时，其它实例正在跑的 run 有心跳，不会被误杀。
  */
+export type RootInterruptPhase =
+  | 'awaiting_approval'
+  | 'tool_running'
+  | 'unknown_side_effect'
+  | 'streaming'
+
 export async function sweepOrphanAgentRuns(db: Db): Promise<number> {
-  const rows = db.prepare(`SELECT id FROM agent_runs WHERE status = 'running'`).all() as unknown as Array<{ id: string }>
+  const rows = db.prepare(
+    `SELECT id, parent_run_id, company_id, user_id, session_id, checkpoint_seq
+       FROM agent_runs WHERE status = 'running'`,
+  ).all() as unknown as Array<{
+    id: string
+    parent_run_id: string | null
+    company_id: string
+    user_id: string
+    session_id: string | null
+    checkpoint_seq: number
+  }>
   if (rows.length === 0) return 0
   const update = db.prepare(
     `UPDATE agent_runs
-        SET status = 'cancelled', error = ?, ended_at = ?
+        SET status = ?, error = ?, ended_at = ?, stop_reason = ?
       WHERE id = ? AND status = 'running'`,
   )
   let swept = 0
   for (const row of rows) {
     if (await isRunAlive(row.id)) continue
-    update.run('实例已退出，任务未正常结束', Date.now(), row.id)
+    const root = !row.parent_run_id
+    const now = Date.now()
+    // 根网页回合不能一律当作“重新发送”：审批中的回合要保住待办，
+    // 写工具半途的回合要先对账，只有最后一步已收口的流式回合能安全续跑。
+    const phase = root ? classifyRootInterrupt(db, row.id) : 'streaming'
+    update.run(
+      root ? 'interrupted' : 'cancelled',
+      root ? rootInterruptError(phase) : '实例已退出，任务未正常结束',
+      now,
+      root ? phase : 'interrupted',
+      row.id,
+    )
     swept += 1
+    if (root && row.session_id) notifyInterruptedTurn(db, row, phase)
   }
   return swept
+}
+
+function pendingApprovalForRun(db: Db, runId: string, now: number): boolean {
+  const marker = `%"runId":"${runId}"%`
+  const row = db.prepare(
+    `SELECT 1 FROM approvals
+      WHERE status = 'pending' AND payload_json LIKE ?
+        AND (expires_at IS NULL OR expires_at > ?)
+      LIMIT 1`,
+  ).get(marker, now)
+  return Boolean(row)
+}
+
+function classifyRootInterrupt(db: Db, runId: string): RootInterruptPhase {
+  if (pendingApprovalForRun(db, runId, Date.now())) return 'awaiting_approval'
+  try {
+    const step = db.prepare(
+      `SELECT status, effect_scope FROM agent_steps
+        WHERE run_id = ? ORDER BY seq DESC LIMIT 1`,
+    ).get(runId) as { status: string; effect_scope: string | null } | undefined
+    if (step?.status === 'running') {
+      return step.effect_scope === 'write' || step.effect_scope === 'external'
+        ? 'unknown_side_effect'
+        : 'tool_running'
+    }
+  } catch {
+    // agent_steps 不存在时按普通流式中断处理，交给检查点判定能否续跑。
+  }
+  return 'streaming'
+}
+
+function rootInterruptError(phase: RootInterruptPhase): string {
+  if (phase === 'awaiting_approval') return '服务重启前有待处理审批，审批单已保留'
+  if (phase === 'unknown_side_effect') return '服务重启前写工具未收口，需要先核对副作用'
+  if (phase === 'tool_running') return '服务重启前工具执行中，结果未知，请重试该步'
+  return '服务重启前回合中断，检查点已保留'
+}
+
+/** 给中断的根回合补一条可见提示；重复扫描不会重复插入。 */
+function notifyInterruptedTurn(
+  db: Db,
+  row: {
+    id: string
+    company_id: string
+    user_id: string
+    session_id: string | null
+    checkpoint_seq: number
+  },
+  phase: RootInterruptPhase,
+): void {
+  if (!row.session_id) return
+  try {
+    const marker = `%"runId":"${row.id}"%`
+    const existing = db.prepare(
+      `SELECT 1 FROM chat_messages
+        WHERE session_id = ? AND meta_json LIKE ?
+        LIMIT 1`,
+    ).get(row.session_id, marker)
+    if (existing) return
+    const text =
+      phase === 'awaiting_approval'
+        ? '这一轮在服务重启前中断，审批单仍然有效。刷新会话后可以继续处理这张审批卡。'
+        : phase === 'unknown_side_effect'
+          ? '这一轮在服务重启前中断，最后一步写操作可能已经执行。请先核对结果，不要直接重发同一操作。'
+          : phase === 'tool_running'
+            ? '这一轮在服务重启前中断，最后一步工具结果未知。请确认该步状态后再重试，不要重复写操作。'
+            : row.checkpoint_seq > 0
+              ? '这一轮在服务重启前中断，检查点已保留。服务会在启动后尝试从检查点继续。'
+              : '这一轮在服务重启前中断，没有留下可续跑的检查点，请重新发送一次。'
+    db.prepare(
+      `INSERT INTO chat_messages
+        (id, company_id, session_id, user_id, role, text, meta_json, created_at)
+       VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?)`,
+    ).run(
+      randomUUID(),
+      row.company_id,
+      row.session_id,
+      row.user_id,
+      text,
+      JSON.stringify({ kind: 'runtime_interrupted', runId: row.id }),
+      Date.now(),
+    )
+  } catch (error) {
+    // 提示只是体验补丁；用户/会话约束导致写不进去时，run 状态仍然准确。
+    console.warn('[eab] 中断回合提示写入失败：', (error as Error).message)
+  }
 }
 
 /**
@@ -313,10 +447,15 @@ export function checkpointAgentRun(db: Db, runId: string, state: unknown): void 
       }
     }
     if (json.length > max) return
+    const now = Date.now()
     db.prepare(
-      `UPDATE agent_runs SET resume_state_json = ?, updated_at = ?
+      `UPDATE agent_runs
+          SET resume_state_json = ?,
+              checkpoint_seq = checkpoint_seq + 1,
+              last_progress_at = ?,
+              updated_at = ?
         WHERE id = ? AND status = 'running'`,
-    ).run(json, Date.now(), runId)
+    ).run(json, now, now, runId)
   } catch {
     // 检查点只是恢复辅助，不能反噬对话结果。
   }
@@ -410,8 +549,9 @@ export function startAgentRun(db: Db, input: AgentRunInput, signal?: AbortSignal
   try {
     db.prepare(
       `INSERT INTO agent_runs
-        (id, company_id, user_id, parent_run_id, agent_id, title, model_id, session_id, status, budget, spent_tokens, started_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, ?, ?)`,
+        (id, company_id, user_id, parent_run_id, agent_id, title, model_id, session_id, status,
+         budget, spent_tokens, started_at, last_progress_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, ?, ?, ?)`,
     ).run(
       id,
       input.companyId,
@@ -422,6 +562,7 @@ export function startAgentRun(db: Db, input: AgentRunInput, signal?: AbortSignal
       input.modelId ?? null,
       input.sessionId ?? null,
       input.budget ?? null,
+      startedAt,
       startedAt,
       now,
     )
@@ -434,15 +575,24 @@ export function startAgentRun(db: Db, input: AgentRunInput, signal?: AbortSignal
   return {
     id,
     signal: controller.signal,
-    finish(status, error = null, spentTokens = 0) {
+    finish(status, error = null, spentTokens = 0, options = {}) {
       if (finished) return
       finished = true
       try {
         db.prepare(
           `UPDATE agent_runs
-              SET status = ?, error = ?, spent_tokens = ?, ended_at = ?
+              SET status = ?, error = ?, spent_tokens = ?,
+                  stop_reason = ?, partial = ?, ended_at = ?
             WHERE id = ? AND status = 'running'`,
-        ).run(status, error, Math.max(0, spentTokens), Date.now(), id)
+        ).run(
+          status,
+          error,
+          Math.max(0, spentTokens),
+          options.stopReason ?? null,
+          options.partial ? 1 : 0,
+          Date.now(),
+          id,
+        )
       } catch {
         // 运行树是观测数据，写失败不能反噬对话结果。
       }
@@ -451,22 +601,32 @@ export function startAgentRun(db: Db, input: AgentRunInput, signal?: AbortSignal
   }
 }
 
-export function recordAgentStep(db: Db, step: AgentStepInput): void {
+function stepInputHash(args: unknown): string | null {
+  if (args === undefined) return null
   try {
-    const durationMs = Math.max(0, step.durationMs ?? 0)
-    // 慢工具是「要不要做对话后台化」的唯一判据，先在日志里留痕，聚合看板读同一份数据。
-    if (step.kind === 'tool' && durationMs >= toolSlowThresholdMs()) {
-      console.warn(
-        `[eab] 慢工具：${step.toolId ?? step.name ?? '未知工具'} 耗时 ${durationMs}ms（run ${step.runId}）`,
-      )
-    }
+    return createHash('sha256').update(JSON.stringify(args)).digest('hex').slice(0, 32)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 工具/模型步骤开始：先落 running 再执行。
+ * 进程在工具执行中被杀时，账本里会留下 running 行；恢复流程据此判断“结果未知”，
+ * 而不是把这一步当成没发生过再执行一次。
+ */
+export function beginAgentStep(db: Db, step: AgentStepInput): string {
+  const id = randomUUID()
+  try {
     const argsJson = step.args === undefined ? null : JSON.stringify(step.args).slice(0, 4000)
+    const now = Date.now()
     db.prepare(
       `INSERT INTO agent_steps
-        (id, run_id, seq, kind, tool_id, name, status, args_json, result_summary, duration_ms, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, run_id, seq, kind, tool_id, name, status, args_json, result_summary,
+         duration_ms, input_hash, output_ref, effect_scope, committed_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
-      randomUUID(),
+      id,
       step.runId,
       step.seq,
       step.kind,
@@ -475,11 +635,69 @@ export function recordAgentStep(db: Db, step: AgentStepInput): void {
       step.status,
       argsJson,
       step.resultSummary ? step.resultSummary.slice(0, 2000) : null,
+      Math.max(0, step.durationMs ?? 0),
+      step.inputHash ?? stepInputHash(step.args),
+      step.outputRef ?? null,
+      step.effectScope ?? null,
+      step.committedAt ?? null,
+      now,
+      now,
+    )
+    db.prepare(`UPDATE agent_runs SET last_progress_at = ?, updated_at = ? WHERE id = ?`)
+      .run(now, now, step.runId)
+    return id
+  } catch {
+    // 轨迹写入失败不阻断工具执行；返回空 id 让调用方退回“只记结果、不更新”。
+    return ''
+  }
+}
+
+/** 按开始时的 id 收口同一步骤；只有成功收口才写 committed_at。 */
+export function finishAgentStep(db: Db, id: string, finish: AgentStepFinishInput): void {
+  if (!id) return
+  try {
+    const now = Date.now()
+    const durationMs = Math.max(0, finish.durationMs ?? 0)
+    db.prepare(
+      `UPDATE agent_steps
+          SET status = ?,
+              result_summary = ?,
+              output_ref = ?,
+              duration_ms = ?,
+              committed_at = ?,
+              updated_at = ?
+        WHERE id = ?`,
+    ).run(
+      finish.status,
+      finish.resultSummary ? finish.resultSummary.slice(0, 2000) : null,
+      finish.outputRef ?? null,
       durationMs,
-      Date.now(),
+      finish.committedAt ?? (finish.status === 'done' ? now : null),
+      now,
+      id,
     )
   } catch {
-    // 轨迹写入失败不阻断工具执行。
+    // 同上：账本只是恢复辅助。
+  }
+}
+
+export function recordAgentStep(db: Db, step: AgentStepInput): void {
+  const durationMs = Math.max(0, step.durationMs ?? 0)
+  // 慢工具是「要不要做对话后台化」的唯一判据，先在日志里留痕，聚合看板读同一份数据。
+  if (step.kind === 'tool' && durationMs >= toolSlowThresholdMs()) {
+    console.warn(
+      `[eab] 慢工具：${step.toolId ?? step.name ?? '未知工具'} 耗时 ${durationMs}ms（run ${step.runId}）`,
+    )
+  }
+  const id = beginAgentStep(db, step)
+  if (id) {
+    finishAgentStep(db, id, {
+      status: step.status === 'running' ? 'done' : step.status,
+      resultSummary: step.resultSummary,
+      outputRef: step.outputRef,
+      durationMs,
+      committedAt: step.committedAt,
+    })
   }
 }
 

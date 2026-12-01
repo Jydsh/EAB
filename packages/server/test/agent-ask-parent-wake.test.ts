@@ -47,8 +47,9 @@ vi.mock('../src/llm.js', async (importOriginal) => {
       }
 
       state.rootCalls += 1
+      if (state.hangWake && state.rootCalls > 1) return new Promise(() => {})
       // 关键路径：父 Agent 只输出文字、没有调用 agent_task，服务端必须把这段答复发回子 Agent。
-      if (last.includes('【子 Agent 提问，需要你直接回答】')) {
+      if (last.includes('【子 Agent 的提问】')) {
         if (state.hangWake) return new Promise(() => {})
         options.onEvent?.({ type: 'content', text: '按 A 口径统计' })
         return { text: '按 A 口径统计', reasoning: '', toolCalls: [], promptTokens: 1, completionTokens: 1 }
@@ -222,8 +223,9 @@ describe('后台子 Agent 提问的父 Agent 直接答复', () => {
   it('父 Agent 回合一直占着 running 时，重试窗口用尽后也会收口等待中的子 Agent', async () => {
     state.childCalls = 0
     state.rootCalls = 0
-    state.hangWake = false
+    state.hangWake = true
     const { db, deps, actor } = testEnv('s3')
+    deps.config.agentWakeTimeoutMs = 500
     deps.config.agentWakeRetryLimit = 1
     deps.config.agentWakeRetryIntervalMs = 500
     await runAgentTurn({

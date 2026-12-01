@@ -1,0 +1,963 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EAB 项目区 · UI 设计原型</title>
+<style>
+:root{
+  --rail:280px;
+  --summary:300px;
+  --bg:#f7f8fa;
+  --surface:#ffffff;
+  --surface-2:#fafbfc;
+  --line:#eceef2;
+  --line-strong:#e3e6ec;
+  --text:#202124;
+  --text-2:#8a9099;
+  --text-3:#aab0b9;
+  --accent:#2f6bff;
+  --accent-soft:#eef3ff;
+  --success:#22a06b;
+  --warning:#d98b19;
+  --danger:#e5484d;
+  --radius:12px;
+  --shadow:0 8px 24px rgba(20,24,33,.06);
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overflow:hidden;background:var(--bg);color:var(--text);
+  font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  font-size:13px;-webkit-font-smoothing:antialiased}
+button,input,textarea{font:inherit;color:inherit}
+button{border:0;background:none;padding:0;cursor:pointer;outline:none;user-select:none}
+button:focus,button:focus-visible{outline:none}
+::-webkit-scrollbar-button{display:none;width:0;height:0}
+::-webkit-scrollbar-corner{background:transparent}
+svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.symbols{position:absolute;width:0;height:0;overflow:hidden}
+.app{height:100vh;position:relative;background:var(--bg)}
+
+/* ===== 左栏 ===== */
+.rail{position:absolute;left:0;top:0;bottom:0;width:var(--rail);display:flex;flex-direction:column;padding:10px 8px 8px;background:var(--bg);border-right:1px solid var(--line)}
+.brand{height:38px;display:flex;align-items:center;gap:8px;padding:0 6px;margin-bottom:4px}
+.brand-mark{width:24px;height:24px;border-radius:7px;background:#111318;color:#fff;display:grid;place-items:center;font-weight:700;font-size:13px;letter-spacing:-.02em}
+.brand-name{font-weight:600;font-size:13px;letter-spacing:.01em}
+.brand-sub{font-size:11px;color:var(--text-2);margin-left:-2px}
+.brand-chevron{width:22px;height:22px;border-radius:6px;color:var(--text-2);margin-left:auto;display:grid;place-items:center}
+.brand-chevron:hover{background:#eceef2;color:var(--text)}
+
+.quick-nav{display:flex;flex-direction:column;gap:1px;margin-top:2px}
+.nav-item{height:30px;display:flex;align-items:center;gap:9px;padding:0 7px;border-radius:7px;color:#383b40;text-align:left;position:relative}
+.nav-item svg{width:17px;height:17px;color:#535861}
+.nav-item span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nav-item:hover{background:#edeff3}
+.nav-item .kbd{margin-left:auto;color:var(--text-3);font-size:11px}
+.nav-item .nav-more{margin-left:auto;color:var(--text-3)}
+
+.section-head{height:34px;display:flex;align-items:center;padding:0 6px;margin-top:12px;color:var(--text-2);font-size:12px}
+.section-head .section-title{font-weight:500}
+.section-head .section-actions{margin-left:auto;display:flex;gap:2px;opacity:0;transition:opacity .16s}
+.section-head:hover .section-actions{opacity:1}
+.mini-btn{width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:#7d838c}
+.mini-btn svg{width:15px;height:15px}
+.mini-btn:hover{background:#e8ebf0;color:#3a3e45}
+
+.project-tree{min-height:0;overflow-y:auto;overflow-x:clip;padding-bottom:2px;scrollbar-width:none}
+.project-tree::-webkit-scrollbar{display:none}
+.project-block{margin-bottom:1px}
+.project-row{height:32px;display:flex;align-items:center;gap:7px;padding:0 6px 0 7px;border-radius:7px;position:relative}
+.project-row:hover{background:#edeff3}
+.project-row.is-current{background:#eef0f4}
+.project-name{min-width:0;display:flex;align-items:center;gap:7px;text-align:left;color:#33373d;font-size:12.5px;flex:1}
+.project-name .folder{width:17px;height:17px;color:#6b717a}
+.project-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row-actions{display:flex;align-items:center;gap:1px;opacity:0;transition:opacity .16s;margin-left:auto;background:linear-gradient(90deg,rgba(237,239,243,0),#edeff3 12px)}
+.project-row:hover .row-actions,.project-row:focus-within .row-actions{opacity:1}
+.row-actions button{width:23px;height:23px;border-radius:6px;display:grid;place-items:center;color:#6d737c}
+.row-actions button svg{width:14px;height:14px}
+.row-actions button:hover{background:#dfe3ea;color:#23262b}
+.conv-list{padding:1px 0 4px 14px}
+.conv-row{height:30px;display:flex;align-items:center;gap:7px;padding:0 5px 0 7px;border-radius:7px;position:relative;color:#41464e}
+.conv-row:hover{background:#edeff3}
+.conv-row.is-selected{background:#e8ebf0;color:#202124}
+.conv-row .chat-ico{width:16px;height:16px;color:#8a9099}
+.conv-row .conv-name{min-width:0;flex:1;text-align:left;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.conv-row .conv-meta{display:flex;align-items:center;gap:1px;opacity:0;transition:opacity .16s}
+.conv-row:hover .conv-meta,.conv-row:focus-within .conv-meta{opacity:1}
+.conv-meta button{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;color:#727882}
+.conv-meta button svg{width:13px;height:13px}
+.conv-meta button:hover{background:#dfe3ea;color:#23262b}
+.spinner{width:11px;height:11px;border:1.5px solid #c9d5f6;border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite;display:inline-block;flex:none}
+@keyframes spin{to{transform:rotate(360deg)}}
+.empty-project{height:26px;display:flex;align-items:center;padding-left:30px;color:var(--text-3);font-size:12px}
+.rail-spacer{flex:1;min-height:8px}
+.rail-user{height:44px;display:flex;align-items:center;gap:8px;padding:0 7px;border-radius:8px}
+.rail-user:hover{background:#edeff3}
+.avatar{width:24px;height:24px;border-radius:50%;background:#d9e1ee;color:#38414e;display:grid;place-items:center;font-size:11px;font-weight:600}
+.rail-user .user-name{font-size:12.5px;color:#3d424a}
+.rail-user .user-sub{font-size:10.5px;color:var(--text-3)}
+.rail-user .settings{margin-left:auto;color:#737983}
+
+/* ===== 主区通用 ===== */
+.main{position:absolute;left:var(--rail);right:0;top:0;bottom:0;min-width:0;background:var(--surface);overflow:hidden;display:none}
+.main.is-active{display:flex;flex-direction:column}
+.view{display:none;min-height:0;height:100%}
+.view.is-active{display:flex;flex-direction:column}
+.topbar{height:52px;flex:none;display:flex;align-items:center;gap:6px;padding:0 14px 0 12px;border-bottom:1px solid var(--line);background:rgba(255,255,255,.88);backdrop-filter:blur(12px);position:relative;z-index:5}
+.topbar .icon-btn{width:30px;height:30px;border-radius:7px;display:grid;place-items:center;color:#777d86}
+.topbar .icon-btn:hover{background:#f1f3f6;color:#30343a}
+.topbar .icon-btn svg{width:16px;height:16px}
+.topbar-title{min-width:0;flex:1;text-align:center;line-height:1.25;padding:0 40px;overflow:hidden}
+.topbar-title strong{display:block;font-size:13px;font-weight:600;color:#282b30;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.topbar-title small{display:block;font-size:10.5px;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.topbar-actions{display:flex;align-items:center;gap:2px}
+.topbar-actions .icon-btn{width:29px;height:29px}
+.pill-btn{height:28px;border-radius:7px;padding:0 9px;display:flex;align-items:center;gap:5px;color:#676d76;font-size:12px}
+.pill-btn:hover{background:#f1f3f6;color:#30343a}
+.pill-btn svg{width:14px;height:14px}
+
+.scroll{position:absolute;inset:52px 0 0;overflow:auto;scrollbar-width:thin;scrollbar-color:#d9dde4 transparent}
+.scroll::-webkit-scrollbar{width:8px}
+.scroll::-webkit-scrollbar-thumb{background:#dfe2e8;border-radius:8px}
+.project-page{max-width:900px;margin:0 auto;padding:28px 40px 170px}
+.project-head{display:flex;align-items:flex-start;gap:14px}
+.project-avatar{width:42px;height:42px;border-radius:12px;border:1px solid #e1e4ea;display:grid;place-items:center;color:#4d535c;background:#fff;margin-top:1px}
+.project-avatar svg{width:22px;height:22px;stroke-width:1.5}
+.project-title-wrap{min-width:0;flex:1}
+.project-title-row{display:flex;align-items:center;gap:4px}
+.project-title-row h1{margin:0;font-size:20px;line-height:28px;font-weight:650;letter-spacing:-.01em;color:#1d1f23}
+.project-more{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;color:#8c929b;margin-left:2px}
+.project-more:hover{background:#f2f4f7;color:#3d4249}
+.project-sub{display:flex;align-items:center;gap:6px;margin-top:4px;color:#8a9099;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot-sep{width:2px;height:2px;border-radius:50%;background:#b4b9c1;flex:none}
+
+.tabs{height:40px;display:flex;align-items:center;gap:22px;border-bottom:1px solid var(--line);margin-top:22px}
+.tab{height:40px;position:relative;color:#8a9099;font-size:13px;padding:0 1px;display:flex;align-items:center}
+.tab:hover{color:#3f444c}
+.tab.is-active{color:#22252a;font-weight:600}
+.tab.is-active::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:#22252a;border-radius:2px}
+.list-toolbar{height:40px;display:flex;align-items:center;justify-content:space-between;color:#9aa0a8;font-size:11.5px}
+.list-toolbar .toolbar-actions{display:flex;gap:2px}
+.conversation-list{border-top:1px solid var(--line)}
+.conv-line{height:48px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line);padding:0 6px;position:relative}
+.conv-line:hover{background:#fafbfc}
+.line-icon{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;background:#f4f6f9;color:#757c86;flex:none}
+.line-icon svg{width:14px;height:14px}
+.line-title{font-size:13px;color:#30343a;min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.line-time{color:#a2a8b0;font-size:11.5px;flex:none}
+.line-actions{width:48px;display:flex;justify-content:flex-end;gap:1px;opacity:0;transition:opacity .16s}
+.conv-line:hover .line-actions,.conv-line:focus-within .line-actions{opacity:1}
+.line-actions .mini-btn{width:24px;height:24px}
+.empty-hint{height:160px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#a5abb4;font-size:12px}
+.empty-hint svg{width:28px;height:28px;color:#c7ccd4;stroke-width:1.4}
+.empty-hint strong{font-size:13px;font-weight:500;color:#7c828b}
+
+/* 产物 */
+.artifact-list{border-top:1px solid var(--line)}
+.artifact-line{height:46px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line);padding:0 6px}
+.artifact-line:hover{background:#fafbfc}
+.file-badge{width:24px;height:24px;border-radius:6px;display:grid;place-items:center;font-size:10px;font-weight:700;flex:none}
+.file-badge.md{background:#eef3ff;color:#3269d9}
+.file-badge.html{background:#ecf8f1;color:#1e8a5b}
+.file-badge.zip{background:#f6f1e8;color:#806a43}
+.file-badge.exe{background:#f2f3f5;color:#6e747c}
+.artifact-name{flex:1;min-width:0;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#33373d}
+.artifact-time{font-size:11.5px;color:#a2a8b0}
+.artifact-actions{width:70px;display:flex;justify-content:flex-end;gap:1px;opacity:0;transition:opacity .16s}
+.artifact-line:hover .artifact-actions{opacity:1}
+.artifact-actions .mini-btn{width:24px;height:24px}
+
+/* 配置 */
+.config-stack{display:flex;flex-direction:column;gap:10px;margin-top:12px}
+.config-card{border:1px solid var(--line-strong);border-radius:var(--radius);background:#fff;padding:12px 14px 13px}
+.config-card:hover{border-color:#d7dbe3}
+.card-head{display:flex;align-items:center;gap:8px;margin-bottom:5px}
+.card-title{font-size:12.5px;font-weight:600;color:#30343a}
+.card-actions{margin-left:auto;display:flex;gap:2px}
+.card-actions .mini-btn{width:26px;height:26px}
+.card-body{color:#4b5058;font-size:12px;line-height:1.75}
+.card-muted{color:#969ca5;font-size:11.5px}
+.instruction-text{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:#434850}
+.dir-row{display:flex;align-items:center;gap:9px;height:34px;border-top:1px solid #f0f1f4}
+.dir-row:first-child{border-top:0}
+.dir-icon{width:24px;height:24px;border-radius:6px;background:#f4f6f9;display:grid;place-items:center;color:#69717b}
+.dir-icon svg{width:14px;height:14px}
+.dir-name{font-size:12px;color:#34383e}
+.dir-device{font-size:10.5px;color:#a0a6ae}
+.dir-path{font-size:10.5px;color:#a0a6ae;margin-left:6px}
+.tag-main{height:19px;padding:0 6px;border-radius:5px;border:1px solid #e2e5ea;display:flex;align-items:center;font-size:10px;color:#6e747c;background:#fafbfc;margin-left:auto}
+.dir-remove{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;color:#a5abb4;margin-left:2px}
+.dir-remove:hover{background:#f3f4f6;color:#60656d}
+.chips{display:flex;flex-wrap:wrap;gap:6px;padding-top:2px}
+.chip{height:24px;padding:0 8px;border-radius:6px;border:1px solid #e5e8ed;background:#fff;display:flex;align-items:center;gap:5px;font-size:11px;color:#5f656e}
+.chip svg{width:12px;height:12px;color:#8c929b}
+.chip:hover{background:#f8f9fb}
+.resource-row{display:flex;align-items:center;gap:8px;height:30px;border-top:1px solid #f0f1f4;font-size:11.5px;color:#50555d}
+.resource-row:first-child{border-top:0}
+.resource-row .file-badge{width:20px;height:20px;font-size:9px}
+.resource-row span{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.policy-row{display:flex;align-items:center;gap:10px;height:32px;border-top:1px solid #f0f1f4;font-size:12px}
+.policy-row:first-child{border-top:0}
+.policy-label{width:98px;color:#8a9099;font-size:11.5px}
+.policy-value{margin-left:auto;display:flex;align-items:center;gap:5px;height:26px;padding:0 8px;border:1px solid #e5e8ed;border-radius:6px;color:#4d525a;background:#fff;font-size:11.5px}
+.policy-value svg{width:12px;height:12px;color:#9ba1a9}
+
+/* ===== 输入区 ===== */
+.composer-wrap{position:absolute;left:0;right:0;bottom:0;padding:22px 30px 18px;background:linear-gradient(to top,#fff 62%,rgba(255,255,255,0));pointer-events:none;z-index:8}
+.composer{pointer-events:auto;max-width:760px;margin:0 auto;background:#fff;border:1px solid #dfe4ec;border-radius:16px;box-shadow:var(--shadow);padding:10px 12px 9px 14px;transition:border-color .16s}
+.composer:focus-within{border-color:var(--accent)}
+.composer textarea{display:block;width:100%;height:26px;resize:none;border:0;outline:0;background:transparent;font-size:13px;line-height:26px;color:#30343a;padding:0}
+.composer textarea::placeholder{color:#a7adb6}
+.composer-tools{display:flex;align-items:center;gap:4px;margin-top:8px;min-width:0}
+.tool-btn{height:26px;border-radius:13px;border:1px solid #e6e9ee;background:#fff;display:flex;align-items:center;gap:5px;padding:0 8px;color:#666c75;font-size:11px;white-space:nowrap}
+.tool-btn:hover{background:#f7f8fa;border-color:#dde2e9}
+.tool-btn.is-strong{background:var(--accent-soft);border-color:#d9e4ff;color:#2c5fd1}
+.tool-btn svg{width:12px;height:12px}
+.add-btn{width:26px;height:26px;border-radius:50%;border:1px solid #e6e9ee;display:grid;place-items:center;color:#6f757e;flex:none}
+.add-btn:hover{background:#f7f8fa}
+.add-btn svg{width:13px;height:13px}
+.composer-tools .spacer{flex:1}
+.model-btn{height:26px;padding:0 7px;display:flex;align-items:center;gap:4px;color:#6d737c;font-size:11px;border-radius:6px}
+.model-btn:hover{background:#f5f7fa}
+.model-btn svg{width:12px;height:12px}
+.mic-btn{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;color:#7c828b}
+.mic-btn:hover{background:#f2f4f7}
+.mic-btn svg{width:15px;height:15px}
+.send-btn{width:27px;height:27px;border-radius:50%;background:var(--accent);color:#fff;display:grid;place-items:center;box-shadow:0 3px 8px rgba(47,107,255,.22)}
+.send-btn svg{width:14px;height:14px;stroke-width:1.9}
+.send-btn:hover{background:#2a61e6}
+
+/* ===== 对话页 ===== */
+.chat-grid{position:absolute;inset:0;display:grid;grid-template-columns:minmax(0,1fr) var(--summary);min-height:0}
+.chat-main{position:relative;min-width:0;display:flex;flex-direction:column;background:#fff}
+.chat-scroll{position:absolute;inset:52px 0 0;overflow:auto;padding-bottom:180px;scrollbar-width:thin;scrollbar-color:#d9dde4 transparent}
+.chat-scroll::-webkit-scrollbar{width:8px}
+.chat-scroll::-webkit-scrollbar-thumb{background:#dfe2e8;border-radius:8px}
+.chat-stream{max-width:760px;margin:0 auto;padding:28px 12px 10px}
+.message-user{display:flex;justify-content:flex-end;margin:10px 0 18px}
+.user-bubble{max-width:520px;background:#f3f5f9;border:1px solid #edf0f5;border-radius:14px;padding:11px 14px;color:#33373d;font-size:13px;line-height:1.7}
+.ai-block{color:#33373d;font-size:13px;line-height:1.85;margin:6px 0 2px}
+.ai-block p{margin:0 0 10px}
+.ai-block .lead{color:#202124}
+.plan-card{border:1px solid #e1e7f2;border-radius:12px;background:#fff;padding:13px 14px 11px;margin:14px 0 16px;box-shadow:0 5px 16px rgba(32,52,90,.04);max-width:610px}
+.plan-head{display:flex;align-items:center;gap:8px}
+.plan-title{font-size:12.5px;font-weight:600;color:#262a30}
+.plan-badge{display:flex;align-items:center;gap:5px;font-size:10.5px;color:#2c5fd1;background:#eef3ff;border-radius:5px;padding:2px 6px}
+.plan-badge .spinner{width:9px;height:9px;border-color:#c9d5f6;border-top-color:#2c5fd1}
+.plan-progress{margin-left:auto;color:#8f959e;font-size:10.5px}
+.plan-goal{font-size:11.5px;color:#7d838c;line-height:1.6;margin:7px 0 2px}
+.plan-steps{margin-top:6px}
+.plan-step{display:flex;align-items:center;gap:8px;height:24px;font-size:11.5px;color:#69707a}
+.plan-step .step-dot{width:14px;height:14px;border-radius:50%;display:grid;place-items:center;background:#f0f2f6;color:#98a0aa;flex:none}
+.plan-step .step-dot svg{width:9px;height:9px;stroke-width:2}
+.plan-step.is-done{color:#5d626a}
+.plan-step.is-done .step-dot{background:#eaf7f0;color:#1e8a5b}
+.plan-step.is-running{color:#2d323a;font-weight:500}
+.plan-step.is-running .step-dot{background:#eef3ff;color:#2f6bff}
+.plan-step.is-running .step-dot .spinner{width:9px;height:9px;border-color:#c9d5f6;border-top-color:#2f6bff}
+.plan-foot{display:flex;align-items:center;gap:10px;border-top:1px solid #f0f2f6;margin-top:8px;padding-top:8px}
+.plan-link{color:#2f6bff;font-size:11px;display:flex;align-items:center;gap:3px}
+.plan-link:hover{text-decoration:underline}
+.plan-foot .artifact-count{margin-left:auto;color:#969ca5;font-size:10.5px}
+.ai-note{font-size:11.5px;color:#9aa0a8;margin-top:2px}
+
+/* 右栏摘要 */
+.summary{border-left:1px solid var(--line);background:var(--surface-2);display:flex;flex-direction:column;min-height:0}
+.summary-head{height:52px;flex:none;display:flex;align-items:center;gap:3px;padding:0 10px 0 14px;border-bottom:1px solid var(--line);background:rgba(250,251,252,.9);backdrop-filter:blur(12px)}
+.summary-title{font-size:12.5px;font-weight:600;color:#3b3f45;flex:1}
+.summary-head .icon-btn{width:27px;height:27px;border-radius:6px;display:grid;place-items:center;color:#8a9099}
+.summary-head .icon-btn:hover{background:#eff1f5;color:#4a4f57}
+.summary-head .icon-btn svg{width:14px;height:14px}
+.summary-body{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;position:relative;scrollbar-width:thin;scrollbar-color:#dfe2e8 transparent}
+.summary-body::-webkit-scrollbar{width:7px}
+.summary-body::-webkit-scrollbar-thumb{background:#e1e4e9;border-radius:8px}
+.summary-pane{padding-bottom:80px}
+.summary-pane.is-hidden{display:none}
+.summary-section{padding:11px 14px 12px;border-bottom:1px solid #f0f1f4}
+.section-title-row{display:flex;align-items:center;gap:6px;margin-bottom:5px}
+.section-title-row .st{font-size:11px;color:#8a9099;font-weight:500;letter-spacing:.02em;flex:1}
+.section-title-row .sact{width:20px;height:20px;border-radius:5px;display:grid;place-items:center;color:#a6acb5}
+.section-title-row .sact:hover{background:#eef0f4;color:#5b616a}
+.section-title-row .sact svg{width:12px;height:12px}
+.summary-item{min-height:28px;display:flex;align-items:center;gap:7px;font-size:11.5px;color:#555b64;border-radius:6px;padding:2px 4px;margin:0 -4px;text-align:left;width:calc(100% + 8px)}
+.summary-item:hover{background:#eff1f5}
+.summary-item .si{width:16px;height:16px;border-radius:4px;display:grid;place-items:center;color:#8a9099;flex:none}
+.summary-item .si svg{width:12px;height:12px}
+.summary-item span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.summary-item .meta{margin-left:auto;color:#a9afb8;font-size:10px;flex:none}
+.more-link{height:24px;display:flex;align-items:center;color:#2f6bff;font-size:10.5px;padding:0 4px;margin-top:2px}
+.more-link:hover{text-decoration:underline}
+.project-context-card{background:#fff;border:1px solid #e6e9ef;border-radius:9px;padding:9px 10px;margin-bottom:6px}
+.context-top{display:flex;align-items:center;gap:6px;font-size:11.5px;color:#33373d}
+.context-top .folder{width:15px;height:15px;color:#6f757e}
+.context-meta{color:#9ca2ab;font-size:10px;margin-top:3px;padding-left:21px}
+.task-summary-card{background:#fff;border:1px solid #e5e9f1;border-radius:9px;padding:9px 10px}
+.tsk-top{display:flex;align-items:center;gap:6px}
+.tsk-title{font-size:11.5px;color:#33373d;font-weight:500;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tsk-progress{font-size:10px;color:#2c5fd1;background:#eef3ff;border-radius:4px;padding:2px 5px;flex:none}
+.tsk-goal{font-size:10.5px;color:#9298a1;margin-top:4px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.bar{height:3px;background:#eff2f7;border-radius:3px;margin-top:8px;overflow:hidden}
+.bar > i{display:block;height:100%;width:50%;background:#2f6bff;border-radius:3px}
+.skill-grid{display:flex;flex-wrap:wrap;gap:4px;padding-top:2px}
+.skill-pill{height:22px;border-radius:5px;border:1px solid #e7eaf0;background:#fff;display:flex;align-items:center;gap:4px;padding:0 6px;font-size:10.5px;color:#626871}
+.skill-pill svg{width:11px;height:11px;color:#8c929b}
+.file-row{display:flex;align-items:center;gap:6px;height:27px;font-size:11px;color:#5e646d}
+.file-row .file-badge{width:18px;height:18px;border-radius:4px;font-size:8px}
+.file-row span{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-row .meta{color:#a9afb8;font-size:9.5px}
+.bg-row{display:flex;align-items:center;gap:6px;background:#fff;border:1px solid #e9ecf1;border-radius:7px;padding:6px 7px;font-size:10px;color:#5f656e;margin-bottom:4px}
+.bg-row svg{width:12px;height:12px;color:#8a9099;flex:none}
+.bg-row code{font-family:Consolas,"Cascadia Mono",monospace;font-size:9.5px;color:#5f656e;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;background:none;padding:0}
+.bg-row .spinner{width:9px;height:9px}
+.collapsed-row{height:28px;display:flex;align-items:center;gap:6px;color:#646a73;font-size:11px}
+.collapsed-row svg{width:12px;height:12px;color:#9096a0}
+.collapsed-row .chev{margin-left:auto}
+
+/* 任务详情子视图 */
+.task-detail{padding:8px 0 80px}
+.task-back{height:30px;display:flex;align-items:center;gap:5px;color:#5e646d;font-size:11px;padding:0 14px}
+.task-back svg{width:13px;height:13px}
+.task-back:hover{color:#202124}
+.task-detail-head{padding:4px 14px 10px;border-bottom:1px solid #f0f1f4}
+.task-detail-title{font-size:13px;font-weight:600;color:#262a30;line-height:1.45}
+.task-detail-sub{display:flex;align-items:center;gap:7px;margin-top:6px;color:#8a9099;font-size:10.5px}
+.status-pill{display:flex;align-items:center;gap:4px;color:#2c5fd1;background:#eef3ff;border-radius:4px;padding:2px 5px;font-size:10px}
+.status-pill .spinner{width:8px;height:8px;border-color:#c9d5f6;border-top-color:#2c5fd1}
+.detail-section{padding:10px 14px;border-bottom:1px solid #f0f1f4}
+.detail-section .dh{font-size:10.5px;color:#9299a3;margin-bottom:6px}
+.detail-step{display:flex;align-items:flex-start;gap:7px;padding:5px 0;font-size:10.5px;color:#5e646d;line-height:1.5}
+.detail-step .dot{width:13px;height:13px;border-radius:50%;background:#eff2f6;display:grid;place-items:center;flex:none;margin-top:1px;color:#9aa0a8}
+.detail-step .dot svg{width:8px;height:8px}
+.detail-step.done .dot{background:#eaf7f0;color:#1e8a5b}
+.detail-step.run .dot{background:#eef3ff;color:#2f6bff}
+.detail-event{display:flex;gap:7px;padding:4px 0;font-size:10px;color:#70767f;line-height:1.5}
+.detail-event time{width:32px;color:#a5abb4;flex:none}
+.detail-event span{flex:1}
+.detail-artifact{display:flex;align-items:center;gap:6px;height:26px;font-size:10.5px;color:#5e646d}
+.accept-row{display:flex;align-items:center;gap:6px;height:24px;font-size:10.5px;color:#586069}
+.accept-row .ck{width:14px;height:14px;border-radius:50%;background:#eaf7f0;color:#1e8a5b;display:grid;place-items:center}
+.accept-row .ck svg{width:8px;height:8px}
+
+/* Tooltip */
+.tip{position:relative}
+.tip::before{content:attr(data-tip);position:absolute;left:50%;top:calc(100% + 6px);transform:translate(-50%,2px);background:#2b2f36;color:#fff;font-size:10.5px;line-height:1;padding:6px 7px;border-radius:5px;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .12s,transform .12s;z-index:50;box-shadow:0 4px 12px rgba(0,0,0,.16)}
+.tip:hover::before{opacity:1;transform:translate(-50%,0)}
+.tip.tip-left::before{left:auto;right:0;transform:translate(0,2px)}
+.tip.tip-left:hover::before{transform:translate(0,0)}
+.tip.tip-right::before{left:0;transform:translate(0,2px)}
+.tip.tip-right:hover::before{transform:translate(0,0)}
+
+/* 窄屏 */
+@media (max-width:1180px){
+  .rail{width:250px}
+  .main{left:250px}
+  .chat-grid{grid-template-columns:minmax(0,1fr) 276px}
+  .project-page{padding-left:28px;padding-right:28px}
+}
+@media (max-width:900px){
+  .rail{display:none}
+  .main{left:0}
+  .chat-grid{grid-template-columns:minmax(0,1fr)}
+  .summary{display:none}
+}
+@media (prefers-reduced-motion: reduce){
+  *{animation-duration:.001ms !important;transition-duration:.001ms !important}
+}
+</style>
+</head>
+<body>
+<svg class="symbols" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3.5 10.5 12 3.8l8.5 6.7V20a.8.8 0 0 1-.8.8h-5V14h-5.4v6.8H4.3a.8.8 0 0 1-.8-.8Z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 4.5v15M4.5 12h15"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.8 7.5a1.3 1.3 0 0 1 1.3-1.3h5l1.8 2h7.3a1.3 1.3 0 0 1 1.3 1.3v8.2a1.3 1.3 0 0 1-1.3 1.3H5.1A1.3 1.3 0 0 1 3.8 18Z"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.6a7.5 7.5 0 0 1-8 7.5 8.8 8.8 0 0 1-3.3-.7L4 20l1.5-4a7.1 7.1 0 0 1-.5-2.6 7.5 7.5 0 0 1 7.5-7.5h.2A7.5 7.5 0 0 1 20 11Z"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><path d="M4 5.8h16M5.2 5.8v12.4a1.3 1.3 0 0 0 1.3 1.3h11a1.3 1.3 0 0 0 1.3-1.3V5.8M8.3 9.6h7.4M9.2 13.2h5.6"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.5 15.5 4.2 4.2"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m14.5 6-6 6 6 6"/></symbol>
+  <symbol id="i-forward" viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6"/></symbol>
+  <symbol id="i-task" viewBox="0 0 24 24"><path d="M5 4.5h9.5L19 9v10.5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1Z"/><path d="M9 12.5l2 2 4-4"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6.4" height="6.4" rx="1"/><rect x="13.6" y="4" width="6.4" height="6.4" rx="1"/><rect x="4" y="13.6" width="6.4" height="6.4" rx="1"/><rect x="13.6" y="13.6" width="6.4" height="6.4" rx="1"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3.8 8 4.2-8 4.2-8-4.2Z"/><path d="m4 12 8 4.2 8-4.2M4 16l8 4.2 8-4.2"/></symbol>
+  <symbol id="i-library" viewBox="0 0 24 24"><path d="M4 5h4.6v14H4ZM10.2 5h3.8v14h-3.8ZM15.8 6l3.6-1 3 13.7-3.6.9Z"/></symbol>
+  <symbol id="i-more-h" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-1.7 1.7-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V19h-2.4v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1L7.2 16l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H6v-2.4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9L7.2 7.6l1.7-1.7.1.1a1.7 1.7 0 0 0 1.9.3 1.7 1.7 0 0 0 1-1.5V4.5h2.4v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1 1.7 1.7-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.5 1H20v2.4h-.2a1.7 1.7 0 0 0-1.5 1Z"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m8 10 4 4 4-4"/></symbol>
+  <symbol id="i-collapse" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M8.5 4v16M12 9.5h5M12 14.5h5"/></symbol>
+  <symbol id="i-tab" viewBox="0 0 24 24"><path d="M4 8V6a1.5 1.5 0 0 1 1.5-1.5h4l2 2h6.5A1.5 1.5 0 0 1 20 8v10a1.5 1.5 0 0 1-1.5 1.5H5.5A1.5 1.5 0 0 1 4 18Z"/><path d="M12 9.5v6M9 12.5h6"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.3"/><circle cx="18" cy="6" r="2.3"/><circle cx="18" cy="18" r="2.3"/><path d="m8 10.8 8-3.6M8 13.2l8 3.6"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20l.7-4.2L16.7 3.8a1.6 1.6 0 0 1 2.3 0l1.2 1.2a1.6 1.6 0 0 1 0 2.3L8.2 19.3Z"/><path d="m14.8 5.7 3.5 3.5"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4.5M7.5 9 12 4.5 16.5 9M4 15v4.5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V15"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V5.2h6V7M6 7l.8 13a1 1 0 0 0 1 .9h8.4a1 1 0 0 0 1-.9L18 7M9.5 11v5.5M14.5 11v5.5"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="m7 9 3 3-3 3M12.5 15H17"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M5 4.5h8.5L19 9.5v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1Z"/><path d="M13.5 4.5V10h5"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="4" y="4.5" width="16" height="15" rx="2"/><circle cx="9" cy="9.5" r="1.5"/><path d="m5 17 5-5 3 3 2-2 4 4"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 6.5"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5Z"/></symbol>
+  <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12 20 4l-4.5 16-4-6.5Z"/><path d="m11.5 13.5 4-4"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="4" width="6" height="10" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="12" rx="1.5"/><path d="M9 20h6M12 16.5V20"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.6 5.4L19 10l-5.4 1.6L12 17l-1.6-5.4L5 10l5.4-1.6Z"/><path d="m19 15 .7 2.3L22 18l-2.3.7L19 21l-.7-2.3L16 18l2.3-.7Z"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="1.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 5h16l-6.3 7.3V19l-3.4-1.7v-4.7Z"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5 19 6v5.7c0 4.2-2.7 7-7 8.8-4.3-1.8-7-4.6-7-8.8V6Z"/><path d="m9 12 2 2 4-4"/></symbol>
+</svg>
+
+<div class="app">
+  <!-- ================= 左栏 ================= -->
+  <aside class="rail">
+    <div class="brand">
+      <div class="brand-mark">E</div>
+      <div>
+        <div class="brand-name">EAB <span class="brand-sub">工作</span></div>
+      </div>
+      <button class="brand-chevron tip" data-tip="产品菜单"><svg><use href="#i-chevron"/></svg></button>
+    </div>
+
+    <nav class="quick-nav">
+      <button class="nav-item tip tip-right" data-tip="新建工作任务"><svg><use href="#i-task"/></svg><span>新工作任务</span></button>
+      <button class="nav-item tip tip-right" data-tip="新建对话"><svg><use href="#i-chat"/></svg><span>新对话</span><span class="kbd">Ctrl N</span></button>
+      <button class="nav-item tip tip-right" data-tip="工作台"><svg><use href="#i-grid"/></svg><span>工作台</span></button>
+      <button class="nav-item tip tip-right" data-tip="定时任务"><svg><use href="#i-clock"/></svg><span>定时任务</span></button>
+      <button class="nav-item tip tip-right" data-tip="插件、技能与伙伴"><svg><use href="#i-layers"/></svg><span>插件 · 技能 · 伙伴</span></button>
+      <button class="nav-item tip tip-right" data-tip="资料库"><svg><use href="#i-library"/></svg><span>资料库</span></button>
+      <button class="nav-item tip tip-right" data-tip="更多"><svg><use href="#i-more-h"/></svg><span>更多</span></button>
+    </nav>
+
+    <div class="section-head">
+      <span class="section-title">项目</span>
+      <div class="section-actions">
+        <button class="mini-btn tip" data-tip="新建项目"><svg><use href="#i-plus"/></svg></button>
+        <button class="mini-btn tip" data-tip="对话列表设置"><svg><use href="#i-settings"/></svg></button>
+      </div>
+    </div>
+
+    <div class="project-tree">
+      <div class="project-block">
+        <div class="project-row is-current" data-project="eab">
+          <button class="project-name" data-go="home">
+            <svg class="folder"><use href="#i-folder"/></svg>
+            <span>EAB 企业智能体基座</span>
+          </button>
+          <div class="row-actions">
+            <button class="tip" data-go="home" data-tip="项目主页"><svg><use href="#i-home"/></svg></button>
+            <button class="tip" data-tip="新对话"><svg><use href="#i-plus"/></svg></button>
+            <button class="tip" data-tip="项目更多"><svg><use href="#i-more"/></svg></button>
+          </div>
+        </div>
+        <div class="conv-list">
+          <div class="conv-row" data-go="chat" data-conv="design">
+            <svg class="chat-ico"><use href="#i-chat"/></svg>
+            <button class="conv-name">设计管理后台</button>
+            <div class="conv-meta">
+              <button class="tip" data-tip="归档对话"><svg><use href="#i-archive"/></svg></button>
+              <button class="tip" data-tip="对话更多"><svg><use href="#i-more"/></svg></button>
+            </div>
+          </div>
+          <div class="conv-row">
+            <svg class="chat-ico"><use href="#i-chat"/></svg>
+            <button class="conv-name">架构设计与需求文档</button>
+            <div class="conv-meta">
+              <button class="tip" data-tip="归档对话"><svg><use href="#i-archive"/></svg></button>
+              <button class="tip" data-tip="对话更多"><svg><use href="#i-more"/></svg></button>
+            </div>
+          </div>
+          <div class="conv-row">
+            <svg class="chat-ico"><use href="#i-chat"/></svg>
+            <button class="conv-name">用户与权限信息</button>
+            <div class="conv-meta">
+              <button class="tip" data-tip="归档对话"><svg><use href="#i-archive"/></svg></button>
+              <button class="tip" data-tip="对话更多"><svg><use href="#i-more"/></svg></button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="project-block">
+        <div class="project-row">
+          <button class="project-name"><svg class="folder"><use href="#i-folder"/></svg><span>cs 桌面验收</span></button>
+          <div class="row-actions">
+            <button class="tip" data-tip="项目主页"><svg><use href="#i-home"/></svg></button>
+            <button class="tip" data-tip="新对话"><svg><use href="#i-plus"/></svg></button>
+            <button class="tip" data-tip="项目更多"><svg><use href="#i-more"/></svg></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="project-block">
+        <div class="project-row">
+          <button class="project-name"><svg class="folder"><use href="#i-folder"/></svg><span>dsh-mrrp 插件</span></button>
+          <div class="row-actions">
+            <button class="tip" data-tip="项目主页"><svg><use href="#i-home"/></svg></button>
+            <button class="tip" data-tip="新对话"><svg><use href="#i-plus"/></svg></button>
+            <button class="tip" data-tip="项目更多"><svg><use href="#i-more"/></svg></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="project-block">
+        <div class="project-row">
+          <button class="project-name"><svg class="folder"><use href="#i-folder"/></svg><span>dgx spark 算力</span></button>
+          <div class="row-actions">
+            <button class="tip" data-tip="项目主页"><svg><use href="#i-home"/></svg></button>
+            <button class="tip" data-tip="新对话"><svg><use href="#i-plus"/></svg></button>
+            <button class="tip" data-tip="项目更多"><svg><use href="#i-more"/></svg></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-head" style="margin-top:6px">
+        <span class="section-title">最近</span>
+        <div class="section-actions">
+          <button class="mini-btn tip" data-tip="对话列表设置"><svg><use href="#i-settings"/></svg></button>
+        </div>
+      </div>
+      <div class="conv-list" style="padding-left:0;padding-right:2px">
+        <div class="conv-row">
+          <svg class="chat-ico"><use href="#i-chat"/></svg><button class="conv-name">服务通知</button>
+          <span class="spinner" style="width:9px;height:9px;margin-left:auto"></span>
+        </div>
+        <div class="conv-row">
+          <svg class="chat-ico"><use href="#i-chat"/></svg><button class="conv-name">Nginx 本地端口代理</button>
+          <div class="conv-meta"><button class="tip" data-tip="对话更多"><svg><use href="#i-more"/></svg></button></div>
+        </div>
+        <div class="conv-row">
+          <svg class="chat-ico"><use href="#i-chat"/></svg><button class="conv-name">DDNS 设置及含义</button>
+          <div class="conv-meta"><button class="tip" data-tip="对话更多"><svg><use href="#i-more"/></svg></button></div>
+        </div>
+        <div class="conv-row">
+          <svg class="chat-ico"><use href="#i-chat"/></svg><button class="conv-name">改打印机 IP 方法</button>
+          <div class="conv-meta"><button class="tip" data-tip="对话更多"><svg><use href="#i-more"/></svg></button></div>
+        </div>
+        <div class="conv-row">
+          <svg class="chat-ico"><use href="#i-chat"/></svg><button class="conv-name">vLLM 运行 Qwen 速度优化</button>
+          <div class="conv-meta"><button class="tip" data-tip="对话更多"><svg><use href="#i-more"/></svg></button></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="rail-spacer"></div>
+    <div class="rail-user">
+      <div class="avatar">何</div>
+      <div><div class="user-name">何工</div><div class="user-sub">EAB 项目所有者</div></div>
+      <button class="settings tip" data-tip="设置"><svg><use href="#i-settings"/></svg></button>
+    </div>
+  </aside>
+
+  <!-- ================= 项目主页 ================= -->
+  <main class="main view is-active" data-view-name="home">
+    <header class="topbar">
+      <button class="icon-btn tip tip-right" data-tip="收起侧栏"><svg><use href="#i-collapse"/></svg></button>
+      <div class="topbar-title"><strong>EAB 项目</strong><small>项目容器 · 多对话 · 对话内任务</small></div>
+      <div class="topbar-actions">
+        <button class="icon-btn tip tip-left" data-tip="新建标签页"><svg><use href="#i-tab"/></svg></button>
+      </div>
+    </header>
+    <div class="scroll">
+      <div class="project-page">
+        <div class="project-head">
+          <div class="project-avatar"><svg><use href="#i-folder"/></svg></div>
+          <div class="project-title-wrap">
+            <div class="project-title-row"><h1>EAB 企业智能体基座</h1>
+              <button class="project-more tip" data-tip="项目更多"><svg><use href="#i-more"/></svg></button>
+            </div>
+            <div class="project-sub"><span>3 个对话</span><i class="dot-sep"></i><span>2 个运行中</span><i class="dot-sep"></i><span>主目录 EAB</span><i class="dot-sep"></i><span>DESKTOP-LK59VNR</span></div>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <button class="tab is-active" data-go="home">对话</button>
+          <button class="tab" data-go="artifacts">对话产物</button>
+          <button class="tab" data-go="config">项目配置</button>
+        </div>
+
+        <div class="list-toolbar"><span>按最近活跃排序</span><div class="toolbar-actions"><button class="mini-btn tip" data-tip="对话列表设置"><svg><use href="#i-filter"/></svg></button></div></div>
+
+        <div class="conversation-list">
+          <div class="conv-line" data-go="chat">
+            <div class="line-icon"><svg><use href="#i-chat"/></svg></div>
+            <div class="line-title">设计管理后台</div>
+            <span class="spinner" style="width:11px;height:11px;margin-right:2px"></span>
+            <span class="line-time">今天 09:32</span>
+            <div class="line-actions"><button class="mini-btn tip" data-go="chat" data-tip="打开对话"><svg><use href="#i-chat"/></svg></button><button class="mini-btn tip" data-tip="对话更多"><svg><use href="#i-more"/></svg></button></div>
+          </div>
+          <div class="conv-line" data-go="chat">
+            <div class="line-icon"><svg><use href="#i-chat"/></svg></div>
+            <div class="line-title">架构设计与需求文档完善</div>
+            <span class="spinner" style="width:11px;height:11px;margin-right:2px"></span>
+            <span class="line-time">昨天 16:49</span>
+            <div class="line-actions"><button class="mini-btn tip" data-go="chat" data-tip="打开对话"><svg><use href="#i-chat"/></svg></button><button class="mini-btn tip" data-tip="对话更多"><svg><use href="#i-more"/></svg></button></div>
+          </div>
+          <div class="conv-line" data-go="chat">
+            <div class="line-icon"><svg><use href="#i-chat"/></svg></div>
+            <div class="line-title">用户与权限信息</div>
+            <span class="line-time">昨天 16:09</span>
+            <div class="line-actions"><button class="mini-btn tip" data-go="chat" data-tip="打开对话"><svg><use href="#i-chat"/></svg></button><button class="mini-btn tip" data-tip="对话更多"><svg><use href="#i-more"/></svg></button></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea rows="1" placeholder="发消息或创建任务…  / 使用技能 @ 添加资料"></textarea>
+        <div class="composer-tools">
+          <button class="add-btn tip" data-tip="添加附件"><svg><use href="#i-plus"/></svg></button>
+          <button class="tool-btn"><svg><use href="#i-monitor"/></svg><span>本地电脑</span><svg><use href="#i-chevron"/></svg></button>
+          <button class="tool-btn is-strong"><svg><use href="#i-folder"/></svg><span>EAB</span><svg><use href="#i-chevron"/></svg></button>
+          <button class="tool-btn"><svg><use href="#i-shield"/></svg><span>按需确认</span><svg><use href="#i-chevron"/></svg></button>
+          <button class="tool-btn"><svg><use href="#i-spark"/></svg><span>技能</span></button>
+          <button class="tool-btn"><svg><use href="#i-layers"/></svg><span>插件</span></button>
+          <div class="spacer"></div>
+          <button class="model-btn"><span>自动</span><svg><use href="#i-chevron"/></svg></button>
+          <button class="mic-btn tip tip-left" data-tip="语音输入"><svg><use href="#i-mic"/></svg></button>
+          <button class="send-btn tip tip-left" data-tip="发送"><svg><use href="#i-send"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ================= 对话产物 ================= -->
+  <main class="main view" data-view-name="artifacts">
+    <header class="topbar">
+      <button class="icon-btn tip tip-right" data-tip="收起侧栏"><svg><use href="#i-collapse"/></svg></button>
+      <div class="topbar-title"><strong>EAB 项目</strong><small>跨对话产物聚合</small></div>
+      <div class="topbar-actions"><button class="icon-btn tip tip-left" data-tip="新建标签页"><svg><use href="#i-tab"/></svg></button></div>
+    </header>
+    <div class="scroll">
+      <div class="project-page">
+        <div class="project-head">
+          <div class="project-avatar"><svg><use href="#i-folder"/></svg></div>
+          <div class="project-title-wrap">
+            <div class="project-title-row"><h1>EAB 企业智能体基座</h1><button class="project-more tip" data-tip="项目更多"><svg><use href="#i-more"/></svg></button></div>
+            <div class="project-sub"><span>3 个对话</span><i class="dot-sep"></i><span>12 个产物</span><i class="dot-sep"></i><span>主目录 EAB</span></div>
+          </div>
+        </div>
+        <div class="tabs">
+          <button class="tab" data-go="home">对话</button>
+          <button class="tab is-active" data-go="artifacts">对话产物</button>
+          <button class="tab" data-go="config">项目配置</button>
+        </div>
+        <div class="list-toolbar"><span>全部对话 · 12 个产物</span><div class="toolbar-actions"><button class="mini-btn tip" data-tip="上传"><svg><use href="#i-upload"/></svg></button></div></div>
+        <div class="artifact-list">
+          <div class="artifact-line"><span class="file-badge md">M</span><span class="artifact-name">EAB-统一对话与工作任务-设计与改造方案-2026-11-30.md</span><span class="artifact-time">昨天 21:35</span><div class="artifact-actions"><button class="mini-btn tip" data-tip="分享"><svg><use href="#i-share"/></svg></button><button class="mini-btn tip" data-tip="更多"><svg><use href="#i-more"/></svg></button></div></div>
+          <div class="artifact-line"><span class="file-badge md">M</span><span class="artifact-name">EAB-项目区对标豆包与UI设计-2026-12-01.md</span><span class="artifact-time">今天 09:45</span><div class="artifact-actions"><button class="mini-btn tip" data-tip="分享"><svg><use href="#i-share"/></svg></button><button class="mini-btn tip" data-tip="更多"><svg><use href="#i-more"/></svg></button></div></div>
+          <div class="artifact-line"><span class="file-badge html">H</span><span class="artifact-name">eab-project-ui-2026-12-01.html</span><span class="artifact-time">今天 09:45</span><div class="artifact-actions"><button class="mini-btn tip" data-tip="分享"><svg><use href="#i-share"/></svg></button><button class="mini-btn tip" data-tip="更多"><svg><use href="#i-more"/></svg></button></div></div>
+          <div class="artifact-line"><span class="file-badge md">M</span><span class="artifact-name">EAB-P0-任务闭环-数据模型与工作区设计.md</span><span class="artifact-time">昨天 19:40</span><div class="artifact-actions"><button class="mini-btn tip" data-tip="分享"><svg><use href="#i-share"/></svg></button><button class="mini-btn tip" data-tip="更多"><svg><use href="#i-more"/></svg></button></div></div>
+          <div class="artifact-line"><span class="file-badge zip">Z</span><span class="artifact-name">EAB-Desktop-Windows-x64.zip</span><span class="artifact-time">11月26日</span><div class="artifact-actions"><button class="mini-btn tip" data-tip="分享"><svg><use href="#i-share"/></svg></button><button class="mini-btn tip" data-tip="更多"><svg><use href="#i-more"/></svg></button></div></div>
+          <div class="artifact-line"><span class="file-badge exe">EXE</span><span class="artifact-name">EAB-Setup-2026.11.29-x64.exe</span><span class="artifact-time">11月28日</span><div class="artifact-actions"><button class="mini-btn tip" data-tip="分享"><svg><use href="#i-share"/></svg></button><button class="mini-btn tip" data-tip="更多"><svg><use href="#i-more"/></svg></button></div></div>
+          <div class="artifact-line"><span class="file-badge md">M</span><span class="artifact-name">EAB未实现计划盘点-2026-11-28.md</span><span class="artifact-time">11月28日</span><div class="artifact-actions"><button class="mini-btn tip" data-tip="分享"><svg><use href="#i-share"/></svg></button><button class="mini-btn tip" data-tip="更多"><svg><use href="#i-more"/></svg></button></div></div>
+        </div>
+      </div>
+    </div>
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea rows="1" placeholder="发消息或创建任务…  / 使用技能 @ 添加资料"></textarea>
+        <div class="composer-tools">
+          <button class="add-btn"><svg><use href="#i-plus"/></svg></button>
+          <button class="tool-btn"><svg><use href="#i-monitor"/></svg><span>本地电脑</span><svg><use href="#i-chevron"/></svg></button>
+          <button class="tool-btn is-strong"><svg><use href="#i-folder"/></svg><span>EAB</span><svg><use href="#i-chevron"/></svg></button>
+          <button class="tool-btn"><svg><use href="#i-shield"/></svg><span>按需确认</span><svg><use href="#i-chevron"/></svg></button>
+          <button class="tool-btn"><svg><use href="#i-spark"/></svg><span>技能</span></button>
+          <button class="tool-btn"><svg><use href="#i-layers"/></svg><span>插件</span></button>
+          <div class="spacer"></div><button class="model-btn"><span>自动</span><svg><use href="#i-chevron"/></svg></button><button class="mic-btn"><svg><use href="#i-mic"/></svg></button><button class="send-btn"><svg><use href="#i-send"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ================= 项目配置 ================= -->
+  <main class="main view" data-view-name="config">
+    <header class="topbar">
+      <button class="icon-btn tip tip-right" data-tip="收起侧栏"><svg><use href="#i-collapse"/></svg></button>
+      <div class="topbar-title"><strong>EAB 项目</strong><small>项目配置 · 指令、目录、技能与资源</small></div>
+      <div class="topbar-actions"><button class="icon-btn tip tip-left" data-tip="新建标签页"><svg><use href="#i-tab"/></svg></button></div>
+    </header>
+    <div class="scroll">
+      <div class="project-page">
+        <div class="project-head">
+          <div class="project-avatar"><svg><use href="#i-folder"/></svg></div>
+          <div class="project-title-wrap">
+            <div class="project-title-row"><h1>EAB 企业智能体基座</h1><button class="project-more tip" data-tip="项目更多"><svg><use href="#i-more"/></svg></button></div>
+            <div class="project-sub"><span>3 个对话</span><i class="dot-sep"></i><span>1 个主目录 · 1 个附加目录</span><i class="dot-sep"></i><span>DESKTOP-LK59VNR</span></div>
+          </div>
+        </div>
+        <div class="tabs">
+          <button class="tab" data-go="home">对话</button>
+          <button class="tab" data-go="artifacts">对话产物</button>
+          <button class="tab is-active" data-go="config">项目配置</button>
+        </div>
+
+        <div class="config-stack">
+          <section class="config-card">
+            <div class="card-head"><span class="card-title">指令</span><div class="card-actions"><button class="mini-btn tip" data-tip="编辑指令"><svg><use href="#i-edit"/></svg></button></div></div>
+            <div class="card-body instruction-text">文件夹是 EAB 项目，目前从零开发。先完善《EAB 企业智能体基座-总体架构方案.md》，再一步一步实现；每次改动先说明层级与影响。</div>
+          </section>
+
+          <section class="config-card">
+            <div class="card-head"><span class="card-title">工作目录</span><div class="card-actions"><button class="mini-btn tip" data-tip="添加本地文件夹"><svg><use href="#i-plus"/></svg></button></div></div>
+            <div class="dir-row"><div class="dir-icon"><svg><use href="#i-folder"/></svg></div><div><div class="dir-name">EAB</div><div class="dir-device">DESKTOP-LK59VNR <span class="dir-path">D:\AI kaifa\EAB</span></div></div><span class="tag-main">主要</span><button class="dir-remove tip" data-tip="移除目录"><svg><use href="#i-trash"/></svg></button></div>
+            <div class="dir-row"><div class="dir-icon"><svg><use href="#i-folder"/></svg></div><div><div class="dir-name">EAB 设计稿</div><div class="dir-device">DESKTOP-LK59VNR <span class="dir-path">D:\AI kaifa\EAB\docs</span></div></div><button class="dir-remove tip" data-tip="移除目录"><svg><use href="#i-trash"/></svg></button></div>
+          </section>
+
+          <section class="config-card">
+            <div class="card-head"><span class="card-title">技能和插件</span><div class="card-actions"><button class="mini-btn tip" data-tip="编辑技能与插件"><svg><use href="#i-edit"/></svg></button></div></div>
+            <div class="chips">
+              <span class="chip"><svg><use href="#i-spark"/></svg>前端开发</span>
+              <span class="chip"><svg><use href="#i-monitor"/></svg>操作电脑</span>
+              <span class="chip"><svg><use href="#i-terminal"/></svg>终端</span>
+              <span class="chip"><svg><use href="#i-search"/></svg>代码检索</span>
+              <span class="chip"><svg><use href="#i-share"/></svg>GitHub</span>
+            </div>
+          </section>
+
+          <section class="config-card">
+            <div class="card-head"><span class="card-title">云端资源</span><div class="card-actions"><button class="mini-btn tip" data-tip="上传资源"><svg><use href="#i-upload"/></svg></button></div></div>
+            <div class="resource-row"><span class="file-badge md">M</span><span>EAB-总体架构方案.md</span><span class="card-muted">11月30日</span></div>
+            <div class="resource-row"><span class="file-badge html">H</span><span>task-workspace-p0.html</span><span class="card-muted">昨天</span></div>
+          </section>
+
+          <section class="config-card">
+            <div class="card-head"><span class="card-title">执行与权限</span><div class="card-actions"><button class="mini-btn tip" data-tip="编辑执行策略"><svg><use href="#i-edit"/></svg></button></div></div>
+            <div class="policy-row"><span class="policy-label">确认策略</span><span class="policy-value">按需确认 <svg><use href="#i-chevron"/></svg></span></div>
+            <div class="policy-row"><span class="policy-label">默认模型</span><span class="policy-value">自动 <svg><use href="#i-chevron"/></svg></span></div>
+            <div class="policy-row"><span class="policy-label">并发上限</span><span class="policy-value">3 个任务 <svg><use href="#i-chevron"/></svg></span></div>
+          </section>
+        </div>
+      </div>
+    </div>
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea rows="1" placeholder="发消息或创建任务…  / 使用技能 @ 添加资料"></textarea>
+        <div class="composer-tools">
+          <button class="add-btn"><svg><use href="#i-plus"/></svg></button>
+          <button class="tool-btn"><svg><use href="#i-monitor"/></svg><span>本地电脑</span><svg><use href="#i-chevron"/></svg></button>
+          <button class="tool-btn is-strong"><svg><use href="#i-folder"/></svg><span>EAB</span><svg><use href="#i-chevron"/></svg></button>
+          <button class="tool-btn"><svg><use href="#i-shield"/></svg><span>按需确认</span><svg><use href="#i-chevron"/></svg></button>
+          <button class="tool-btn"><svg><use href="#i-spark"/></svg><span>技能</span></button>
+          <button class="tool-btn"><svg><use href="#i-layers"/></svg><span>插件</span></button>
+          <div class="spacer"></div><button class="model-btn"><span>自动</span><svg><use href="#i-chevron"/></svg></button><button class="mic-btn"><svg><use href="#i-mic"/></svg></button><button class="send-btn"><svg><use href="#i-send"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ================= 对话页 ================= -->
+  <main class="main view" data-view-name="chat">
+    <div class="chat-grid">
+      <section class="chat-main">
+        <header class="topbar">
+          <button class="icon-btn tip tip-right" data-tip="收起侧栏"><svg><use href="#i-collapse"/></svg></button>
+          <div class="topbar-title"><strong>设计管理后台</strong><small>任务模式 · AI 生成可能有误 请核实</small></div>
+          <div class="topbar-actions">
+            <button class="icon-btn tip tip-left" data-tip="分享链接"><svg><use href="#i-share"/></svg></button>
+            <button class="icon-btn tip tip-left" data-tip="对话更多"><svg><use href="#i-more"/></svg></button>
+          </div>
+        </header>
+        <div class="chat-scroll">
+          <div class="chat-stream">
+            <div class="message-user"><div class="user-bubble">豆包不是把任务挂在项目上，而是在每个对话里做目标拆分。帮我按这个层级重新设计 EAB 的项目区。</div></div>
+            <div class="ai-block">
+              <p class="lead">先确认层级：项目是容器，对话是执行单元，任务规划属于对话。EAB 需要撤掉项目行上的“任务”入口，把项目主页恢复成“对话 / 产物 / 配置”。</p>
+              <p>这次改造我会拆成四步推进，先做项目主页，再把右栏从“任务详情”改成“对话摘要”。</p>
+            </div>
+
+            <div class="plan-card">
+              <div class="plan-head">
+                <span class="plan-title">任务规划</span>
+                <span class="plan-badge"><span class="spinner"></span>运行中</span>
+                <span class="plan-progress">2 / 4 步</span>
+              </div>
+              <div class="plan-goal">目标：重构项目区信息架构，让多个对话共同推进同一大型项目，任务不再上升为项目级入口。</div>
+              <div class="plan-steps">
+                <div class="plan-step is-done"><span class="step-dot"><svg><use href="#i-check"/></svg></span><span>拆解豆包项目、对话、任务三层结构</span></div>
+                <div class="plan-step is-running"><span class="step-dot"><span class="spinner"></span></span><span>落地项目主页与对话摘要</span></div>
+                <div class="plan-step"><span class="step-dot"></span><span>项目配置与多工作目录</span></div>
+                <div class="plan-step"><span class="step-dot"></span><span>真实页面验收与迁移收口</span></div>
+              </div>
+              <div class="plan-foot">
+                <button class="plan-link open-task"><span>查看任务详情</span><svg style="width:11px;height:11px"><use href="#i-forward"/></svg></button>
+                <span class="artifact-count">2 个产物</span>
+              </div>
+            </div>
+
+            <div class="ai-block">
+              <p>当前正在改项目主页的对话列表和右栏摘要。任务详情仍保留，但只作为当前对话摘要的二级视图，不再暴露项目级任务列表。</p>
+              <div class="ai-note">已读取 3 个对话、12 个产物与 4 个后台任务上下文。</div>
+            </div>
+          </div>
+        </div>
+        <div class="composer-wrap">
+          <div class="composer">
+            <textarea rows="1" placeholder="发消息或创建任务…  / 使用技能 @ 添加资料"></textarea>
+            <div class="composer-tools">
+              <button class="add-btn tip" data-tip="添加附件"><svg><use href="#i-plus"/></svg></button>
+              <button class="tool-btn"><svg><use href="#i-monitor"/></svg><span>本地电脑</span><svg><use href="#i-chevron"/></svg></button>
+              <button class="tool-btn is-strong"><svg><use href="#i-folder"/></svg><span>EAB</span><svg><use href="#i-chevron"/></svg></button>
+              <button class="tool-btn"><svg><use href="#i-shield"/></svg><span>按需确认</span><svg><use href="#i-chevron"/></svg></button>
+              <button class="tool-btn"><svg><use href="#i-spark"/></svg><span>技能</span></button>
+              <button class="tool-btn"><svg><use href="#i-layers"/></svg><span>插件</span></button>
+              <div class="spacer"></div>
+              <button class="model-btn"><span>自动</span><svg><use href="#i-chevron"/></svg></button>
+              <button class="mic-btn tip tip-left" data-tip="语音输入"><svg><use href="#i-mic"/></svg></button>
+              <button class="send-btn tip tip-left" data-tip="发送"><svg><use href="#i-send"/></svg></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="summary" id="summary">
+        <header class="summary-head">
+          <span class="summary-title" id="summaryTitle">对话摘要</span>
+          <button class="icon-btn tip tip-left back-summary" data-tip="返回摘要" style="display:none"><svg><use href="#i-arrow-left"/></svg></button>
+          <button class="icon-btn tip tip-left" data-tip="收起摘要"><svg><use href="#i-collapse"/></svg></button>
+          <button class="icon-btn tip tip-left" data-tip="新建标签页"><svg><use href="#i-tab"/></svg></button>
+        </header>
+        <div class="summary-body">
+          <div class="summary-pane" id="summaryPane">
+            <section class="summary-section">
+              <div class="section-title-row"><span class="st">项目上下文</span><button class="sact tip" data-tip="项目配置"><svg><use href="#i-settings"/></svg></button></div>
+              <div class="project-context-card">
+                <div class="context-top"><svg class="folder"><use href="#i-folder"/></svg><span>EAB 企业智能体基座</span><span style="margin-left:auto;color:#a9afb8;font-size:9px">主目录</span></div>
+                <div class="context-meta">D:\AI kaifa\EAB · DESKTOP-LK59VNR</div>
+              </div>
+              <button class="summary-item"><span class="si"><svg><use href="#i-file"/></svg></span><span>从零开发；先完善总体架构方案，再逐步实现</span></button>
+            </section>
+
+            <section class="summary-section">
+              <div class="section-title-row"><span class="st">任务规划</span><span style="font-size:10px;color:#a9afb8">1 个任务</span></div>
+              <div class="task-summary-card">
+                <div class="tsk-top"><span class="spinner" style="width:9px;height:9px"></span><span class="tsk-title">重构项目区与对话摘要</span><span class="tsk-progress">2/4</span></div>
+                <div class="tsk-goal">撤掉项目任务入口，恢复项目主页，右栏改为摘要。</div>
+                <div class="bar"><i></i></div>
+              </div>
+              <button class="more-link open-task">查看任务详情</button>
+            </section>
+
+            <section class="summary-section">
+              <div class="section-title-row"><span class="st">对话产物</span><button class="sact tip" data-tip="创建产物"><svg><use href="#i-plus"/></svg></button></div>
+              <button class="summary-item"><span class="si"><span class="file-badge md" style="width:17px;height:17px;font-size:8px">M</span></span><span>EAB-项目区对标豆包与UI设计.md</span></button>
+              <button class="summary-item"><span class="si"><span class="file-badge html" style="width:17px;height:17px;font-size:8px">H</span></span><span>eab-project-ui-2026-12-01.html</span></button>
+              <button class="summary-item"><span class="si"><span class="file-badge md" style="width:17px;height:17px;font-size:8px">M</span></span><span>EAB-统一对话与工作任务.md</span></button>
+              <button class="more-link">查看更多</button>
+            </section>
+
+            <section class="summary-section">
+              <div class="section-title-row"><span class="st">对话资源</span><span style="font-size:10px;color:#a9afb8">4 个</span></div>
+              <div class="file-row"><span class="file-badge md">M</span><span>架构方案-总体版.md</span><span class="meta">昨天</span></div>
+              <div class="file-row"><span class="file-badge html">H</span><span>task-workspace-p0.html</span><span class="meta">昨天</span></div>
+              <button class="more-link">查看更多</button>
+            </section>
+
+            <section class="summary-section">
+              <div class="section-title-row"><span class="st">后台任务</span><span style="font-size:10px;color:#a9afb8">1 个运行中</span></div>
+              <div class="bg-row"><svg><use href="#i-terminal"/></svg><code>pnpm --filter server typecheck</code><span class="spinner"></span></div>
+              <button class="more-link">查看更多</button>
+            </section>
+
+            <section class="summary-section">
+              <div class="section-title-row"><span class="st">技能</span><span style="font-size:10px;color:#a9afb8">5 个</span></div>
+              <div class="skill-grid">
+                <span class="skill-pill"><svg><use href="#i-spark"/></svg>前端开发</span>
+                <span class="skill-pill"><svg><use href="#i-monitor"/></svg>操作电脑</span>
+                <span class="skill-pill"><svg><use href="#i-terminal"/></svg>终端</span>
+                <span class="skill-pill"><svg><use href="#i-search"/></svg>代码检索</span>
+              </div>
+              <button class="more-link">查看更多</button>
+            </section>
+
+            <section class="summary-section" style="border-bottom:0">
+              <button class="collapsed-row"><svg><use href="#i-file"/></svg><span>最近文件</span><span style="color:#a9afb8;font-size:10px">8 个</span><svg class="chev"><use href="#i-chevron"/></svg></button>
+            </section>
+          </div>
+
+          <div class="summary-pane task-detail is-hidden" id="taskPane">
+            <button class="task-back back-summary"><svg><use href="#i-arrow-left"/></svg><span>对话摘要</span></button>
+            <div class="task-detail-head">
+              <div class="task-detail-title">重构项目区与对话摘要</div>
+              <div class="task-detail-sub"><span class="status-pill"><span class="spinner"></span>运行中</span><span>2 / 4 步</span><span>·</span><span>10:42 更新</span></div>
+            </div>
+            <section class="detail-section">
+              <div class="dh">执行步骤</div>
+              <div class="detail-step done"><span class="dot"><svg><use href="#i-check"/></svg></span><span>拆解豆包项目、对话、任务三层结构</span></div>
+              <div class="detail-step run"><span class="dot"><span class="spinner" style="width:8px;height:8px"></span></span><span>落地项目主页与对话摘要</span></div>
+              <div class="detail-step"><span class="dot"></span><span>项目配置与多工作目录</span></div>
+              <div class="detail-step"><span class="dot"></span><span>真实页面验收与迁移收口</span></div>
+            </section>
+            <section class="detail-section">
+              <div class="dh">事件</div>
+              <div class="detail-event"><time>10:41</time><span>读取项目树、项目主页与对话摘要结构</span></div>
+              <div class="detail-event"><time>10:42</time><span>生成信息架构与 UI 设计文档</span></div>
+              <div class="detail-event"><time>10:43</time><span>开始搭建项目主页原型</span></div>
+            </section>
+            <section class="detail-section">
+              <div class="dh">产物</div>
+              <div class="detail-artifact"><span class="file-badge md">M</span><span>EAB-项目区对标豆包与UI设计.md</span></div>
+              <div class="detail-artifact"><span class="file-badge html">H</span><span>eab-project-ui-2026-12-01.html</span></div>
+            </section>
+            <section class="detail-section">
+              <div class="dh">验收</div>
+              <div class="accept-row"><span class="ck"><svg><use href="#i-check"/></svg></span><span>项目行没有任务入口</span></div>
+              <div class="accept-row"><span class="ck"><svg><use href="#i-check"/></svg></span><span>项目主页三标签可用</span></div>
+              <div class="accept-row"><span class="ck"><svg><use href="#i-check"/></svg></span><span>任务详情可从摘要进入</span></div>
+            </section>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+
+<script>
+(function(){
+  var views = document.querySelectorAll('.view');
+  var tabs = document.querySelectorAll('.tab');
+  var convRows = document.querySelectorAll('.conv-row');
+  var current = 'home';
+
+  function setView(name){
+    current = name;
+    views.forEach(function(v){ v.classList.toggle('is-active', v.getAttribute('data-view-name') === name); });
+    tabs.forEach(function(t){ t.classList.toggle('is-active', t.getAttribute('data-go') === name); });
+    convRows.forEach(function(r){ r.classList.toggle('is-selected', name === 'chat' && r.getAttribute('data-conv') === 'design'); });
+    document.querySelectorAll('.project-row').forEach(function(r){ r.classList.toggle('is-current', name !== 'chat' && r.getAttribute('data-project') === 'eab'); });
+    if(name !== 'chat'){ showSummary(); }
+  }
+
+  function showSummary(){
+    document.getElementById('summaryPane').classList.remove('is-hidden');
+    document.getElementById('taskPane').classList.add('is-hidden');
+    document.getElementById('summaryTitle').textContent = '对话摘要';
+    document.querySelectorAll('.back-summary').forEach(function(b){ b.style.display = 'none'; });
+  }
+
+  function showTask(){
+    document.getElementById('summaryPane').classList.add('is-hidden');
+    document.getElementById('taskPane').classList.remove('is-hidden');
+    document.getElementById('summaryTitle').textContent = '任务详情';
+    document.querySelectorAll('.back-summary').forEach(function(b){ b.style.display = 'grid'; });
+    document.getElementById('summary').querySelector('.summary-body').scrollTop = 0;
+  }
+
+  document.addEventListener('click', function(e){
+    var go = e.target.closest('[data-go]');
+    if(go){ e.preventDefault(); setView(go.getAttribute('data-go')); if(go.blur) go.blur(); if(window.getSelection) window.getSelection().removeAllRanges(); return; }
+    if(e.target.closest('.open-task')){ e.preventDefault(); showTask(); return; }
+    if(e.target.closest('.back-summary')){ e.preventDefault(); showSummary(); return; }
+  });
+
+  document.addEventListener('keydown', function(e){
+    if(e.key === 'Escape' && current === 'chat' && !document.getElementById('taskPane').classList.contains('is-hidden')){
+      showSummary();
+    }
+  });
+
+  var params = new URLSearchParams(location.search);
+  var initial = params.get('view') || 'home';
+  if(['home','artifacts','config','chat'].indexOf(initial) < 0) initial = 'home';
+  setView(initial);
+})();
+</script>
+</body>
+</html>

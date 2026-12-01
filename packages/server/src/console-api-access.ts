@@ -202,6 +202,10 @@ export function consoleApiRuleFor(method: string, path: string): ConsoleApiRule 
   if (/^\/api\/console\/tool-metrics(?:\/|$)/.test(path)) {
     return { pages: P('system'), section: 'concurrency', actions }
   }
+  // R3-2：运行时链路追踪与耗时统计放在「系统 → 并发与稳定性」。
+  if (/^\/api\/console\/runtime\/(?:traces|trace-metrics)(?:\/|$)/.test(path)) {
+    return { pages: P('system'), section: 'concurrency', actions }
+  }
   if (/^\/api\/console\/agent-runs(?:\/|$)/.test(path)) {
     return { pages: P('system'), section: 'agents', actions }
   }
@@ -223,6 +227,7 @@ export function consoleApiRuleFor(method: string, path: string): ConsoleApiRule 
 
   if (/^\/api\/console\/plugins(?:\/|$)/.test(path)) return { pages: P('extra'), actions }
   if (/^\/api\/console\/skills(?:\/|$)/.test(path)) return { pages: P('skills'), actions }
+  if (/^\/api\/console\/desktop-releases(?:\/|$)/.test(path)) return { pages: P('desktopReleases'), actions }
   if (/^\/api\/console\/usage(?:\/|$)/.test(path)) return { pages: P('usage'), actions }
   if (/^\/api\/console\/quotas(?:\/|$)/.test(path)) return { pages: P('quota'), actions }
   if (/^\/api\/console\/audit(?:\/|$)/.test(path)) return { pages: P('audit'), actions }

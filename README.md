@@ -4,8 +4,8 @@ EAB 是一套面向**单公司本地部署**的企业智能体基座：一个进
 
 - 员工入口：`http://127.0.0.1:8787/chat`
 - 管理控制台：`http://127.0.0.1:8788/admin`
-- 当前版本：`2026.11.28`
-- 本版发布说明：[`docs/releases/v2026.11.28.md`](docs/releases/v2026.11.28.md)
+- 当前版本：`2026.12.01`
+- 本版发布说明：[`docs/releases/v2026.12.01.md`](docs/releases/v2026.12.01.md)
 
 > 单公司边界：一个实例只服务一家公司。钉钉、飞书、企业微信、模型供应商、知识库、插件都在控制台里配置。
 
@@ -61,10 +61,11 @@ pnpm desktop:installer
 - 服务端下载页：`http://<你的 EAB 地址>/download/desktop`
 - 安装包下载：`http://<你的 EAB 地址>/download/desktop/windows`
 - 历史版本安装包：`http://<你的 EAB 地址>/download/desktop/setup?version=<版本号>`（版本档案里的每个历史包都能独立下载）
+- 后台分发：`http://<你的 EAB 地址>/admin` → 功能管理 → 桌面分发，拖入安装包自动识别平台、架构和版本，按平台架构分列表展示并支持列表 / 卡片切换，可启停或删除，不再依赖 GitHub Release；后台上传、启停、删除会通过 SSE 让公开下载页自动刷新。
 
 安装向导默认安装到 `C:\Program Files\EAB`，在「选择安装位置」页可以点“浏览”改到其他目录；安装完成后可从开始菜单或桌面快捷方式启动。安装时会把下载来源服务器写入 `<安装目录>\resources\app\desktop-config.json`，首次启动直接进入该服务器的工作台；只有无法识别下载来源时才需要手动填写地址。卸载入口在 Windows「设置 > 应用 > 已安装的应用」，卸载向导会询问是否同时删除 `%APPDATA%\EAB` 里的登录状态和服务地址，默认保留。
 
-桌面安装包和 `desktop-release.json` 会同步到数据目录：`EAB_DESKTOP_RELEASE_DIR` > `EAB_HOME/desktop-release` > `.eab-dev/desktop-release`。服务端优先从数据目录读，`eab update` 整包替换 `packages` 也不会丢包；数据目录没有包时可用 `EAB_DESKTOP_RELEASE_URL` 指向 GitHub Release 下载目录回源，默认 `https://github.com/Jydsh/EAB/releases/latest/download`。Docker 部署请把该目录挂载到 `/data/desktop-release`。
+桌面安装包和 `desktop-release.json` 会同步到数据目录：`EAB_DESKTOP_RELEASE_DIR` > `EAB_HOME/desktop-release` > `.eab-dev/desktop-release`。后台“桌面分发”上传的包保存在 `uploads/<releaseId>/<fileName>`，记录写入 `desktop_releases` 表；服务端分发优先级是“后台上传的启用包 → 数据目录历史构建包 → `EAB_DESKTOP_RELEASE_URL` 指向的 GitHub Release 清单”，因此同一台服务器可以先上传再离线运行。`eab update` 整包替换 `packages` 不会丢包；Docker 部署请把该目录挂载到 `/data/desktop-release`。
 
 安装包只安装客户端，不自带服务端、数据库或模型。桌面版启动后会自动请求当前服务器的 `api/desktop/update`，只从该服务器下载更新包并校验 SHA256；安装阶段会触发一次 Windows 管理员权限确认。安装包当前未做代码签名，Windows 可能提示“未知发布者”；代码签名尚未接入。
 
@@ -338,8 +339,8 @@ powershell -File .eab-dev\start-searxng.ps1
 
 EAB 的版本来自 GitHub Release：
 
-- Release tag：`v2026.11.28`
-- Release 资产：源码 zip（`EAB-2026.11.28.zip`）、Windows 安装包和 `desktop-release.json`。
+- Release tag：`v2026.12.01`
+- Release 资产：源码 zip（`EAB-2026.12.01.zip`）、Windows 安装包和 `desktop-release.json`。
 
 ### 两种更新方式
 

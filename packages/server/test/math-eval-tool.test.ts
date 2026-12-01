@@ -3,8 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { SC } from '@eab/domain'
+import { EC, SC } from '@eab/domain'
 import { executeTool, toolSpecsForAgent, TOOLS } from '../src/routes/tools.js'
+import { breakerKey, runtimeBreaker } from '../src/breaker-registry.js'
 
 describe('math.eval 汇总工具', () => {
   let db: Db
@@ -13,6 +14,7 @@ describe('math.eval 汇总工具', () => {
   let actor: any
 
   beforeEach(() => {
+    runtimeBreaker.reset()
     root = mkdtempSync(join(tmpdir(), 'eab-math-eval-'))
     db = openDatabase({ path: join(root, 'eab.sqlite') })
     migrate(db)
@@ -27,6 +29,7 @@ describe('math.eval 汇总工具', () => {
   })
 
   afterEach(() => {
+    runtimeBreaker.reset()
     try {
       db.close()
       rmSync(root, { recursive: true, force: true })
@@ -119,5 +122,18 @@ describe('math.eval 汇总工具', () => {
   it('作为核心工具默认出现在对话工具清单里', () => {
     const specs = toolSpecsForAgent(db, actor, { kind: 'cloud' }, '')
     expect(specs.map((spec) => spec.function.name)).toContain('math_eval')
+  })
+
+  it('工具熔断打开后，真实 executeTool 入口直接拒绝而不是继续打同一个依赖', async () => {
+    const key = breakerKey.tool('math.eval', 'c1')
+    for (let i = 0; i < 3; i += 1) runtimeBreaker.noteFailure(key, 'transient')
+    expect(runtimeBreaker.snapshot(key)?.state).toBe('open')
+
+    await expect(
+      executeTool(deps, actor, 'math.eval', { values: [1, 2, 3] }),
+    ).rejects.toMatchObject({ code: EC.RATE_LIMITED })
+
+    runtimeBreaker.reset(key)
+    expect(await executeTool(deps, actor, 'math.eval', { values: [1, 2, 3] })).toBeTruthy()
   })
 })

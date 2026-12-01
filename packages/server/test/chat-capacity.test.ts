@@ -140,6 +140,83 @@ describe('网页对话并发闸门', () => {
     sameCompanySlot.release()
     otherCompany.release()
   })
+
+  it('交互请求排在后台请求前面，即便后台先到', async () => {
+    const capacity = createChatCapacity({
+      maxConcurrent: 1,
+      queueLimit: 5,
+      queueTimeoutMs: 500,
+      maxInFlightPerUser: 2,
+      messagesPerMinute: 100,
+    })
+
+    const first = await capacity.acquire('u1')
+    const backgroundPositions: Array<{ position: number; priority: string }> = []
+    const interactivePositions: Array<{ position: number; priority: string }> = []
+    let backgroundDone = false
+    let interactiveDone = false
+    const background = capacity.acquire('u2', {}, {
+      priority: 'background',
+      onQueue: (info) => {
+        if (info) backgroundPositions.push({ position: info.position, priority: info.priority })
+      },
+    }).then((slot) => {
+      backgroundDone = true
+      return slot
+    })
+    const interactive = capacity.acquire('u3', {}, {
+      priority: 'interactive',
+      onQueue: (info) => {
+        if (info) interactivePositions.push({ position: info.position, priority: info.priority })
+      },
+    }).then((slot) => {
+      interactiveDone = true
+      return slot
+    })
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    // 交互插到后台前：交互第 1 位，后台顺延到第 2 位。
+    expect(interactivePositions.at(-1)?.position).toBe(1)
+    expect(backgroundPositions.at(-1)?.position).toBe(2)
+    expect(capacity.stats()).toMatchObject({ queued: 2, interactiveQueued: 1, backgroundQueued: 1 })
+
+    first.release()
+    const interactiveSlot = await interactive
+    expect(interactiveDone).toBe(true)
+    expect(backgroundDone).toBe(false)
+    interactiveSlot.release()
+    const backgroundSlot = await background
+    expect(backgroundDone).toBe(true)
+    backgroundSlot.release()
+  })
+
+  it('排队中可取消，取消后不再占位', async () => {
+    const capacity = createChatCapacity({
+      maxConcurrent: 1,
+      queueLimit: 5,
+      queueTimeoutMs: 2_000,
+      maxInFlightPerUser: 2,
+      messagesPerMinute: 100,
+    })
+
+    const first = await capacity.acquire('u1')
+    const controller = new AbortController()
+    const positions: number[] = []
+    const queued = capacity.acquire('u2', {}, {
+      signal: controller.signal,
+      onQueue: (info) => {
+        if (info) positions.push(info.position)
+      },
+    })
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(positions.length).toBeGreaterThan(0)
+    expect(capacity.stats().queued).toBe(1)
+    controller.abort()
+    await expect(queued).rejects.toMatchObject({ code: 'EAB_CANCELLED' })
+    expect(capacity.stats()).toMatchObject({ queued: 0, interactiveQueued: 0, backgroundQueued: 0 })
+    first.release()
+  })
 })
 
 describe('接入共享缓存后的并发闸门', () => {

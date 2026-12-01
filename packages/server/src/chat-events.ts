@@ -75,6 +75,64 @@ export interface ChatLiveSubAgentEvent {
   data: unknown
 }
 
+/** 后台父汇总轮的正文增量：只更新原父气泡正文，不重绘任务卡和子 Agent 侧枝。 */
+export interface ChatLiveTeamStreamEvent {
+  type: 'team_stream'
+  companyId: string
+  userId: string
+  sessionId: string
+  messageId: string
+  text: string
+}
+
+/**
+ * 后台父汇总轮的实时思考：等待节点不能只显示“正在处理子 Agent 结果”的通用话术，
+ * 要让用户看到本轮真实拿到的 reasoning。reset 用于模型换备或本段结束时清空旧内容。
+ */
+export interface ChatLiveTeamReasoningEvent {
+  type: 'team_reasoning'
+  companyId: string
+  userId: string
+  sessionId: string
+  messageId: string
+  text: string
+  reset?: boolean
+}
+
+/**
+ * 后台唤醒轮的工具动作：父回合已经结束，派发/工具节点仍要实时进入原父气泡。
+ * item 与持久化 timeline 的 kind/id 同构，tool 用于渲染动作并按 tasks.key 挂子分支。
+ */
+export interface ChatLiveTeamToolEvent {
+  type: 'team_tool'
+  companyId: string
+  userId: string
+  sessionId: string
+  messageId: string
+  wakeStartedAt: number
+  waitStartedAt?: number
+  waitingCount?: number
+  item?: {
+    kind: 'tool'
+    id: string
+    name: string
+    toolId: string
+    atMs: number
+    seq?: number
+  }
+  tool?: {
+    id: string
+    name: string
+    toolId: string
+    args: Record<string, unknown>
+    status: 'running' | 'done' | 'error'
+    summary: string
+    durationMs: number
+    round?: number
+    atMs?: number
+  }
+}
+
 /** 父任务卡里的子 Agent 分支：历史和实时共用同一份结构，按父 run 定位实时气泡。 */
 export interface ChatLiveSubflowEvent {
   type: 'subflow'
@@ -84,6 +142,33 @@ export interface ChatLiveSubflowEvent {
   runId: string
   messageId?: string
   subflows: ChatSubflowBranch[]
+}
+
+/**
+ * 父任务卡头部的团队计数快照。和 subflow 一样按父 run 定位当前气泡；
+ * 即使子 Agent 单条事件丢失或早到，页面的“团队 N/N”也能从这条事件对账。
+ */
+export interface ChatLiveTeamProgressEvent {
+  type: 'team_progress'
+  companyId: string
+  userId: string
+  sessionId: string
+  runId: string
+  messageId?: string
+  progress: {
+    total: number
+    completed: number
+    failed: number
+    active: number
+    waiting: number
+    remaining: number
+    done: number
+    state?: string
+    note?: string
+    parentRunId?: string
+    updatedAt?: number
+  }
+  subflows?: ChatSubflowBranch[]
 }
 
 /** 工具审批：网页聊天里直接弹「允许一次 / 拒绝」，不用切到控制台。 */
@@ -133,16 +218,37 @@ export type ChatLiveEventPayload =
   | ChatLivePlanEvent
   | ChatLiveSubAgentEvent
   | ChatLiveSubflowEvent
+  | ChatLiveTeamProgressEvent
+  | ChatLiveTeamStreamEvent
+  | ChatLiveTeamReasoningEvent
+  | ChatLiveTeamToolEvent
   | ChatLiveApprovalEvent
   | ChatModelsChangedEvent
   | ChatAssistantChangedEvent
   | ChatWorkspaceFilesEvent
+  | ChatSessionEvent
 
 /** 管理后台模型目录发生变化：通知同一公司已打开的网页重新拉取目录。 */
 export interface ChatModelsChangedEvent {
   type: 'models'
   companyId: string
   revision: number
+}
+
+/**
+ * 会话列表生命周期变化：同一员工在桌面端/网页端/多个标签页之间同步。
+ * 事件只表示“列表已失效”，客户端收到后重拉服务端权威快照；
+ * 删除额外附带动作，供客户端先本地摘除，避免等待网络。
+ */
+export type ChatSessionEventAction = 'created' | 'updated' | 'deleted' | 'read'
+
+export interface ChatSessionEvent {
+  type: 'session'
+  companyId: string
+  userId: string
+  sessionId: string
+  action: ChatSessionEventAction
+  occurredAt: number
 }
 
 type ChatEventListener = (event: ChatLiveEventPayload) => void
@@ -215,10 +321,15 @@ export function initChatEventBridge(pubsub: PubSubBackend | null): void {
             event.type === 'plan' ||
             event.type === 'subagent' ||
             event.type === 'subflow' ||
+            event.type === 'team_progress' ||
+            event.type === 'team_stream' ||
+            event.type === 'team_reasoning' ||
+            event.type === 'team_tool' ||
             event.type === 'approval' ||
             event.type === 'models' ||
             event.type === 'assistant' ||
-            event.type === 'workspace')
+            event.type === 'workspace' ||
+            event.type === 'session')
         ) {
           deliverLocal(event)
         }

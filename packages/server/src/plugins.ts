@@ -35,6 +35,7 @@ import { fileURLToPath } from 'node:url'
 import { EC, EabError, SC } from '@eab/domain'
 import type { Db } from '@eab/storage'
 import { readVersion } from './http.js'
+import { parsePluginCapabilities, type PluginCapabilities } from './plugin-capabilities.js'
 
 export interface PluginPage {
   readonly id: string
@@ -114,6 +115,8 @@ export interface AdminPersonalPluginRecord {
   readonly format: 'eab' | 'dsh'
   readonly pages: number
   readonly scopes: readonly string[]
+  /** 插件清单声明的运行能力；未声明时保留安全的拒绝默认值。 */
+  readonly capabilities: PluginCapabilities
   readonly valid: boolean
   readonly error: string | null
   readonly enabled: boolean
@@ -132,6 +135,8 @@ export interface PluginRecord {
   readonly license: string
   readonly keywords: readonly string[]
   readonly scopes: readonly string[]
+  /** 运行能力声明：联网 / 文件读写范围 / 子进程。与调用接口的 scopes 是两套边界。 */
+  readonly capabilities: PluginCapabilities
   readonly pages: readonly PluginPage[]
   /** 清单格式：EAB 原生 plugin.json，或 DSH 插件的 package.json 的 dsh 段 */
   readonly format: 'eab' | 'dsh'
@@ -209,8 +214,11 @@ interface RawManifest {
   keywords?: unknown
   compatibility?: unknown
   scopes?: unknown
+  capabilities?: unknown
   pages?: unknown
 }
+
+const NO_PLUGIN_CAPABILITIES = parsePluginCapabilities(undefined).capabilities
 
 function checksumOf(dir: string, pages: readonly PluginPage[]): string {
   const hash = createHash('sha256')
@@ -263,6 +271,7 @@ interface RawDshSection {
   bundle?: RawDshBundle
   client?: RawDshClient
   compatibility?: RawDshCompatibility
+  capabilities?: unknown
   ui?: { pages?: unknown; title?: unknown }
 }
 
@@ -332,7 +341,12 @@ function parseDshManifest(
   raw: RawPackageJson,
   rawText: string,
 ): { record: PluginRecord; enabledDefault: boolean } {
-  const fail = (error: string, format: 'eab' | 'dsh' = 'dsh', dsh: PluginDshInfo | null = null): PluginRecord => ({
+  const fail = (
+    error: string,
+    format: 'eab' | 'dsh' = 'dsh',
+    dsh: PluginDshInfo | null = null,
+    capabilities: PluginCapabilities = NO_PLUGIN_CAPABILITIES,
+  ): PluginRecord => ({
     id: dirName,
     name: dirName,
     version: '—',
@@ -342,6 +356,7 @@ function parseDshManifest(
     license: '',
     keywords: [],
     scopes: [],
+    capabilities,
     pages: [],
     format,
     dsh,
@@ -424,6 +439,11 @@ function parseDshManifest(
     }
   }
 
+  const capabilitiesResult = parsePluginCapabilities(dsh.capabilities)
+  if (capabilitiesResult.error) {
+    return { record: fail(`dsh.capabilities：${capabilitiesResult.error}`, 'dsh', null, capabilitiesResult.capabilities), enabledDefault: false }
+  }
+
   if (!hostEntry && !clientEntry) {
     return { record: fail('插件既没有 host 入口也没有 client 入口'), enabledDefault: false }
   }
@@ -501,6 +521,7 @@ function parseDshManifest(
     license: asString(raw.license),
     keywords,
     scopes: [],
+    capabilities: capabilitiesResult.capabilities,
     pages,
     format: 'dsh',
     dsh: dshInfo,
@@ -527,6 +548,7 @@ function parseManifest(dir: string, dirName: string): { record: PluginRecord; en
     license: '',
     keywords: [],
     scopes: [],
+    capabilities: NO_PLUGIN_CAPABILITIES,
     pages: [],
     format: existsSync(packagePath) && !existsSync(manifestPath) ? 'dsh' : 'eab',
     dsh: null,
@@ -571,7 +593,7 @@ function parseEabManifest(
   dirName: string,
   raw: RawManifest,
 ): { record: PluginRecord; enabledDefault: boolean } {
-  const fail = (error: string): PluginRecord => ({
+  const fail = (error: string, capabilities: PluginCapabilities = NO_PLUGIN_CAPABILITIES): PluginRecord => ({
     id: dirName,
     name: dirName,
     version: '—',
@@ -581,6 +603,7 @@ function parseEabManifest(
     license: '',
     keywords: [],
     scopes: [],
+    capabilities,
     pages: [],
     format: 'eab',
     dsh: null,
@@ -609,6 +632,9 @@ function parseEabManifest(
     if (!NEW_SCOPE_OK(scope)) return { record: fail(`声明了未知权限：${scope}`), enabledDefault: false }
     scopes.push(scope)
   }
+
+  const capabilitiesResult = parsePluginCapabilities(raw.capabilities)
+  if (capabilitiesResult.error) return { record: fail(capabilitiesResult.error, capabilitiesResult.capabilities), enabledDefault: false }
 
   const pagesRaw = Array.isArray(raw.pages) ? raw.pages : []
   const pages: PluginPage[] = []
@@ -662,6 +688,7 @@ function parseEabManifest(
     license: asString(raw.license),
     keywords,
     scopes,
+    capabilities: capabilitiesResult.capabilities,
     pages,
     format: 'eab',
     dsh: null,
@@ -993,6 +1020,7 @@ export function loadAdminPersonalPlugins(db: Db, companyId: string): AdminPerson
       format: record?.format || 'eab',
       pages: record?.pages.length || 0,
       scopes: record?.scopes || [],
+      capabilities: record?.capabilities || NO_PLUGIN_CAPABILITIES,
       valid: Boolean(record?.valid) && !error,
       error,
       enabled: row.enabled === 1,

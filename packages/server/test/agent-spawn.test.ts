@@ -504,7 +504,7 @@ function testEnv() {
   } as any
   const deps = {
     db,
-    config: { dbPath: ':memory:', agentMaxParallel: 4, agentMaxDepth: 2, agentMaxRetries: 1 },
+    config: { dbPath: ':memory:', agentMaxParallel: 4, agentMaxDepth: 2, agentMaxRetries: 1, agentMinTaskTokens: 2, agentMinTaskDurationMs: 1, agentMinTaskRounds: 1 },
     companyId: 'c1',
   } as any
   return { deps, actor }
@@ -821,6 +821,7 @@ describe('多 Agent 并行调度', () => {
     state.activeChildren = 0
     state.maxActiveChildren = 0
     const { deps, actor } = testEnv()
+    deps.config.agentTokenBudgetEnforced = true
     const events: any[] = []
     const result = await runAgentTurn({
       deps,
@@ -859,6 +860,7 @@ describe('多 Agent 并行调度', () => {
     state.activeChildren = 0
     state.maxActiveChildren = 0
     const { deps, actor } = testEnv()
+    deps.config.agentTokenBudgetEnforced = true
     const events: any[] = []
     await runAgentTurn({
       deps,
@@ -875,6 +877,8 @@ describe('多 Agent 并行调度', () => {
     ).get() as { status: string; error: string; budget_json: string } | undefined
     expect(task?.status).toBe('failed')
     expect(task?.error).toContain('token')
+    expect(task?.error).not.toContain('硬停')
+    expect(task?.error).toContain('首轮')
     expect(JSON.parse(task?.budget_json ?? '{}')).toMatchObject({ maxTokens: 2 })
     expect(events.some((event) => (
       event.type === 'agent' && event.action === 'done' && event.status === 'failed' && String(event.error).includes('token')

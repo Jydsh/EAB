@@ -1,11 +1,17 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 import { SC } from '@eab/domain'
 import { migrate, openDatabase } from '@eab/storage'
 import { isModelHealthy, preferredModelId, sortModelsForChat } from '../src/model-health.js'
 import { listPluginModels, registerPluginAdapter } from '../src/plugin-models.js'
 import { modelFailoverNotice, runAgentTurn, shouldPersistFailoverModel } from '../src/routes/chat.js'
+import { breakerKey, runtimeBreaker } from '../src/breaker-registry.js'
 
 const COMPANY = 'failover-test-company'
+
+beforeEach(() => {
+  // 熔断是进程级单例；单测之间必须隔离，否则前一个用例的失败会污染后一个。
+  runtimeBreaker.reset()
+})
 
 function pluginId(provider: string, model: string): string {
   return `plugin:${encodeURIComponent(provider)}:${encodeURIComponent(model)}`
@@ -109,6 +115,48 @@ describe('对话模型故障转移', () => {
       expect(preferredModelId(COMPANY)).toBe(goodId)
       expect(sortModelsForChat(COMPANY, [{ id: badId }, { id: goodId }]).map((model) => model.id))
         .toEqual([goodId, badId])
+    } finally {
+      registration.dispose()
+      d.db.close()
+    }
+  })
+
+  it('连续三轮瞬时失败后打开模型熔断，下一轮不再继续撞同一个上游', async () => {
+    const d = deps()
+    const registration = registerPluginAdapter(COMPANY, 'failover-circuit', ['failover-circuit'], makeAdapter('all-fail'))
+    const badId = pluginId('failover-circuit', 'bad')
+    const goodId = pluginId('failover-circuit', 'good')
+    await waitForModels()
+
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await expect(
+          runAgentTurn({
+            deps: d,
+            actor: actor(),
+            modelId: badId,
+            fallbackModelIds: [goodId],
+            bufferModelEvents: true,
+            messages: [{ role: 'user', content: '你好' }],
+            emit: () => {},
+          }),
+        ).rejects.toThrow()
+      }
+      const breakerModelKey = breakerKey.model(badId, undefined, COMPANY)
+      expect(runtimeBreaker.snapshot(breakerModelKey)?.state).toBe('open')
+      expect(runtimeBreaker.canAttempt(breakerModelKey).allowed).toBe(false)
+
+      await expect(
+        runAgentTurn({
+          deps: d,
+          actor: actor(),
+          modelId: badId,
+          fallbackModelIds: [goodId],
+          bufferModelEvents: true,
+          messages: [{ role: 'user', content: '你好' }],
+          emit: () => {},
+        }),
+      ).rejects.toThrow(/暂时无法回复|熔断/)
     } finally {
       registration.dispose()
       d.db.close()

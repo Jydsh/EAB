@@ -24,6 +24,27 @@ export interface ChatCapacityContext {
   readonly modelId?: string
 }
 
+export type ChatCapacityPriority = 'interactive' | 'background'
+
+export interface ChatQueueInfo {
+  /** 当前在全部排队者中的位置，从 1 开始；交互请求排在后台请求前面。 */
+  readonly position: number
+  /** 前面还有多少条。 */
+  readonly ahead: number
+  /** 当前排队总数。 */
+  readonly queued: number
+  readonly priority: ChatCapacityPriority
+}
+
+export interface ChatAcquireOptions {
+  /** 交互回合优先于后台任务；默认 interactive。 */
+  readonly priority?: ChatCapacityPriority
+  /** 取消排队；已拿到名额后 abort 交给上层收口。 */
+  readonly signal?: AbortSignal
+  /** 排队位置变化；拿到名额时回传 null。 */
+  readonly onQueue?: (info: ChatQueueInfo | null) => void
+}
+
 export interface ChatCapacityOptions {
   readonly maxConcurrent: number
   readonly queueLimit: number
@@ -51,6 +72,10 @@ interface Waiter {
   readonly user: UserWindow
   readonly modelId?: string
   readonly companyId?: string
+  readonly priority: ChatCapacityPriority
+  readonly onQueue?: (info: ChatQueueInfo | null) => void
+  readonly signal?: AbortSignal
+  abortListener?: () => void
   readonly resolve: (slot: ChatSlot) => void
   readonly reject: (error: EabError) => void
   timer: ReturnType<typeof setTimeout> | null
@@ -60,14 +85,16 @@ interface Waiter {
 export interface ChatCapacityStats {
   readonly active: number
   readonly queued: number
+  readonly interactiveQueued: number
+  readonly backgroundQueued: number
   readonly users: number
   readonly models: ReadonlyArray<{ modelId: string; active: number; queued: number }>
   readonly companies: ReadonlyArray<{ companyId: string; active: number; queued: number }>
 }
 
 export interface ChatCapacity {
-  /** 取得一个 turn 名额；满员时排队，排队满/超时抛 429。 */
-  acquire(userId: string, context?: ChatCapacityContext): Promise<ChatSlot>
+  /** 取得一个 turn 名额；满员时排队，排队满/超时抛 429；交互请求优先。 */
+  acquire(userId: string, context?: ChatCapacityContext, options?: ChatAcquireOptions): Promise<ChatSlot>
   /** 给健康检查/诊断用，不暴露用户身份。 */
   stats(): ChatCapacityStats
 }
@@ -92,7 +119,9 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
   const companyMaxConcurrent = positiveInt(options.companyMaxConcurrent ?? maxConcurrent, maxConcurrent)
 
   let active = 0
-  const waiters: Waiter[] = []
+  const interactiveWaiters: Waiter[] = []
+  const backgroundWaiters: Waiter[] = []
+  const queueWaiters = (): Waiter[] => [...interactiveWaiters, ...backgroundWaiters]
   const users = new Map<string, UserWindow>()
   const modelActive = new Map<string, number>()
   const companyActive = new Map<string, number>()
@@ -169,27 +198,57 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
     }
   }
 
+  /** 队列位置按“交互先、后台后”排；位置变化只回传数字，不暴露其他人身份。 */
+  function notifyQueuePositions(): void {
+    const ordered = queueWaiters()
+    ordered.forEach((waiter, index) => {
+      if (!waiter.onQueue || waiter.done) return
+      try {
+        waiter.onQueue({
+          position: index + 1,
+          ahead: index,
+          queued: ordered.length,
+          priority: waiter.priority,
+        })
+      } catch {
+        // 界面回调失败不能影响排队本身。
+      }
+    })
+  }
+
   function grantNext(): void {
-    // 不严格按队首阻塞：队首可能只差一个模型名额，后面的人可以用别的模型。
-    let index = 0
-    while (active < maxConcurrent && index < waiters.length) {
-      const waiter = waiters[index]
-      if (!waiter || waiter.done) {
-        waiters.splice(index, 1)
-        continue
+    // 交互请求先于后台请求；同一优先级内不严格按队首阻塞：
+    // 队首可能只差一个模型名额，后面的人可以用别的模型。
+    for (const pool of [interactiveWaiters, backgroundWaiters]) {
+      let index = 0
+      while (active < maxConcurrent && index < pool.length) {
+        const waiter = pool[index]
+        if (!waiter || waiter.done) {
+          pool.splice(index, 1)
+          continue
+        }
+        if (!hasCapacity(waiter)) {
+          index += 1
+          continue
+        }
+        pool.splice(index, 1)
+        grant(waiter)
       }
-      if (!hasCapacity(waiter)) {
-        index += 1
-        continue
-      }
-      waiters.splice(index, 1)
-      grant(waiter)
     }
+    notifyQueuePositions()
   }
 
   function grant(waiter: Waiter): void {
     waiter.done = true
     if (waiter.timer) clearTimeout(waiter.timer)
+    if (waiter.abortListener && waiter.signal) {
+      waiter.signal.removeEventListener('abort', waiter.abortListener)
+    }
+    try {
+      waiter.onQueue?.(null)
+    } catch {
+      // 同样只是界面回调。
+    }
     waiter.resolve(reserve(waiter.user, waiter))
   }
 
@@ -201,6 +260,10 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
   interface SharedWaiter {
     readonly userId: string
     readonly context: ChatCapacityContext
+    readonly priority: ChatCapacityPriority
+    readonly onQueue?: (info: ChatQueueInfo | null) => void
+    readonly signal?: AbortSignal
+    abortListener?: () => void
     readonly resolve: (slot: ChatSlot) => void
     readonly reject: (error: EabError) => void
     timer: ReturnType<typeof setTimeout> | null
@@ -259,7 +322,11 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
     }
   }
 
-  async function acquireShared(userId: string, context: ChatCapacityContext): Promise<ChatSlot> {
+  async function acquireShared(
+    userId: string,
+    context: ChatCapacityContext,
+    options: ChatAcquireOptions = {},
+  ): Promise<ChatSlot> {
     if (sharedWaiters.length >= queueLimit) {
       throw reject(
         userId,
@@ -275,12 +342,16 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
     const first = await reserveCapacity(sharedRequests(userId, context), SLOT_TTL_SECONDS)
     if (first.ok) return grantShared(context, first.lease)
     // 共享层不可用：交给本地实现，宁可多开也不拒绝用户
-    if (first.reason === 'unavailable') return acquireLocal(userId, context)
+    if (first.reason === 'unavailable') return acquireLocal(userId, context, options)
 
     return new Promise<ChatSlot>((resolve, rejectPromise) => {
+      const priority: ChatCapacityPriority = options.priority === 'background' ? 'background' : 'interactive'
       const waiter: SharedWaiter = {
         userId,
         context,
+        priority,
+        onQueue: options.onQueue,
+        signal: options.signal,
         resolve,
         reject: rejectPromise as (error: EabError) => void,
         timer: null,
@@ -290,13 +361,33 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
       const cleanup = (): void => {
         if (waiter.timer) clearTimeout(waiter.timer)
         if (waiter.poll) clearInterval(waiter.poll)
+        if (waiter.abortListener && waiter.signal) {
+          waiter.signal.removeEventListener('abort', waiter.abortListener)
+        }
         const index = sharedWaiters.indexOf(waiter)
         if (index >= 0) sharedWaiters.splice(index, 1)
+      }
+      const notifyShared = (): void => {
+        const ordered = [...sharedWaiters]
+        ordered.forEach((entry, index) => {
+          if (!entry.onQueue || entry.done) return
+          try {
+            entry.onQueue({
+              position: index + 1,
+              ahead: index,
+              queued: ordered.length,
+              priority: entry.priority,
+            })
+          } catch {
+            // 界面回调失败不能影响排队。
+          }
+        })
       }
       waiter.timer = setTimeout(() => {
         if (waiter.done) return
         waiter.done = true
         cleanup()
+        notifyShared()
         rejectPromise(
           reject(
             userId,
@@ -305,6 +396,22 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
           ),
         )
       }, queueTimeoutMs)
+      if (options.signal) {
+        if (options.signal.aborted) {
+          waiter.done = true
+          cleanup()
+          rejectPromise(new EabError(EC.CANCELLED, '已取消排队'))
+          return
+        }
+        waiter.abortListener = () => {
+          if (waiter.done) return
+          waiter.done = true
+          cleanup()
+          notifyShared()
+          rejectPromise(new EabError(EC.CANCELLED, '已取消排队'))
+        }
+        options.signal.addEventListener('abort', waiter.abortListener, { once: true })
+      }
       waiter.poll = setInterval(() => {
         if (waiter.done) return
         void reserveCapacity(sharedRequests(userId, context), SLOT_TTL_SECONDS)
@@ -317,16 +424,27 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
             if (!result.ok) return
             waiter.done = true
             cleanup()
+            try {
+              waiter.onQueue?.(null)
+            } catch {
+              // 界面回调失败不影响准入。
+            }
             resolve(grantShared(context, result.lease))
           })
           .catch(() => undefined)
       }, SHARED_POLL_MS)
       sharedWaiters.push(waiter)
+      notifyShared()
     })
   }
 
-  async function acquireLocal(userId: string, context: ChatCapacityContext): Promise<ChatSlot> {
+  async function acquireLocal(
+    userId: string,
+    context: ChatCapacityContext,
+    options: ChatAcquireOptions = {},
+  ): Promise<ChatSlot> {
     const now = Date.now()
+    const priority: ChatCapacityPriority = options.priority === 'background' ? 'background' : 'interactive'
     const user = userWindow(userId, now)
     if (user.timestamps.length >= messagesPerMinute) {
       throw reject(userId, '发送太快了，请稍后再发', `每分钟最多 ${messagesPerMinute} 条消息`)
@@ -344,10 +462,10 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
     user.timestamps.push(now)
 
     if (hasCapacity(context)) {
-      return Promise.resolve(reserve(user, context))
+      return reserve(user, context)
     }
 
-    if (waiters.length >= queueLimit) {
+    if (queueWaiters().length >= queueLimit) {
       user.inFlight -= 1
       prune(now)
       throw reject(
@@ -358,23 +476,35 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
     }
 
     return new Promise<ChatSlot>((resolve, rejectPromise) => {
+      const pool = priority === 'interactive' ? interactiveWaiters : backgroundWaiters
       const waiter: Waiter = {
         userId,
         user,
         modelId: context.modelId,
         companyId: context.companyId,
+        priority,
+        onQueue: options.onQueue,
+        signal: options.signal,
         resolve,
         reject: rejectPromise as (error: EabError) => void,
         timer: null,
         done: false,
       }
+      const remove = (): void => {
+        const index = pool.indexOf(waiter)
+        if (index >= 0) pool.splice(index, 1)
+        if (waiter.timer) clearTimeout(waiter.timer)
+        if (waiter.abortListener && waiter.signal) {
+          waiter.signal.removeEventListener('abort', waiter.abortListener)
+        }
+        user.inFlight = Math.max(0, user.inFlight - 1)
+        prune()
+      }
       waiter.timer = setTimeout(() => {
         if (waiter.done) return
         waiter.done = true
-        const index = waiters.indexOf(waiter)
-        if (index >= 0) waiters.splice(index, 1)
-        user.inFlight = Math.max(0, user.inFlight - 1)
-        prune()
+        remove()
+        notifyQueuePositions()
         rejectPromise(
           reject(
             userId,
@@ -383,21 +513,42 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
           ),
         )
       }, queueTimeoutMs)
-      waiters.push(waiter)
+      if (options.signal) {
+        if (options.signal.aborted) {
+          waiter.done = true
+          remove()
+          rejectPromise(new EabError(EC.CANCELLED, '已取消排队'))
+          return
+        }
+        waiter.abortListener = () => {
+          if (waiter.done) return
+          waiter.done = true
+          remove()
+          notifyQueuePositions()
+          rejectPromise(new EabError(EC.CANCELLED, '已取消排队'))
+        }
+        options.signal.addEventListener('abort', waiter.abortListener, { once: true })
+      }
+      pool.push(waiter)
+      notifyQueuePositions()
     })
   }
 
   return {
-    async acquire(userId: string, context: ChatCapacityContext = {}): Promise<ChatSlot> {
+    async acquire(
+      userId: string,
+      context: ChatCapacityContext = {},
+      options: ChatAcquireOptions = {},
+    ): Promise<ChatSlot> {
       if (sharedReady()) {
         try {
-          return await acquireShared(userId, context)
+          return await acquireShared(userId, context, options)
         } catch (error) {
           // 明确的 429 照常抛出；共享层其它异常退回本地实现，不让用户看到内部错误
           if (error instanceof EabError) throw error
         }
       }
-      return acquireLocal(userId, context)
+      return acquireLocal(userId, context, options)
     },
     stats() {
       prune()
@@ -407,7 +558,7 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
       const companies = [...companyActive.entries()]
         .map(([companyId, count]) => ({ companyId, active: count, queued: 0 }))
         .sort((a, b) => b.active - a.active)
-      for (const waiter of waiters) {
+      for (const waiter of queueWaiters()) {
         if (waiter.modelId) {
           const entry = models.find((item) => item.modelId === waiter.modelId)
           if (entry) entry.queued += 1
@@ -434,7 +585,9 @@ export function createChatCapacity(options: ChatCapacityOptions): ChatCapacity {
       }
       return {
         active,
-        queued: waiters.length + sharedWaiters.length,
+        queued: queueWaiters().length + sharedWaiters.length,
+        interactiveQueued: interactiveWaiters.length + sharedWaiters.filter((waiter) => waiter.priority === 'interactive').length,
+        backgroundQueued: backgroundWaiters.length + sharedWaiters.filter((waiter) => waiter.priority === 'background').length,
         users: users.size,
         models,
         companies,

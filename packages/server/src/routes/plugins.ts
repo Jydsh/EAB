@@ -147,6 +147,7 @@ function serializePlugin(plugin: PluginRecord, withInstall: boolean) {
     license: plugin.license,
     keywords: plugin.keywords,
     scopes: plugin.scopes,
+    capabilities: plugin.capabilities,
     pages: plugin.pages,
     format: plugin.format,
     dsh: plugin.dsh,
@@ -198,7 +199,10 @@ function serializePersonalPlugin(
     available: boolean
     input: Record<string, unknown>
   }>,
-  host: Pick<NonNullable<ReturnType<typeof pluginHostStatus>>, 'loaded' | 'error' | 'routes' | 'startedAt'> | null,
+  host: Pick<
+    NonNullable<ReturnType<typeof pluginHostStatus>>,
+    'loaded' | 'error' | 'routes' | 'startedAt' | 'toolExecution' | 'sandboxWorkers' | 'osSandbox' | 'sandboxMemoryMb' | 'sandboxCpuSeconds' | 'sandboxProcessLimit' | 'sandboxCapacity' | 'capabilities'
+  > | null,
 ) {
   const base = serializePlugin(plugin, false)
   const userInstall = plugin.userInstall
@@ -217,7 +221,22 @@ function serializePersonalPlugin(
         }
       : null,
     tools,
-    host: host ? { loaded: host.loaded, error: host.error, routes: host.routes, startedAt: host.startedAt } : null,
+    host: host
+      ? {
+          loaded: host.loaded,
+          error: host.error,
+          routes: host.routes,
+          startedAt: host.startedAt,
+          toolExecution: host.toolExecution,
+          sandboxWorkers: host.sandboxWorkers,
+          osSandbox: host.osSandbox,
+          sandboxMemoryMb: host.sandboxMemoryMb,
+          sandboxCpuSeconds: host.sandboxCpuSeconds,
+          sandboxProcessLimit: host.sandboxProcessLimit,
+          sandboxCapacity: host.sandboxCapacity,
+          capabilities: host.capabilities,
+        }
+      : null,
   }
 }
 
@@ -261,7 +280,20 @@ export function registerPluginRoutes(app: FastifyInstance, deps: ServerDeps): vo
     const hosts = new Map(
       listPluginHostStatuses([...pluginIds], subject.companyId, userScope(subject.userId)).map((host) => [
         host.id,
-        { loaded: host.loaded, error: host.error, routes: host.routes, startedAt: host.startedAt },
+        {
+          loaded: host.loaded,
+          error: host.error,
+          routes: host.routes,
+          startedAt: host.startedAt,
+          toolExecution: host.toolExecution,
+          sandboxWorkers: host.sandboxWorkers,
+          osSandbox: host.osSandbox,
+          sandboxMemoryMb: host.sandboxMemoryMb,
+          sandboxCpuSeconds: host.sandboxCpuSeconds,
+          sandboxProcessLimit: host.sandboxProcessLimit,
+          sandboxCapacity: host.sandboxCapacity,
+          capabilities: host.capabilities,
+        },
       ]),
     )
     return ok({
@@ -301,6 +333,14 @@ export function registerPluginRoutes(app: FastifyInstance, deps: ServerDeps): vo
             routes: status.routes,
             routeSpecs: status.routeSpecs,
             startedAt: status.startedAt,
+            toolExecution: status.toolExecution,
+            sandboxWorkers: status.sandboxWorkers,
+            osSandbox: status.osSandbox,
+            sandboxMemoryMb: status.sandboxMemoryMb,
+            sandboxCpuSeconds: status.sandboxCpuSeconds,
+            sandboxProcessLimit: status.sandboxProcessLimit,
+            sandboxCapacity: status.sandboxCapacity,
+            capabilities: status.capabilities,
             sessions: pluginSessionsFor(deps.db, subject.companyId, subject.userId),
           }
         : {
@@ -309,6 +349,14 @@ export function registerPluginRoutes(app: FastifyInstance, deps: ServerDeps): vo
             routes: [],
             routeSpecs: [],
             startedAt: null,
+            toolExecution: 'none',
+            sandboxWorkers: { idle: 0, busy: 0, total: 0, queued: 0 },
+            osSandbox: 'none',
+            sandboxMemoryMb: 0,
+            sandboxCpuSeconds: 0,
+            sandboxProcessLimit: 0,
+            sandboxCapacity: { mode: 'auto', vcpu: 0, totalMemoryMb: 0, maxWorkers: 0, maxInstanceWorkers: 0 },
+            capabilities: plugin.capabilities,
             sessions: pluginSessionsFor(deps.db, subject.companyId, subject.userId),
           },
     })

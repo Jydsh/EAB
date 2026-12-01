@@ -641,7 +641,7 @@ describe('console member access', () => {
     expect(access.statusCode).toBe(200)
     const body = JSON.parse(access.body).data
     expect(body.kind).toBe('platform')
-    expect(body.allowedPages).toHaveLength(21)
+    expect(body.allowedPages).toHaveLength(22)
     expect(body.canConfigureAccess).toBe(true)
 
     const roles = await app.inject({

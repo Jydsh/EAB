@@ -123,8 +123,24 @@ export interface ServerConfig {
   readonly chatProjectTurnTimeoutMs?: number
   /** 单轮最多几次工具调用；默认 48 */
   readonly chatTurnMaxToolCalls?: number
+  /** 工程/项目意图单轮最多几次工具调用；默认 160 */
+  readonly chatProjectTurnMaxToolCalls?: number
   /** 单轮最多多少字思考；默认 4000（超出部分不再进入上下文和前端） */
   readonly chatTurnMaxReasoningChars?: number
+  /** 普通回合累计 token 预算；默认 400000，0 表示不设 */
+  readonly chatTurnMaxTokens?: number
+  /** 工程/项目回合累计 token 预算；默认 1500000，0 表示不设 */
+  readonly chatProjectTurnMaxTokens?: number
+  /** 普通回合累计成本预算（元）；默认 0，表示不设 */
+  readonly chatTurnMaxCost?: number
+  /** 工程/项目回合累计成本预算（元）；默认 0，表示不设 */
+  readonly chatProjectTurnMaxCost?: number
+  /** 普通回合首 Token 提示阈值；默认 60000 毫秒 */
+  readonly chatFirstTokenMs?: number
+  /** 普通回合无进展提示阈值；默认 90000 毫秒 */
+  readonly chatNoProgressMs?: number
+  /** 工程/项目回合无进展提示阈值；默认 300000 毫秒 */
+  readonly chatProjectNoProgressMs?: number
   /** 同一个模型同时生成上限；默认 4 */
   readonly chatModelMaxConcurrent?: number
   /** 同一个公司同时生成上限；默认等于全局上限 */
@@ -147,6 +163,14 @@ export interface ServerConfig {
   readonly agentMaxDepth?: number
   /** 单个子 Agent 最多重试几次；默认 1 */
   readonly agentMaxRetries?: number
+  /** 模型显式给子任务设置预算时的最低 token 安全线；默认 8000，避免 50/200 tokens 首轮即停 */
+  readonly agentMinTaskTokens?: number
+  /** 模型显式给子任务设置预算时的最低时长安全线；默认 120 秒 */
+  readonly agentMinTaskDurationMs?: number
+  /** 模型显式给子任务设置预算时的最低轮次安全线；默认 4 轮 */
+  readonly agentMinTaskRounds?: number
+  /** 是否按岗位卡/任务预算硬停 token；默认 false，只统计用量不因 token 中断 */
+  readonly agentTokenBudgetEnforced?: boolean
   /** 子 Agent 空闲多久没有新任务就自动注销；默认 120 秒 */
   readonly agentWorkerIdleMs?: number
   /** 每个会话团队最多几个活跃子 Agent；默认 8 */
@@ -234,6 +258,16 @@ function readNonNegativeInt(raw: string | undefined, fallback: number, name: str
   const value = Number(raw)
   if (!Number.isInteger(value) || value < 0) {
     throw new EabError(EC.VALIDATION, `环境变量 ${name} 必须是非负整数，当前是 ${raw}`)
+  }
+  return value
+}
+
+/** 允许小数的非负配置；用于成本（元）这类需要两位小数的预算。 */
+function readNonNegativeNumber(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined || raw === '') return fallback
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value < 0) {
+    throw new EabError(EC.VALIDATION, `环境变量 ${name} 必须是非负数，当前是 ${raw}`)
   }
   return value
 }
@@ -401,6 +435,46 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       'EAB_CHAT_USER_MAX_IN_FLIGHT',
     ),
     chatUserMessagesPerMinute: readInt(env.EAB_CHAT_USER_MESSAGES_PER_MINUTE, 20, 'EAB_CHAT_USER_MESSAGES_PER_MINUTE'),
+    chatTurnTimeoutMs: readInt(env.EAB_CHAT_TURN_TIMEOUT_MS, 180_000, 'EAB_CHAT_TURN_TIMEOUT_MS'),
+    chatProjectTurnTimeoutMs: readInt(
+      env.EAB_CHAT_PROJECT_TURN_TIMEOUT_MS,
+      1_800_000,
+      'EAB_CHAT_PROJECT_TURN_TIMEOUT_MS',
+    ),
+    chatTurnMaxToolCalls: readInt(env.EAB_CHAT_TURN_MAX_TOOL_CALLS, 48, 'EAB_CHAT_TURN_MAX_TOOL_CALLS'),
+    chatProjectTurnMaxToolCalls: readInt(
+      env.EAB_CHAT_PROJECT_TURN_MAX_TOOL_CALLS,
+      160,
+      'EAB_CHAT_PROJECT_TURN_MAX_TOOL_CALLS',
+    ),
+    chatTurnMaxReasoningChars: readInt(
+      env.EAB_CHAT_TURN_MAX_REASONING_CHARS,
+      4_000,
+      'EAB_CHAT_TURN_MAX_REASONING_CHARS',
+    ),
+    chatTurnMaxTokens: readNonNegativeInt(
+      env.EAB_CHAT_TURN_MAX_TOKENS,
+      400_000,
+      'EAB_CHAT_TURN_MAX_TOKENS',
+    ),
+    chatProjectTurnMaxTokens: readNonNegativeInt(
+      env.EAB_CHAT_PROJECT_TURN_MAX_TOKENS,
+      1_500_000,
+      'EAB_CHAT_PROJECT_TURN_MAX_TOKENS',
+    ),
+    chatTurnMaxCost: readNonNegativeNumber(env.EAB_CHAT_TURN_MAX_COST, 0, 'EAB_CHAT_TURN_MAX_COST'),
+    chatProjectTurnMaxCost: readNonNegativeNumber(
+      env.EAB_CHAT_PROJECT_TURN_MAX_COST,
+      0,
+      'EAB_CHAT_PROJECT_TURN_MAX_COST',
+    ),
+    chatFirstTokenMs: readInt(env.EAB_CHAT_FIRST_TOKEN_MS, 60_000, 'EAB_CHAT_FIRST_TOKEN_MS'),
+    chatNoProgressMs: readInt(env.EAB_CHAT_NO_PROGRESS_MS, 90_000, 'EAB_CHAT_NO_PROGRESS_MS'),
+    chatProjectNoProgressMs: readInt(
+      env.EAB_CHAT_PROJECT_NO_PROGRESS_MS,
+      300_000,
+      'EAB_CHAT_PROJECT_NO_PROGRESS_MS',
+    ),
     chatModelMaxConcurrent: readInt(env.EAB_CHAT_MODEL_MAX_CONCURRENT, 4, 'EAB_CHAT_MODEL_MAX_CONCURRENT'),
     chatCompanyMaxConcurrent: readInt(env.EAB_CHAT_COMPANY_MAX_CONCURRENT, 8, 'EAB_CHAT_COMPANY_MAX_CONCURRENT'),
     toolMaxConcurrent: readInt(env.EAB_TOOL_MAX_CONCURRENT, 8, 'EAB_TOOL_MAX_CONCURRENT'),
@@ -412,6 +486,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     agentMaxParallel: readInt(env.EAB_AGENT_MAX_PARALLEL, 4, 'EAB_AGENT_MAX_PARALLEL'),
     agentMaxDepth: readInt(env.EAB_AGENT_MAX_DEPTH, 2, 'EAB_AGENT_MAX_DEPTH'),
     agentMaxRetries: readInt(env.EAB_AGENT_MAX_RETRIES, 3, 'EAB_AGENT_MAX_RETRIES'),
+    agentMinTaskTokens: readInt(env.EAB_AGENT_MIN_TASK_TOKENS, 8_000, 'EAB_AGENT_MIN_TASK_TOKENS'),
+    agentMinTaskDurationMs: readInt(env.EAB_AGENT_MIN_TASK_DURATION_MS, 120_000, 'EAB_AGENT_MIN_TASK_DURATION_MS'),
+    agentMinTaskRounds: readInt(env.EAB_AGENT_MIN_TASK_ROUNDS, 4, 'EAB_AGENT_MIN_TASK_ROUNDS'),
+    agentTokenBudgetEnforced: (env.EAB_AGENT_TOKEN_BUDGET ?? '0') === '1',
     agentWorkerIdleMs: readInt(env.EAB_AGENT_WORKER_IDLE_MS, 120_000, 'EAB_AGENT_WORKER_IDLE_MS'),
     agentMaxWorkers: readInt(env.EAB_AGENT_MAX_WORKERS, 8, 'EAB_AGENT_MAX_WORKERS'),
     agentMaxWorkersFromEnv: env.EAB_AGENT_MAX_WORKERS !== undefined && env.EAB_AGENT_MAX_WORKERS !== '',

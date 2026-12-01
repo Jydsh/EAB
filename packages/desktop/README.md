@@ -19,7 +19,7 @@ pnpm dev
 pnpm desktop
 ```
 
-首次启动没有配置时，会进入 `setup.html` 填写服务地址。保存后写入：
+首次启动没有配置时，会进入 `setup.html` 填写服务地址。该页同时承担三种状态：首次配置、已连接后的“管理桌面端连接”、启动失败后的连接失败页。失败页会区分网络不可达、入口填错（如把管理控制台端口当成员工工作台）和服务异常；HTTP 404/403/500 不再直接显示原始响应。健康检查会读取服务端返回的 `chatPort/adminPort`，发现填的是管理端口时直接提示员工端地址。保存前会先请求同源的 `/api/health`，返回服务版本和延迟；地址支持直接填写 `IP:端口`，默认按 HTTP 处理。保存后写入：
 
 ```text
 %APPDATA%\EAB\desktop-config.json
@@ -46,7 +46,9 @@ pnpm desktop:installer
 
 服务端下载与更新接口：
 
-- `GET /download/desktop`：说明页，提供安装包下载入口
+- `GET /download/desktop`：说明页，Windows / macOS / Linux 平台入口与历史版本档案
+- `GET /download/desktop/artifact/<id>`：后台上传的安装包直链（仅启用状态）
+- 管理后台“功能管理 → 桌面分发”：拖入或选择安装包后自动识别平台、架构和版本；Windows x64 / Windows ARM64 / macOS Apple Silicon / macOS Intel / Linux x64 / Android / iOS / iPadOS / HarmonyOS NEXT 分成独立列表，支持列表 / 卡片布局切换；同一目标同版本重复上传会覆盖旧包；上传、启停、删除后公开下载页通过 SSE 自动刷新，删除使用统一确认弹窗与顶部自动消失提示
 - `GET /download/desktop/windows`：返回 Setup EXE
 - `GET /download/desktop/setup`：只返回 Setup EXE，也是桌面自动更新的唯一下载入口
 - `GET /api/desktop/update?platform=win32&arch=x64&currentVersion=...`：返回是否有更新、版本、大小、SHA256、下载地址
@@ -79,8 +81,8 @@ pnpm desktop:installer
 
 ## 已实现
 
-- 首次启动服务地址配置、错误提示、连接后进入聊天页；安装包下载来源自动绑定服务器；
-- 设置页「客户端」分组：Web 端下载桌面版，桌面端打开「EAB 服务器」重新配置，并可手动「检查更新」；
+- 首次启动与连接失败统一进入服务连接页：首次配置、连接失败原因、健康检查结果、重试、返回对话和“仍然保存”都在同一页完成；启动时已保存地址不可达、返回 404/403/500 或返回 EAB 错误 JSON 时都回到该页，不再落空白错误页或原始 JSON；管理端口会被健康检查识别并提示员工端地址；
+- 设置页「客户端」分组：桌面端显示“服务连接”，可查看当前地址并打开配置页重新配置，同时保留“检查更新”；Web 端不显示该分组，桌面端隐藏“下载桌面版”入口；
 - 原生网页标签：打开、导航、后退、前进、刷新、关闭、标题/URL/favicon/加载态同步；
 - 内网 HTTP 语音：启动时把当前 EAB 服务 origin 声明为可信来源，`navigator.mediaDevices` 和语音对话在无 HTTPS 的内网地址下也可用；只作用于当前 EAB 地址，右侧第三方网站不继承；
 - 标签页行为对齐豆包浏览器：普通链接同页跳转，`target=_blank` / `window.open` / Ctrl+点击新开标签，Ctrl+点击和中键后台打开；

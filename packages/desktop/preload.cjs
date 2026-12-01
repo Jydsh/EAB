@@ -4,7 +4,9 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   isDesktop: true,
   getServerInfo: () => ipcRenderer.invoke('eab:server-info'),
   saveServer: (url) => ipcRenderer.invoke('eab:save-server', String(url || '')),
+  testServer: (url) => ipcRenderer.invoke('eab:test-server', String(url || '')),
   getServer: () => ipcRenderer.invoke('eab:get-server'),
+  returnToChat: () => ipcRenderer.invoke('eab:return-to-chat'),
   getDesktopInfo: () => ipcRenderer.invoke('eab:desktop-info'),
   bindProject: (projectId, rootPath) =>
     ipcRenderer.invoke('eab:bind-project', {

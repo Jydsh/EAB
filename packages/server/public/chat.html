@@ -26,8 +26,8 @@
     <script src="/brand.js?v=20261115c" defer></script>
     <link rel="stylesheet" href="/vendor/xterm/xterm.css?v=20261128term1" />
     <link rel="stylesheet" href="/app.css?v=20261125uiP29E" />
-    <link rel="stylesheet" href="/chat.css?v=20261128updatedialog1" />
-    <link rel="stylesheet" href="/theme.css?v=20261125uiP29D" />
+    <link rel="stylesheet" href="/chat.css?v=20261201ui128" />
+    <link rel="stylesheet" href="/theme.css?v=20261201uiP30C" />
     <link rel="stylesheet" href="/ui-motion.css?v=20261124motionE" />
     <link rel="stylesheet" href="/ui-overlay.css?v=20261125uiP28A" />
     <link rel="stylesheet" href="/boot-splash.css?v=20261115i" />
@@ -140,6 +140,7 @@
 
       <div class="side-scroll" id="side-scroll">
         <div class="side-section side-projects" id="side-projects" hidden>
+          <div class="side-section-title side-projects-title"><span>项目</span></div>
           <div class="side-sessions project-tree" id="project-list"></div>
         </div>
 
@@ -211,53 +212,101 @@
     <div class="chat-stage" id="chat-stage">
       <div class="global-drawer-scrim" id="global-drawer-scrim" hidden></div>
       <header class="chat-head">
-        <div class="chat-head-left">
-          <button class="chat-side-toggle" id="side-toggle" type="button" aria-expanded="true" aria-label="收起侧边栏" title="收起侧边栏">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="3" y="4" width="18" height="16" rx="3" />
-              <path d="M8.2 4v16" />
-              <path class="side-toggle-arrow" d="M13.2 9.2l-2.8 2.8 2.8 2.8" />
-            </svg>
-          </button>
-        </div>
-        <div class="chat-head-title-wrap">
-          <span class="chat-project-badge" id="chat-project-badge" hidden></span>
-          <div class="chat-head-title" id="chat-title">新对话</div>
-          <span class="chat-task-badge" id="chat-task-badge" hidden>工作任务</span>
-          <span class="chat-device-badge" id="chat-device-badge" hidden></span>
-        </div>
-        <div class="chat-head-right">
-          <button class="workbench-dock" id="workbench-dock" type="button" title="新建网页标签页" aria-label="新建网页标签页">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
-          </button>
-          <button class="theme-toggle" type="button" data-theme-toggle role="switch" aria-checked="false" aria-label="切换到深色主题" title="切换深浅色主题">
-            <span class="theme-toggle-track">
-              <span class="theme-toggle-knob" aria-hidden="true">
-                <svg class="theme-icon sun" viewBox="0 0 16 16" shape-rendering="crispEdges" fill="currentColor">
-                  <rect x="7" y="0" width="2" height="3" />
-                  <rect x="7" y="13" width="2" height="3" />
-                  <rect x="0" y="7" width="3" height="2" />
-                  <rect x="13" y="7" width="3" height="2" />
-                  <rect x="2" y="2" width="2" height="2" />
-                  <rect x="12" y="2" width="2" height="2" />
-                  <rect x="2" y="12" width="2" height="2" />
-                  <rect x="12" y="12" width="2" height="2" />
-                  <rect x="5" y="5" width="6" height="1" />
-                  <rect x="4" y="6" width="8" height="4" />
-                  <rect x="5" y="10" width="6" height="1" />
-                </svg>
-                <svg class="theme-icon moon" viewBox="0 0 16 16" fill="currentColor">
-                  <path d="M13.6 8.6A5.6 5.6 0 1 1 7.4 3 4.4 4.4 0 0 0 6.6 6.4 4.4 4.4 0 0 0 13.6 8.6Z" />
-                </svg>
+        <div class="chat-head-main">
+          <div class="chat-head-left">
+            <button class="chat-icon-btn chat-history-btn" id="chat-history-back" type="button" title="后退" aria-label="后退" aria-disabled="true" disabled>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m7.8 3.2-4.8 4.8 4.8 4.8M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button class="chat-icon-btn chat-history-btn" id="chat-history-forward" type="button" title="前进" aria-label="前进" aria-disabled="true" disabled>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8.2 3.2 4.8 4.8-4.8 4.8M12.8 8H3.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button class="chat-side-toggle" id="side-toggle" type="button" aria-expanded="true" aria-label="收起侧边栏" title="收起侧边栏">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="3" />
+                <path d="M8.2 4v16" />
+                <path class="side-toggle-arrow" d="M13.2 9.2l-2.8 2.8 2.8 2.8" />
+              </svg>
+            </button>
+            <button class="chat-icon-btn" id="chat-compose" type="button" title="新对话" aria-label="新对话">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.4" y="2.4" width="10.8" height="10.8" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.3 10.6 10.8 5.1l1.9 1.9-5.5 5.5H5.3z" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+          <div class="chat-head-title-wrap">
+            <div class="chat-head-title-row">
+              <div class="chat-head-title" id="chat-title">新对话</div>
+            </div>
+            <div class="chat-head-subline" id="chat-head-subline"></div>
+          </div>
+          <div class="chat-head-right">
+            <button class="chat-icon-btn" id="chat-more" type="button" title="更多" aria-label="更多" aria-haspopup="menu" aria-expanded="false">
+              <svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><circle cx="3.2" cy="8" r="1.05"/><circle cx="8" cy="8" r="1.05"/><circle cx="12.8" cy="8" r="1.05"/></svg>
+            </button>
+            <button class="chat-icon-btn" id="chat-share" type="button" title="分享链接" aria-label="分享链接" hidden>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 12.1c.3-3.5 2.6-5.5 6.1-5.7V3.8l4.1 3.3-4.1 3.3v-2.2c-3 0-5.1 1.2-6.1 3.7Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button class="chat-icon-btn chat-summary-toggle" id="chat-summary-toggle" type="button" title="打开对话摘要" aria-label="打开对话摘要" aria-controls="summary-pane" aria-expanded="true" hidden>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 4.4h11.6M2.2 11.6h11.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="6" cy="4.4" r="1.7" fill="none" stroke="currentColor" stroke-width="1.25"/><circle cx="10.2" cy="11.6" r="1.7" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>
+            </button>
+            <button class="workbench-restore chat-icon-btn" id="workbench-restore" type="button" hidden aria-controls="workbench-rail" aria-expanded="false" title="展开对话摘要">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.2h12M2 11.8h12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="6.2" cy="4.2" r="1.6" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="10.2" cy="11.8" r="1.6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+            </button>
+            <button class="chat-icon-btn" id="chat-new-tab" type="button" title="新建标签页（Ctrl+Shift+B）" aria-label="新建标签页" hidden>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+            </button>
+            <button class="theme-toggle" type="button" data-theme-toggle role="switch" aria-checked="false" aria-label="切换到深色主题" title="切换深浅色主题">
+              <span class="theme-toggle-track">
+                <span class="theme-toggle-knob" aria-hidden="true">
+                  <svg class="theme-icon sun" viewBox="0 0 16 16" shape-rendering="crispEdges" fill="currentColor">
+                    <rect x="7" y="0" width="2" height="3" />
+                    <rect x="7" y="13" width="2" height="3" />
+                    <rect x="0" y="7" width="3" height="2" />
+                    <rect x="13" y="7" width="3" height="2" />
+                    <rect x="2" y="2" width="2" height="2" />
+                    <rect x="12" y="2" width="2" height="2" />
+                    <rect x="2" y="12" width="2" height="2" />
+                    <rect x="12" y="12" width="2" height="2" />
+                    <rect x="5" y="5" width="6" height="1" />
+                    <rect x="4" y="6" width="8" height="4" />
+                    <rect x="5" y="10" width="6" height="1" />
+                  </svg>
+                  <svg class="theme-icon moon" viewBox="0 0 16 16" fill="currentColor">
+                    <path d="M13.6 8.6A5.6 5.6 0 1 1 7.4 3 4.4 4.4 0 0 0 6.6 6.4 4.4 4.4 0 0 0 13.6 8.6Z" />
+                  </svg>
+                </span>
               </span>
-            </span>
-          </button>
-          <span class="chat-demo-pill" id="demo-pill" hidden>演示回声</span>
-          <button class="desktop-update-chip" id="desktop-update-chip" type="button" hidden aria-live="polite">
-            <span class="desktop-update-dot" aria-hidden="true"></span>
-            <span id="desktop-update-chip-label">检查更新</span>
-          </button>
-          <button class="btn ghost sm" id="login-btn" type="button" hidden>登录</button>
+            </button>
+            <span class="chat-demo-pill" id="demo-pill" hidden>演示回声</span>
+            <button class="desktop-update-chip" id="desktop-update-chip" type="button" hidden aria-live="polite">
+              <span class="desktop-update-dot" aria-hidden="true"></span>
+              <span id="desktop-update-chip-label">检查更新</span>
+            </button>
+            <button class="btn ghost sm" id="login-btn" type="button" hidden>登录</button>
+          </div>
+        </div>
+        <div class="chat-head-rail" id="chat-head-rail" hidden>
+          <div class="workbench-topbar" id="workbench-topbar">
+            <div class="workbench-tabs" id="workbench-tabs" role="tablist" aria-label="右侧工作台标签页">
+              <div class="workbench-tab-list" id="workbench-tab-list"></div>
+            </div>
+            <button class="workbench-add workbench-add-inline" id="workbench-add-inline" type="button" title="新建网页标签页" aria-label="新建网页标签页" hidden>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+            </button>
+            <div class="workbench-topbar-actions">
+              <button class="summary-icon-btn" id="summary-collapse" type="button" title="收起摘要 Ctrl+Shift+U" aria-label="收起摘要">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M10.1 3v10M7.6 6.1 5.8 8l1.8 1.9" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <button class="summary-icon-btn" id="workbench-open-web" type="button" title="打开标签页" aria-label="打开标签页">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.4" y="2.4" width="11.2" height="11.2" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 5v6M5 8h6" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>
+              </button>
+              <button class="summary-icon-btn" id="workbench-pane-collapse" type="button" title="收起右栏（Ctrl+Shift+U）" aria-label="收起右栏" hidden>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M10.1 3v10M7.6 6.1 5.8 8l1.8 1.9" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <button class="workbench-add" id="workbench-add" type="button" title="新建网页标签页" aria-label="新建网页标签页">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+              </button>
+              <button class="workbench-split-btn" type="button" id="workbench-split" title="团队与文件并排显示" aria-pressed="false" hidden>并排</button>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -276,18 +325,6 @@
         <div class="file-split-resizer" id="file-split-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整对话与右侧栏的宽度" tabindex="0" hidden></div>
 
         <div class="workbench-rail" id="workbench-rail" hidden>
-          <div class="workbench-topbar">
-            <div class="workbench-tabs" id="workbench-tabs" role="tablist" aria-label="右侧工作台标签页">
-              <div class="workbench-tab-list" id="workbench-tab-list"></div>
-            </div>
-            <button class="workbench-add" id="workbench-add" type="button" title="新建网页标签页" aria-label="新建网页标签页">
-              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
-            </button>
-            <div class="workbench-topbar-tools">
-              <button class="workbench-split-btn" type="button" id="workbench-split" title="团队与文件并排显示" aria-pressed="false" hidden>并排</button>
-            </div>
-          </div>
-
           <div class="workbench-body" id="workbench-body">
             <section class="team-pane" id="team-pane" hidden aria-label="Agent 团队">
               <div class="plan-board" id="plan-board" hidden aria-label="任务计划">
@@ -319,9 +356,37 @@
                 <div class="team-detail" id="team-detail" role="region" aria-label="选中子 Agent 的工作详情" aria-live="polite"></div>
               </div>
               <div class="team-empty" id="team-empty">
+                <span class="team-empty-icon" aria-hidden="true">
+                  <svg viewBox="0 0 32 32"><circle cx="16" cy="8.4" r="3.4" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="23.2" r="3.2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="24" cy="23.2" r="3.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M14.2 11.3 9.5 20.2M17.8 11.3l4.7 8.9M11.2 23.2h9.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                </span>
                 <span class="team-empty-title">还没有子 Agent</span>
                 <p>当任务可以拆开并行做（同时查几份资料、分别改几个文件、多模型各出一版），主 Agent 会在这里注册子 Agent，每个子 Agent 有一个独立的对话窗口。</p>
               </div>
+            </section>
+
+            <section class="summary-pane" id="summary-pane" hidden aria-label="对话摘要">
+              <div class="summary-pane-body" id="summary-pane-body" aria-live="polite"></div>
+            </section>
+
+            <section class="task-pane" id="task-pane" hidden aria-label="工作任务详情">
+              <div class="task-pane-head">
+                <div class="task-pane-title-wrap">
+                  <span class="task-pane-kicker">TASK DETAIL</span>
+                  <strong id="task-pane-title">工作任务</strong>
+                  <span id="task-pane-status"></span>
+                </div>
+                <div class="task-pane-head-actions">
+                  <button class="task-pane-add" id="task-pane-new" type="button" data-task-new aria-label="新建任务" title="在这个会话里新建任务">+</button>
+                  <button class="task-pane-close" id="task-pane-close" type="button" aria-label="关闭任务详情" title="关闭">×</button>
+                </div>
+              </div>
+              <div class="task-pane-switcher" id="task-pane-switcher" hidden aria-label="本会话任务"></div>
+              <div class="task-pane-tabs" id="task-pane-tabs" role="tablist" aria-label="任务详情视图">
+                <button class="is-active" type="button" role="tab" aria-selected="true" data-task-tab="events">事件</button>
+                <button type="button" role="tab" aria-selected="false" data-task-tab="artifacts">产物</button>
+                <button type="button" role="tab" aria-selected="false" data-task-tab="acceptance">验收</button>
+              </div>
+              <div class="task-pane-body" id="task-pane-body" aria-live="polite"></div>
             </section>
 
             <section class="web-pane" id="web-pane" hidden aria-label="网页工作台">
@@ -454,22 +519,23 @@
             </section>
 
             <section class="cloud-pane" id="cloud-pane" hidden aria-label="云空间">
-              <div class="cloud-pane-head">
-                <div class="cloud-pane-head-main">
-                  <span class="cloud-pane-kicker">CLOUD SPACE</span>
-                  <div class="cloud-pane-title-row">
-                    <h2>云空间</h2>
-                    <button class="ws-quota-badge cloud-quota-badge" id="cloud-quota-badge" type="button" aria-label="查看云空间容量" aria-haspopup="dialog" aria-expanded="false" aria-controls="cloud-quota-popover">?</button>
-                    <div class="cloud-quota-popover ws-quota-card" id="cloud-quota-popover" hidden role="dialog" aria-label="云空间容量"></div>
-                  </div>
+              <div class="cloud-pane-head tab-page-bar">
+                <nav class="cloud-page-crumb" aria-label="云空间路径">
+                  <span class="cloud-page-crumb-icon" aria-hidden="true">
+                    <svg viewBox="0 0 20 20"><path d="M3.6 5.6h4.7l1.5 2h6.6v7.1a1.5 1.5 0 0 1-1.5 1.5H3.6a1.5 1.5 0 0 1-1.5-1.5V5.6Z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M3.6 5.6V4.5A1.3 1.3 0 0 1 4.9 3.2h3.2l1.4 1.9h4.6A1.3 1.3 0 0 1 15.4 6.4v1.2" fill="none" stroke="currentColor" stroke-width="1.05"/></svg>
+                  </span>
                   <div class="cloud-pane-path" id="cloud-pane-path"></div>
+                </nav>
+                <div class="cloud-page-quota">
+                  <button class="ws-quota-badge cloud-quota-badge" id="cloud-quota-badge" type="button" aria-label="查看云空间容量" aria-haspopup="dialog" aria-expanded="false" aria-controls="cloud-quota-popover">?</button>
+                  <div class="cloud-quota-popover ws-quota-card" id="cloud-quota-popover" hidden role="dialog" aria-label="云空间容量"></div>
                 </div>
                 <div class="cloud-pane-actions">
-                  <button class="btn ghost sm cloud-action" id="cloud-pane-new-folder" type="button" title="在当前目录新建文件夹">
+                  <button class="btn ghost sm cloud-action" id="cloud-pane-new-folder" type="button" title="在当前目录新建文件夹" aria-label="新建文件夹">
                     <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.6 5.6h4.7l1.5 2h6.6v7.1a1.5 1.5 0 0 1-1.5 1.5H3.6a1.5 1.5 0 0 1-1.5-1.5V5.6Z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M3.6 5.6V4.5A1.3 1.3 0 0 1 4.9 3.2h3.2l1.4 1.9h4.6A1.3 1.3 0 0 1 15.4 6.4v1.2M10 11.4v4M8 13.4h4" fill="none" stroke="currentColor" stroke-width="1.05"/></svg>
                     <span>新建文件夹</span>
                   </button>
-                  <button class="btn ghost sm cloud-action" id="cloud-pane-upload" type="button" title="上传文件到当前目录">
+                  <button class="btn ghost sm cloud-action" id="cloud-pane-upload" type="button" title="上传文件到当前目录" aria-label="上传文件">
                     <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 12.4v3.1A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5v-3.1M10 13.2V3.4M6.3 7.1 10 3.4l3.7 3.7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
                     <span>上传</span>
                   </button>
@@ -540,29 +606,26 @@
         </section>
 
         <section class="perm-pane" id="perm-pane" hidden aria-label="权限审批">
-          <div class="perm-pane-head">
-            <div class="perm-pane-head-main">
-              <span class="perm-pane-kicker">PERMISSION APPROVAL</span>
-              <h2>权限审批</h2>
-              <p class="perm-pane-sub" id="perm-pane-sub">勾选当前身份缺少的权限点，多选合并成一张审批单；通过后只授予所选权限，不新增角色，到期自动失效。</p>
+          <div class="perm-pane-head tab-page-bar">
+            <div class="perm-page-title">
+              <span class="perm-page-icon" aria-hidden="true">
+                <svg viewBox="0 0 18 18"><path d="M9 2.4 14.4 4.4v3.8c0 3.4-2.3 6.2-5.4 7.2C5.9 14.4 3.6 11.6 3.6 8.2V4.4L9 2.4Z" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="m6.5 8.9 1.7 1.7 3.2-3.2" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/></svg>
+              </span>
+              <strong id="perm-pane-title">权限审批</strong>
             </div>
-          </div>
-          <div class="perm-switch" id="perm-switch" role="tablist" aria-label="权限审批视图">
-            <button class="perm-switch-btn is-active" type="button" role="tab" data-perm-view="apply" aria-selected="true">申请权限</button>
-            <button class="perm-switch-btn" type="button" role="tab" data-perm-view="mine" aria-selected="false">我的申请</button>
-            <button class="perm-switch-btn" type="button" role="tab" data-perm-view="todo" aria-selected="false">
-              待我审批 <span class="perm-switch-count" id="perm-todo-count" hidden>0</span>
-            </button>
+            <div class="perm-switch" id="perm-switch" role="tablist" aria-label="权限审批视图">
+              <button class="perm-switch-btn is-active" type="button" role="tab" data-perm-view="apply" aria-selected="true">申请权限</button>
+              <button class="perm-switch-btn" type="button" role="tab" data-perm-view="mine" aria-selected="false">我的申请</button>
+              <button class="perm-switch-btn" type="button" role="tab" data-perm-view="todo" aria-selected="false">
+                待我审批 <span class="perm-switch-count" id="perm-todo-count" hidden>0</span>
+              </button>
+            </div>
           </div>
           <div class="perm-body" id="perm-body" aria-live="polite">
             <div class="perm-loading muted">正在读取权限审批…</div>
           </div>
         </section>
           </div>
-          <button class="workbench-restore" id="workbench-restore" type="button" hidden aria-controls="workbench-rail" aria-expanded="false" title="展开右侧工作台">
-            <span class="workbench-restore-label" id="workbench-restore-label">工作台</span>
-            <span class="workbench-restore-count" id="workbench-restore-count" hidden>0</span>
-          </button>
         </div>
 
         <section class="project-pane" id="project-pane" hidden aria-label="项目主页">
@@ -601,7 +664,36 @@
               <button class="voice-dock-exit" id="voice-dock-exit" type="button" title="退出语音对话" aria-label="退出语音对话">退出</button>
             </div>
           </div>
+          <div class="clarify-dock" id="clarify-dock" role="region" aria-label="引导待答" hidden>
+            <div class="clarify-dock-clip">
+              <div class="clarify-dock-panel" id="clarify-dock-panel"></div>
+            </div>
+          </div>
           <div class="composer-shell">
+            <section class="task-dock" id="task-dock" hidden aria-label="当前工作任务状态">
+              <div class="task-dock-head">
+                <span class="task-dock-mark" aria-hidden="true">
+                  <svg viewBox="0 0 18 18"><rect x="3" y="2.8" width="12" height="12.4" rx="3" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M6.1 9.1l1.9 1.9 4-4.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <span class="task-dock-kicker">任务</span>
+                <span class="task-dock-status" id="task-dock-status"></span>
+                <span class="task-dock-rule" aria-hidden="true"></span>
+                <span class="task-dock-progress">
+                  <span class="task-progress-segments" id="task-dock-segments" role="progressbar" aria-label="任务步骤进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></span>
+                  <i id="task-dock-progress-text">0/0 步</i>
+                </span>
+                <span class="task-dock-artifacts" id="task-dock-artifacts" hidden></span>
+                <div class="task-dock-actions">
+                  <button class="task-action task-action-details" id="task-dock-details" type="button">
+                    <span>任务详情</span>
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.4 2.6 7.2 6l-3.8 3.4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                  <button class="task-action" id="task-dock-pause" type="button" hidden>暂停</button>
+                  <button class="task-action is-primary" id="task-dock-resume" type="button" hidden>继续</button>
+                  <button class="task-action is-danger" id="task-dock-cancel" type="button" hidden>取消</button>
+                </div>
+              </div>
+            </section>
           <div class="composer-box" id="composer-box">
             <textarea
               id="input"
@@ -619,9 +711,17 @@
                 <button class="icon-btn queue-send" id="queue-send" type="button" title="发送并排队" aria-label="发送并排队" hidden>
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.5 20 4l-7.4 16-2.1-6.3-6.5-2.2Z" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
                 </button>
+                <div class="runtime-picker">
+                  <button class="runtime-chip" id="runtime-chip" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="会话模式：对话">
+                    <span class="runtime-chip-icon" id="runtime-chip-icon" aria-hidden="true"></span>
+                    <span id="runtime-chip-label">对话</span>
+                    <span class="caret" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="m4.2 2.6 3.6 3.4-3.6 3.4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                  </button>
+                  <div class="runtime-menu" id="runtime-menu" role="menu" hidden></div>
+                </div>
                 <div class="space-picker">
                   <button class="space-chip" id="space-chip" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="项目">
-                    <span class="space-chip-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M2.4 5.2h4l1.2 1.4h5.9v5.6a1.4 1.4 0 0 1-1.4 1.4H3.8a1.4 1.4 0 0 1-1.4-1.4V5.2Z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M2.4 5.2V4.4A1.2 1.2 0 0 1 3.6 3.2h2.8l1.2 1.2h3.6A1.2 1.2 0 0 1 12.4 5.6v.8" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg></span>
+                    <span class="space-chip-icon" id="space-chip-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M2.4 5.2h4l1.2 1.4h5.9v5.6a1.4 1.4 0 0 1-1.4 1.4H3.8a1.4 1.4 0 0 1-1.4-1.4V5.2Z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M2.4 5.2V4.4A1.2 1.2 0 0 1 3.6 3.2h2.8l1.2 1.2h3.6A1.2 1.2 0 0 1 12.4 5.6v.8" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg></span>
                     <span id="space-chip-label">项目</span>
                     <span class="caret" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="m4.2 2.6 3.6 3.4-3.6 3.4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
                   </button>
@@ -1183,6 +1283,22 @@
             </button>
           </div>
 
+          <div class="settings-group" id="settings-client-group" hidden>
+            <div class="settings-group-title">客户端</div>
+            <button class="settings-row" id="settings-server" type="button">
+              <span class="settings-row-text">
+                <strong>服务连接</strong>
+                <em id="settings-server-hint">正在读取当前 EAB 服务地址…</em>
+              </span>
+            </button>
+            <button class="settings-row" id="settings-update" type="button" hidden>
+              <span class="settings-row-text">
+                <strong>检查更新</strong>
+                <em id="settings-update-hint">从当前 EAB 服务器检查桌面版更新</em>
+              </span>
+            </button>
+          </div>
+
           <div class="settings-group">
             <div class="settings-group-title">账号安全</div>
             <button class="settings-row" id="settings-login-account" type="button">
@@ -1218,6 +1334,26 @@
     <div class="session-menu" id="file-menu" hidden></div>
     <div class="session-menu" id="message-menu" hidden></div>
     <div class="memory-popover" id="memory-popover" role="dialog" aria-label="参考的记忆" hidden></div>
+    <div class="summary-memory-popover" id="summary-memory-popover" role="dialog" aria-label="相关记忆详情" hidden></div>
+    <div class="summary-create-menu" id="summary-create-menu" role="menu" aria-label="创建或打开" hidden>
+      <button class="summary-create-item" type="button" role="menuitem" tabindex="-1" data-summary-create-action="web">
+        <span class="summary-create-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.1" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M2.2 8h11.6M8 2.1c1.9 1.8 1.9 10 0 11.8M8 2.1c-1.9 1.8-1.9 10 0 11.8" fill="none" stroke="currentColor" stroke-width="1"/></svg></span>
+        <span>搜索或输入网址</span>
+      </button>
+      <div class="summary-create-sep" aria-hidden="true"></div>
+      <button class="summary-create-item" type="button" role="menuitem" tabindex="-1" data-summary-create-action="local">
+        <span class="summary-create-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M4 2.4h5.2l2.8 2.8v8.4H4Z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M9.1 2.6v2.9h2.8M5.8 10.2h4.4" fill="none" stroke="currentColor" stroke-width="1"/></svg></span>
+        <span>打开本地文件</span>
+      </button>
+      <button class="summary-create-item" type="button" role="menuitem" tabindex="-1" data-summary-create-action="library">
+        <span class="summary-create-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M2.3 5.1h4l1.1 1.4h6.3v7.1H2.3Z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M2.3 5.1V3.5h4l1.1 1.6" fill="none" stroke="currentColor" stroke-width="1.1"/></svg></span>
+        <span>打开资料库文件</span>
+      </button>
+      <button class="summary-create-item" type="button" role="menuitem" tabindex="-1" data-summary-create-action="terminal">
+        <span class="summary-create-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><rect x="2" y="2.8" width="12" height="10.4" rx="2" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="m4.6 6.2 1.7 1.8-1.7 1.8M8 9.9h3.2" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <span>打开终端</span>
+      </button>
+    </div>
     <div class="session-menu" id="project-menu" hidden></div>
 
 
@@ -1284,6 +1420,28 @@
         <div class="cloud-pick-foot">
           <span class="muted" id="cloud-pick-summary">已选 0 项</span>
           <button class="btn primary sm" id="cloud-pick-confirm" type="button">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="local-file-modal" id="local-file-modal" hidden>
+      <div class="local-file-card" role="dialog" aria-modal="true" aria-labelledby="local-file-name">
+        <div class="local-file-head">
+          <div class="local-file-identity">
+            <span class="local-file-icon" aria-hidden="true">▤</span>
+            <div>
+              <strong id="local-file-name">本地文件</strong>
+              <em id="local-file-meta"></em>
+            </div>
+          </div>
+          <button class="project-modal-close" id="local-file-close" type="button" aria-label="关闭">×</button>
+        </div>
+        <div class="local-file-body" id="local-file-body"></div>
+        <div class="local-file-foot">
+          <span class="local-file-status" id="local-file-status"></span>
+          <button class="btn ghost sm" id="local-file-copy" type="button">复制路径</button>
+          <button class="btn ghost sm" id="local-file-download" type="button" hidden>下载</button>
+          <button class="btn primary sm" id="local-file-done" type="button">关闭</button>
         </div>
       </div>
     </div>
@@ -1380,7 +1538,7 @@
     <script src="/ui-overlay.js?v=20261125uiP27G" defer></script>
     <script src="/vendor/xterm/xterm.js?v=20261128term1" defer></script>
     <script src="/vendor/xterm/addon-fit.js?v=20261128term1" defer></script>
-    <script src="/chat.js?v=20261128updatedialog1" defer></script>
+    <script src="/chat.js?v=20261201ui126" defer></script>
+    <script src="/task-workspace.js?v=20261201ui126" defer></script>
   </body>
 </html>
-

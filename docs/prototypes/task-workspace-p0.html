@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EAB 任务工作区 · P0 草图</title>
+<style>
+  :root{
+    --bg:#080d13;
+    --panel:#0d141c;
+    --panel-2:#111a24;
+    --panel-3:#15202c;
+    --line:rgba(148,163,184,.14);
+    --line-strong:rgba(148,163,184,.24);
+    --text:#e7eef5;
+    --text-2:#b4c0cc;
+    --muted:#7f8d9d;
+    --brand:#4fd9bd;
+    --brand-2:#2bb39a;
+    --brand-soft:rgba(79,217,189,.12);
+    --amber:#e9b46b;
+    --amber-soft:rgba(233,180,107,.12);
+    --red:#ef7d86;
+    --red-soft:rgba(239,125,134,.12);
+    --blue:#77aaff;
+    --blue-soft:rgba(119,170,255,.12);
+    --radius:14px;
+    --font:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Segoe UI",sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font-family:var(--font)}
+  body{
+    overflow:hidden;
+    -webkit-font-smoothing:antialiased;
+    font-size:13.5px;
+    line-height:1.68;
+    background:
+      radial-gradient(900px 520px at 18% -12%, rgba(79,217,189,.055), transparent 60%),
+      radial-gradient(760px 420px at 88% 8%, rgba(119,170,255,.045), transparent 65%),
+      var(--bg);
+  }
+  button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
+  a{color:inherit;text-decoration:none}
+  svg{display:block;flex:none}
+  .app{height:100%;display:grid;grid-template-columns:248px minmax(0,1fr) 424px;gap:0}
+  /* ── sidebar ── */
+  .sidebar{
+    border-right:1px solid var(--line);
+    background:rgba(10,15,21,.72);
+    display:flex;flex-direction:column;min-height:0;
+    backdrop-filter:blur(14px);
+  }
+  .brand{padding:20px 18px 14px;display:flex;align-items:center;gap:10px}
+  .logo{
+    width:30px;height:30px;border-radius:9px;position:relative;
+    background:linear-gradient(145deg, rgba(79,217,189,.22), rgba(79,217,189,.06));
+    border:1px solid rgba(79,217,189,.28);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.06), 0 6px 18px rgba(79,217,189,.08);
+  }
+  .logo:before,.logo:after{content:"";position:absolute;background:var(--brand);border-radius:2px}
+  .logo:before{width:11px;height:2px;left:9px;top:10px;box-shadow:0 5px 0 var(--brand),0 10px 0 rgba(79,217,189,.48)}
+  .logo:after{width:2px;height:11px;left:14px;top:9px;opacity:.38}
+  .brand-name{font-size:15px;font-weight:700;letter-spacing:.2px}
+  .brand-sub{font-size:10.5px;color:var(--muted);letter-spacing:.5px;margin-top:1px}
+  .collapse{margin-left:auto;color:var(--muted);width:26px;height:26px;display:grid;place-items:center;border-radius:7px}
+  .new-task{
+    margin:2px 14px 14px;height:40px;border-radius:10px;
+    background:linear-gradient(180deg, rgba(79,217,189,.18), rgba(79,217,189,.09));
+    border:1px solid rgba(79,217,189,.24);
+    color:#d8fff5;display:flex;align-items:center;justify-content:center;gap:8px;
+    font-weight:600;font-size:13px;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.05);
+  }
+  .new-task:hover{background:linear-gradient(180deg, rgba(79,217,189,.24), rgba(79,217,189,.12))}
+  .side-scroll{overflow:auto;min-height:0;padding:0 10px 10px;scrollbar-width:none}
+  .side-scroll::-webkit-scrollbar{display:none}
+  .section-title{
+    display:flex;align-items:center;gap:6px;padding:10px 8px 6px;
+    font-size:11px;color:var(--muted);letter-spacing:.4px;
+  }
+  .section-title .count{margin-left:auto;font-size:10.5px;color:#5e6b7a}
+  .nav-item{
+    display:flex;align-items:center;gap:9px;height:33px;padding:0 9px;border-radius:9px;
+    color:var(--text-2);font-size:12.5px;position:relative;
+  }
+  .nav-item:hover{background:rgba(255,255,255,.03)}
+  .nav-item.active{background:rgba(79,217,189,.09);color:#eafffa}
+  .nav-item.active:before{
+    content:"";position:absolute;left:0;top:8px;bottom:8px;width:2px;border-radius:2px;background:var(--brand);
+  }
+  .nav-item .badge{margin-left:auto;font-size:10px;color:var(--muted);background:rgba(255,255,255,.05);padding:1px 6px;border-radius:6px}
+  .nav-item .badge.brand{color:var(--brand);background:var(--brand-soft)}
+  .task-item{
+    display:flex;align-items:flex-start;gap:9px;padding:9px 9px;border-radius:10px;cursor:pointer;
+  }
+  .task-item:hover{background:rgba(255,255,255,.03)}
+  .task-item.current{background:rgba(79,217,189,.075);box-shadow:inset 0 0 0 1px rgba(79,217,189,.12)}
+  .dot{width:7px;height:7px;border-radius:50%;margin-top:8px;flex:none}
+  .dot.running{background:var(--brand);box-shadow:0 0 0 4px rgba(79,217,189,.10)}
+  .dot.wait{background:var(--amber);box-shadow:0 0 0 4px rgba(233,180,107,.08)}
+  .dot.done{background:#5fb98c;box-shadow:none}
+  .task-item .t-name{font-size:12px;line-height:1.45;color:#d9e2eb;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .task-item .t-meta{font-size:10px;color:#697787;margin-top:3px}
+  .side-footer{
+    margin-top:auto;border-top:1px solid var(--line);padding:11px 12px;
+    display:flex;align-items:center;gap:9px;background:rgba(8,13,19,.5)
+  }
+  .avatar{
+    width:28px;height:28px;border-radius:8px;display:grid;place-items:center;
+    background:linear-gradient(145deg,#1d3b36,#14251f);border:1px solid rgba(79,217,189,.2);
+    color:var(--brand);font-weight:700;font-size:12px;
+  }
+  .u-name{font-size:11.5px;color:#cbd5df;line-height:1.2}
+  .u-sub{font-size:9.5px;color:var(--muted);margin-top:2px}
+  .side-footer .more{margin-left:auto;color:var(--muted)}
+  /* ── main ── */
+  .main{display:flex;flex-direction:column;min-width:0;min-height:0;background:rgba(10,15,21,.38)}
+  .task-head{
+    padding:18px 26px 13px;border-bottom:1px solid var(--line);
+    background:linear-gradient(180deg, rgba(17,26,36,.88), rgba(11,17,24,.72));
+    backdrop-filter:blur(16px);position:relative;z-index:3;
+  }
+  .crumb{display:flex;align-items:center;gap:7px;font-size:10.5px;color:#697787;margin-bottom:7px}
+  .crumb .sep{opacity:.4}
+  .head-row{display:flex;align-items:center;gap:10px;min-width:0}
+  .status-pill{
+    display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 9px;border-radius:7px;
+    font-size:11px;font-weight:600;color:#bcfff1;background:var(--brand-soft);
+    border:1px solid rgba(79,217,189,.22);flex:none;
+  }
+  .status-pill .pulse{width:6px;height:6px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 3px rgba(79,217,189,.12)}
+  .task-title{font-size:19px;font-weight:650;letter-spacing:.15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .head-actions{margin-left:auto;display:flex;align-items:center;gap:7px;flex:none}
+  .btn{
+    height:29px;padding:0 10px;border-radius:8px;border:1px solid var(--line);
+    background:rgba(255,255,255,.035);color:var(--text-2);font-size:11.5px;
+    display:inline-flex;align-items:center;gap:6px;
+  }
+  .btn:hover{background:rgba(255,255,255,.06);border-color:var(--line-strong)}
+  .btn.primary{background:rgba(79,217,189,.14);border-color:rgba(79,217,189,.28);color:#d8fff5}
+  .icon-btn{width:29px;padding:0;justify-content:center}
+  .head-sub{display:flex;align-items:center;gap:12px;margin-top:9px;font-size:10.5px;color:var(--muted);flex-wrap:wrap}
+  .head-sub span{display:inline-flex;align-items:center;gap:5px}
+  .head-sub b{color:#bac7d4;font-weight:500}
+  .progress-mini{width:78px;height:3px;border-radius:3px;background:rgba(255,255,255,.07);overflow:hidden}
+  .progress-mini i{display:block;height:100%;width:38%;background:linear-gradient(90deg,var(--brand-2),var(--brand));border-radius:3px}
+  .steprail{
+    display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;margin-top:14px;
+  }
+  .step{
+    position:relative;padding:7px 7px 8px;border-radius:9px;border:1px solid transparent;
+    min-width:0;color:#718091;
+  }
+  .step.done{color:#a9c4bd}
+  .step.done .num{background:rgba(95,185,140,.12);border-color:rgba(95,185,140,.28);color:#8cd6b0}
+  .step.active{background:rgba(79,217,189,.075);border-color:rgba(79,217,189,.18);color:#d9fff7}
+  .step.active .num{background:rgba(79,217,189,.15);border-color:rgba(79,217,189,.4);color:var(--brand)}
+  .step .num{
+    width:18px;height:18px;border-radius:50%;display:grid;place-items:center;
+    font-size:9.5px;background:rgba(255,255,255,.035);border:1px solid var(--line);margin-bottom:4px;
+    font-variant-numeric:tabular-nums;
+  }
+  .step .label{font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .step .bar{height:2px;border-radius:2px;background:rgba(255,255,255,.045);margin-top:5px;overflow:hidden}
+  .step.done .bar i{display:block;height:100%;width:100%;background:rgba(95,185,140,.45)}
+  .step.active .bar i{display:block;height:100%;width:46%;background:var(--brand);opacity:.8}
+  /* ── stream ── */
+  .stream{flex:1;min-height:0;overflow:auto;padding:22px 26px 26px;scrollbar-width:thin;scrollbar-color:#25313e transparent}
+  .stream::-webkit-scrollbar{width:5px}
+  .stream::-webkit-scrollbar-thumb{background:#25313e;border-radius:4px}
+  .stream-inner{max-width:900px;margin:0 auto}
+  .user-row{display:flex;justify-content:flex-end;margin-bottom:20px}
+  .user-bubble{
+    max-width:560px;background:linear-gradient(180deg, rgba(79,217,189,.13), rgba(79,217,189,.075));
+    border:1px solid rgba(79,217,189,.17);border-radius:13px 13px 4px 13px;
+    padding:11px 14px;color:#e7fff9;font-size:13px;line-height:1.7;
+  }
+  .agent-row{display:flex;gap:10px;margin-bottom:18px}
+  .agent-avatar{
+    width:26px;height:26px;border-radius:8px;flex:none;margin-top:1px;
+    background:linear-gradient(145deg, rgba(79,217,189,.18), rgba(79,217,189,.04));
+    border:1px solid rgba(79,217,189,.22);display:grid;place-items:center;
+  }
+  .agent-avatar svg{width:13px;height:13px;color:var(--brand)}
+  .agent-body{min-width:0;flex:1;max-width:800px}
+  .agent-name{font-size:10.5px;color:#7f8d9d;margin-bottom:4px;display:flex;align-items:center;gap:7px}
+  .agent-name b{color:#cbd6e1;font-weight:600;font-size:11.5px}
+  .agent-text{font-size:13px;line-height:1.78;color:#d5dfe9}
+  .agent-text .muted{color:#8493a3}
+  .plan-card{
+    margin-top:11px;border:1px solid var(--line);background:rgba(255,255,255,.028);
+    border-radius:12px;overflow:hidden
+  }
+  .plan-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);background:rgba(255,255,255,.018)}
+  .plan-title{font-size:11.5px;font-weight:600;color:#d7e2ed}
+  .plan-ver{font-size:9.5px;color:#6e7c8b;border:1px solid var(--line);padding:1px 5px;border-radius:4px}
+  .plan-head .right{margin-left:auto;font-size:10px;color:#6f7e8e;display:flex;align-items:center;gap:4px}
+  .plan-body{padding:3px 12px 6px}
+  .plan-row{display:flex;align-items:center;gap:9px;padding:7px 0;border-bottom:1px dashed rgba(148,163,184,.08);font-size:11.5px;color:#b8c5d1}
+  .plan-row:last-child{border-bottom:0}
+  .plan-row .st{width:14px;height:14px;border-radius:50%;display:grid;place-items:center;font-size:9px;flex:none}
+  .plan-row .st.done{background:rgba(95,185,140,.12);color:#8cd6b0;border:1px solid rgba(95,185,140,.24)}
+  .plan-row .st.now{background:rgba(79,217,189,.15);color:var(--brand);border:1px solid rgba(79,217,189,.35)}
+  .plan-row .st.todo{background:rgba(255,255,255,.03);color:#6d7a89;border:1px solid var(--line)}
+  .plan-row .pname{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .plan-row .accept{color:#718091;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-left:auto}
+  .plan-row .tag{font-size:9px;padding:1px 5px;border-radius:4px;background:rgba(79,217,189,.09);color:#8ee6d3;flex:none}
+  .event-list{margin-top:15px;border-left:1px solid rgba(148,163,184,.13);padding-left:14px}
+  .event{position:relative;display:flex;gap:9px;align-items:flex-start;padding:5px 0;font-size:11.5px;color:#93a1b0}
+  .event:before{
+    content:"";position:absolute;left:-18px;top:12px;width:5px;height:5px;border-radius:50%;
+    background:#42505f;box-shadow:0 0 0 3px #0b1118;
+  }
+  .event.now:before{background:var(--brand);box-shadow:0 0 0 3px rgba(79,217,189,.13)}
+  .event .time{font-size:10px;color:#586675;width:34px;flex:none;font-variant-numeric:tabular-nums;padding-top:1px}
+  .event .what{color:#aab7c4}
+  .event .what b{color:#d7e2ed;font-weight:500}
+  .event .stat{margin-left:auto;font-size:10px;color:#6d7b8a;flex:none}
+  .event .stat.ok{color:#7fcba6}
+  .artifact-inline{
+    margin-top:14px;display:flex;align-items:center;gap:11px;padding:11px 12px;
+    border:1px solid rgba(79,217,189,.16);background:linear-gradient(90deg,rgba(79,217,189,.065),rgba(79,217,189,.018));
+    border-radius:11px;max-width:620px;
+  }
+  .file-icon{
+    width:36px;height:40px;border-radius:7px;background:#12241f;border:1px solid rgba(79,217,189,.2);
+    display:grid;place-items:center;color:var(--brand);flex:none;position:relative
+  }
+  .file-icon:after{content:"W";position:absolute;right:3px;bottom:2px;font-size:8px;color:#7fcfbd}
+  .artifact-inline .name{font-size:12px;color:#dce8f2;font-weight:600}
+  .artifact-inline .meta{font-size:10px;color:#7f8d9d;margin-top:2px}
+  .artifact-inline .open{margin-left:auto;color:var(--brand);font-size:10.5px;display:flex;align-items:center;gap:4px}
+  .typing{
+    margin-top:14px;display:inline-flex;align-items:center;gap:8px;padding:8px 11px;border-radius:9px;
+    background:rgba(255,255,255,.028);border:1px solid var(--line);color:#93a2b1;font-size:11px
+  }
+  .typing .mini-dot{display:flex;gap:3px}
+  .typing i{width:4px;height:4px;border-radius:50%;background:var(--brand);opacity:.5;animation:b 1.2s infinite}
+  .typing i:nth-child(2){animation-delay:.18s}.typing i:nth-child(3){animation-delay:.36s}
+  @keyframes b{0%,100%{opacity:.25;transform:translateY(0)}50%{opacity:.9;transform:translateY(-2px)}}
+  /* ── composer ── */
+  .composer-wrap{padding:0 26px 18px;background:linear-gradient(180deg,rgba(8,13,19,0),rgba(8,13,19,.82) 28%)}
+  .composer{max-width:900px;margin:0 auto;border:1px solid var(--line-strong);border-radius:14px;background:rgba(17,26,36,.92);box-shadow:0 12px 40px rgba(0,0,0,.22);overflow:hidden}
+  .composer:focus-within{border-color:rgba(79,217,189,.45)}
+  .composer textarea{
+    width:100%;height:48px;resize:none;border:0;background:transparent;color:#c8d4df;
+    padding:14px 14px 6px;font:inherit;font-size:12.5px;outline:none
+  }
+  .composer textarea::placeholder{color:#687687}
+  .composer-bar{display:flex;align-items:center;gap:4px;padding:0 9px 8px 10px}
+  .chip{height:27px;padding:0 8px;border-radius:7px;display:inline-flex;align-items:center;gap:5px;color:#7e8d9d;font-size:10.5px}
+  .chip:hover{background:rgba(255,255,255,.04);color:#aab8c5}
+  .chip.local{color:#8fcbbd;background:rgba(79,217,189,.07)}
+  .send{
+    margin-left:auto;width:30px;height:30px;border-radius:9px;display:grid;place-items:center;
+    background:var(--brand);color:#05231d;box-shadow:0 4px 14px rgba(79,217,189,.2)
+  }
+  .composer-note{max-width:900px;margin:7px auto 0;font-size:9.5px;color:#596775;text-align:center}
+  /* ── right ── */
+  .right{border-left:1px solid var(--line);background:rgba(10,15,21,.72);display:flex;flex-direction:column;min-height:0;backdrop-filter:blur(14px)}
+  .right-head{padding:19px 18px 0;display:flex;align-items:center;gap:8px}
+  .right-title{font-size:12px;font-weight:600;color:#d7e2ed}
+  .right-head .more{margin-left:auto;color:var(--muted)}
+  .tabs{display:flex;gap:16px;padding:12px 18px 0;border-bottom:1px solid var(--line)}
+  .tab{position:relative;padding:0 0 9px;font-size:11px;color:#6f7e8e}
+  .tab.active{color:#dffbf5}
+  .tab.active:after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;border-radius:2px;background:var(--brand)}
+  .right-scroll{flex:1;overflow:auto;padding:14px 18px 18px;scrollbar-width:none}
+  .right-scroll::-webkit-scrollbar{display:none}
+  .preview-card{
+    border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel-2)
+  }
+  .preview-top{display:flex;align-items:center;gap:8px;padding:10px 11px;border-bottom:1px solid var(--line)}
+  .preview-top .name{font-size:11.5px;font-weight:600;color:#dbe6ef;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .preview-top .badge{font-size:9px;color:#8fcfbe;background:rgba(79,217,189,.09);border:1px solid rgba(79,217,189,.16);padding:1px 5px;border-radius:4px;flex:none}
+  .preview-top .open{margin-left:auto;color:#718091}
+  .doc-stage{padding:14px 16px;background:linear-gradient(180deg,#0d151e,#0b1118)}
+  .paper{
+    background:#f6f3ec;color:#31363d;border-radius:4px;padding:18px 18px 16px;
+    min-height:286px;box-shadow:0 12px 26px rgba(0,0,0,.3);font-family:"Microsoft YaHei UI",sans-serif;
+    position:relative;overflow:hidden
+  }
+  .paper:after{content:"";position:absolute;right:-26px;top:-26px;width:70px;height:70px;border-radius:50%;background:rgba(15,118,110,.06)}
+  .paper-kicker{font-size:5.5px;letter-spacing:2px;color:#7b8b88;text-transform:uppercase}
+  .paper-title{font-size:13px;font-weight:700;color:#202a2d;letter-spacing:.5px;margin-top:2px}
+  .paper-sub{font-size:6px;color:#7c8789;margin-top:2px;padding-bottom:7px;border-bottom:1px solid #d9d7ce}
+  .paper-meta{display:flex;gap:10px;font-size:5.5px;color:#8b9394;margin-top:5px}
+  .paper-sec{font-size:6px;font-weight:700;color:#2e4d49;margin-top:9px}
+  .paper-line{height:2.4px;border-radius:1px;background:#d9d8d0;margin-top:3px}
+  .paper-line.w80{width:80%}.paper-line.w90{width:92%}.paper-line.w70{width:70%}.paper-line.w60{width:60%}
+  .paper-flex{display:flex;gap:9px;margin-top:5px;align-items:flex-end}
+  .paper-bars{display:flex;align-items:flex-end;gap:4px;height:42px;padding:3px 5px;border:1px solid #dedcd3;background:#eeebe3;border-radius:3px;flex:1}
+  .paper-bars i{display:block;width:9px;border-radius:1px 1px 0 0;background:#4f9e91}
+  .paper-bars i:nth-child(1){height:12px;opacity:.45}.paper-bars i:nth-child(2){height:20px;opacity:.6}
+  .paper-bars i:nth-child(3){height:16px;opacity:.5}.paper-bars i:nth-child(4){height:28px;opacity:.85}
+  .paper-bars i:nth-child(5){height:34px}.paper-bars i:nth-child(6){height:25px;opacity:.7}
+  .paper-table{flex:1.2;border:1px solid #dedcd3;border-radius:3px;overflow:hidden;font-size:5px;color:#667170}
+  .paper-table .th{display:flex;background:#e8e6de;color:#50615f;font-weight:700}
+  .paper-table .tr{display:flex;border-top:1px solid #e3e1d9}
+  .paper-table span{flex:1;padding:2.5px 3px;border-right:1px solid #e3e1d9}
+  .paper-table span:last-child{border-right:0}
+  .paper-foot{position:absolute;right:16px;bottom:9px;font-size:5px;color:#a0a6a3}
+  .artifact-list{display:flex;flex-direction:column;gap:7px;margin-top:14px}
+  .artifact-row{display:flex;align-items:center;gap:9px;padding:8px 9px;border:1px solid var(--line);border-radius:9px;background:rgba(255,255,255,.018)}
+  .artifact-row:hover{background:rgba(255,255,255,.035)}
+  .artifact-row .fi{width:28px;height:31px;border-radius:6px;display:grid;place-items:center;font-size:9px;font-weight:700;flex:none}
+  .fi.doc{background:#15271f;color:#7bd6b9;border:1px solid rgba(79,217,189,.16)}
+  .fi.xls{background:#271f14;color:#e3b36d;border:1px solid rgba(233,180,107,.16)}
+  .fi.png{background:#1b2235;color:#8eb2ff;border:1px solid rgba(119,170,255,.16)}
+  .artifact-row .an{font-size:10.5px;color:#cbd7e2;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .artifact-row .am{font-size:9px;color:#6f7e8e;margin-top:2px}
+  .artifact-row .ar{margin-left:auto;font-size:9px;color:#6b7988}
+  .block-title{display:flex;align-items:center;gap:7px;margin:18px 0 7px;font-size:10.5px;color:#8493a3}
+  .block-title .right{margin-left:auto;font-size:9.5px;color:#62707e}
+  .accept-list{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:rgba(255,255,255,.018)}
+  .accept-row{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid rgba(148,163,184,.08);font-size:10.5px;color:#aab7c4}
+  .accept-row:last-child{border-bottom:0}
+  .accept-row .ico{width:14px;height:14px;border-radius:50%;display:grid;place-items:center;font-size:8px;flex:none}
+  .accept-row .ico.ok{background:rgba(95,185,140,.12);color:#8cd6b0;border:1px solid rgba(95,185,140,.22)}
+  .accept-row .ico.no{background:rgba(233,180,107,.09);color:#dfb87b;border:1px solid rgba(233,180,107,.18)}
+  .accept-row .ev{margin-left:auto;font-size:9px;color:#637180}
+  .meta-list{margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:7px}
+  .meta-box{border:1px solid var(--line);border-radius:9px;padding:8px 9px;background:rgba(255,255,255,.014)}
+  .meta-box .k{font-size:9px;color:#6a7887}
+  .meta-box .v{font-size:10.5px;color:#bcc8d4;margin-top:2px;display:flex;align-items:center;gap:5px}
+  .meta-box .v .g{width:5px;height:5px;border-radius:50%;background:var(--brand)}
+  .footer-line{padding:10px 18px 12px;border-top:1px solid var(--line);font-size:9.5px;color:#5f6d7b;display:flex;align-items:center;gap:7px}
+  .footer-line .shield{color:#79c8b8}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- ── 左侧 ── -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo"></div>
+      <div>
+        <div class="brand-name">EAB</div>
+        <div class="brand-sub">企业智能体基座</div>
+      </div>
+      <button class="collapse" aria-label="收起侧栏">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 6l-6 6 6 6M3 12h18"/></svg>
+      </button>
+    </div>
+
+    <button class="new-task">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+      新建工作任务
+    </button>
+
+    <div class="side-scroll">
+      <div class="section-title">工作台 <span class="count">⌘K</span></div>
+      <a class="nav-item active" href="#">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9h8M8 13h5"/></svg>
+        任务
+        <span class="badge brand">4</span>
+      </a>
+      <a class="nav-item" href="#">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 11.5a8.38 8.38 0 0 1-8.5 8.5 9.6 9.6 0 0 1-3.6-.7L3 21l1.7-5.1A8.5 8.5 0 1 1 21 11.5z"/></svg>
+        对话
+      </a>
+      <a class="nav-item" href="#">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+        文件
+        <span class="badge">128</span>
+      </a>
+
+      <div class="section-title">任务 <span class="count">进行中 2</span></div>
+      <div class="task-item current">
+        <span class="dot running"></span>
+        <div style="min-width:0">
+          <div class="t-name">东环线检查整治月报</div>
+          <div class="t-meta">本地电脑 · 3/7 步 · 12:48</div>
+        </div>
+      </div>
+      <div class="task-item">
+        <span class="dot wait"></span>
+        <div style="min-width:0">
+          <div class="t-name">班组安全培训 PPT</div>
+          <div class="t-meta">等待确认计划 · 2 分钟前</div>
+        </div>
+      </div>
+      <div class="task-item">
+        <span class="dot done"></span>
+        <div style="min-width:0">
+          <div class="t-name">设备台账数据清洗</div>
+          <div class="t-meta">已完成 · 昨天 17:42</div>
+        </div>
+      </div>
+
+      <div class="section-title">最近对话</div>
+      <a class="nav-item" href="#"><span style="color:#647384">·</span> 车站三维复刻进度</a>
+      <a class="nav-item" href="#"><span style="color:#647384">·</span> Qwen 量化对比</a>
+      <a class="nav-item" href="#"><span style="color:#647384">·</span> 周报模板调整</a>
+    </div>
+
+    <div class="side-footer">
+      <div class="avatar">何</div>
+      <div>
+        <div class="u-name">何工</div>
+        <div class="u-sub">个人工作台</div>
+      </div>
+      <button class="more" aria-label="设置">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ── 中间 ── -->
+  <main class="main">
+    <header class="task-head">
+      <div class="crumb"><span>任务</span><span class="sep">/</span><span>运输生产</span><span class="sep">/</span><span style="color:#9dabb9">东环线检查整治月报</span></div>
+      <div class="head-row">
+        <span class="status-pill"><span class="pulse"></span>进行中</span>
+        <div class="task-title">东环线检查整治月报</div>
+        <div class="head-actions">
+          <button class="btn"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="5" width="3.5" height="14" rx="1"/><rect x="13.5" y="5" width="3.5" height="14" rx="1"/></svg>暂停</button>
+          <button class="btn"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>接管</button>
+          <button class="btn icon-btn" aria-label="更多"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button>
+        </div>
+      </div>
+      <div class="head-sub">
+        <span><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>本地电脑 · <b>DESKTOP-LK59VNR</b> · 在线</span>
+        <span><b>3/7</b> 步 <span class="progress-mini"><i></i></span></span>
+        <span>已处理 <b>12:48</b></span>
+        <span>权限 <b>按需确认</b></span>
+      </div>
+      <div class="steprail">
+        <div class="step done"><div class="num">1</div><div class="label">明确口径</div><div class="bar"><i></i></div></div>
+        <div class="step done"><div class="num">2</div><div class="label">读取周报</div><div class="bar"><i></i></div></div>
+        <div class="step active"><div class="num">3</div><div class="label">清洗汇总</div><div class="bar"><i></i></div></div>
+        <div class="step"><div class="num">4</div><div class="label">生成图表</div><div class="bar"></div></div>
+        <div class="step"><div class="num">5</div><div class="label">撰写月报</div><div class="bar"></div></div>
+        <div class="step"><div class="num">6</div><div class="label">校验数据</div><div class="bar"></div></div>
+        <div class="step"><div class="num">7</div><div class="label">验收交付</div><div class="bar"></div></div>
+      </div>
+    </header>
+
+    <div class="stream">
+      <div class="stream-inner">
+        <div class="user-row">
+          <div class="user-bubble">把近半月检查整治数据整理成月报，按线路汇总，重点写高风险病害。数据在项目里的三份周报。</div>
+        </div>
+
+        <div class="agent-row">
+          <div class="agent-avatar">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M18.5 16.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/></svg>
+          </div>
+          <div class="agent-body">
+            <div class="agent-name"><b>EAB</b><span>工作任务</span><span style="color:#526171">· 12:31</span></div>
+            <div class="agent-text">
+              任务已创建，正在按你的目标拆解。先确认口径和月份范围，再读取三份周报，按线路汇总、生成趋势图，最后写入 docx。
+            </div>
+
+            <div class="plan-card">
+              <div class="plan-head">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#7fcfbd" stroke-width="1.6"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+                <span class="plan-title">执行计划</span>
+                <span class="plan-ver">v2</span>
+                <span class="right">7 步 · 已确认 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12l5 5L20 6"/></svg></span>
+              </div>
+              <div class="plan-body">
+                <div class="plan-row"><span class="st done">✓</span><span class="pname">明确口径与时间范围</span><span class="tag">已完成</span><span class="accept">验收：口径/范围明确</span></div>
+                <div class="plan-row"><span class="st done">✓</span><span class="pname">读取三份周报</span><span class="tag">已完成</span><span class="accept">验收：312 条，字段完整</span></div>
+                <div class="plan-row"><span class="st now">●</span><span class="pname">清洗并按线路汇总</span><span class="tag">进行中</span><span class="accept">验收：去重 308 条，分类可追溯</span></div>
+                <div class="plan-row"><span class="st todo">○</span><span class="pname">生成趋势图表</span><span class="accept">验收：图表可读、有数据源</span></div>
+                <div class="plan-row"><span class="st todo">○</span><span class="pname">撰写月报 docx</span><span class="accept">验收：含风险章节与来源</span></div>
+                <div class="plan-row"><span class="st todo">○</span><span class="pname">校验数据与格式</span><span class="accept">验收：抽样一致、格式正确</span></div>
+                <div class="plan-row"><span class="st todo">○</span><span class="pname">验收并交付</span><span class="accept">验收：任务级验收通过</span></div>
+              </div>
+            </div>
+
+            <div class="event-list">
+              <div class="event"><span class="time">12:33</span><span class="what">读取 <b>检查整治明细.xlsx</b>，共 <b>312</b> 条</span><span class="stat ok">完成</span></div>
+              <div class="event"><span class="time">12:35</span><span class="what">清洗去重，保留 <b>308</b> 条；标记 <b>4</b> 条字段缺失</span><span class="stat ok">完成</span></div>
+              <div class="event"><span class="time">12:38</span><span class="what">按线路汇总，生成 <b>3</b> 个分组与月度趋势</span><span class="stat ok">完成</span></div>
+              <div class="event now"><span class="time">12:41</span><span class="what">正在写入 <b>4.3 风险提示</b>，引用高风险病害 12 条</span><span class="stat">进行中</span></div>
+            </div>
+
+            <div class="artifact-inline">
+              <div class="file-icon">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 3h9l3 3v15H6z"/><path d="M15 3v3h3M9 11h6M9 15h6"/></svg>
+              </div>
+              <div style="min-width:0">
+                <div class="name">东环线检查整治月报.docx</div>
+                <div class="meta">草稿 v2 · 8 页 · 已写入 5/7 章节</div>
+              </div>
+              <span class="open">预览 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 17L17 7M9 7h8v8"/></svg></span>
+            </div>
+
+            <div class="typing"><span class="mini-dot"><i></i><i></i><i></i></span>正在生成图表并写入第 6 页…</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea placeholder="继续补充要求，或让 Agent 接着做…"></textarea>
+        <div class="composer-bar">
+          <button class="chip"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 5v14M5 12h14"/></svg>文件</button>
+          <button class="chip"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><path d="M16 12v1.5a3.5 3.5 0 0 0 7 0V12a8 8 0 1 0-3 6.2"/></svg>项目</button>
+          <button class="chip"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/></svg>技能</button>
+          <button class="chip local"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>本地电脑</button>
+          <button class="send" aria-label="发送">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="composer-note">EAB 会在本地电脑上按需读取项目文件；敏感操作会逐次确认。</div>
+    </div>
+  </main>
+
+  <!-- ── 右侧 ── -->
+  <aside class="right">
+    <div class="right-head">
+      <span class="right-title">工作台</span>
+      <button class="more" aria-label="面板设置">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg>
+      </button>
+    </div>
+    <div class="tabs">
+      <div class="tab active">产物 <span style="color:#7fcfbd">3</span></div>
+      <div class="tab">任务详情</div>
+      <div class="tab">验收</div>
+    </div>
+    <div class="right-scroll">
+      <div class="preview-card">
+        <div class="preview-top">
+          <span class="name">东环线检查整治月报</span>
+          <span class="badge">草稿 v2</span>
+          <button class="open" aria-label="打开">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 17L17 7M9 7h8v8"/></svg>
+          </button>
+        </div>
+        <div class="doc-stage">
+          <div class="paper">
+            <div class="paper-kicker">EAB · 运输生产月报</div>
+            <div class="paper-title">东环线检查整治月报</div>
+            <div class="paper-sub">2026 年 11 月 1 日 — 11 月 30 日 · 内部资料</div>
+            <div class="paper-meta"><span>编制：何工</span><span>审核：待定</span><span>数据源：3 份周报</span></div>
+
+            <div class="paper-sec">01 本月概况</div>
+            <div class="paper-line w90"></div>
+            <div class="paper-line w80"></div>
+            <div class="paper-line w60"></div>
+
+            <div class="paper-sec">02 按线路分布</div>
+            <div class="paper-flex">
+              <div class="paper-bars"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+              <div class="paper-table">
+                <div class="th"><span>线路</span><span>合计</span><span>高风险</span></div>
+                <div class="tr"><span>东环</span><span>128</span><span>5</span></div>
+                <div class="tr"><span>南环</span><span>96</span><span>4</span></div>
+                <div class="tr"><span>北环</span><span>84</span><span>3</span></div>
+              </div>
+            </div>
+
+            <div class="paper-sec">03 高风险病害</div>
+            <div class="paper-line w80"></div>
+            <div class="paper-line w70"></div>
+            <div class="paper-foot">EAB · 第 4 页</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="block-title">
+        产物
+        <span class="right">3 个文件</span>
+      </div>
+      <div class="artifact-list">
+        <div class="artifact-row">
+          <div class="fi doc">DOC</div>
+          <div style="min-width:0"><div class="an">东环线检查整治月报.docx</div><div class="am">草稿 v2 · 8 页 · 2.4 MB</div></div>
+          <span class="ar">进行中</span>
+        </div>
+        <div class="artifact-row">
+          <div class="fi xls">XLS</div>
+          <div style="min-width:0"><div class="an">检查整治汇总表.xlsx</div><div class="am">308 行 · 6 个工作表</div></div>
+          <span class="ar">完成</span>
+        </div>
+        <div class="artifact-row">
+          <div class="fi png">PNG</div>
+          <div style="min-width:0"><div class="an">月度趋势图.png</div><div class="am">1920 × 1080 · 486 KB</div></div>
+          <span class="ar">完成</span>
+        </div>
+      </div>
+
+      <div class="block-title">
+        验收
+        <span class="right">1/4 已满足</span>
+      </div>
+      <div class="accept-list">
+        <div class="accept-row"><span class="ico ok">✓</span>任务目标明确<span class="ev">已满足</span></div>
+        <div class="accept-row"><span class="ico ok">✓</span>数据完整可追溯<span class="ev">312 → 308</span></div>
+        <div class="accept-row"><span class="ico no">○</span>图表带数据源<span class="ev">待生成</span></div>
+        <div class="accept-row"><span class="ico no">○</span>风险章节有引用<span class="ev">待写入</span></div>
+      </div>
+
+      <div class="meta-list">
+        <div class="meta-box"><div class="k">执行环境</div><div class="v"><span class="g"></span>本地电脑</div></div>
+        <div class="meta-box"><div class="k">任务创建</div><div class="v">12:31 · 今天</div></div>
+        <div class="meta-box"><div class="k">权限模式</div><div class="v">按需确认</div></div>
+        <div class="meta-box"><div class="k">预计剩余</div><div class="v">约 8 分钟</div></div>
+      </div>
+    </div>
+    <div class="footer-line">
+      <span class="shield">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3l8 3v6c0 5-3.4 8.2-8 9-4.6-.8-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>
+      </span>
+      任务事件与产物均留痕，可在任务详情中审计
+    </div>
+  </aside>
+</div>
+</body>
+</html>

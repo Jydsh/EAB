@@ -113,7 +113,8 @@ describe('服务重启中断任务唤醒', () => {
     }
     expect(modelState.calls).toBeGreaterThan(0)
     expect(modelState.prompts.some((text) => text.includes('agent_resume') && text.includes('可用检查点'))).toBe(true)
-    expect(wake?.text).toBe('收到：已从检查点继续')
+    expect(wake?.text).toContain('均未成功完成')
+    expect(wake?.text).toContain('服务重启中断')
     expect(db.prepare(
       'SELECT wake_at FROM agent_tasks WHERE id = ?',
     ).get(task.id)).toMatchObject({ wake_at: expect.any(Number) })

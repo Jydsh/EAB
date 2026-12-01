@@ -32,6 +32,7 @@ export type ConsolePageKey =
   | 'system'
   | 'extra'
   | 'skills'
+  | 'desktopReleases'
 
 /** 页面级写动作。可见（view）单独存在，不放在这里。 */
 export type ConsoleWriteAction = 'create' | 'edit' | 'delete'
@@ -74,7 +75,7 @@ export const CONSOLE_DOMAINS: readonly ConsoleDomainMeta[] = [
   { id: 'org', title: '组织与权限', pages: ['org', 'departments', 'roles', 'approvalPolicies', 'access'] },
   { id: 'knowledge', title: '知识与模型', pages: ['kb', 'models', 'tools'] },
   { id: 'platform', title: '连接与平台', pages: ['channels', 'databases', 'documents', 'company'] },
-  { id: 'features', title: '功能管理', pages: ['extra', 'skills'] },
+  { id: 'features', title: '功能管理', pages: ['extra', 'skills', 'desktopReleases'] },
   { id: 'ops', title: '运营与审计', pages: ['usage', 'quota', 'audit', 'tasks', 'approvals'] },
   { id: 'system', title: '系统', pages: ['system'] },
 ]
@@ -101,6 +102,7 @@ export const CONSOLE_PAGES: readonly ConsolePageMeta[] = [
   { key: 'approvals', title: '审批', domain: 'ops' },
   { key: 'extra', title: '插件管理', domain: 'features' },
   { key: 'skills', title: '技能管理', domain: 'features' },
+  { key: 'desktopReleases', title: '桌面分发', domain: 'features' },
 ]
 
 export const CONSOLE_PAGE_KEYS: readonly ConsolePageKey[] = CONSOLE_PAGES.map((page) => page.key)
@@ -183,6 +185,11 @@ export const CONSOLE_PAGE_ACTIONS: Record<ConsolePageKey, readonly ConsolePageAc
     { id: 'create', label: '安装' },
     { id: 'edit', label: '启停/策略' },
     { id: 'delete', label: '卸载' },
+  ],
+  desktopReleases: [
+    { id: 'create', label: '上传' },
+    { id: 'edit', label: '启停' },
+    { id: 'delete', label: '删除' },
   ],
 }
 

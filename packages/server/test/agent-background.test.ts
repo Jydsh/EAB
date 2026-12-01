@@ -43,10 +43,12 @@ vi.mock('../src/llm.js', async (importOriginal) => {
       state.rootCalls += 1
       const last = messages[messages.length - 1]?.content ?? ''
       if (state.mode === 'plain') {
+        options.onEvent?.({ type: 'reasoning', text: '正在读取子 Agent 的完成结果，准备整理结论。' })
         options.onEvent?.({ type: 'content', text: '汇总正文' })
         return { text: '汇总正文', reasoning: '', toolCalls: [], promptTokens: 1, completionTokens: 1 }
       }
       if (last.includes('【后台子 Agent 完成通知】')) {
+        options.onEvent?.({ type: 'reasoning', text: '正在读取子 Agent 的完成结果，准备整理结论。' })
         if (state.mode === 'midrun') {
           // 模型返回时另一个子 Agent 刚好结束，但完成事件还没进入本批收件箱。
           await new Promise((resolve) => setTimeout(resolve, 500))
@@ -304,12 +306,15 @@ describe('后台派活与 agent_wait', () => {
           WHERE session_id = 's1' AND role = 'assistant' AND meta_json LIKE '%backgroundWake%'
           ORDER BY created_at DESC LIMIT 1`,
       ).get() as { text: string } | undefined
-      if (task?.status === 'failed' && wake?.text === '已被后台结果唤醒') break
+      if (task?.status === 'failed' && wake?.text?.includes('均未成功完成')) break
       await new Promise((resolve) => setTimeout(resolve, 80))
     }
     expect(task?.status).toBe('failed')
     expect(task?.error).toContain('没有完成')
-    expect(wake?.text).toBe('已被后台结果唤醒')
+    // 全部子 Agent 失败时，最终正文必须服从本轮真实失败状态，
+    // 不能让父模型拿历史成功记录回填成“已完成”。
+    expect(wake?.text).toContain('均未成功完成')
+    expect(wake?.text).toContain('没有完成')
   }, 16_000)
 
   it('父回合结束后，后台任务完成事件会唤醒父 Agent 并写出汇总', async () => {
@@ -341,6 +346,27 @@ describe('后台派活与 agent_wait', () => {
     }
     expect(wake?.text).toBe('已被后台结果唤醒')
     expect(state.rootCalls).toBeGreaterThanOrEqual(2)
+  })
+
+  it('思考旁路在正文缓冲时也实时下发', async () => {
+    state.mode = 'plain'
+    state.rootCalls = 0
+    state.childCalls = 0
+    const { deps, actor } = testEnv()
+    const deltas: string[] = []
+    const result = await runAgentTurn({
+      deps,
+      actor,
+      modelId: 'model_test',
+      messages: [{ role: 'user', content: '请汇总刚才两个员工的结果' }],
+      maxTokens: 16,
+      sessionId: 's1',
+      bufferModelEvents: true,
+      onReasoningDelta: (text) => deltas.push(text),
+      emit: () => {},
+    })
+    expect(result?.text).toBe('汇总正文')
+    expect(deltas.join('')).toContain('正在读取子 Agent 的完成结果')
   })
 
   it('后台汇报轮不会按出题路由压住正文', async () => {

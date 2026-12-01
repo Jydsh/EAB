@@ -97,6 +97,8 @@ describe('SystemOne 端点与用途注册', () => {
       embeddingDim: null,
       config: {},
       thinking: null,
+      inputPriceMicrosPerMillion: 0,
+      outputPriceMicrosPerMillion: 0,
     }
     expect(modelSupportsPurpose(decisionModel, 'agent.model_choice')).toBe(true)
     expect(modelSupportsPurpose({ ...decisionModel, endpointKind: 'chat' }, 'agent.model_choice')).toBe(false)

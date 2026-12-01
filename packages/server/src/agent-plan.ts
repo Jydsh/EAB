@@ -23,6 +23,8 @@ export interface AgentPlanStepInput {
   readonly owner?: string
   readonly status?: AgentPlanStepStatus
   readonly phase?: AgentPlanPhase | null
+  /** 这一步做完时拿什么验收；不填时由任务层按标题补一条可核对标准。 */
+  readonly acceptance?: string | null
 }
 
 export interface AgentPlanStepView {
@@ -34,6 +36,8 @@ export interface AgentPlanStepView {
   readonly status: AgentPlanStepStatus
   readonly phase: AgentPlanPhase | ''
   readonly note: string
+  readonly acceptance: string
+  readonly artifactIds: ReadonlyArray<string>
   readonly runId: string | null
   readonly updatedAt: number
 }
@@ -56,6 +60,7 @@ export interface AgentPlanView {
   readonly version: number
   readonly steps: ReadonlyArray<AgentPlanStepView>
   readonly versions: ReadonlyArray<AgentPlanVersionSummary>
+  readonly taskId: string | null
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -71,6 +76,7 @@ interface PlanRow {
   status: AgentPlanStatus
   version: number
   supersedes_id: string | null
+  task_id: string | null
   created_at: number
   updated_at: number
 }
@@ -85,6 +91,8 @@ interface PlanStepRow {
   status: AgentPlanStepStatus
   phase: string
   note: string
+  acceptance: string
+  artifact_ids_json: string
   run_id: string | null
   updated_at: number
 }
@@ -96,6 +104,8 @@ export interface WriteAgentPlanInput {
   readonly traceId?: string | null
   readonly planKey?: string | null
   readonly title?: string | null
+  /** 工作任务 id；普通对话计划为 null。 */
+  readonly taskId?: string | null
   readonly steps: ReadonlyArray<AgentPlanStepInput>
 }
 
@@ -112,6 +122,15 @@ export interface UpdateAgentPlanStepInput {
 
 function trimText(value: unknown, max: number): string {
   return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
+}
+
+function parseStringArray(raw: string): string[] {
+  try {
+    const value = JSON.parse(raw || '[]')
+    return Array.isArray(value) ? value.map((item) => String(item || '').trim()).filter(Boolean) : []
+  } catch {
+    return []
+  }
 }
 
 function allowedStatus(value: unknown): AgentPlanStepStatus {
@@ -182,6 +201,8 @@ function planFromRow(db: Db, row: PlanRow): AgentPlanView {
       status: step.status,
       phase: allowedPhase(step.phase),
       note: step.note,
+      acceptance: step.acceptance || '',
+      artifactIds: parseStringArray(step.artifact_ids_json),
       runId: step.run_id,
       updatedAt: step.updated_at,
     })),
@@ -192,6 +213,7 @@ function planFromRow(db: Db, row: PlanRow): AgentPlanView {
       createdAt: version.created_at,
       updatedAt: version.updated_at,
     })),
+    taskId: row.task_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -233,6 +255,7 @@ export function writeAgentPlan(db: Db, input: WriteAgentPlanInput): AgentPlanVie
       owner: trimText(step.owner, 40),
       status: allowedStatus(step.status),
       phase: allowedPhase(step.phase),
+      acceptance: trimText(step.acceptance, 300),
     }
   })
   if (steps.length === 0) throw new EabError(EC.VALIDATION, '计划至少要一步')
@@ -256,8 +279,8 @@ export function writeAgentPlan(db: Db, input: WriteAgentPlanInput): AgentPlanVie
   try {
     db.prepare(
       `INSERT INTO agent_plans
-        (id, plan_key, company_id, user_id, session_id, trace_id, title, status, version, supersedes_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, plan_key, company_id, user_id, session_id, trace_id, title, status, version, supersedes_id, task_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       planId,
       planKey,
@@ -269,13 +292,14 @@ export function writeAgentPlan(db: Db, input: WriteAgentPlanInput): AgentPlanVie
       status,
       version,
       previous?.id ?? null,
+      input.taskId ?? previous?.task_id ?? null,
       now,
       now,
     )
     const insertStep = db.prepare(
       `INSERT INTO agent_plan_steps
-        (id, plan_id, seq, title, detail, owner, status, phase, note, run_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+        (id, plan_id, seq, title, detail, owner, status, phase, note, acceptance, artifact_ids_json, run_id, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, '[]', ?, ?)`,
     )
     steps.forEach((step, index) => {
       insertStep.run(
@@ -287,6 +311,7 @@ export function writeAgentPlan(db: Db, input: WriteAgentPlanInput): AgentPlanVie
         step.owner,
         step.status,
         step.phase,
+        step.acceptance,
         input.traceId ?? null,
         now,
       )

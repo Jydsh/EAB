@@ -214,6 +214,45 @@ describe('chat subflows', () => {
     expect(snapshot[0]?.updatedAt).toBe(5000)
   })
 
+  it('父子对话把父 Agent 的思考与答复留在同一子分支', () => {
+    const branches = makeMap()
+    applySubflowEvent(branches, {
+      action: 'question',
+      key: 'parent-chat-1',
+      childId: 'child-parent-chat-1',
+      title: '卯兔（执行员）',
+      text: '接口无权限，是否换数据源？',
+    }, 1000)
+    applySubflowEvent(branches, {
+      action: 'parent_reasoning',
+      key: 'parent-chat-1',
+      childId: 'child-parent-chat-1',
+      text: '先确认这是权限问题，',
+    }, 1200)
+    applySubflowEvent(branches, {
+      action: 'parent_reasoning',
+      key: 'parent-chat-1',
+      childId: 'child-parent-chat-1',
+      text: '不是参数问题。',
+    }, 1300)
+    applySubflowEvent(branches, {
+      action: 'parent_reply',
+      key: 'parent-chat-1',
+      childId: 'child-parent-chat-1',
+      text: '先申请权限，不要换源。',
+    }, 1500)
+
+    const branch = branches.get('parent-chat-1')
+    expect(branch?.status).toBe('waiting')
+    expect(branch?.timeline.filter((item) => item.kind === 'answer').map((item) => item.label)).toEqual([
+      '提问',
+      '父思考',
+      '父回答',
+    ])
+    const thought = branch?.timeline.find((item) => item.kind === 'answer' && item.label === '父思考')
+    if (thought?.kind === 'answer') expect(thought.text).toBe('先确认这是权限问题，不是参数问题。')
+  })
+
   it('同一个 key 的多次 attempt 拆成独立分支，排序稳定', () => {
     const branches = makeMap()
     applySubflowEvent(branches, {

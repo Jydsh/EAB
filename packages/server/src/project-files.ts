@@ -89,9 +89,9 @@ export async function readProjectText(
   companyId: string,
   userId: string,
   rawPath: unknown,
-  options: { offset?: number; limit?: number } = {},
+  options: { offset?: number; limit?: number; preferLocalDisk?: boolean } = {},
 ): Promise<TextRangeResult & { path: string }> {
-  if (project.deviceId) {
+  if (project.deviceId && !options.preferLocalDisk) {
     const data = await bridge(deps).call<TextRangeResult & { path: string }>(
       companyId,
       userId,

@@ -73,6 +73,19 @@ describe('岗位卡运行时合同', () => {
     expect(tightened.budget).toMatchObject({ maxTokens: 10_000, maxDurationMs: 60_000, maxRounds: 8 })
   })
 
+  it('关闭 token 预算后不再因 token 硬停，但仍保留时长和轮次', () => {
+    const builder = resolveAgentTaskPolicy(
+      cards(),
+      'builder',
+      { maxTokens: 10_000, maxDurationMs: 60_000, maxRounds: 8 },
+      Date.now(),
+      { enforceTokenBudget: false },
+    )
+    expect(builder.budget.maxTokens).toBeUndefined()
+    expect(builder.budget.maxDurationMs).toBe(60_000)
+    expect(builder.budget.maxRounds).toBe(8)
+  })
+
   it('截止时间与时长上限来自同一时刻，停用岗位不能派活', () => {
     const now = 1_000_000
     const worker = resolveAgentTaskPolicy(cards(), 'worker', { maxDurationMs: 30_000 }, now)

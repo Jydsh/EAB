@@ -601,6 +601,9 @@ async function runInboundTask(deps: ServerDeps, cfg: A2AInboundConfig, task: A2A
     slot = await deps.chatCapacity?.acquire(`a2a:${cfg.companyId}`, {
       companyId: cfg.companyId,
       modelId: model.id,
+    }, {
+      priority: 'background',
+      signal: controller.signal,
     }) ?? null
     if (controller.signal.aborted) {
       finishTask(deps.db, cfg.companyId, task.id, 'canceled')

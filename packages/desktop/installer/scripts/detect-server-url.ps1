@@ -6,7 +6,11 @@ param(
 # 读取 Windows 下载标记 Zone.Identifier 中的 HostUrl / ReferrerUrl。
 # 浏览器从某个 EAB 服务器下载安装包时会写入这个流，安装器据此自动绑定来源服务器。
 $ErrorActionPreference = 'SilentlyContinue'
-$lines = Get-Content -LiteralPath $Path -Stream Zone.Identifier
+$streamPath = $Path + ':Zone.Identifier'
+$lines = @()
+if (Test-Path -LiteralPath $streamPath) {
+  $lines = Get-Content -LiteralPath $streamPath -ErrorAction SilentlyContinue
+}
 if (-not $lines) { exit 1 }
 
 $candidates = @()
