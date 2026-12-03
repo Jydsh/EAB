@@ -349,7 +349,7 @@ function makeLogger(instance: HostInstance, scope = 'dsh-plugin'): Record<string
       instance.logs.push(`[${new Date().toISOString()}] ${level} ${scope}: ${message}`)
       if (instance.logs.length > 200) instance.logs.splice(0, instance.logs.length - 200)
       const target = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log
-      target(`[plugin:${instance.id}] ${message}`)
+      target(`${new Date().toISOString()} [plugin:${instance.id}] ${level} ${message}`)
     }
   return {
     info: emit('info'),

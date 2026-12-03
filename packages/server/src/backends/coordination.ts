@@ -254,6 +254,51 @@ export function coordinationStatus(): { backend: string; shared: boolean; detail
   }
 }
 
+/** 当前协作层是否跨进程共享；会话锁/在线状态只在共享时切到分布式实现。 */
+export function coordinationShared(): boolean {
+  return coordinationStatus().shared
+}
+
+/**
+ * 共享计数器：用于 SSE 在线人数等只需要最终一致的短周期状态。
+ * 未共享或命令失败返回 null，调用方保留本进程兜底值。
+ */
+export async function adjustSharedCounter(key: string, delta: number, ttlSec: number): Promise<number | null> {
+  if (!coordinationShared()) return null
+  try {
+    return await activeCache().cache.adjust(`counter:${key}`, delta, Math.max(1, Math.floor(ttlSec)))
+  } catch {
+    return null
+  }
+}
+
+export async function readSharedCounter(key: string): Promise<number | null> {
+  if (!coordinationShared()) return null
+  try {
+    const value = await activeCache().cache.get<number>(`counter:${key}`)
+    // 区分“键不存在/不可用”和“真实为 0”：前者交给调用方回落本机计数。
+    if (value === null || value === undefined) return null
+    const count = Number(value)
+    return Number.isFinite(count) && count > 0 ? count : 0
+  } catch {
+    return null
+  }
+}
+
+/** 心跳续期：只在计数仍等于读到的值时续 TTL，避免释放与心跳并发时把 0/新计数写回。 */
+export async function refreshSharedCounter(key: string, ttlSec: number): Promise<void> {
+  if (!coordinationShared()) return
+  try {
+    const value = await activeCache().cache.get<number>(`counter:${key}`)
+    const count = Number(value)
+    if (Number.isFinite(count) && count > 0) {
+      await activeCache().cache.compareAndTouch(`counter:${key}`, count, Math.max(1, Math.floor(ttlSec)))
+    }
+  } catch {
+    // 续期失败保留原 TTL，下一次心跳再试
+  }
+}
+
 /** 并入后端状态列表，控制台「系统 → 数据与运维」会多一行「协作层」。 */
 export function coordinationBackendStatus(): BackendStatus {
   const status = coordinationStatus()
@@ -468,7 +513,11 @@ export interface CoordinationLockOptions {
 }
 
 export interface CoordinationLease {
+  /** 租约 token；用于调用方判断旧回合是否还持有锁。 */
+  readonly token?: string
   release(): void
+  /** 主动续租；分布式锁本身也会自动续租，长任务可额外调用。 */
+  touch?(): void
 }
 
 /** 没有共享层时的兜底锁：与原来的 KeyedMutex 行为一致，仅进程内有效。 */
@@ -505,7 +554,7 @@ export async function acquireCoordinationLock(
 
   const fallback = async (): Promise<CoordinationLease> => {
     const release = await localLockFallback.acquire(localKey, { timeoutMs: waitMs, signal: options.signal })
-    return { release }
+    return { release, token: randomUUID() }
   }
 
   if (!coordinationStatus().shared) return fallback()
@@ -536,7 +585,14 @@ export async function acquireCoordinationLock(
   renewTimer.unref?.()
 
   let released = false
+  const touch = (): void => {
+    void activeCache()
+      .cache.compareAndTouch(localKey, token, ttlSec)
+      .catch(() => undefined)
+  }
   return {
+    token,
+    touch,
     release: () => {
       if (released) return
       released = true

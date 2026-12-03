@@ -7,6 +7,8 @@ import { buildApp } from '../src/app.js'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { createLocalProject } from '../src/local-project.js'
+import { createWorkTask } from '../src/work-tasks.js'
+import { relationalStoreFor } from '../src/backends/relational-store.js'
 
 const dirs: string[] = []
 const handles: Db[] = []
@@ -138,6 +140,121 @@ describe('会话归属接口', () => {
     expect(after.space_id).toBeNull()
     expect(after.environment).toBe('none')
     expect(after.device_id).toBeNull()
+  })
+
+  it('已有项目任务的会话不能切到云空间或其他项目', async () => {
+    const { app, db, dir } = makeApp()
+    await app.ready()
+    const projectRoot = join(dir, 'bound-project')
+    mkdirSync(projectRoot)
+    const project = createLocalProject(db, 'c1', 'u1', {
+      path: projectRoot,
+      rootRealPath: projectRoot,
+      deviceId: 'dev_test',
+    }).project
+    const otherRoot = join(dir, 'other-project')
+    mkdirSync(otherRoot)
+    const other = createLocalProject(db, 'c1', 'u1', {
+      path: otherRoot,
+      rootRealPath: otherRoot,
+      deviceId: 'dev_test',
+    }).project
+    const sessionId = await createSession(app)
+
+    const assigned = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/space?as=u1`,
+      payload: { spaceKind: 'local', spaceId: project.id },
+    })
+    expect(assigned.statusCode).toBe(200)
+    await createWorkTask(relationalStoreFor(db), {
+      companyId: 'c1',
+      userId: 'u1',
+      sessionId,
+      projectId: project.id,
+      deviceId: 'dev_test',
+      title: '绑定项目的任务',
+      goal: '验证会话不能脱离项目',
+      environment: 'local',
+      permissionMode: 'smart',
+    })
+
+    const toCloud = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/space?as=u1`,
+      payload: { spaceKind: 'cloud' },
+    })
+    expect(toCloud.statusCode).toBe(409)
+    expect(toCloud.body).toContain('请新建对话')
+
+    const runtimeToCloud = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      payload: { target: 'cloud' },
+    })
+    expect(runtimeToCloud.statusCode).toBe(409)
+    expect(runtimeToCloud.body).toContain('请新建对话')
+
+    const toOther = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/space?as=u1`,
+      payload: { spaceKind: 'local', spaceId: other.id },
+    })
+    expect(toOther.statusCode).toBe(409)
+
+    const sameProject = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/space?as=u1`,
+      payload: { spaceKind: 'local', spaceId: project.id },
+    })
+    expect(sameProject.statusCode).toBe(200)
+    const row = db.prepare('SELECT space_kind, space_id FROM chat_sessions WHERE id = ?').get(sessionId) as {
+      space_kind: string
+      space_id: string | null
+    }
+    expect(row.space_kind).toBe('local')
+    expect(row.space_id).toBe(project.id)
+  })
+
+  it('项目里的历史任务没带 project_id 时也不能把会话移出项目', async () => {
+    const { app, db, dir } = makeApp()
+    await app.ready()
+    const projectRoot = join(dir, 'legacy-project')
+    mkdirSync(projectRoot)
+    const project = createLocalProject(db, 'c1', 'u1', {
+      path: projectRoot,
+      rootRealPath: projectRoot,
+      deviceId: 'dev_test',
+    }).project
+    const sessionId = await createSession(app)
+    const assigned = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/space?as=u1`,
+      payload: { spaceKind: 'local', spaceId: project.id },
+    })
+    expect(assigned.statusCode).toBe(200)
+    db.prepare(
+      `UPDATE chat_sessions SET project_mode = 'task', environment = 'local', device_id = ? WHERE id = ?`,
+    ).run('dev_test', sessionId)
+    await createWorkTask(relationalStoreFor(db), {
+      companyId: 'c1',
+      userId: 'u1',
+      sessionId,
+      projectId: null,
+      deviceId: 'dev_test',
+      title: '历史任务没带项目',
+      goal: '验证会话仍被项目锁定',
+      environment: 'local',
+      permissionMode: 'smart',
+    })
+
+    const toCloud = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/space?as=u1`,
+      payload: { spaceKind: 'cloud' },
+    })
+    expect(toCloud.statusCode).toBe(409)
+    expect(toCloud.body).toContain('请新建对话')
   })
 
   it('拒绝不存在的项目和不存在的会话', async () => {

@@ -6,6 +6,7 @@ import type { ServerDeps } from './deps.js'
 import { callSpeech } from './llm.js'
 import { resolveModelForPurpose } from './model-registry.js'
 import { resolveVoiceProfile } from './voice-profile.js'
+import { relationalStoreFor } from './backends/relational-store.js'
 import { toDingTalkVoice } from './voice-audio.js'
 import { voiceReplyTextOf } from './voice-text.js'
 import { sendDingTalkVoiceToUser } from './dingtalk-outbound.js'
@@ -23,7 +24,7 @@ export async function sendDingTalkVoiceReply(
   userId: string,
   text: string,
 ): Promise<DingTalkVoiceReplyResult> {
-  const profile = resolveVoiceProfile(deps.db, companyId, userId)
+  const profile = await resolveVoiceProfile(relationalStoreFor(deps.db), companyId, userId)
   if (!profile.enabled) return { sent: false, reason: 'disabled' }
   const model = resolveModelForPurpose(deps.db, companyId, 'tts.default')
   if (!model) return { sent: false, reason: 'no-tts' }

@@ -1213,7 +1213,7 @@ async function tick(db: Db, config: KbPipelineConfig): Promise<void> {
       `UPDATE kb_ingest_jobs
           SET status = 'running', attempts = attempts + 1, locked_at = ?, heartbeat_at = ?, locked_by = ?, updated_at = ?
         WHERE id = ? AND (status = 'pending' OR (status = 'running' AND COALESCE(heartbeat_at, updated_at) < ?))`,
-    ).run(lock, now, lock, now, job.id, stale)
+    ).run(now, now, lock, now, job.id, stale)
     if (Number(claim.changes ?? 0) === 0) return
     await runIngestJob(db, config, { ...job, status: 'running', attempts: Number(job.attempts) + 1 })
   } finally {

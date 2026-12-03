@@ -8,6 +8,7 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { createLocalProject } from '../src/local-project.js'
 import { createWorkTask } from '../src/work-tasks.js'
+import { relationalStoreFor } from '../src/backends/relational-store.js'
 
 const dirs: string[] = []
 const handles: Db[] = []
@@ -258,7 +259,7 @@ describe('会话执行位置接口', () => {
     const { app, db } = makeApp()
     await app.ready()
     const sessionId = await createSession(app)
-    createWorkTask(db, {
+    await createWorkTask(relationalStoreFor(db), {
       companyId: 'c1',
       userId: 'u1',
       sessionId,

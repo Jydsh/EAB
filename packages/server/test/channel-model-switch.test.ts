@@ -94,9 +94,9 @@ describe('渠道会话模型切换工具', () => {
     expect(result.message).toContain('已经在使用')
   })
 
-  it('持久写只更新当前公司、当前用户的当前会话', () => {
+  it('持久写只更新当前公司、当前用户的当前会话', async () => {
     const db = testDb()
-    updateConversationModelPreference(db, {
+    await updateConversationModelPreference({ db }, {
       companyId: 'c1',
       userId: 'u1',
       sessionId: 's1',
@@ -106,14 +106,14 @@ describe('渠道会话模型切换工具', () => {
       (db.prepare("SELECT model_id FROM chat_sessions WHERE id = 's1'").get() as { model_id: string }).model_id,
     ).toBe('plugin:our-free-model:mimo-v2.6-pro-free')
 
-    expect(() =>
-      updateConversationModelPreference(db, {
+    await expect(
+      updateConversationModelPreference({ db }, {
         companyId: 'c1',
         userId: 'u2',
         sessionId: 's1',
         modelId: null,
       }),
-    ).toThrow(/当前会话不存在或已失效/)
+    ).rejects.toThrow(/当前会话不存在或已失效/)
   })
 
   it('只有渠道工具在提示里时，系统提示才要求调用 switch_chat_model', () => {

@@ -7,6 +7,7 @@
  */
 import { cancelChatRun, activeChatRuns } from './chat-runs.js'
 import type { Db } from '@eab/storage'
+import { relationalStoreFor } from './backends/relational-store.js'
 import {
   getWorkTask,
   markWorkTaskCancelled,
@@ -18,50 +19,52 @@ type StopIntent = 'pause' | 'cancel'
 
 const stopIntents = new Map<string, StopIntent>()
 
-export function requestWorkTaskPause(
+export async function requestWorkTaskPause(
   db: Db,
   companyId: string,
   userId: string,
   taskId: string,
   reason = '用户暂停了任务',
-): WorkTask {
-  const task = getWorkTask(db, companyId, userId, taskId)
+): Promise<WorkTask> {
+  const store = relationalStoreFor(db)
+  const task = await getWorkTask(store, companyId, userId, taskId)
   if (!task.activeChatRunId) {
     // 非流式回合没有注册 chat run；任务仍处于 running/planning 时把意图留到收尾消费，
     // 避免 API 先写 paused、回合随后又写 completed。
     if (task.status === 'running' || task.status === 'planning') {
       stopIntents.set(taskId, 'pause')
     }
-    return markWorkTaskPaused(db, taskId, reason)
+    return markWorkTaskPaused(store, taskId, reason)
   }
   stopIntents.set(taskId, 'pause')
   const stopped = cancelChatRun(task.activeChatRunId, { companyId, userId })
   if (!stopped) {
     stopIntents.delete(taskId)
-    return markWorkTaskPaused(db, taskId, reason)
+    return markWorkTaskPaused(store, taskId, reason)
   }
   return task
 }
 
-export function requestWorkTaskCancel(
+export async function requestWorkTaskCancel(
   db: Db,
   companyId: string,
   userId: string,
   taskId: string,
   reason = '用户取消了任务',
-): WorkTask {
-  const task = getWorkTask(db, companyId, userId, taskId)
+): Promise<WorkTask> {
+  const store = relationalStoreFor(db)
+  const task = await getWorkTask(store, companyId, userId, taskId)
   if (!task.activeChatRunId) {
     if (task.status === 'running' || task.status === 'planning') {
       stopIntents.set(taskId, 'cancel')
     }
-    return markWorkTaskCancelled(db, taskId, reason)
+    return markWorkTaskCancelled(store, taskId, reason)
   }
   stopIntents.set(taskId, 'cancel')
   const stopped = cancelChatRun(task.activeChatRunId, { companyId, userId })
   if (!stopped) {
     stopIntents.delete(taskId)
-    return markWorkTaskCancelled(db, taskId, reason)
+    return markWorkTaskCancelled(store, taskId, reason)
   }
   return task
 }

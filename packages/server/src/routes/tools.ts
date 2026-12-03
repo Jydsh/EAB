@@ -90,6 +90,7 @@ import {
   type AgentPlanStepInput,
   type AgentPlanStepStatus,
 } from '../agent-plan.js'
+import { relationalStoreFor } from '../backends/relational-store.js'
 import type { AgentTeamStore } from '../agent-team.js'
 import {
   MEMORY_TYPE_LABELS,
@@ -646,7 +647,7 @@ export const TOOLS: readonly ToolDef[] = [
     id: 'browser',
     name: '内置浏览器',
     description:
-      '浏览器工具。桌面端会直接操作用户右侧已打开的浏览器标签页：action=list 先列出所有标签页及当前页；action=snapshot 不传 pageId 读取当前标签页标题、正文和可点击元素 ref；action=activate 切换标签页；action=open 在右侧新建标签并返回正文；action=click 按 ref 点链接/普通按钮；action=type 只在搜索框/文本框输入；action=scroll / back / forward / reload / navigate 操作当前页；action=screenshot 截图到个人云空间；action=close 关闭标签。用户说“这个网页/右侧页面/当前标签”时，先 list 或 snapshot，不要用 web.fetch 猜正文。不能提交表单、登录、上传下载、支付或执行任意脚本。网页端无桌面连接时回退服务端无头浏览器，除 open 外的动作要传 pageId；只看静态正文优先用 web.fetch。',
+      '浏览器工具。桌面端会直接操作用户右侧已打开的浏览器标签页：action=list 先列出所有标签页及当前页；action=snapshot 不传 pageId 读取当前标签页标题、正文和可点击元素 ref；action=activate 切换标签页；action=open 在右侧新建标签并返回正文；action=click 按 ref 点链接、普通按钮或搜索按钮；action=type 在搜索框/文本框输入；action=press 对当前焦点或指定 ref 按键，搜索框输入后按 Enter 即可提交搜索；action=scroll / back / forward / reload / navigate 操作当前页；action=screenshot 截图到个人云空间；action=close 关闭标签。用户说“这个网页/右侧页面/当前标签”时，先 list 或 snapshot，不要用 web.fetch 猜正文。允许搜索表单提交；登录、支付、上传下载、删除发布等敏感表单仍需用户手动确认或操作，不能执行任意脚本。网页端无桌面连接时回退服务端无头浏览器，除 open 外的动作要传 pageId；只看静态正文优先用 web.fetch。',
     scope: SC.AGENT_TOOL_INVOKE,
     dangerous: false,
     concurrency: 'write',
@@ -657,13 +658,17 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       action: {
         type: 'string',
-        description: 'list / snapshot / activate / open / click / type / scroll / back / forward / reload / navigate / screenshot / close',
+        description: 'list / snapshot / activate / open / click / type / press / scroll / back / forward / reload / navigate / screenshot / close',
         required: true,
       },
       url: { type: 'string', description: 'action=open / navigate 时要打开的完整 http/https 链接' },
       pageId: { type: 'string', description: '目标标签页 id；桌面端省略时作用于当前标签页，网页端除 open 外必传' },
-      ref: { type: 'string', description: 'snapshot 返回的元素引用，如 e1' },
+      ref: { type: 'string', description: 'snapshot 返回的元素引用，如 e1；action=press 可传要聚焦的元素' },
       text: { type: 'string', description: 'action=type 时要输入的文字，最多 500 字' },
+      key: {
+        type: 'string',
+        description: 'action=press 时要按的键：Enter / Tab / Escape / Backspace / Delete / ArrowUp / ArrowDown / ArrowLeft / ArrowRight / Home / End / PageUp / PageDown',
+      },
       direction: { type: 'string', description: 'action=scroll 方向：down（默认）/ up' },
       fullPage: { type: 'boolean', description: 'action=screenshot 是否截整页，默认 false' },
     },
@@ -699,6 +704,50 @@ export const TOOLS: readonly ToolDef[] = [
       tailLines: { type: 'number', description: 'action=read/snapshot 返回最近多少行，默认 80，最多 400' },
     },
   },
+  {
+    id: 'computer',
+    name: '电脑接管',
+    description:
+      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用，且用户必须在设置 → 客户端开启“电脑接管”。action=status 检查授权并返回显示器、光标、前台窗口和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter）；action=clipboardRead / clipboardWrite 读写剪贴板；action=move 移动鼠标。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    concurrency: 'write',
+    // 是否执行由桌面端的“电脑接管”授权开关决定；服务端不再叠加逐次审批，
+    // 否则一次连续点击/输入会被审批卡切成十几次，无法完成接管任务。
+    approval: 'never',
+    lockKey: (_deps, actor, args) =>
+      `computer:${actor.subject.companyId}:${actor.subject.userId}:${String(args.action ?? 'status').slice(0, 32)}`,
+    input: {
+      action: {
+        type: 'string',
+        description: 'status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move',
+        required: true,
+      },
+      x: { type: 'number', description: '鼠标横坐标（截图像素），click/scroll/move 使用' },
+      y: { type: 'number', description: '鼠标纵坐标（截图像素），click/scroll/move 使用' },
+      fromX: { type: 'number', description: 'action=drag 起点横坐标' },
+      fromY: { type: 'number', description: 'action=drag 起点纵坐标' },
+      toX: { type: 'number', description: 'action=drag 终点横坐标' },
+      toY: { type: 'number', description: 'action=drag 终点纵坐标' },
+      windowId: { type: 'number', description: 'action=focus/window 的目标窗口 id，来自 windows 返回' },
+      window: { type: 'string', description: 'action=focus/window 的目标窗口标题或进程名片段' },
+      pid: { type: 'number', description: 'action=focus/window 的目标进程 id' },
+      state: { type: 'string', description: 'action=window 的状态：minimize / maximize / restore / close' },
+      target: { type: 'string', description: 'action=launch 要启动的 exe、文件、文件夹或网址' },
+      arguments: { type: 'string', description: 'action=launch 传给程序的命令行参数' },
+      cwd: { type: 'string', description: 'action=launch 的工作目录' },
+      button: { type: 'string', description: 'action=click 按钮：left（默认）/ right / middle' },
+      count: { type: 'number', description: 'action=click 点击次数：1（默认）/ 2 双击 / 3 三击' },
+      key: { type: 'string', description: 'action=key 按键或组合，如 enter、ctrl+s、alt+tab、win' },
+      text: { type: 'string', description: 'action=type 要输入的文字；action=clipboardWrite 要写入的文本' },
+      enter: { type: 'boolean', description: 'action=type 输入后是否按回车，默认 false' },
+      delta: { type: 'number', description: 'action=scroll 滚轮格数，正数向上、负数向下，默认 3' },
+      displayId: { type: 'number', description: 'action=screenshot/observe 要截取的显示器 id，来自 status 的 displays；省略截主屏' },
+      maxDimension: { type: 'number', description: 'action=screenshot 截图最长边像素，默认 2560，范围 960–3840' },
+      observe: { type: 'boolean', description: '任意动作执行后是否自动截屏确认结果；返回 screenshot 文件，默认 false' },
+    },
+  },
+
   {
     id: 'plan.write',
     name: '写任务计划',
@@ -2413,6 +2462,7 @@ export function toolSpecsForAgent(
   if (route.weather) routedIds.push(...CAPABILITY_TOOL_GROUPS.weather)
   if (route.web) routedIds.push(...CAPABILITY_TOOL_GROUPS.web)
   if (route.browser) routedIds.push(...CAPABILITY_TOOL_GROUPS.browser)
+  if (route.computer) routedIds.push(...CAPABILITY_TOOL_GROUPS.computer)
   if (route.memoryRule) routedIds.push(...CAPABILITY_TOOL_GROUPS.memoryRule)
   if (route.content) routedIds.push(...CAPABILITY_TOOL_GROUPS.content)
   if (route.video) routedIds.push(...CAPABILITY_TOOL_GROUPS.video)
@@ -2652,6 +2702,7 @@ export function toolSpecsForActor(
       !tool.dangerous &&
       // 本机终端只存在于 EAB 桌面客户端；网页端连“可见工具”都不应该有。
       (tool.id !== 'terminal' || options.desktopOrigin === true) &&
+      (tool.id !== 'computer' || options.desktopOrigin === true) &&
       toolAllowedForRoles(roleAccess.get(tool.id), actor.subject.roles ?? []) &&
       actor.subject.scopes.has(tool.scope) &&
       toolAllowedInSpace(tool.id, space),
@@ -2933,7 +2984,7 @@ export async function executeTool(
   let toolErrorClass: string | null = null
   const toolTraceId = context.runtimeTraceId ?? context.traceId
   const toolSpanId = toolTraceId
-    ? startSpan(deps.db, {
+    ? await startSpan(relationalStoreFor(deps.db), {
         traceId: toolTraceId,
         parentSpanId: context.traceParentId ?? null,
         runId: context.traceId ?? null,
@@ -3002,7 +3053,7 @@ export async function executeTool(
       if (!context.sessionId || context.sessionId.startsWith('agent:')) {
         throw new EabError(EC.VALIDATION, '任务计划只能由主 Agent 在用户对话会话内维护')
       }
-      result = writeAgentPlan(deps.db, {
+      result = await writeAgentPlan(relationalStoreFor(deps.db), {
         companyId: actor.subject.companyId,
         userId: actor.person.id,
         sessionId: context.sessionId,
@@ -3022,7 +3073,7 @@ export async function executeTool(
       if (!['pending', 'running', 'done', 'failed', 'skipped'].includes(status)) {
         throw new EabError(EC.VALIDATION, `计划步骤状态不合法: ${status || '空'}`)
       }
-      result = updateAgentPlanStep(deps.db, {
+      result = await updateAgentPlanStep(relationalStoreFor(deps.db), {
         companyId: actor.subject.companyId,
         userId: actor.person.id,
         sessionId: context.sessionId,
@@ -3152,14 +3203,14 @@ export async function executeTool(
         },
       }
       const browserPolicy = browserNetworkSettingsView()
-      const desktopDeviceId = deps.desktopBridge?.resolveOnlineDevice(
+      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
         actor.subject.companyId,
         actor.person.id,
         context.desktopDeviceId,
       )
       const desktopAction = String(args.action ?? '').trim()
       const desktopBrowserActions = new Set([
-        'open', 'snapshot', 'list', 'activate', 'click', 'type', 'scroll',
+        'open', 'snapshot', 'list', 'activate', 'click', 'type', 'press', 'scroll',
         'back', 'forward', 'reload', 'navigate', 'screenshot', 'close',
       ])
       if (desktopDeviceId && desktopBrowserActions.has(desktopAction)) {
@@ -3185,6 +3236,7 @@ export async function executeTool(
             pageId: args.pageId === undefined ? undefined : String(args.pageId),
             ref: args.ref === undefined ? undefined : String(args.ref),
             text: args.text === undefined ? undefined : String(args.text),
+            key: args.key === undefined ? undefined : String(args.key),
             direction: args.direction === 'up' ? 'up' : 'down',
           },
           30_000,
@@ -3256,6 +3308,7 @@ export async function executeTool(
           pageId: args.pageId === undefined ? undefined : String(args.pageId),
           ref: args.ref === undefined ? undefined : String(args.ref),
           text: args.text === undefined ? undefined : String(args.text),
+          key: args.key === undefined ? undefined : String(args.key),
           direction: args.direction === 'up' ? 'up' : 'down',
           fullPage: args.fullPage === true,
         },
@@ -3294,8 +3347,103 @@ export async function executeTool(
       }
       break
     }
+    case 'computer': {
+      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!desktopDeviceId) {
+        throw new EabError(EC.CONFLICT, '桌面端电脑接管未连接', {
+          hint: '电脑接管运行在 EAB 桌面客户端里；请打开桌面端并保持登录后重试。',
+        })
+      }
+      const action = String(args.action ?? 'status').trim()
+      const allowed = new Set([
+        'status', 'screenshot', 'windows', 'focus', 'window', 'launch',
+        'click', 'drag', 'scroll', 'type', 'key', 'clipboardRead', 'clipboardWrite', 'move',
+      ])
+      if (!allowed.has(action)) throw new EabError(EC.VALIDATION, `不支持的电脑接管操作：${action}`)
+      if (action === 'launch' && !String(args.target ?? '').trim()) {
+        throw new EabError(EC.VALIDATION, 'action=launch 需要 target')
+      }
+      if (action === 'type' && args.text === undefined) {
+        throw new EabError(EC.VALIDATION, 'action=type 需要 text')
+      }
+      if (action === 'key' && !String(args.key ?? '').trim()) {
+        throw new EabError(EC.VALIDATION, 'action=key 需要 key')
+      }
+      if (action === 'window' && !String(args.state ?? '').trim()) {
+        throw new EabError(EC.VALIDATION, 'action=window 需要 state')
+      }
+      const numeric = (value: unknown): number | undefined => {
+        if (value === undefined || value === null || value === '') return undefined
+        const parsed = Number(value)
+        return Number.isFinite(parsed) ? parsed : undefined
+      }
+      const payloadArgs: Record<string, unknown> = {
+        action,
+        sessionId: context.sessionId ? String(context.sessionId) : '',
+        x: numeric(args.x),
+        y: numeric(args.y),
+        fromX: numeric(args.fromX),
+        fromY: numeric(args.fromY),
+        toX: numeric(args.toX),
+        toY: numeric(args.toY),
+        windowId: numeric(args.windowId),
+        pid: numeric(args.pid),
+        count: numeric(args.count),
+        delta: numeric(args.delta),
+        window: args.window === undefined ? undefined : String(args.window).slice(0, 200),
+        state: args.state === undefined ? undefined : String(args.state),
+        target: args.target === undefined ? undefined : String(args.target).slice(0, 500),
+        arguments: args.arguments === undefined ? undefined : String(args.arguments).slice(0, 2000),
+        cwd: args.cwd === undefined ? undefined : String(args.cwd).slice(0, 500),
+        button: args.button === undefined ? undefined : String(args.button),
+        key: args.key === undefined ? undefined : String(args.key).slice(0, 120),
+        text: args.text === undefined ? undefined : String(args.text).slice(0, 10_000),
+        enter: args.enter === true,
+        displayId: numeric(args.displayId),
+        maxDimension: numeric(args.maxDimension),
+        observe: args.observe === true,
+      }
+      const raw = await deps.desktopBridge!.computerCall<Record<string, unknown>>(
+        actor.subject.companyId,
+        actor.person.id,
+        desktopDeviceId,
+        payloadArgs,
+        30_000,
+      )
+      const payload = { ...raw }
+      let screenshot: { fileId: string; name: string; relPath: string; size: number; mime: string } | null = null
+      if (typeof payload.screenshotBase64 === 'string' && payload.screenshotBase64) {
+        const buffer = Buffer.from(payload.screenshotBase64, 'base64')
+        const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+        const saved = saveUserWorkspaceFile(deps, actor, {
+          relPath: `电脑截图-${stamp}.png`,
+          buffer,
+          mime: 'image/png',
+          channel: context.channel,
+        })
+        screenshot = {
+          fileId: saved.id,
+          name: saved.name,
+          relPath: saved.relPath,
+          size: saved.size,
+          mime: saved.mime ?? 'image/png',
+        }
+      }
+      delete payload.screenshotBase64
+      result = {
+        ...payload,
+        screenshot,
+        surface: 'desktop',
+        deviceId: desktopDeviceId,
+      }
+      break
+    }
     case 'terminal': {
-      const desktopDeviceId = deps.desktopBridge?.resolveOnlineDevice(
+      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
         actor.subject.companyId,
         actor.person.id,
         context.desktopDeviceId,
@@ -6281,7 +6429,7 @@ export async function executeTool(
     release?.()
     toolRelease?.()
     recordToolRun(tool.id, Date.now() - startedAt, toolStatus, lockWaitMs)
-    endSpan(deps.db, toolSpanId, {
+    await endSpan(relationalStoreFor(deps.db), toolSpanId, {
       status: toolStatus === 'ok' ? 'ok' : 'error',
       errorClass: toolErrorClass,
     })

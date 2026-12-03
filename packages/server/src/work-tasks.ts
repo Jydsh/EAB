@@ -7,7 +7,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { EabError, EC } from '@eab/domain'
-import { withTransaction, type Db } from '@eab/storage'
+import { type RelationalStore } from './backends/relational-store.js'
 
 export type WorkTaskStatus =
   | 'draft'
@@ -319,6 +319,24 @@ function text(value: unknown, max: number): string {
   return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 }
 
+/** PG BIGINT 会以字符串返回，读模型统一在这里收口。 */
+function num(value: unknown): number {
+  return Number(value) || 0
+}
+
+function numOrNull(value: unknown): number | null {
+  return value === null || value === undefined ? null : num(value)
+}
+
+async function firstRow<T>(
+  store: RelationalStore,
+  sql: string,
+  params: readonly unknown[] = [],
+): Promise<T | undefined> {
+  const rows = await store.query<T>(sql, params)
+  return rows[0]
+}
+
 function parseJson<T>(raw: string, fallback: T): T {
   try {
     const value = JSON.parse(raw || 'null')
@@ -360,9 +378,9 @@ function taskFromRow(row: TaskRow): WorkTask {
     resultSummary: row.result_summary,
     result: parseJson<Record<string, unknown>>(row.result_json, {}),
     eventSeq: Number(row.event_seq) || 0,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    completedAt: row.completed_at,
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    completedAt: numOrNull(row.completed_at),
   }
 }
 
@@ -370,13 +388,13 @@ function runFromRow(row: RunRow): WorkTaskRun {
   return {
     id: row.id,
     taskId: row.task_id,
-    attempt: row.attempt,
+    attempt: num(row.attempt),
     status: row.status,
     chatRunId: row.chat_run_id,
     chatMessageId: row.chat_message_id,
     modelId: row.model_id,
-    startedAt: row.started_at,
-    finishedAt: row.finished_at,
+    startedAt: num(row.started_at),
+    finishedAt: numOrNull(row.finished_at),
     stopReason: row.stop_reason,
     budget: parseJson<Record<string, unknown>>(row.budget_json, {}),
     checkpoint: parseJson<Record<string, unknown>>(row.checkpoint_json, {}),
@@ -388,10 +406,10 @@ function eventFromRow(row: EventRow): WorkTaskEvent {
     id: row.id,
     taskId: row.task_id,
     runId: row.run_id,
-    seq: row.seq,
+    seq: num(row.seq),
     type: row.type,
     payload: parseJson<Record<string, unknown>>(row.payload_json, {}),
-    createdAt: row.created_at,
+    createdAt: num(row.created_at),
   }
 }
 
@@ -399,19 +417,19 @@ function artifactFromRow(row: ArtifactRow): WorkTaskArtifact {
   return {
     id: row.id,
     taskId: row.task_id,
-    stepSeq: row.step_seq,
+    stepSeq: numOrNull(row.step_seq),
     kind: row.kind,
     fileId: row.file_id,
     relPath: row.rel_path,
     name: row.name,
     mime: row.mime,
-    sizeBytes: Number(row.size_bytes) || 0,
+    sizeBytes: num(row.size_bytes),
     sha256: row.sha256,
     preview: parseJson<Record<string, unknown>>(row.preview_json, {}),
     status: row.status,
     sourceTool: row.source_tool,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
   }
 }
 
@@ -421,11 +439,11 @@ function planFromRows(plan: PlanRow, steps: PlanStepRow[]): WorkTaskPlan {
     planKey: plan.plan_key,
     title: plan.title,
     status: plan.status,
-    version: plan.version,
+    version: num(plan.version),
     taskId: plan.task_id,
     steps: steps.map((step) => ({
       id: step.id,
-      seq: step.seq,
+      seq: num(step.seq),
       title: step.title,
       detail: step.detail,
       owner: step.owner,
@@ -434,46 +452,52 @@ function planFromRows(plan: PlanRow, steps: PlanStepRow[]): WorkTaskPlan {
       note: step.note,
       acceptance: step.acceptance || '',
       artifactIds: parseStringArray(step.artifact_ids_json),
-      updatedAt: step.updated_at,
+      updatedAt: num(step.updated_at),
     })),
   }
 }
 
-function readPlan(db: Db, planId: string | null): WorkTaskPlan | null {
+async function readPlan(store: RelationalStore, planId: string | null): Promise<WorkTaskPlan | null> {
   if (!planId) return null
-  const row = db.prepare('SELECT * FROM agent_plans WHERE id = ?').get(planId) as unknown as PlanRow | undefined
+  const row = await firstRow<PlanRow>(store, 'SELECT * FROM agent_plans WHERE id = ?', [planId])
   if (!row) return null
-  const steps = db.prepare('SELECT * FROM agent_plan_steps WHERE plan_id = ? ORDER BY seq')
-    .all(planId) as unknown as PlanStepRow[]
+  const steps = await store.query<PlanStepRow>(
+    'SELECT * FROM agent_plan_steps WHERE plan_id = ? ORDER BY seq', [planId],
+  )
   return planFromRows(row, steps)
 }
 
-function readTaskRow(db: Db, companyId: string, userId: string, taskId: string): TaskRow {
-  const row = db.prepare(
+async function readTaskRow(store: RelationalStore, companyId: string, userId: string, taskId: string): Promise<TaskRow> {
+  const row = await firstRow<TaskRow>(
+    store,
     `SELECT * FROM work_tasks
       WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-  ).get(taskId, companyId, userId) as unknown as TaskRow | undefined
+    [taskId, companyId, userId],
+  )
   if (!row) throw new EabError(EC.NOT_FOUND, '工作任务不存在或不属于当前成员')
   return row
 }
 
-function insertEvent(
-  db: Db,
+async function insertEvent(
+  store: RelationalStore,
   taskId: string,
   type: string,
   payload: Record<string, unknown>,
   runId: string | null,
   now: number,
-): WorkTaskEvent {
-  const row = db.prepare(
+): Promise<WorkTaskEvent> {
+  const row = await firstRow<{ event_seq: number | string }>(
+    store,
     'UPDATE work_tasks SET event_seq = event_seq + 1, updated_at = ? WHERE id = ? RETURNING event_seq',
-  ).get(now, taskId) as unknown as { event_seq: number } | undefined
-  const seq = Number(row?.event_seq) || 0
+    [now, taskId],
+  )
+  const seq = num(row?.event_seq)
   const id = `wte_${randomUUID()}`
-  db.prepare(
+  await store.execute(
     `INSERT INTO work_task_events (id, task_id, run_id, seq, type, payload_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, taskId, runId, seq, type, JSON.stringify(payload), now)
+    [id, taskId, runId, seq, type, JSON.stringify(payload), now],
+  )
   return eventFromRow({
     id,
     task_id: taskId,
@@ -510,12 +534,14 @@ function activeStepSeq(plan: WorkTaskPlan | null): number | null {
   return lastDone?.seq ?? null
 }
 
-function hasMissingApproval(db: Db, taskId: string): boolean {
-  const row = db.prepare(
+async function hasMissingApproval(store: RelationalStore, taskId: string): Promise<boolean> {
+  const row = await firstRow<{ n: number | string }>(
+    store,
     `SELECT COUNT(*) AS n FROM approvals
       WHERE work_task_id = ? AND status IN ('pending', 'deferred')`,
-  ).get(taskId) as unknown as { n: number } | undefined
-  return Number(row?.n) > 0
+    [taskId],
+  )
+  return num(row?.n) > 0
 }
 
 function goalNeedsDeliverable(goal: string): boolean {
@@ -615,10 +641,11 @@ function planHasFailure(plan: WorkTaskPlan | null): boolean {
   return Boolean(plan?.steps.some((step) => step.status === 'failed'))
 }
 
-function nextAttempt(db: Db, taskId: string): number {
-  const row = db.prepare('SELECT MAX(attempt) AS n FROM work_task_runs WHERE task_id = ?')
-    .get(taskId) as unknown as { n: number | null } | undefined
-  return (Number(row?.n) || 0) + 1
+async function nextAttempt(store: RelationalStore, taskId: string): Promise<number> {
+  const row = await firstRow<{ n: number | string | null }>(
+    store, 'SELECT MAX(attempt) AS n FROM work_task_runs WHERE task_id = ?', [taskId],
+  )
+  return num(row?.n) + 1
 }
 
 export interface CreateWorkTaskInput {
@@ -640,85 +667,98 @@ export interface CreateWorkTaskInput {
   readonly activate?: boolean
 }
 
-function nextTaskSeq(db: Db, companyId: string, userId: string, sessionId: string): number {
-  const row = db.prepare(
-    `SELECT MAX(task_seq) AS n FROM work_tasks
-      WHERE company_id = ? AND user_id = ? AND session_id = ?`,
-  ).get(companyId, userId, sessionId) as unknown as { n: number | null } | undefined
-  return (Number(row?.n) || 0) + 1
-}
-
-/** 未显式传项目时，从会话的本地项目空间推导，避免新任务再次写成 project_id = null。 */
-function sessionProjectId(
-  db: Db,
+async function nextTaskSeq(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionId: string,
-): string | null {
-  const row = db.prepare(
+): Promise<number> {
+  const row = await firstRow<{ n: number | string | null }>(
+    store,
+    `SELECT MAX(task_seq) AS n FROM work_tasks
+      WHERE company_id = ? AND user_id = ? AND session_id = ?`,
+    [companyId, userId, sessionId],
+  )
+  return num(row?.n) + 1
+}
+
+/** 未显式传项目时，从会话的本地项目空间推导，避免新任务再次写成 project_id = null。 */
+async function sessionProjectId(
+  store: RelationalStore,
+  companyId: string,
+  userId: string,
+  sessionId: string,
+): Promise<string | null> {
+  const row = await firstRow<{ space_kind: string | null; space_id: string | null }>(
+    store,
     `SELECT space_kind, space_id FROM chat_sessions
       WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-  ).get(sessionId, companyId, userId) as
-    { space_kind: string | null; space_id: string | null } | undefined
+    [sessionId, companyId, userId],
+  )
   return row?.space_kind === 'local' && row.space_id ? row.space_id : null
 }
 
-function setSessionActiveTask(
-  db: Db,
+async function setSessionActiveTask(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionId: string,
   taskId: string | null,
   now = Date.now(),
-): void {
-  db.prepare(
+): Promise<void> {
+  await store.execute(
     `UPDATE chat_sessions SET active_task_id = ?, updated_at = ?
       WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-  ).run(taskId, now, sessionId, companyId, userId)
+    [taskId, now, sessionId, companyId, userId],
+  )
 }
 
 /**
  * 一个会话可以有多个任务；当前任务只是“默认接收下一条消息”的那一个。
  * 只有显式新建 / 首次 ensure 才切当前，普通旧消息重试不会把用户正在看的任务切走。
  */
-export function createWorkTask(db: Db, input: CreateWorkTaskInput): WorkTask {
+export async function createWorkTask(
+  store: RelationalStore,
+  input: CreateWorkTaskInput,
+): Promise<WorkTask> {
   const now = Date.now()
   const id = `wt_${randomUUID()}`
   const activate = input.activate !== false
-  return withTransaction(db, () => {
-    const seq = nextTaskSeq(db, input.companyId, input.userId, input.sessionId)
+  return store.transaction(async (tx) => {
+    const seq = await nextTaskSeq(tx, input.companyId, input.userId, input.sessionId)
     const projectId = input.projectId === undefined
-      ? sessionProjectId(db, input.companyId, input.userId, input.sessionId)
+      ? await sessionProjectId(tx, input.companyId, input.userId, input.sessionId)
       : input.projectId
     const dependsOn = [...new Set((input.dependsOn || []).map((item) => text(item, 120)).filter(Boolean))].slice(0, 50)
-    db.prepare(
+    await tx.execute(
       `INSERT INTO work_tasks
         (id, company_id, user_id, session_id, project_id, device_id, parent_task_id,
          task_seq, sort_order, priority, task_role, depends_on_json,
          title, goal, status, environment, permission_mode, acceptance_status,
          acceptance_json, result_summary, result_json, event_seq, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planning', ?, ?, 'pending', '[]', '', '{}', 0, ?, ?)`,
-    ).run(
-      id,
-      input.companyId,
-      input.userId,
-      input.sessionId,
-      projectId,
-      input.deviceId ?? null,
-      input.parentTaskId ?? null,
-      seq,
-      Number.isFinite(Number(input.sortOrder)) ? Number(input.sortOrder) : seq,
-      Number.isFinite(Number(input.priority)) ? Number(input.priority) : 0,
-      text(input.taskRole, 32) || 'work',
-      JSON.stringify(dependsOn),
-      text(input.title, 120) || '新工作任务',
-      text(input.goal, 2_000),
-      input.environment,
-      input.permissionMode,
-      now,
-      now,
+      [
+        id,
+        input.companyId,
+        input.userId,
+        input.sessionId,
+        projectId,
+        input.deviceId ?? null,
+        input.parentTaskId ?? null,
+        seq,
+        Number.isFinite(Number(input.sortOrder)) ? Number(input.sortOrder) : seq,
+        Number.isFinite(Number(input.priority)) ? Number(input.priority) : 0,
+        text(input.taskRole, 32) || 'work',
+        JSON.stringify(dependsOn),
+        text(input.title, 120) || '新工作任务',
+        text(input.goal, 2_000),
+        input.environment,
+        input.permissionMode,
+        now,
+        now,
+      ],
     )
-    insertEvent(db, id, 'task.created', {
+    await insertEvent(tx, id, 'task.created', {
       title: text(input.title, 120) || '新工作任务',
       environment: input.environment,
       permissionMode: input.permissionMode,
@@ -726,47 +766,56 @@ export function createWorkTask(db: Db, input: CreateWorkTaskInput): WorkTask {
       dependsOn,
       taskSeq: seq,
     }, null, now)
-    if (activate) setSessionActiveTask(db, input.companyId, input.userId, input.sessionId, id, now)
-    return taskFromRow(readTaskRow(db, input.companyId, input.userId, id))
+    if (activate) {
+      await setSessionActiveTask(tx, input.companyId, input.userId, input.sessionId, id, now)
+    }
+    return taskFromRow(await readTaskRow(tx, input.companyId, input.userId, id))
   })
 }
 
 /** 首条任务消息落库后创建任务；同一会话重复调用返回当前任务。 */
-export function ensureWorkTask(db: Db, input: CreateWorkTaskInput): WorkTask {
-  const active = getActiveWorkTaskBySession(db, input.companyId, input.userId, input.sessionId)
+export async function ensureWorkTask(
+  store: RelationalStore,
+  input: CreateWorkTaskInput,
+): Promise<WorkTask> {
+  const active = await getActiveWorkTaskBySession(store, input.companyId, input.userId, input.sessionId)
   if (active && !TERMINAL_STATUSES.has(active.status)) {
     if (!active.goal && input.goal) {
       // 「+ 新任务」先建空目标任务，用户下一条消息才真正定义它：补目标，顺手把占位标题换成首行需求。
       const nextTitle = (!active.title || active.title === '新工作任务')
         ? text(input.title, 120) || active.title
         : active.title
-      db.prepare('UPDATE work_tasks SET goal = ?, title = ?, updated_at = ? WHERE id = ?')
-        .run(text(input.goal, 2_000), nextTitle, Date.now(), active.id)
-      return taskFromRow(readTaskRow(db, input.companyId, input.userId, active.id))
+      await store.execute(
+        'UPDATE work_tasks SET goal = ?, title = ?, updated_at = ? WHERE id = ?',
+        [text(input.goal, 2_000), nextTitle, Date.now(), active.id],
+      )
+      return taskFromRow(await readTaskRow(store, input.companyId, input.userId, active.id))
     }
     return active
   }
   // 已完成 / 失败 / 取消的任务不承接新需求；下一次任务消息新建任务。
   // 旧库可能没有 active_task_id 或任务是手工创建的：取最近一个未结束任务承接当前消息。
-  const latest = db.prepare(
+  const latest = await firstRow<TaskRow>(
+    store,
     `SELECT * FROM work_tasks
       WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL
         AND status NOT IN ('completed', 'failed', 'cancelled')
       ORDER BY updated_at DESC, created_at DESC LIMIT 1`,
-  ).get(input.companyId, input.userId, input.sessionId) as unknown as TaskRow | undefined
+    [input.companyId, input.userId, input.sessionId],
+  )
   if (latest) {
-    setSessionActiveTask(db, input.companyId, input.userId, input.sessionId, latest.id)
+    await setSessionActiveTask(store, input.companyId, input.userId, input.sessionId, latest.id, Date.now())
     return taskFromRow(latest)
   }
-  return createWorkTask(db, { ...input, activate: true })
+  return createWorkTask(store, { ...input, activate: true })
 }
 
 /**
  * 切换执行位置时只改仍在运行中的当前任务；已完成任务保留原环境作为历史。
  * 返回被更新的任务，没有可更新任务时返回 null。
  */
-export function updateActiveWorkTaskRuntime(
-  db: Db,
+export async function updateActiveWorkTaskRuntime(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionId: string,
@@ -775,86 +824,93 @@ export function updateActiveWorkTaskRuntime(
     deviceId?: string | null
     projectId?: string | null
   },
-): WorkTask | null {
-  const active = getActiveWorkTaskBySession(db, companyId, userId, sessionId)
+): Promise<WorkTask | null> {
+  const active = await getActiveWorkTaskBySession(store, companyId, userId, sessionId)
   if (!active || TERMINAL_STATUSES.has(active.status)) return null
   const now = Date.now()
-  withTransaction(db, () => {
-    db.prepare(
+  await store.transaction(async (tx) => {
+    await tx.execute(
       `UPDATE work_tasks
           SET environment = ?, device_id = ?, project_id = ?, updated_at = ?
         WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-    ).run(
-      input.environment,
-      input.deviceId ?? null,
-      input.projectId ?? null,
-      now,
-      active.id,
-      companyId,
-      userId,
+      [
+        input.environment,
+        input.deviceId ?? null,
+        input.projectId ?? null,
+        now,
+        active.id,
+        companyId,
+        userId,
+      ],
     )
-    insertEvent(db, active.id, 'task.runtime', {
+    await insertEvent(tx, active.id, 'task.runtime', {
       environment: input.environment,
       deviceId: input.deviceId ?? null,
       projectId: input.projectId ?? null,
     }, null, now)
   })
-  return taskFromRow(readTaskRow(db, companyId, userId, active.id))
+  return taskFromRow(await readTaskRow(store, companyId, userId, active.id))
 }
 
-export function getWorkTask(
-  db: Db,
+export async function getWorkTask(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   taskId: string,
-): WorkTask {
-  return taskFromRow(readTaskRow(db, companyId, userId, taskId))
+): Promise<WorkTask> {
+  return taskFromRow(await readTaskRow(store, companyId, userId, taskId))
 }
 
-export function getActiveWorkTaskBySession(
-  db: Db,
+export async function getActiveWorkTaskBySession(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionId: string,
-): WorkTask | null {
-  const session = db.prepare(
+): Promise<WorkTask | null> {
+  const session = await firstRow<{ active_task_id: string | null }>(
+    store,
     `SELECT active_task_id FROM chat_sessions
       WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-  ).get(sessionId, companyId, userId) as { active_task_id: string | null } | undefined
+    [sessionId, companyId, userId],
+  )
   if (session?.active_task_id) {
-    const active = db.prepare(
+    const active = await firstRow<TaskRow>(
+      store,
       `SELECT * FROM work_tasks
         WHERE id = ? AND company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL`,
-    ).get(session.active_task_id, companyId, userId, sessionId) as unknown as TaskRow | undefined
+      [session.active_task_id, companyId, userId, sessionId],
+    )
     if (active) return taskFromRow(active)
   }
-  const row = db.prepare(
+  const row = await firstRow<TaskRow>(
+    store,
     `SELECT * FROM work_tasks
       WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL
       ORDER BY updated_at DESC, created_at DESC LIMIT 1`,
-  ).get(companyId, userId, sessionId) as unknown as TaskRow | undefined
+    [companyId, userId, sessionId],
+  )
   return row ? taskFromRow(row) : null
 }
 
 /** 兼容旧调用：按会话取当前任务，不再假设一个会话只有一个任务。 */
-export function getWorkTaskBySession(
-  db: Db,
+export async function getWorkTaskBySession(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionId: string,
-): WorkTask | null {
-  return getActiveWorkTaskBySession(db, companyId, userId, sessionId)
+): Promise<WorkTask | null> {
+  return getActiveWorkTaskBySession(store, companyId, userId, sessionId)
 }
 
 /** 切换会话当前任务；只改 active_task_id，不触碰任务状态和运行。 */
-export function activateWorkTask(
-  db: Db,
+export async function activateWorkTask(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   taskId: string,
-): WorkTask {
-  const task = getWorkTask(db, companyId, userId, taskId)
-  setSessionActiveTask(db, companyId, userId, task.sessionId, taskId)
+): Promise<WorkTask> {
+  const task = await getWorkTask(store, companyId, userId, taskId)
+  await setSessionActiveTask(store, companyId, userId, task.sessionId, taskId, Date.now())
   return task
 }
 
@@ -866,19 +922,23 @@ export type WorkTaskListItem = WorkTask & {
 }
 
 /** 会话内任务清单。按 sort_order / task_seq 排，保证同一项目的任务顺序稳定。 */
-export function listWorkTasksBySession(
-  db: Db,
+export async function listWorkTasksBySession(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionId: string,
   options: { limit?: number; offset?: number; query?: string } = {},
-): WorkTaskListItem[] {
+): Promise<WorkTaskListItem[]> {
   const limit = Math.min(Math.max(Number(options.limit) || 200, 1), 500)
   const offset = Math.max(Number(options.offset) || 0, 0)
   const queryText = String(options.query ?? '').trim().slice(0, 120)
   const search = queryText ? 'AND (t.title LIKE ? OR t.goal LIKE ?)' : ''
   const searchParams = queryText ? [`%${queryText}%`, `%${queryText}%`] : []
-  const rows = db.prepare(
+  const rows = await store.query<TaskRow & {
+    step_total: number
+    step_done: number
+    artifact_count: number
+  }>(
     `SELECT t.*,
        COALESCE((SELECT COUNT(*) FROM agent_plan_steps s WHERE s.plan_id = t.plan_id), 0) AS step_total,
        COALESCE((SELECT COUNT(*) FROM agent_plan_steps s WHERE s.plan_id = t.plan_id AND s.status IN ('done','skipped')), 0) AS step_done,
@@ -888,13 +948,8 @@ export function listWorkTasksBySession(
        ${search}
      ORDER BY t.sort_order ASC, t.task_seq ASC, t.created_at ASC
      LIMIT ? OFFSET ?`,
-  ).all(
-    ...([companyId, userId, sessionId, ...searchParams, limit, offset] as Array<string | number>),
-  ) as unknown as Array<TaskRow & {
-    step_total: number
-    step_done: number
-    artifact_count: number
-  }>
+    [companyId, userId, sessionId, ...searchParams, limit, offset],
+  )
   return rows.map((row) => ({
     ...taskFromRow(row),
     stepDone: Number(row.step_done) || 0,
@@ -904,25 +959,24 @@ export function listWorkTasksBySession(
 }
 
 /** 会话任务按状态计数；任务板用它显示全量分组数，而不是只统计当前页。 */
-export function getWorkTaskSessionStats(
-  db: Db,
+export async function getWorkTaskSessionStats(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionId: string,
   query = '',
-): { total: number; counts: Record<string, number> } {
+): Promise<{ total: number; counts: Record<string, number> }> {
   const queryText = String(query ?? '').trim().slice(0, 120)
   const search = queryText ? 'AND (t.title LIKE ? OR t.goal LIKE ?)' : ''
   const searchParams = queryText ? [`%${queryText}%`, `%${queryText}%`] : []
-  const rows = db.prepare(
+  const rows = await store.query<{ status: string | null; n: number }>(
     `SELECT t.status, COUNT(*) AS n
        FROM work_tasks t
       WHERE t.company_id = ? AND t.user_id = ? AND t.session_id = ? AND t.deleted_at IS NULL
         ${search}
       GROUP BY t.status`,
-  ).all(
-    ...([companyId, userId, sessionId, ...searchParams] as Array<string | number>),
-  ) as Array<{ status: string | null; n: number }>
+    [companyId, userId, sessionId, ...searchParams],
+  )
   const counts: Record<string, number> = {}
   let total = 0
   for (const row of rows) {
@@ -934,19 +988,24 @@ export function getWorkTaskSessionStats(
 }
 
 /** 项目内任务清单：跨该项目的所有会话汇总，按最近活动排序。 */
-export function listWorkTasksByProject(
-  db: Db,
+export async function listWorkTasksByProject(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   projectId: string,
   options: { limit?: number; offset?: number; query?: string } = {},
-): WorkTaskListItem[] {
+): Promise<WorkTaskListItem[]> {
   const limit = Math.min(Math.max(Number(options.limit) || 200, 1), 500)
   const offset = Math.max(Number(options.offset) || 0, 0)
   const queryText = String(options.query ?? '').trim().slice(0, 120)
   const search = queryText ? 'AND (t.title LIKE ? OR t.goal LIKE ?)' : ''
   const searchParams = queryText ? [`%${queryText}%`, `%${queryText}%`] : []
-  const rows = db.prepare(
+  const rows = await store.query<TaskRow & {
+    session_title: string | null
+    step_total: number
+    step_done: number
+    artifact_count: number
+  }>(
     `SELECT t.*, s.title AS session_title,
        COALESCE((SELECT COUNT(*) FROM agent_plan_steps p WHERE p.plan_id = t.plan_id), 0) AS step_total,
        COALESCE((SELECT COUNT(*) FROM agent_plan_steps p WHERE p.plan_id = t.plan_id AND p.status IN ('done','skipped')), 0) AS step_done,
@@ -959,14 +1018,8 @@ export function listWorkTasksByProject(
        ${search}
      ORDER BY t.updated_at DESC, t.created_at DESC
      LIMIT ? OFFSET ?`,
-  ).all(
-    ...([companyId, userId, projectId, projectId, ...searchParams, limit, offset] as Array<string | number>),
-  ) as unknown as Array<TaskRow & {
-    session_title: string | null
-    step_total: number
-    step_done: number
-    artifact_count: number
-  }>
+    [companyId, userId, projectId, projectId, ...searchParams, limit, offset],
+  )
   return rows.map((row) => ({
     ...taskFromRow(row),
     stepDone: Number(row.step_done) || 0,
@@ -977,17 +1030,17 @@ export function listWorkTasksByProject(
 }
 
 /** 项目任务按状态计数，用于项目任务板的全量分组头。 */
-export function getWorkTaskProjectStats(
-  db: Db,
+export async function getWorkTaskProjectStats(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   projectId: string,
   query = '',
-): { total: number; counts: Record<string, number> } {
+): Promise<{ total: number; counts: Record<string, number> }> {
   const queryText = String(query ?? '').trim().slice(0, 120)
   const search = queryText ? 'AND (t.title LIKE ? OR t.goal LIKE ?)' : ''
   const searchParams = queryText ? [`%${queryText}%`, `%${queryText}%`] : []
-  const rows = db.prepare(
+  const rows = await store.query<{ status: string | null; n: number }>(
     `SELECT t.status, COUNT(*) AS n
        FROM work_tasks t
        LEFT JOIN chat_sessions s ON s.id = t.session_id
@@ -996,9 +1049,8 @@ export function getWorkTaskProjectStats(
         AND t.deleted_at IS NULL
         ${search}
       GROUP BY t.status`,
-  ).all(
-    ...([companyId, userId, projectId, projectId, ...searchParams] as Array<string | number>),
-  ) as Array<{ status: string | null; n: number }>
+    [companyId, userId, projectId, projectId, ...searchParams],
+  )
   const counts: Record<string, number> = {}
   let total = 0
   for (const row of rows) {
@@ -1009,17 +1061,21 @@ export function getWorkTaskProjectStats(
   return { total, counts }
 }
 
-export function listWorkTasks(
-  db: Db,
+export async function listWorkTasks(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   options: { status?: string | null; limit?: number } = {},
-): Array<WorkTask & { stepDone: number; stepTotal: number; artifactCount: number }> {
+): Promise<Array<WorkTask & { stepDone: number; stepTotal: number; artifactCount: number }>> {
   const limit = Math.min(Math.max(Number(options.limit) || 50, 1), 200)
   const filter = options.status && options.status !== 'all'
     ? 'AND t.status = ?'
     : ''
-  const rows = db.prepare(
+  const rows = await store.query<TaskRow & {
+    step_total: number
+    step_done: number
+    artifact_count: number
+  }>(
     `SELECT t.*,
        COALESCE((SELECT COUNT(*) FROM agent_plan_steps s WHERE s.plan_id = t.plan_id), 0) AS step_total,
        COALESCE((SELECT COUNT(*) FROM agent_plan_steps s WHERE s.plan_id = t.plan_id AND s.status IN ('done','skipped')), 0) AS step_done,
@@ -1028,15 +1084,10 @@ export function listWorkTasks(
      WHERE t.company_id = ? AND t.user_id = ? AND t.deleted_at IS NULL ${filter}
      ORDER BY t.updated_at DESC
      LIMIT ?`,
-  ).all(
-    ...(filter
+    filter
       ? [companyId, userId, String(options.status), limit]
-      : [companyId, userId, limit]),
-  ) as unknown as Array<TaskRow & {
-    step_total: number
-    step_done: number
-    artifact_count: number
-  }>
+      : [companyId, userId, limit],
+  )
   return rows.map((row) => ({
     ...taskFromRow(row),
     stepDone: Number(row.step_done) || 0,
@@ -1049,17 +1100,28 @@ export function listWorkTasks(
  * 会话列表的任务摘要。按 session_id 一次批量查询，避免历史列表按行 N+1。
  * 不返回 deleted_at 非空的任务：删除任务后它不应再出现在任何历史里。
  */
-export function getWorkTaskSessionSummaries(
-  db: Db,
+export async function getWorkTaskSessionSummaries(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionIds: ReadonlyArray<string>,
-): Map<string, WorkTaskSessionSummary> {
+): Promise<Map<string, WorkTaskSessionSummary>> {
   const ids = [...new Set(sessionIds.map((id) => String(id || '')).filter(Boolean))]
   const result = new Map<string, WorkTaskSessionSummary>()
   if (ids.length === 0) return result
   const placeholders = ids.map(() => '?').join(', ')
-  const rows = db.prepare(
+  const rows = await store.query<{
+    id: string
+    session_id: string
+    title: string
+    status: WorkTaskStatus
+    acceptance_status: WorkTaskAcceptanceStatus
+    updated_at: number
+    task_count: number
+    step_total: number
+    step_done: number
+    artifact_count: number
+  }>(
     `WITH ranked AS (
        SELECT t.id, t.session_id, t.title, t.status, t.acceptance_status, t.updated_at,
          COUNT(*) OVER (PARTITION BY t.session_id) AS task_count,
@@ -1081,18 +1143,8 @@ export function getWorkTaskSessionSummaries(
          AND t.session_id IN (${placeholders})
      )
      SELECT * FROM ranked WHERE rn = 1`,
-  ).all(companyId, userId, ...ids) as unknown as Array<{
-    id: string
-    session_id: string
-    title: string
-    status: WorkTaskStatus
-    acceptance_status: WorkTaskAcceptanceStatus
-    updated_at: number
-    task_count: number
-    step_total: number
-    step_done: number
-    artifact_count: number
-  }>
+    [companyId, userId, ...ids],
+  )
   for (const row of rows) {
     result.set(String(row.session_id), {
       id: row.id,
@@ -1111,27 +1163,106 @@ export function getWorkTaskSessionSummaries(
 }
 
 
-export function getWorkTaskDetail(
-  db: Db,
+/**
+ * 对话产物表保留历史元数据，但文件被删/回收后不应继续展示。
+ * 这里只校验云空间产物（workspace/office 工具或带 fileId）；本地项目文件由桌面端自己校验。
+ */
+async function existingWorkspaceArtifacts(
+  store: RelationalStore,
+  companyId: string,
+  userId: string,
+  artifacts: readonly WorkTaskArtifact[],
+): Promise<WorkTaskArtifact[]> {
+  const result: WorkTaskArtifact[] = []
+  for (const artifact of artifacts) {
+    const sourceTool = String(artifact.sourceTool || '')
+    const workspaceBacked = Boolean(artifact.fileId) || sourceTool.startsWith('workspace.')
+    if (!workspaceBacked) {
+      result.push(artifact)
+      continue
+    }
+    if (!artifact.fileId && !artifact.relPath) {
+      result.push(artifact)
+      continue
+    }
+    if (artifact.fileId) {
+      const byId = await firstRow(
+        store,
+        `SELECT id FROM workspace_files
+          WHERE company_id = ? AND owner_user_id = ? AND id = ? AND deleted_at IS NULL`,
+        [companyId, userId, artifact.fileId],
+      )
+      if (byId) {
+        result.push(artifact)
+        continue
+      }
+    }
+    if (!artifact.relPath) continue
+    const byPath = await firstRow(
+      store,
+      `SELECT id FROM workspace_files
+        WHERE company_id = ? AND owner_user_id = ? AND rel_path = ? AND deleted_at IS NULL`,
+      [companyId, userId, artifact.relPath],
+    )
+    if (byPath) result.push(artifact)
+  }
+  return result
+}
+
+/**
+ * 历史产物可能只登记了 relPath，尤其本地任务里的 workspace.write。
+ * 读取时补回云空间 fileId，避免摘要把云文件误当成本地项目文件去预览。
+ */
+async function hydrateWorkspaceArtifact(
+  store: RelationalStore,
+  companyId: string,
+  userId: string,
+  artifact: WorkTaskArtifact,
+): Promise<WorkTaskArtifact> {
+  if (artifact.fileId || !String(artifact.sourceTool || '').startsWith('workspace.')) return artifact
+  const row = await firstRow<{ id: string; name: string; mime: string | null; size: number }>(
+    store,
+    `SELECT id, name, rel_path, mime, size FROM workspace_files
+      WHERE company_id = ? AND owner_user_id = ? AND scope_type = 'user' AND scope_id = ?
+        AND rel_path = ? AND deleted_at IS NULL`,
+    [companyId, userId, userId, artifact.relPath],
+  )
+  if (!row) return artifact
+  return {
+    ...artifact,
+    fileId: row.id,
+    name: row.name || artifact.name,
+    mime: row.mime || artifact.mime,
+    sizeBytes: Number(row.size) || artifact.sizeBytes,
+  }
+}
+
+export async function getWorkTaskDetail(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   taskId: string,
   options: { eventsLimit?: number; runsLimit?: number } = {},
-): WorkTaskDetail {
-  const task = getWorkTask(db, companyId, userId, taskId)
-  const plan = readPlan(db, task.planId)
-  const runs = db.prepare(
+): Promise<WorkTaskDetail> {
+  const task = await getWorkTask(store, companyId, userId, taskId)
+  const plan = await readPlan(store, task.planId)
+  const runs = (await store.query<RunRow>(
     `SELECT * FROM work_task_runs WHERE task_id = ? ORDER BY attempt DESC LIMIT ?`,
-  ).all(taskId, Math.min(Math.max(Number(options.runsLimit) || 20, 1), 100))
-    .map((row) => runFromRow(row as unknown as RunRow))
-  const events = db.prepare(
+    [taskId, Math.min(Math.max(Number(options.runsLimit) || 20, 1), 100)],
+  )).map(runFromRow)
+  const events = (await store.query<EventRow>(
     `SELECT * FROM work_task_events WHERE task_id = ? ORDER BY seq DESC LIMIT ?`,
-  ).all(taskId, Math.min(Math.max(Number(options.eventsLimit) || 60, 1), 300))
-    .map((row) => eventFromRow(row as unknown as EventRow))
-    .reverse()
-  const artifacts = db.prepare(
+    [taskId, Math.min(Math.max(Number(options.eventsLimit) || 60, 1), 300)],
+  )).map(eventFromRow).reverse()
+  const rawArtifacts = (await store.query<ArtifactRow>(
     `SELECT * FROM work_task_artifacts WHERE task_id = ? AND status <> 'missing' ORDER BY created_at DESC`,
-  ).all(taskId).map((row) => artifactFromRow(row as unknown as ArtifactRow))
+    [taskId],
+  )).map(artifactFromRow)
+  const visibleArtifacts = await existingWorkspaceArtifacts(store, companyId, userId, rawArtifacts)
+  const artifacts: WorkTaskArtifact[] = []
+  for (const artifact of visibleArtifacts) {
+    artifacts.push(await hydrateWorkspaceArtifact(store, companyId, userId, artifact))
+  }
   const stepDone = plan?.steps.filter((step) => step.status === 'done' || step.status === 'skipped').length ?? 0
   return {
     task,
@@ -1147,28 +1278,29 @@ export function getWorkTaskDetail(
   }
 }
 
-export function appendWorkTaskEvent(
-  db: Db,
+export async function appendWorkTaskEvent(
+  store: RelationalStore,
   taskId: string,
   type: string,
   payload: Record<string, unknown> = {},
   runId: string | null = null,
-): WorkTaskEvent {
+): Promise<WorkTaskEvent> {
   const now = Date.now()
-  return withTransaction(db, () => insertEvent(db, taskId, type, payload, runId, now))
+  return store.transaction((tx) => insertEvent(tx, taskId, type, payload, runId, now))
 }
 
 /** 状态切换只走这里；每次切换都留一条事件，前端不靠猜测推导状态。 */
-export function setWorkTaskStatus(
-  db: Db,
+export async function setWorkTaskStatus(
+  store: RelationalStore,
   taskId: string,
   next: WorkTaskStatus,
   options: { reason?: string; runId?: string | null; patch?: Record<string, unknown> } = {},
-): WorkTask {
+): Promise<WorkTask> {
   const now = Date.now()
-  return withTransaction(db, () => {
-    const current = db.prepare('SELECT * FROM work_tasks WHERE id = ? AND deleted_at IS NULL')
-      .get(taskId) as unknown as TaskRow | undefined
+  return store.transaction(async (tx) => {
+    const current = await firstRow<TaskRow>(
+      tx, 'SELECT * FROM work_tasks WHERE id = ? AND deleted_at IS NULL', [taskId],
+    )
     if (!current) throw new EabError(EC.NOT_FOUND, '工作任务不存在')
     const from = current.status
     const fields = options.patch ?? {}
@@ -1183,10 +1315,9 @@ export function setWorkTaskStatus(
       values.push(now)
     }
     values.push(taskId)
-    db.prepare(`UPDATE work_tasks SET ${sets.join(', ')} WHERE id = ?`)
-      .run(...(values as Array<string | number | null | Uint8Array>))
+    await tx.execute(`UPDATE work_tasks SET ${sets.join(', ')} WHERE id = ?`, values)
     if (from !== next) {
-      insertEvent(db, taskId, 'task.status.changed', {
+      await insertEvent(tx, taskId, 'task.status.changed', {
         from,
         to: next,
         fromLabel: taskStatusLabel(from),
@@ -1194,12 +1325,12 @@ export function setWorkTaskStatus(
         reason: text(options.reason, 300),
       }, options.runId ?? null, now)
     }
-    return taskFromRow(readTaskRow(db, current.company_id, current.user_id, taskId))
+    return taskFromRow(await readTaskRow(tx, current.company_id, current.user_id, taskId))
   })
 }
 
-export function beginWorkTaskRun(
-  db: Db,
+export async function beginWorkTaskRun(
+  store: RelationalStore,
   taskId: string,
   input: {
     chatRunId?: string | null
@@ -1207,48 +1338,51 @@ export function beginWorkTaskRun(
     modelId?: string | null
     budget?: Record<string, unknown>
   } = {},
-): { task: WorkTask; run: WorkTaskRun } {
+): Promise<{ task: WorkTask; run: WorkTaskRun }> {
   const now = Date.now()
-  return withTransaction(db, () => {
-    const task = taskFromRow(
-      db.prepare('SELECT * FROM work_tasks WHERE id = ? AND deleted_at IS NULL')
-        .get(taskId) as unknown as TaskRow,
+  return store.transaction(async (tx) => {
+    const taskRow = await firstRow<TaskRow>(
+      tx, 'SELECT * FROM work_tasks WHERE id = ? AND deleted_at IS NULL', [taskId],
     )
-    const attempt = nextAttempt(db, taskId)
+    if (!taskRow) throw new EabError(EC.NOT_FOUND, '工作任务不存在')
+    const task = taskFromRow(taskRow)
+    const attempt = await nextAttempt(tx, taskId)
     const runId = `wtr_${randomUUID()}`
-    db.prepare(
+    await tx.execute(
       `INSERT INTO work_task_runs
         (id, task_id, attempt, status, chat_run_id, chat_message_id, model_id,
          started_at, finished_at, stop_reason, budget_json, checkpoint_json, created_at, updated_at)
        VALUES (?, ?, ?, 'running', ?, ?, ?, ?, NULL, '', ?, '{}', ?, ?)`,
-    ).run(
-      runId,
-      taskId,
-      attempt,
-      input.chatRunId ?? null,
-      input.chatMessageId ?? null,
-      input.modelId ?? null,
-      now,
-      JSON.stringify(input.budget ?? {}),
-      now,
-      now,
+      [
+        runId,
+        taskId,
+        attempt,
+        input.chatRunId ?? null,
+        input.chatMessageId ?? null,
+        input.modelId ?? null,
+        now,
+        JSON.stringify(input.budget ?? {}),
+        now,
+        now,
+      ],
     )
     const reopen = task.status === 'completed' || task.status === 'partial'
-    db.prepare(
+    await tx.execute(
       `UPDATE work_tasks
           SET status = 'running', active_run_id = ?, active_chat_run_id = ?,
               acceptance_status = ?, updated_at = ?, completed_at = ?
         WHERE id = ?`,
-    ).run(
-      runId,
-      input.chatRunId ?? null,
-      task.acceptanceStatus === 'passed' && !reopen ? 'passed' : 'pending',
-      now,
-      reopen ? null : task.completedAt,
-      taskId,
+      [
+        runId,
+        input.chatRunId ?? null,
+        task.acceptanceStatus === 'passed' && !reopen ? 'passed' : 'pending',
+        now,
+        reopen ? null : task.completedAt,
+        taskId,
+      ],
     )
     if (task.status !== 'running') {
-      insertEvent(db, taskId, 'task.status.changed', {
+      await insertEvent(tx, taskId, 'task.status.changed', {
         from: task.status,
         to: 'running',
         fromLabel: taskStatusLabel(task.status),
@@ -1256,16 +1390,15 @@ export function beginWorkTaskRun(
         reason: attempt > 1 ? `第 ${attempt} 次执行` : '开始执行',
       }, runId, now)
     }
-    insertEvent(db, taskId, 'task.run.started', {
+    await insertEvent(tx, taskId, 'task.run.started', {
       attempt,
       modelId: input.modelId ?? null,
       chatRunId: input.chatRunId ?? null,
     }, runId, now)
-    const run = runFromRow(db.prepare('SELECT * FROM work_task_runs WHERE id = ?')
-      .get(runId) as unknown as RunRow)
+    const runRow = await firstRow<RunRow>(tx, 'SELECT * FROM work_task_runs WHERE id = ?', [runId])
     return {
-      task: taskFromRow(readTaskRow(db, task.companyId, task.userId, taskId)),
-      run,
+      task: taskFromRow(await readTaskRow(tx, task.companyId, task.userId, taskId)),
+      run: runFromRow(runRow as RunRow),
     }
   })
 }
@@ -1274,15 +1407,16 @@ export function beginWorkTaskRun(
  * 工具事件只记“发生了什么”，不复制工具完整结果。
  * 前端事件流据此显示“读文件 / 写文件 / 跑测试 / 派子 Agent / 等审批”。
  */
-export function recordWorkTaskTool(
-  db: Db,
+export async function recordWorkTaskTool(
+  store: RelationalStore,
   taskId: string,
   runId: string | null,
   event: { toolId: string; name: string; status: 'done' | 'error' | 'running'; summary: string },
-): void {
+): Promise<void> {
   // 任务可能已经被删除；正在收尾的回合仍会送 tool_result，这里必须静默丢弃。
-  if (!db.prepare('SELECT id FROM work_tasks WHERE id = ? AND deleted_at IS NULL').get(taskId)) return
-  appendWorkTaskEvent(db, taskId, 'task.tool', {
+  const row = await firstRow(store, 'SELECT id FROM work_tasks WHERE id = ? AND deleted_at IS NULL', [taskId])
+  if (!row) return
+  await appendWorkTaskEvent(store, taskId, 'task.tool', {
     toolId: text(event.toolId, 80),
     name: text(event.name, 80),
     status: event.status,
@@ -1294,20 +1428,19 @@ export function recordWorkTaskTool(
  * 计划快照兜底：任务事件可能先到，而 agent_plans 还没被 plan.write 落库。
  * 用 INSERT OR IGNORE 保留真实计划；只在缺失时补一份同 id 的快照。
  */
-function ensurePlanPersisted(
-  db: Db,
+async function ensurePlanPersisted(
+  store: RelationalStore,
   task: Pick<WorkTask, 'id' | 'companyId' | 'userId' | 'sessionId'>,
   plan: WorkTaskPlan,
   now: number,
-): void {
-  const exists = db.prepare('SELECT id FROM agent_plans WHERE id = ?').get(plan.id)
-  if (!exists) {
-    db.prepare(
-      `INSERT OR IGNORE INTO agent_plans
-        (id, plan_key, company_id, user_id, session_id, trace_id, title, status,
-         version, supersedes_id, task_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?)`,
-    ).run(
+): Promise<void> {
+  await store.execute(
+    `INSERT INTO agent_plans
+      (id, plan_key, company_id, user_id, session_id, trace_id, title, status,
+       version, supersedes_id, task_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?)
+     ON CONFLICT DO NOTHING`,
+    [
       plan.id,
       plan.planKey || plan.id,
       task.companyId,
@@ -1319,28 +1452,29 @@ function ensurePlanPersisted(
       task.id,
       now,
       now,
-    )
-  }
-  const insertStep = db.prepare(
-    `INSERT OR IGNORE INTO agent_plan_steps
-      (id, plan_id, seq, title, detail, owner, status, phase, note,
-       acceptance, artifact_ids_json, run_id, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+    ],
   )
   for (const step of plan.steps) {
-    insertStep.run(
-      step.id,
-      plan.id,
-      step.seq,
-      step.title,
-      step.detail,
-      step.owner,
-      step.status,
-      step.phase,
-      step.note,
-      step.acceptance,
-      JSON.stringify(step.artifactIds ?? []),
-      step.updatedAt || now,
+    await store.execute(
+      `INSERT INTO agent_plan_steps
+        (id, plan_id, seq, title, detail, owner, status, phase, note,
+         acceptance, artifact_ids_json, run_id, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+       ON CONFLICT DO NOTHING`,
+      [
+        step.id,
+        plan.id,
+        step.seq,
+        step.title,
+        step.detail,
+        step.owner,
+        step.status,
+        step.phase,
+        step.note,
+        step.acceptance,
+        JSON.stringify(step.artifactIds ?? []),
+        step.updatedAt || now,
+      ],
     )
   }
 }
@@ -1349,19 +1483,20 @@ function ensurePlanPersisted(
  * 计划同步：任务只保留最新版本；每次步骤状态变化都留事件。
  * 计划对象已经在 agent_plan_steps 里，任务层不复制步骤，避免双写漂移。
  */
-export function syncWorkTaskPlan(
-  db: Db,
+export async function syncWorkTaskPlan(
+  store: RelationalStore,
   taskId: string,
   plan: WorkTaskPlan | { id: string; planKey: string; title: string; status: string; version: number; steps: ReadonlyArray<WorkTaskPlanStep> },
   runId: string | null = null,
-): WorkTask {
+): Promise<WorkTask> {
   const now = Date.now()
-  return withTransaction(db, () => {
-    const row = db.prepare('SELECT * FROM work_tasks WHERE id = ? AND deleted_at IS NULL')
-      .get(taskId) as unknown as TaskRow | undefined
+  return store.transaction(async (tx) => {
+    const row = await firstRow<TaskRow>(
+      tx, 'SELECT * FROM work_tasks WHERE id = ? AND deleted_at IS NULL', [taskId],
+    )
     if (!row) throw new EabError(EC.NOT_FOUND, '工作任务已删除，忽略计划同步')
     const task = taskFromRow(row)
-    const previous = readPlan(db, task.planId)
+    const previous = await readPlan(tx, task.planId)
     const nextPlan: WorkTaskPlan = {
       id: plan.id,
       planKey: plan.planKey,
@@ -1386,9 +1521,11 @@ export function syncWorkTaskPlan(
     // 计划可能由旧版本写入时没有 task_id；任务成为权威归属后补上。
     // 事件流可能先于计划落库到达（例如模型刚发 plan 事件），这里按快照补一条，
     // 后续 UPDATE 不会覆盖已经存在的真实计划。
-    ensurePlanPersisted(db, task, nextPlan, now)
-    db.prepare('UPDATE agent_plans SET task_id = ?, updated_at = ? WHERE id = ? AND (task_id IS NULL OR task_id = ?)')
-      .run(taskId, now, plan.id, taskId)
+    await ensurePlanPersisted(tx, task, nextPlan, now)
+    await tx.execute(
+      'UPDATE agent_plans SET task_id = ?, updated_at = ? WHERE id = ? AND (task_id IS NULL OR task_id = ?)',
+      [taskId, now, plan.id, taskId],
+    )
     const acceptance: WorkTaskAcceptanceItem[] = nextPlan.steps.map((step) => ({
       key: `step-${step.seq}`,
       label: step.acceptance || `完成「${step.title}」`,
@@ -1399,16 +1536,17 @@ export function syncWorkTaskPlan(
           : 'passed',
       evidence: [step.note || (step.status === 'done' ? '步骤已标记完成' : '')].filter(Boolean),
     }))
-    db.prepare(
+    await tx.execute(
       `UPDATE work_tasks
           SET plan_id = ?, acceptance_json = ?, status = CASE
             WHEN status IN ('draft','planning') THEN 'running'
             ELSE status END,
               updated_at = ?
         WHERE id = ?`,
-    ).run(plan.id, JSON.stringify(acceptance), now, taskId)
+      [plan.id, JSON.stringify(acceptance), now, taskId],
+    )
     if (task.planId !== plan.id) {
-      insertEvent(db, taskId, 'task.plan.updated', {
+      await insertEvent(tx, taskId, 'task.plan.updated', {
         planId: plan.id,
         planKey: plan.planKey,
         title: plan.title,
@@ -1420,7 +1558,7 @@ export function syncWorkTaskPlan(
     for (const step of nextPlan.steps) {
       const old = previous?.steps.find((item) => item.seq === step.seq)
       if (!old || old.status !== step.status || old.note !== step.note) {
-        insertEvent(db, taskId, 'task.step.changed', {
+        await insertEvent(tx, taskId, 'task.step.changed', {
           planId: plan.id,
           seq: step.seq,
           title: step.title,
@@ -1431,7 +1569,7 @@ export function syncWorkTaskPlan(
         }, runId, now)
       }
     }
-    return taskFromRow(readTaskRow(db, task.companyId, task.userId, taskId))
+    return taskFromRow(await readTaskRow(tx, task.companyId, task.userId, taskId))
   })
 }
 
@@ -1472,27 +1610,27 @@ export function extractTaskArtifactsFromToolCalls(input: {
 }
 
 /** 补云端文件元数据；查不到就保留工具参数里的引用，不阻断交付。 */
-function enrichArtifactFromWorkspace(
-  db: Db,
+async function enrichArtifactFromWorkspace(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   artifact: ExtractedArtifact,
-): ExtractedArtifact {
+): Promise<ExtractedArtifact> {
   const row = artifact.fileId
-    ? db.prepare(
+    ? await firstRow<{ id: string; name: string; rel_path: string; mime: string | null; size: number; updated_at: number }>(
+        store,
         `SELECT id, name, rel_path, mime, size, updated_at FROM workspace_files
           WHERE company_id = ? AND owner_user_id = ? AND id = ? AND deleted_at IS NULL`,
-      ).get(companyId, userId, artifact.fileId) as unknown as
-        | { id: string; name: string; rel_path: string; mime: string | null; size: number; updated_at: number }
-        | undefined
+        [companyId, userId, artifact.fileId],
+      )
     : artifact.relPath
-      ? db.prepare(
+      ? await firstRow<{ id: string; name: string; rel_path: string; mime: string | null; size: number; updated_at: number }>(
+          store,
           `SELECT id, name, rel_path, mime, size, updated_at FROM workspace_files
             WHERE company_id = ? AND owner_user_id = ? AND scope_type = 'user' AND scope_id = ?
               AND rel_path = ? AND deleted_at IS NULL`,
-        ).get(companyId, userId, userId, artifact.relPath) as unknown as
-          | { id: string; name: string; rel_path: string; mime: string | null; size: number; updated_at: number }
-          | undefined
+          [companyId, userId, userId, artifact.relPath],
+        )
       : undefined
   if (!row) return artifact
   return {
@@ -1505,8 +1643,8 @@ function enrichArtifactFromWorkspace(
   }
 }
 
-export function upsertWorkTaskArtifact(
-  db: Db,
+export async function upsertWorkTaskArtifact(
+  store: RelationalStore,
   taskId: string,
   artifact: {
     kind: string
@@ -1520,57 +1658,62 @@ export function upsertWorkTaskArtifact(
     sourceTool: string
     stepSeq: number | null
   },
-): WorkTaskArtifact {
+): Promise<WorkTaskArtifact> {
   const now = Date.now()
-  return withTransaction(db, () => {
-    const existing = db.prepare(
+  return store.transaction(async (tx) => {
+    const existing = await firstRow<ArtifactRow>(
+      tx,
       `SELECT * FROM work_task_artifacts
         WHERE task_id = ? AND kind = ? AND COALESCE(file_id, '') = ? AND rel_path = ?`,
-    ).get(taskId, artifact.kind, artifact.fileId ?? '', artifact.relPath) as unknown as ArtifactRow | undefined
+      [taskId, artifact.kind, artifact.fileId ?? '', artifact.relPath],
+    )
     const id = existing?.id ?? `wta_${randomUUID()}`
     const previewJson = JSON.stringify(artifact.preview ?? {})
     if (existing) {
-      db.prepare(
+      await tx.execute(
         `UPDATE work_task_artifacts
             SET step_seq = COALESCE(?, step_seq), name = ?, mime = ?, size_bytes = ?,
                 sha256 = ?, preview_json = ?, source_tool = ?, status = 'active', updated_at = ?
           WHERE id = ?`,
-      ).run(
-        artifact.stepSeq,
-        text(artifact.name, 200),
-        text(artifact.mime, 120),
-        Math.max(0, Math.floor(Number(artifact.sizeBytes) || 0)),
-        artifact.sha256,
-        previewJson,
-        text(artifact.sourceTool, 80),
-        now,
-        id,
+        [
+          artifact.stepSeq,
+          text(artifact.name, 200),
+          text(artifact.mime, 120),
+          Math.max(0, Math.floor(Number(artifact.sizeBytes) || 0)),
+          artifact.sha256,
+          previewJson,
+          text(artifact.sourceTool, 80),
+          now,
+          id,
+        ],
       )
     } else {
-      db.prepare(
+      await tx.execute(
         `INSERT INTO work_task_artifacts
           (id, task_id, step_seq, kind, file_id, rel_path, name, mime, size_bytes,
            sha256, preview_json, status, source_tool, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
-      ).run(
-        id,
-        taskId,
-        artifact.stepSeq,
-        text(artifact.kind, 40) || 'file',
-        artifact.fileId,
-        text(artifact.relPath, 500),
-        text(artifact.name, 200) || '未命名产物',
-        text(artifact.mime, 120),
-        Math.max(0, Math.floor(Number(artifact.sizeBytes) || 0)),
-        artifact.sha256,
-        previewJson,
-        text(artifact.sourceTool, 80),
-        now,
-        now,
+        [
+          id,
+          taskId,
+          artifact.stepSeq,
+          text(artifact.kind, 40) || 'file',
+          artifact.fileId,
+          text(artifact.relPath, 500),
+          text(artifact.name, 200) || '未命名产物',
+          text(artifact.mime, 120),
+          Math.max(0, Math.floor(Number(artifact.sizeBytes) || 0)),
+          artifact.sha256,
+          previewJson,
+          text(artifact.sourceTool, 80),
+          now,
+          now,
+        ],
       )
     }
-    const row = db.prepare('SELECT * FROM work_task_artifacts WHERE id = ?').get(id) as unknown as ArtifactRow
-    insertEvent(db, taskId, 'task.artifact.added', {
+    const row = await firstRow<ArtifactRow>(tx, 'SELECT * FROM work_task_artifacts WHERE id = ?', [id])
+    if (!row) throw new EabError(EC.NOT_FOUND, '产物写入后未找到')
+    await insertEvent(tx, taskId, 'task.artifact.added', {
       artifactId: id,
       name: row.name,
       fileId: row.file_id,
@@ -1583,8 +1726,8 @@ export function upsertWorkTaskArtifact(
   })
 }
 
-export function registerWorkTaskArtifacts(
-  db: Db,
+export async function registerWorkTaskArtifacts(
+  store: RelationalStore,
   taskId: string,
   input: {
     companyId: string
@@ -1593,7 +1736,7 @@ export function registerWorkTaskArtifacts(
     toolCalls: ReadonlyArray<AgentToolTraceLike>
     stepSeq?: number | null
   },
-): WorkTaskArtifact[] {
+): Promise<WorkTaskArtifact[]> {
   const artifacts = extractTaskArtifactsFromToolCalls({
     companyId: input.companyId,
     userId: input.userId,
@@ -1601,54 +1744,63 @@ export function registerWorkTaskArtifacts(
     toolCalls: input.toolCalls,
     defaultStepSeq: input.stepSeq ?? null,
   })
-  return artifacts.map((artifact) => upsertWorkTaskArtifact(
-    db,
-    taskId,
-    input.environment === 'cloud'
-      ? enrichArtifactFromWorkspace(db, input.companyId, input.userId, artifact)
-      : artifact,
-  ))
+  const result: WorkTaskArtifact[] = []
+  for (const artifact of artifacts) {
+    const enriched = input.environment === 'cloud' || artifact.sourceTool.startsWith('workspace.')
+      ? await enrichArtifactFromWorkspace(store, input.companyId, input.userId, artifact)
+      : artifact
+    result.push(await upsertWorkTaskArtifact(store, taskId, enriched))
+  }
+  return result
 }
 
 /** 没有 plan_write 的短任务：补一份一步计划，让验收和事件流仍有共同落点。 */
-function ensureFallbackPlan(db: Db, taskId: string, runId: string | null, answerText: string, now: number): void {
-  const task = taskFromRow(
-    db.prepare('SELECT * FROM work_tasks WHERE id = ?').get(taskId) as unknown as TaskRow,
-  )
+async function ensureFallbackPlan(
+  store: RelationalStore,
+  taskId: string,
+  runId: string | null,
+  answerText: string,
+  now: number,
+): Promise<void> {
+  const taskRow = await firstRow<TaskRow>(store, 'SELECT * FROM work_tasks WHERE id = ?', [taskId])
+  if (!taskRow) throw new EabError(EC.NOT_FOUND, '工作任务不存在')
+  const task = taskFromRow(taskRow)
   if (task.planId) return
   const planId = `plan_${randomUUID().slice(0, 12)}`
   const stepId = randomUUID()
-  db.prepare(
+  await store.execute(
     `INSERT INTO agent_plans
       (id, plan_key, company_id, user_id, session_id, trace_id, title, status, version,
        supersedes_id, task_id, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, NULL, ?, 'succeeded', 1, NULL, ?, ?, ?)`,
-  ).run(
-    planId,
-    planId,
-    task.companyId,
-    task.userId,
-    task.sessionId,
-    text(task.title, 120) || '任务计划',
-    taskId,
-    now,
-    now,
+    [
+      planId,
+      planId,
+      task.companyId,
+      task.userId,
+      task.sessionId,
+      text(task.title, 120) || '任务计划',
+      taskId,
+      now,
+      now,
+    ],
   )
-  db.prepare(
+  await store.execute(
     `INSERT INTO agent_plan_steps
       (id, plan_id, seq, title, detail, owner, status, phase, note, acceptance, artifact_ids_json, run_id, updated_at)
      VALUES (?, ?, 1, ?, '', 'main', 'done', '', ?, ?, '[]', ?, ?)`,
-  ).run(
-    stepId,
-    planId,
-    '交付结果',
-    text(answerText, 500) || '已完成本轮处理',
-    '结果可被用户直接使用',
-    runId,
-    now,
+    [
+      stepId,
+      planId,
+      '交付结果',
+      text(answerText, 500) || '已完成本轮处理',
+      '结果可被用户直接使用',
+      runId,
+      now,
+    ],
   )
-  db.prepare('UPDATE work_tasks SET plan_id = ?, updated_at = ? WHERE id = ?').run(planId, now, taskId)
-  insertEvent(db, taskId, 'task.plan.created', {
+  await store.execute('UPDATE work_tasks SET plan_id = ?, updated_at = ? WHERE id = ?', [planId, now, taskId])
+  await insertEvent(store, taskId, 'task.plan.created', {
     planId,
     title: task.title,
     stepCount: 1,
@@ -1671,37 +1823,39 @@ export interface FinishWorkTaskRunInput {
  * 回合收尾：先登记产物、再算验收、最后决定任务状态。
  * 不能在正文里写“已完成”就跳到这里；所有 completed 都必须过 evaluateWorkTaskAcceptance。
  */
-export function finishWorkTaskRun(
-  db: Db,
+export async function finishWorkTaskRun(
+  store: RelationalStore,
   taskId: string,
   input: FinishWorkTaskRunInput,
-): { task: WorkTask; run: WorkTaskRun | null; acceptance: WorkTaskAcceptanceItem[] } {
+): Promise<{ task: WorkTask; run: WorkTaskRun | null; acceptance: WorkTaskAcceptanceItem[] }> {
   const now = Date.now()
-  return withTransaction(db, () => {
-    const taskRow = db.prepare('SELECT * FROM work_tasks WHERE id = ? AND deleted_at IS NULL')
-      .get(taskId) as unknown as TaskRow | undefined
+  return store.transaction(async (tx) => {
+    const taskRow = await firstRow<TaskRow>(
+      tx, 'SELECT * FROM work_tasks WHERE id = ? AND deleted_at IS NULL', [taskId],
+    )
     if (!taskRow) throw new EabError(EC.NOT_FOUND, '工作任务已删除，忽略回合收尾')
     const task = taskFromRow(taskRow)
     const runRow = task.activeRunId
-      ? db.prepare('SELECT * FROM work_task_runs WHERE id = ?').get(task.activeRunId) as unknown as RunRow | undefined
+      ? await firstRow<RunRow>(tx, 'SELECT * FROM work_task_runs WHERE id = ?', [task.activeRunId])
       : input.runId
-        ? db.prepare('SELECT * FROM work_task_runs WHERE id = ? AND task_id = ?')
-          .get(input.runId, taskId) as unknown as RunRow | undefined
+        ? await firstRow<RunRow>(
+            tx, 'SELECT * FROM work_task_runs WHERE id = ? AND task_id = ?', [input.runId, taskId],
+          )
         : undefined
     const runId = input.runId ?? runRow?.id ?? null
     if (input.plan) {
       // plan 事件可能已经在 emit 中同步过；这里再同步一次是幂等的。
       // 不调用 syncWorkTaskPlan 是为了避免在事务里再套事务，直接走同事务内部更新。
-      updatePlanSnapshot(db, taskId, input.plan, runId, now)
+      await updatePlanSnapshot(tx, taskId, input.plan, runId, now)
     }
-    let plan = readPlan(db, task.planId)
+    let plan = await readPlan(tx, task.planId)
     if (!plan && input.outcome === 'agent_done') {
-      ensureFallbackPlan(db, taskId, runId, input.answerText ?? '', now)
-      plan = readPlan(db, task.planId)
+      await ensureFallbackPlan(tx, taskId, runId, input.answerText ?? '', now)
+      plan = await readPlan(tx, task.planId)
     }
     if (input.toolCalls?.length) {
-      registerArtifactsInTransaction(
-        db,
+      await registerArtifactsInTransaction(
+        tx,
         task,
         runId,
         input.toolCalls,
@@ -1709,10 +1863,11 @@ export function finishWorkTaskRun(
         now,
       )
     }
-    const artifacts = db.prepare(
+    const artifacts = (await tx.query<ArtifactRow>(
       `SELECT * FROM work_task_artifacts WHERE task_id = ? AND status <> 'missing' ORDER BY created_at DESC`,
-    ).all(taskId).map((row) => artifactFromRow(row as unknown as ArtifactRow))
-    const missingApproval = hasMissingApproval(db, taskId)
+      [taskId],
+    )).map(artifactFromRow)
+    const missingApproval = await hasMissingApproval(tx, taskId)
     const evaluation = evaluateWorkTaskAcceptance({
       task,
       plan,
@@ -1754,11 +1909,15 @@ export function finishWorkTaskRun(
       if (!summary) summary = '本轮已结束，但计划或验收还没有全部通过。'
     }
     if (plan && planAllSettled(plan)) {
-      db.prepare(`UPDATE agent_plans SET status = ?, updated_at = ? WHERE id = ?`)
-        .run(planHasFailure(plan) ? 'failed' : 'succeeded', now, plan.id)
+      await tx.execute(
+        `UPDATE agent_plans SET status = ?, updated_at = ? WHERE id = ?`,
+        [planHasFailure(plan) ? 'failed' : 'succeeded', now, plan.id],
+      )
     } else if (plan) {
-      db.prepare(`UPDATE agent_plans SET status = 'running', updated_at = ? WHERE id = ?`)
-        .run(now, plan.id)
+      await tx.execute(
+        `UPDATE agent_plans SET status = 'running', updated_at = ? WHERE id = ?`,
+        [now, plan.id],
+      )
     }
     const result = {
       summary,
@@ -1768,50 +1927,52 @@ export function finishWorkTaskRun(
       artifactCount: artifacts.length,
       stopReason: input.stopReason ?? '',
     }
-    db.prepare(
+    await tx.execute(
       `UPDATE work_tasks
           SET status = ?, acceptance_status = ?, acceptance_json = ?, result_summary = ?,
               result_json = ?, active_run_id = NULL, active_chat_run_id = NULL,
               updated_at = ?, completed_at = ?
         WHERE id = ?`,
-    ).run(
-      next,
-      evaluation.status,
-      JSON.stringify(evaluation.items),
-      summary,
-      JSON.stringify(result),
-      now,
-      next === 'completed' ? now : null,
-      taskId,
+      [
+        next,
+        evaluation.status,
+        JSON.stringify(evaluation.items),
+        summary,
+        JSON.stringify(result),
+        now,
+        next === 'completed' ? now : null,
+        taskId,
+      ],
     )
     if (runRow) {
-      db.prepare(
+      await tx.execute(
         `UPDATE work_task_runs
             SET status = ?, finished_at = ?, stop_reason = ?, budget_json = ?, updated_at = ?
           WHERE id = ?`,
-      ).run(
-        runStatus,
-        now,
-        text(input.stopReason, 300),
-        JSON.stringify(input.budget ?? parseJson(runRow.budget_json, {})),
-        now,
-        runRow.id,
+        [
+          runStatus,
+          now,
+          text(input.stopReason, 300),
+          JSON.stringify(input.budget ?? parseJson(runRow.budget_json, {})),
+          now,
+          runRow.id,
+        ],
       )
     }
-    insertEvent(db, taskId, 'task.acceptance.checked', {
+    await insertEvent(tx, taskId, 'task.acceptance.checked', {
       status: evaluation.status,
       items: evaluation.items,
       artifactCount: artifacts.length,
       missingApproval,
     }, runId, now)
-    insertEvent(db, taskId, 'task.run.finished', {
+    await insertEvent(tx, taskId, 'task.run.finished', {
       status: runStatus,
       taskStatus: next,
       summary,
       stopReason: text(input.stopReason, 300),
     }, runId, now)
     if (task.status !== next) {
-      insertEvent(db, taskId, 'task.status.changed', {
+      await insertEvent(tx, taskId, 'task.status.changed', {
         from: task.status,
         to: next,
         fromLabel: taskStatusLabel(task.status),
@@ -1820,9 +1981,9 @@ export function finishWorkTaskRun(
       }, runId, now)
     }
     return {
-      task: taskFromRow(readTaskRow(db, task.companyId, task.userId, taskId)),
+      task: taskFromRow(await readTaskRow(tx, task.companyId, task.userId, taskId)),
       run: runRow
-        ? runFromRow(db.prepare('SELECT * FROM work_task_runs WHERE id = ?').get(runRow.id) as unknown as RunRow)
+        ? runFromRow(await firstRow<RunRow>(tx, 'SELECT * FROM work_task_runs WHERE id = ?', [runRow.id]) as RunRow)
         : null,
       acceptance: evaluation.items,
     }
@@ -1830,24 +1991,26 @@ export function finishWorkTaskRun(
 }
 
 /** 事务内部的计划快照更新；和 syncWorkTaskPlan 保持同一口径，但不再开事务。 */
-function updatePlanSnapshot(
-  db: Db,
+async function updatePlanSnapshot(
+  store: RelationalStore,
   taskId: string,
   plan: WorkTaskPlan,
   runId: string | null,
   now: number,
-): void {
-  const task = taskFromRow(
-    db.prepare('SELECT * FROM work_tasks WHERE id = ?').get(taskId) as unknown as TaskRow,
-  )
-  const previous = readPlan(db, task.planId)
+): Promise<void> {
+  const taskRow = await firstRow<TaskRow>(store, 'SELECT * FROM work_tasks WHERE id = ?', [taskId])
+  if (!taskRow) throw new EabError(EC.NOT_FOUND, '工作任务不存在')
+  const task = taskFromRow(taskRow)
+  const previous = await readPlan(store, task.planId)
   const normalized: WorkTaskPlan = {
     ...plan,
     taskId,
   }
-  ensurePlanPersisted(db, task, normalized, now)
-  db.prepare('UPDATE agent_plans SET task_id = ?, updated_at = ? WHERE id = ? AND (task_id IS NULL OR task_id = ?)')
-    .run(taskId, now, plan.id, taskId)
+  await ensurePlanPersisted(store, task, normalized, now)
+  await store.execute(
+    'UPDATE agent_plans SET task_id = ?, updated_at = ? WHERE id = ? AND (task_id IS NULL OR task_id = ?)',
+    [taskId, now, plan.id, taskId],
+  )
   const acceptance: WorkTaskAcceptanceItem[] = normalized.steps.map((step) => ({
     key: `step-${step.seq}`,
     label: step.acceptance || `完成「${step.title}」`,
@@ -1858,16 +2021,17 @@ function updatePlanSnapshot(
         : 'passed',
     evidence: [step.note || (step.status === 'done' ? '步骤已标记完成' : '')].filter(Boolean),
   }))
-  db.prepare(
+  await store.execute(
     `UPDATE work_tasks
         SET plan_id = ?, acceptance_json = ?, status = CASE
           WHEN status IN ('draft','planning') THEN 'running'
           ELSE status END,
             updated_at = ?
       WHERE id = ?`,
-  ).run(normalized.id, JSON.stringify(acceptance), now, taskId)
+    [normalized.id, JSON.stringify(acceptance), now, taskId],
+  )
   if (task.planId !== normalized.id) {
-    insertEvent(db, taskId, 'task.plan.updated', {
+    await insertEvent(store, taskId, 'task.plan.updated', {
       planId: normalized.id,
       planKey: normalized.planKey,
       title: normalized.title,
@@ -1879,7 +2043,7 @@ function updatePlanSnapshot(
   for (const step of normalized.steps) {
     const old = previous?.steps.find((item) => item.seq === step.seq)
     if (!old || old.status !== step.status || old.note !== step.note) {
-      insertEvent(db, taskId, 'task.step.changed', {
+      await insertEvent(store, taskId, 'task.step.changed', {
         planId: normalized.id,
         seq: step.seq,
         title: step.title,
@@ -1892,14 +2056,14 @@ function updatePlanSnapshot(
   }
 }
 
-function registerArtifactsInTransaction(
-  db: Db,
+async function registerArtifactsInTransaction(
+  store: RelationalStore,
   task: WorkTask,
   runId: string | null,
   toolCalls: ReadonlyArray<AgentToolTraceLike>,
   stepSeq: number | null,
   now: number,
-): void {
+): Promise<void> {
   const extracted = extractTaskArtifactsFromToolCalls({
     companyId: task.companyId,
     userId: task.userId,
@@ -1909,54 +2073,58 @@ function registerArtifactsInTransaction(
   })
   for (const artifact of extracted) {
     const enriched = task.environment === 'cloud'
-      ? enrichArtifactFromWorkspace(db, task.companyId, task.userId, artifact)
+      ? await enrichArtifactFromWorkspace(store, task.companyId, task.userId, artifact)
       : artifact
-    const existing = db.prepare(
+    const existing = await firstRow<ArtifactRow>(
+      store,
       `SELECT * FROM work_task_artifacts
         WHERE task_id = ? AND kind = ? AND COALESCE(file_id, '') = ? AND rel_path = ?`,
-    ).get(task.id, enriched.kind, enriched.fileId ?? '', enriched.relPath) as unknown as ArtifactRow | undefined
+      [task.id, enriched.kind, enriched.fileId ?? '', enriched.relPath],
+    )
     const id = existing?.id ?? `wta_${randomUUID()}`
     if (existing) {
-      db.prepare(
+      await store.execute(
         `UPDATE work_task_artifacts
             SET step_seq = COALESCE(?, step_seq), name = ?, mime = ?, size_bytes = ?,
                 sha256 = ?, preview_json = ?, source_tool = ?, status = 'active', updated_at = ?
           WHERE id = ?`,
-      ).run(
-        enriched.stepSeq,
-        text(enriched.name, 200),
-        text(enriched.mime, 120),
-        enriched.sizeBytes,
-        enriched.sha256,
-        JSON.stringify(enriched.preview ?? {}),
-        text(enriched.sourceTool, 80),
-        now,
-        id,
+        [
+          enriched.stepSeq,
+          text(enriched.name, 200),
+          text(enriched.mime, 120),
+          enriched.sizeBytes,
+          enriched.sha256,
+          JSON.stringify(enriched.preview ?? {}),
+          text(enriched.sourceTool, 80),
+          now,
+          id,
+        ],
       )
     } else {
-      db.prepare(
+      await store.execute(
         `INSERT INTO work_task_artifacts
           (id, task_id, step_seq, kind, file_id, rel_path, name, mime, size_bytes,
            sha256, preview_json, status, source_tool, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
-      ).run(
-        id,
-        task.id,
-        enriched.stepSeq,
-        text(enriched.kind, 40) || 'file',
-        enriched.fileId,
-        text(enriched.relPath, 500),
-        text(enriched.name, 200) || '未命名产物',
-        text(enriched.mime, 120),
-        enriched.sizeBytes,
-        enriched.sha256,
-        JSON.stringify(enriched.preview ?? {}),
-        text(enriched.sourceTool, 80),
-        now,
-        now,
+        [
+          id,
+          task.id,
+          enriched.stepSeq,
+          text(enriched.kind, 40) || 'file',
+          enriched.fileId,
+          text(enriched.relPath, 500),
+          text(enriched.name, 200) || '未命名产物',
+          text(enriched.mime, 120),
+          enriched.sizeBytes,
+          enriched.sha256,
+          JSON.stringify(enriched.preview ?? {}),
+          text(enriched.sourceTool, 80),
+          now,
+          now,
+        ],
       )
     }
-    insertEvent(db, task.id, 'task.artifact.added', {
+    await insertEvent(store, task.id, 'task.artifact.added', {
       artifactId: id,
       name: text(enriched.name, 200) || '未命名产物',
       fileId: enriched.fileId,
@@ -1969,35 +2137,45 @@ function registerArtifactsInTransaction(
 }
 
 /** 暂停/取消不是模型行为，必须由 API 或运行时显式调用。 */
-export function markWorkTaskPaused(db: Db, taskId: string, reason: string): WorkTask {
-  return setWorkTaskStatus(db, taskId, 'paused', { reason, patch: { active_run_id: null, active_chat_run_id: null } })
+export async function markWorkTaskPaused(store: RelationalStore, taskId: string, reason: string): Promise<WorkTask> {
+  return setWorkTaskStatus(store, taskId, 'paused', { reason, patch: { active_run_id: null, active_chat_run_id: null } })
 }
 
-export function markWorkTaskCancelled(db: Db, taskId: string, reason: string): WorkTask {
-  return setWorkTaskStatus(db, taskId, 'cancelled', { reason, patch: { active_run_id: null, active_chat_run_id: null } })
+export async function markWorkTaskCancelled(store: RelationalStore, taskId: string, reason: string): Promise<WorkTask> {
+  return setWorkTaskStatus(store, taskId, 'cancelled', { reason, patch: { active_run_id: null, active_chat_run_id: null } })
 }
 
-export function renameWorkTask(db: Db, taskId: string, title: string): WorkTask {
+export async function renameWorkTask(
+  store: RelationalStore,
+  taskId: string,
+  title: string,
+): Promise<WorkTask> {
   const next = text(title, 60)
   if (!next) throw new EabError(EC.VALIDATION, '任务标题不能为空')
   const now = Date.now()
-  return withTransaction(db, () => {
-    const row = db.prepare('SELECT * FROM work_tasks WHERE id = ? AND deleted_at IS NULL')
-      .get(taskId) as unknown as TaskRow | undefined
+  return store.transaction(async (tx) => {
+    const row = await firstRow<TaskRow>(
+      tx, 'SELECT * FROM work_tasks WHERE id = ? AND deleted_at IS NULL', [taskId],
+    )
     if (!row) throw new EabError(EC.NOT_FOUND, '工作任务不存在')
     const from = row.title
-    db.prepare('UPDATE work_tasks SET title = ?, updated_at = ? WHERE id = ?').run(next, now, taskId)
-    const taskCount = db.prepare(
+    await tx.execute('UPDATE work_tasks SET title = ?, updated_at = ? WHERE id = ?', [next, now, taskId])
+    const countRow = await firstRow<{ n: number | string }>(
+      tx,
       `SELECT COUNT(*) AS n FROM work_tasks
         WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL`,
-    ).get(row.company_id, row.user_id, row.session_id) as { n: number }
+      [row.company_id, row.user_id, row.session_id],
+    )
     // 多任务会话的会话标题是项目标题，不能被单个任务改名带走；单任务会话保持旧同步行为。
-    if (Number(taskCount.n) <= 1) {
-      db.prepare('UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL')
-        .run(next, now, row.session_id)
+    if (num(countRow?.n) <= 1) {
+      await tx.execute(
+        `UPDATE chat_sessions SET title = ?, updated_at = ?
+          WHERE id = ? AND deleted_at IS NULL`,
+        [next, now, row.session_id],
+      )
     }
-    insertEvent(db, taskId, 'task.renamed', { from, to: next }, null, now)
-    return taskFromRow({ ...row, title: next, updated_at: now })
+    await insertEvent(tx, taskId, 'task.renamed', { from, to: next }, null, now)
+    return taskFromRow({ ...row, title: next, updated_at: now } as TaskRow)
   })
 }
 
@@ -2005,84 +2183,91 @@ export function renameWorkTask(db: Db, taskId: string, title: string): WorkTask 
  * 会话改名：多任务会话只改项目会话标题；单任务会话继续双写任务标题。
  * 这样项目驾驶舱的名字和某个任务的标题不再互相绑架。
  */
-export function renameConversationSession(
-  db: Db,
+export async function renameConversationSession(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionId: string,
   title: string,
-): { renamed: boolean; taskId: string | null } {
+): Promise<{ renamed: boolean; taskId: string | null }> {
   const next = text(title, 60)
   if (!next) throw new EabError(EC.VALIDATION, '标题不能为空')
   const now = Date.now()
-  return withTransaction(db, () => {
-    const changed = db.prepare(
+  return store.transaction(async (tx) => {
+    const changed = await tx.execute(
       `UPDATE chat_sessions SET title = ?, updated_at = ?
         WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-    ).run(next, now, sessionId, companyId, userId)
-    if (Number(changed.changes) === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
-    const tasks = db.prepare(
+      [next, now, sessionId, companyId, userId],
+    )
+    if (changed.changes === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+    const tasks = await tx.query<TaskRow>(
       `SELECT * FROM work_tasks
         WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL
         ORDER BY updated_at DESC, created_at DESC`,
-    ).all(companyId, userId, sessionId) as unknown as TaskRow[]
+      [companyId, userId, sessionId],
+    )
     if (tasks.length === 0) return { renamed: true, taskId: null }
     if (tasks.length > 1) return { renamed: true, taskId: null }
     const task = tasks[0]
     const from = task.title
-    db.prepare('UPDATE work_tasks SET title = ?, updated_at = ? WHERE id = ?').run(next, now, task.id)
-    insertEvent(db, task.id, 'task.renamed', { from, to: next }, null, now)
+    await tx.execute('UPDATE work_tasks SET title = ?, updated_at = ? WHERE id = ?', [next, now, task.id])
+    await insertEvent(tx, task.id, 'task.renamed', { from, to: next }, null, now)
     return { renamed: true, taskId: task.id }
   })
 }
 
-function softDeleteTaskRow(
-  db: Db,
+async function softDeleteTaskRow(
+  store: RelationalStore,
   companyId: string,
   row: TaskRow,
   reason: string,
   now: number,
   sessionDeleted: boolean,
-): number {
+): Promise<number> {
   // 事件先写，任务再打墓碑；事件表保留审计，但详情查询只认 deleted_at IS NULL。
-  insertEvent(db, row.id, 'task.deleted', {
+  await insertEvent(store, row.id, 'task.deleted', {
     reason: text(reason, 300) || '用户删除了任务',
     sessionDeleted,
     statusBefore: row.status,
   }, null, now)
 
-  const runs = db.prepare(
+  const runs = await store.execute(
     `UPDATE work_task_runs
         SET status = 'cancelled', finished_at = ?, stop_reason = ?, updated_at = ?
       WHERE task_id = ? AND status IN ('running', 'waiting_user')`,
-  ).run(now, text(reason, 300) || '用户删除了任务', now, row.id)
-  const cancelledRuns = Number(runs.changes) || 0
+    [now, text(reason, 300) || '用户删除了任务', now, row.id],
+  )
+  const cancelledRuns = runs.changes
 
-  db.prepare(
+  await store.execute(
     `UPDATE approvals
         SET status = 'cancelled', reason = ?, decided_by = 'system:task-deleted', decided_at = ?
       WHERE company_id = ? AND work_task_id = ? AND status = 'pending'`,
-  ).run(text(reason, 300) || '用户删除了任务', now, companyId, row.id)
+    [text(reason, 300) || '用户删除了任务', now, companyId, row.id],
+  )
 
-  db.prepare(
+  await store.execute(
     `UPDATE work_task_permissions
         SET revoked_at = COALESCE(revoked_at, ?)
       WHERE task_id = ?`,
-  ).run(now, row.id)
+    [now, row.id],
+  )
 
   // 子 Agent 任务没有独立取消通道时先落 cancelled，避免删除后还在队列里继续派发。
-  db.prepare(
+  await store.execute(
     `UPDATE agent_tasks
         SET status = 'cancelled', finished_at = ?, error = ?, updated_at = ?
       WHERE work_task_id = ? AND status IN ('queued','running')`,
-  ).run(now, '父任务已删除', now, row.id)
+    [now, '父任务已删除', now, row.id],
+  )
 
-  db.prepare(
+  await store.execute(
     `UPDATE work_tasks
         SET status = 'cancelled', active_run_id = NULL, active_chat_run_id = NULL,
             deleted_at = ?, updated_at = ?
       WHERE id = ?`,
-  ).run(now, now, row.id)
+    [now, now, row.id],
+  )
   return cancelledRuns
 }
 
@@ -2090,68 +2275,76 @@ function softDeleteTaskRow(
  * 删除单个任务：只删这一条，保留同一会话的其他任务；当前任务被删时把当前指针落到剩余任务上。
  * 调用方负责事务边界。
  */
-export function softDeleteWorkTask(
-  db: Db,
+export async function softDeleteWorkTask(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   taskId: string,
   reason: string,
   now = Date.now(),
-): { taskId: string; cancelledRuns: number; activeTaskId: string | null } {
-  const row = db.prepare(
+): Promise<{ taskId: string; cancelledRuns: number; activeTaskId: string | null }> {
+  const row = await firstRow<TaskRow>(
+    store,
     `SELECT * FROM work_tasks
       WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-  ).get(taskId, companyId, userId) as unknown as TaskRow | undefined
+    [taskId, companyId, userId],
+  )
   if (!row) throw new EabError(EC.NOT_FOUND, '任务不存在或已删除')
-  const cancelledRuns = softDeleteTaskRow(db, companyId, row, reason, now, false)
+  const cancelledRuns = await softDeleteTaskRow(store, companyId, row, reason, now, false)
 
-  const active = db.prepare(
+  const active = await firstRow<{ active_task_id: string | null }>(
+    store,
     `SELECT active_task_id FROM chat_sessions
       WHERE id = ? AND company_id = ? AND user_id = ?`,
-  ).get(row.session_id, companyId, userId) as { active_task_id: string | null } | undefined
+    [row.session_id, companyId, userId],
+  )
   let nextActiveTaskId = active?.active_task_id && active.active_task_id !== taskId
     ? active.active_task_id
     : null
   if (!nextActiveTaskId) {
-    const remaining = db.prepare(
+    const remaining = await firstRow<{ id: string }>(
+      store,
       `SELECT id FROM work_tasks
         WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL
         ORDER BY sort_order ASC, task_seq DESC, updated_at DESC LIMIT 1`,
-    ).get(companyId, userId, row.session_id) as { id: string } | undefined
+      [companyId, userId, row.session_id],
+    )
     nextActiveTaskId = remaining?.id ?? null
   }
-  setSessionActiveTask(db, companyId, userId, row.session_id, nextActiveTaskId)
+  await setSessionActiveTask(store, companyId, userId, row.session_id, nextActiveTaskId, now)
   return { taskId, cancelledRuns, activeTaskId: nextActiveTaskId }
 }
 
 /**
- * 删除会话时软删该会话下的全部任务。调用方必须在同一个 BEGIN IMMEDIATE 事务里执行，
+ * 删除会话时软删该会话下的全部任务。调用方必须在同一个事务里执行，
  * 这样会话、任务、运行、审批、权限要么一起成功，要么一起回滚。
  */
-export function softDeleteWorkTaskForSession(
-  db: Db,
+export async function softDeleteWorkTaskForSession(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionId: string,
   reason: string,
   now = Date.now(),
-): { taskId: string | null; taskIds: string[]; cancelledRuns: number } {
-  const rows = db.prepare(
+): Promise<{ taskId: string | null; taskIds: string[]; cancelledRuns: number }> {
+  const rows = await store.query<TaskRow>(
     `SELECT * FROM work_tasks
       WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL
       ORDER BY sort_order ASC, task_seq ASC, created_at ASC`,
-  ).all(companyId, userId, sessionId) as unknown as TaskRow[]
+    [companyId, userId, sessionId],
+  )
   if (rows.length === 0) return { taskId: null, taskIds: [], cancelledRuns: 0 }
 
   let cancelledRuns = 0
   for (const row of rows) {
-    cancelledRuns += softDeleteTaskRow(db, companyId, row, reason, now, true)
+    cancelledRuns += await softDeleteTaskRow(store, companyId, row, reason, now, true)
   }
 
-  db.prepare(
-    `UPDATE chat_sessions SET active_task_id = NULL
+  await store.execute(
+    `UPDATE chat_sessions SET active_task_id = NULL, updated_at = ?
       WHERE id = ? AND company_id = ? AND user_id = ?`,
-  ).run(sessionId, companyId, userId)
+    [now, sessionId, companyId, userId],
+  )
 
   return {
     taskId: rows[0]?.id ?? null,

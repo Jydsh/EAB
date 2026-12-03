@@ -18,6 +18,12 @@ export const DEFAULT_DB_PATH = join(DEFAULT_DATA_DIR, 'eab.db')
 export interface ObjectStorageConfig {
   readonly driver: 's3'
   readonly endpoint: string
+  /**
+   * OnlyOffice / 浏览器直接访问对象存储的外部地址。
+   * EAB 服务端仍用 endpoint 发请求；presign 用这个地址生成 URL。
+   * 未配置时沿用 endpoint。
+   */
+  readonly publicEndpoint?: string
   readonly bucket: string
   readonly region: string
   readonly accessKey: string
@@ -31,6 +37,14 @@ export interface ObjectStorageConfig {
 /** AGT-17 多实例角色：all=单机全量，api=只接 HTTP，worker=只跑单例后台任务。 */
 export type ServerRole = 'all' | 'api' | 'worker'
 
+/**
+ * 运行时形态：
+ * - local：SQLite + 本地磁盘 + 进程内协调，单机默认；
+ * - hybrid：SQLite 主库 + Redis/对象存储等外部增强，单 API；
+ * - distributed：PostgreSQL 主库 + Redis + 统一存储池 + 多 API，P4 后才可用。
+ */
+export type RuntimeProfile = 'local' | 'hybrid' | 'distributed'
+
 export interface ServerConfig {
   readonly host: string
   /** 员工对话端口（默认 8787） */
@@ -38,6 +52,8 @@ export interface ServerConfig {
   /** 管理控制台端口（默认 8788）；必须与员工端口不同 */
   readonly adminPort: number
   readonly dbPath: string
+  /** 运行时形态；默认 local，保持单机零运维。 */
+  readonly runtimeProfile: RuntimeProfile
   /**
    * 进程角色（默认 all，保持旧部署行为）。
    * - api：不跑调度、组织同步、渠道长连接、任务图等待恢复等单例后台循环；
@@ -72,6 +88,10 @@ export interface ServerConfig {
   readonly dbDir?: string
   /** 个人 / 部门 / 公司云空间根目录 */
   readonly workspacesDir?: string
+  /** 公司 bucket 工作区硬上限（字节）；默认 20 GiB，可用 EAB_WORKSPACE_COMPANY_QUOTA_BYTES 覆盖。 */
+  readonly workspaceCompanyQuotaBytes?: number
+  /** 工作区对象/配额后台对账间隔毫秒；0 表示关闭。默认 6 小时。 */
+  readonly workspaceReconcileIntervalMs?: number
   /** OnlyOffice DocumentServer 的浏览器访问地址；为空表示未启用在线文档编辑 */
   readonly onlyOfficeUrl: string
   /** OnlyOffice JWT 密钥，必须与容器里的 JWT_SECRET 一致 */
@@ -107,6 +127,34 @@ export interface ServerConfig {
     readonly caPath?: string
   }
   readonly logLevel: string
+  /** JSONL 日志目录；默认 <dataDir>/logs，独立于工作区对象桶，不占云空间配额 */
+  readonly logDir?: string
+  /** 轮转分片归档目录；默认 <logDir>/archive */
+  readonly logArchiveDir?: string
+  /** 单个日志分片上限字节；默认 50MiB，0 表示只按天分片 */
+  readonly logMaxFileBytes?: number
+  /** 日志文件保留天数；默认 14 天，0 表示不自动删除 */
+  readonly logRetentionDays?: number
+  /** 是否同时输出到 stdout；默认 true，容器部署可关掉只留文件 */
+  readonly logMirrorStdout?: boolean
+  /** 每条日志同步落盘；默认 true，保证进程被强杀时已写入的行不丢 */
+  readonly logSync?: boolean
+  /** Loki 查询地址；配置后控制台 /api/console/logs 可跨节点查询 */
+  readonly logLokiUrl?: string
+  /** 独立日志桶；不填则归档只留本地目录 */
+  readonly logS3Bucket?: string
+  /** 日志桶前缀；默认 logs */
+  readonly logS3Prefix?: string
+  /** 独立日志桶 endpoint/凭证；不填复用工作区 S3 */
+  readonly logS3Endpoint?: string
+  readonly logS3Region?: string
+  readonly logS3AccessKey?: string
+  readonly logS3SecretKey?: string
+  /** 独立日志桶服务端加密：AES256 或 aws:kms；不填不主动设置 */
+  readonly logS3Sse?: string
+  readonly logS3KmsKeyId?: string
+  /** 是否把启动期 console.* 也写入 JSONL；默认 true */
+  readonly logConsoleBridge?: boolean
   /** 网页对话全局同时生成上限；超出排队 */
   readonly chatMaxConcurrent?: number
   /** 全局排队上限；满了直接 429 */
@@ -226,12 +274,46 @@ export interface ServerConfig {
    */
   readonly auditRead: 'sqlite' | 'postgres' | 'auto'
   /**
+   * 审计写入数据源：
+   * - auto（默认）：PG 可用时由 PG 链分配 seq/hash，SQLite 异步投影；
+   * - postgres：同上，但 PG 不可用时回退 SQLite；
+   * - sqlite：保持原有同步 SQLite 写。
+   */
+  readonly auditWrite: 'sqlite' | 'postgres' | 'auto'
+  /**
    * 会话列表读取数据源：
+   * 会话与消息读取数据源：
    * - sqlite（默认）：始终读 SQLite 权威会话；
-   * - postgres：PG 会话镜像追平后读 PG，未追平/失败回退 SQLite；
-   * - auto：PG 会话镜像可用时读 PG，否则读 SQLite。
+   * - postgres：PG 正式表追平后读正式表，未追平/失败回退 SQLite；
+   * - auto：PG 正式表可用时读 PG，否则读 SQLite。
    */
   readonly chatRead: 'sqlite' | 'postgres' | 'auto'
+  /**
+   * 会话与消息写入数据源：
+   * - sqlite（默认）：保持现有 SQLite 主写，不写 PG 正式表；
+   * - shadow：SQLite 主写，outbox 异步追平 PG 镜像与正式表；
+   * - postgres：PG 正式表主写；当前尚未启用，网页核心已走仓储，但渠道/任务/删除等写点仍为 SQLite，配置后仍安全回退 SQLite。
+   */
+  readonly chatWrite: 'sqlite' | 'shadow' | 'postgres'
+  /**
+   * 目标 PostgreSQL schema；默认 public。
+   * 多套 EAB 共用一个数据库时，用独立 schema 做隔离，首次空 schema 会自动建表。
+   */
+  readonly pgSchema: string
+  /**
+   * P4g-2 统一关系仓储：
+   * - sqlite（默认）：已迁移域继续包 SQLite，未迁移域完全不变；
+   * - postgres：已迁移域使用 PG；PG 不可用时启动仍按 strict 策略，域内不静默回退。
+   */
+  readonly relationalStore: 'sqlite' | 'postgres'
+  /**
+   * 允许在聊天主库仍为 SQLite 时打开 EAB_RELATIONAL_STORE=postgres。
+   * 工作任务会写 chat_sessions.active_task_id 与会话标题；聊天不同为 PG 时会出现
+   * 任务当前指针、会话标题与聊天主库不一致；默认 false，只有明确做单域验证时才临时打开。
+   */
+  readonly relationalStoreAllowPartial: boolean
+  /** 连接空 PG 时是否自动执行 pending 迁移，默认 true。 */
+  readonly pgAutoMigrate: boolean
   /** 是否允许用环境变量作为平台后端来源；默认关闭，平台后端以控制台“数据连接”为准。 */
   readonly backendsFromEnv: boolean
   /** 显式要求的外部后端连不上时是否启动失败；默认 false，降级继续跑 */
@@ -241,6 +323,16 @@ export interface ServerConfig {
    * 未配置时完全走本地磁盘，不改变现有部署。
    */
   readonly objectStorage?: ObjectStorageConfig
+}
+
+function readPgSchema(raw: string | undefined): string {
+  const value = (raw ?? 'public').trim()
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value)) {
+    throw new EabError(EC.VALIDATION, `环境变量 EAB_PG_SCHEMA 非法：${value}`, {
+      hint: 'schema 只允许字母、数字和下划线，且必须以字母或下划线开头',
+    })
+  }
+  return value
 }
 
 function readInt(raw: string | undefined, fallback: number, name: string): number {
@@ -307,6 +399,9 @@ function normalizeBaseUrl(raw: string | undefined, name: string): string {
 function readObjectStorageConfig(env: NodeJS.ProcessEnv): ObjectStorageConfig | undefined {
   const endpoint = normalizeBaseUrl(env.EAB_S3_ENDPOINT, 'EAB_S3_ENDPOINT')
   if (!endpoint) return undefined
+  const publicEndpoint = env.EAB_S3_PUBLIC_ENDPOINT
+    ? normalizeBaseUrl(env.EAB_S3_PUBLIC_ENDPOINT, 'EAB_S3_PUBLIC_ENDPOINT')
+    : undefined
   const bucket = (env.EAB_S3_BUCKET ?? '').trim()
   const accessKey = (env.EAB_S3_ACCESS_KEY ?? '').trim()
   const secretKey = (env.EAB_S3_SECRET_KEY ?? '').trim()
@@ -320,6 +415,7 @@ function readObjectStorageConfig(env: NodeJS.ProcessEnv): ObjectStorageConfig | 
   return {
     driver: 's3',
     endpoint,
+    ...(publicEndpoint ? { publicEndpoint } : {}),
     bucket,
     region: (env.EAB_S3_REGION ?? 'us-east-1').trim() || 'us-east-1',
     accessKey,
@@ -384,6 +480,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     })
   }
 
+  const runtimeProfile = readEnum(
+    env.EAB_RUNTIME_PROFILE,
+    ['local', 'hybrid', 'distributed'] as const,
+    'local',
+    'EAB_RUNTIME_PROFILE',
+  )
+  if (runtimeProfile === 'distributed' && !multiInstance) {
+    throw new EabError(
+      EC.VALIDATION,
+      'EAB_RUNTIME_PROFILE=distributed 需要同时设置 EAB_MULTI_INSTANCE=1 与 EAB_SERVER_ROLE=api/worker',
+      {
+        hint: 'distributed 是声明式运行形态；单机仍用 local/hybrid。能力矩阵会独立显示未收口的 relational/audit/storage-pool。',
+      },
+    )
+  }
+
   const tlsCertPath = env.EAB_TLS_CERT?.trim() ?? ''
   const tlsKeyPath = env.EAB_TLS_KEY?.trim() ?? ''
   if ((tlsCertPath && !tlsKeyPath) || (!tlsCertPath && tlsKeyPath)) {
@@ -400,6 +512,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     port,
     adminPort,
     dbPath: env.EAB_DB ?? DEFAULT_DB_PATH,
+    runtimeProfile,
     serverRole: roleRaw,
     multiInstance,
     tls,
@@ -425,6 +538,26 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     // 默认只留警告和错误：不输出逐请求 2xx 日志，避免常驻进程刷屏和日志文件无限增长。
     // 排查问题时可临时用 EAB_LOG_LEVEL=info 恢复请求日志。
     logLevel: env.EAB_LOG_LEVEL ?? 'warn',
+    logDir: env.EAB_LOG_DIR?.trim() || undefined,
+    logArchiveDir: env.EAB_LOG_ARCHIVE_DIR?.trim() || undefined,
+    logMaxFileBytes: readNonNegativeInt(
+      env.EAB_LOG_MAX_FILE_BYTES,
+      50 * 1024 * 1024,
+      'EAB_LOG_MAX_FILE_BYTES',
+    ),
+    logRetentionDays: readNonNegativeInt(env.EAB_LOG_RETENTION_DAYS, 14, 'EAB_LOG_RETENTION_DAYS'),
+    logMirrorStdout: env.EAB_LOG_MIRROR_STDOUT !== '0',
+    logSync: env.EAB_LOG_SYNC !== '0',
+    logLokiUrl: env.EAB_LOG_LOKI_URL?.trim() || undefined,
+    logS3Bucket: env.EAB_LOG_S3_BUCKET?.trim() || undefined,
+    logS3Prefix: env.EAB_LOG_S3_PREFIX?.trim() || 'logs',
+    logS3Endpoint: env.EAB_LOG_S3_ENDPOINT?.trim() || undefined,
+    logS3Region: env.EAB_LOG_S3_REGION?.trim() || undefined,
+    logS3AccessKey: env.EAB_LOG_S3_ACCESS_KEY?.trim() || undefined,
+    logS3SecretKey: env.EAB_LOG_S3_SECRET_KEY?.trim() || undefined,
+    logS3Sse: env.EAB_LOG_S3_SSE?.trim() || undefined,
+    logS3KmsKeyId: env.EAB_LOG_S3_KMS_KEY_ID?.trim() || undefined,
+    logConsoleBridge: env.EAB_LOG_CONSOLE !== '0',
     chatMaxConcurrent: readInt(env.EAB_CHAT_MAX_CONCURRENT, 8, 'EAB_CHAT_MAX_CONCURRENT'),
     chatQueueLimit: readInt(env.EAB_CHAT_QUEUE_LIMIT, 100, 'EAB_CHAT_QUEUE_LIMIT'),
     chatQueueTimeoutMs: readInt(env.EAB_CHAT_QUEUE_TIMEOUT_MS, 240_000, 'EAB_CHAT_QUEUE_TIMEOUT_MS'),
@@ -533,14 +666,45 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       'sqlite',
       'EAB_AUDIT_READ',
     ),
+    auditWrite: readEnum(
+      env.EAB_AUDIT_WRITE,
+      ['sqlite', 'postgres', 'auto'] as const,
+      'auto',
+      'EAB_AUDIT_WRITE',
+    ),
     chatRead: readEnum(
       env.EAB_CHAT_READ,
       ['sqlite', 'postgres', 'auto'] as const,
       'sqlite',
       'EAB_CHAT_READ',
     ),
+    chatWrite: readEnum(
+      env.EAB_CHAT_WRITE,
+      ['sqlite', 'shadow', 'postgres'] as const,
+      'sqlite',
+      'EAB_CHAT_WRITE',
+    ),
+    pgSchema: readPgSchema(env.EAB_PG_SCHEMA),
+    relationalStore: readEnum(
+      env.EAB_RELATIONAL_STORE,
+      ['sqlite', 'postgres'] as const,
+      'sqlite',
+      'EAB_RELATIONAL_STORE',
+    ),
+    relationalStoreAllowPartial: (env.EAB_RELATIONAL_STORE_ALLOW_PARTIAL ?? '0') === '1',
+    pgAutoMigrate: (env.EAB_PG_AUTO_MIGRATE ?? '1') === '1',
     backendsFromEnv: (env.EAB_BACKENDS_FROM_ENV ?? '0') === '1',
     backendsStrict: (env.EAB_BACKENDS_STRICT ?? '0') === '1',
+    workspaceCompanyQuotaBytes: readInt(
+      env.EAB_WORKSPACE_COMPANY_QUOTA_BYTES,
+      20 * 1024 * 1024 * 1024,
+      'EAB_WORKSPACE_COMPANY_QUOTA_BYTES',
+    ),
+    workspaceReconcileIntervalMs: readNonNegativeInt(
+      env.EAB_WORKSPACE_RECONCILE_INTERVAL_MS,
+      6 * 60 * 60 * 1000,
+      'EAB_WORKSPACE_RECONCILE_INTERVAL_MS',
+    ),
     objectStorage: readObjectStorageConfig(env),
   }
 }

@@ -4,11 +4,11 @@
  * 顺序：读配置 → 开库 → 迁移 → （开发模式）造数据 → 起服务。
  * 任何一步失败都直接退出并打印人话原因，不留半启动状态。
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { networkInterfaces } from 'node:os'
-import { randomBytes } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
+import { resolveAdminPassword } from './admin-credentials.js'
 import { migrate } from '@eab/storage'
 import { EC, EabError } from '@eab/domain'
 import { buildApp } from './app.js'
@@ -17,6 +17,7 @@ import { startPermissionApprovalCardRetry } from './permission-approval-dingtalk
 import { refreshFeishuStream, startFeishuStreamMonitor, stopFeishuStream } from './feishu-bot.js'
 import { cleanupTemp } from './routes/workspace.js'
 import { loadConfig } from './config.js'
+import { closeProcessLogSinks, installConsoleLogBridge, resolveLogDir } from './log-sink.js'
 import { hardenRuntimeDir } from './runtime-permissions.js'
 import { COMPANY_ID, COMPANY_NAME, ensureDemoData, ensureDemoPasswords, ensureModelCatalog } from './dev-seed.js'
 import {
@@ -40,6 +41,7 @@ import { startOrgSyncScheduler } from './org-sync-scheduler.js'
 import { startMemoryMaintenance } from './memory-maintenance.js'
 import { startModelHealthMonitor, isModelHealthy, probeUnverifiedPluginModels, forgetModelHealth, probePluginChannelModels } from './model-health.js'
 import { JOB_KINDS, recoverStaleJobs, startJobWorker } from './job-queue.js'
+import { relationalStoreFor } from './backends/relational-store.js'
 import { refreshPluginChannel } from './plugin-models.js'
 import { reloadPluginHosts } from './plugin-host.js'
 import { setPluginModelVisibilityResolver, setPluginModelsChangedListener, startPluginModelCatalogSync } from './plugin-models.js'
@@ -62,6 +64,10 @@ try {
   process.exit(1)
 }
 
+// 运行目录、数据库、日志和密钥默认只给当前账号读写；
+// 不依赖部署环境的 umask，避免日志文件落成 0644。
+if (process.platform !== 'win32') process.umask(0o077)
+
 let config = loadConfig()
 const storage = resolveStorage(config.dbPath, process.env.EAB_DB, process.env.EAB_PLUGINS_DIR)
 config = {
@@ -78,6 +84,14 @@ config = {
   pluginsEnvLocked: storage.pluginsEnvLocked,
 }
 setPluginRoot(storage.pluginsDir)
+const logDir = resolveLogDir(config)
+mkdirSync(logDir, { recursive: true })
+try {
+  hardenRuntimeDir(logDir)
+} catch (error) {
+  console.warn('[eab] 日志目录权限收紧失败：', (error as Error).message)
+}
+installConsoleLogBridge(config)
 mkdirSync(dirname(config.dbPath), { recursive: true })
 const lockDir = config.dataDir ?? dirname(config.dbPath)
 let processLock: ProcessLock
@@ -146,7 +160,7 @@ console.log(`[eab:boot] ${pluginSandboxCapacitySummary()}`)
  */
 if (!config.multiInstance) {
   try {
-    const sweptRuns = await sweepOrphanAgentRuns(db)
+    const sweptRuns = await sweepOrphanAgentRuns(db, backends.chatTxStore)
     if (sweptRuns > 0) console.log(`[eab] 已回收 ${sweptRuns} 条僵尸 Agent 运行记录`)
   } catch (error) {
     console.warn(`[eab] 僵尸 run 清理失败：${(error as Error).message}`)
@@ -176,12 +190,13 @@ if (!config.multiInstance) {
 
 /** 异步作业的租约过期回收是幂等的：每个实例启动都可以执行，只动租约确实过期的行。 */
 if (backgroundWorker) {
-  try {
-    const recoveredJobs = recoverStaleJobs(db)
-    if (recoveredJobs > 0) console.log(`[eab] 已回收 ${recoveredJobs} 个中断的异步作业`)
-  } catch (error) {
-    console.warn(`[eab] 异步作业回收失败：${(error as Error).message}`)
-  }
+  void recoverStaleJobs(relationalStoreFor(db))
+    .then((recoveredJobs) => {
+      if (recoveredJobs > 0) console.log(`[eab] 已回收 ${recoveredJobs} 个中断的异步作业`)
+    })
+    .catch((error: unknown) => {
+      console.warn(`[eab] 异步作业回收失败：${(error as Error).message}`)
+    })
 }
 
 /**
@@ -283,23 +298,15 @@ let adminPassword = config.adminPassword
 let adminPasswordSource: 'env' | 'auto' = adminPassword ? 'env' : 'auto'
 const runtimeDir = config.dbDir ?? dirname(config.dbPath)
 const credentialsPath = join(runtimeDir, 'admin-credentials.txt')
-if (!adminPassword && existsSync(credentialsPath)) {
-  // 自动生成的密码要跨重启保持不变，否则每次重启运维都得重新找密码
-  const text = readFileSync(credentialsPath, 'utf8')
-  const match = text.match(/^password=(.+)$/m)
-  if (match) adminPassword = match[1].trim()
-}
-if (!adminPassword) {
-  adminPassword = randomBytes(9).toString('base64url')
-  writeFileSync(
-    credentialsPath,
-    `# EAB 控制台超级管理员（仅本机/服务器使用）\n` +
-      `username=${config.adminUser}\n` +
-      `password=${adminPassword}\n` +
-      `# 改密码：设置环境变量 EAB_ADMIN_PASSWORD 后重启；不要让这个文件进版本库\n`,
-    { encoding: 'utf8', mode: 0o600 },
-  )
-}
+// 多 API 共用数据卷首启时只能有一个进程生成口令；其余进程读取胜者，
+// 否则各节点签名密钥不同，控制台登录会在节点间失效。
+const resolved = resolveAdminPassword({
+  configuredPassword: config.adminPassword,
+  path: credentialsPath,
+  username: config.adminUser,
+})
+adminPassword = resolved.password
+adminPasswordSource = resolved.source
 /**
  * 运行目录里有数据库、密钥、控制台口令和历史日志。Windows 继承 ACL 默认
  * 允许本机 Users 读取，必须在这里统一收紧；失败不阻断启动，但明确告警。
@@ -475,7 +482,7 @@ const stopScheduleWorker = backgroundWorker ? startScheduleWorker(deps) : () => 
  */
 const stopJobWorker = backgroundWorker
   ? startJobWorker({
-      db,
+      store: relationalStoreFor(db),
       // 90 秒租约：容器被 kill 后最多 90 秒自动回到队列；正常长任务靠 30 秒心跳续租。
       leaseMs: 90_000,
       instanceId: `${config.serverRole}:${process.pid}`,
@@ -685,6 +692,7 @@ async function shutdown(): Promise<void> {
   stopRestartWakeRecovery()
   await closeApps(apps)
   await closeBackends()
+  await closeProcessLogSinks()
   processLock.release()
   liveDb.close()
   process.exit(0)

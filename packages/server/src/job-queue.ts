@@ -12,9 +12,10 @@
  *   `recoverStaleJobs` 把过期租约的 running 作业放回 queued，避免任务永久卡住；
  * - 作业参数只放调用所需的最小信息，不放会话正文、密钥和审计数据。
  */
-import type { Db } from '@eab/storage'
 import { randomUUID } from 'node:crypto'
 import { getBackendRuntime } from './backends/runtime.js'
+import type { RelationalStore } from './backends/relational-store.js'
+import { acquireLeaderHold, type LeaderHold } from './backends/coordination.js'
 
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
 
@@ -44,6 +45,9 @@ export interface AsyncJob {
   readonly progress: number
   readonly total: number
   readonly attempts: number
+  readonly maxAttempts: number
+  readonly nextRetryAt: number | null
+  readonly deadLetterAt: number | null
   readonly error: string
   readonly result: unknown
   readonly payload: unknown
@@ -63,6 +67,9 @@ interface JobRow {
   progress: number
   total: number
   attempts: number
+  max_attempts: number
+  next_retry_at: number | null
+  dead_letter_at: number | null
   error: string | null
   result_json: string | null
   payload_json: string
@@ -93,6 +100,9 @@ function toJob(row: JobRow): AsyncJob {
     progress: Number(row.progress) || 0,
     total: Number(row.total) || 0,
     attempts: Number(row.attempts) || 0,
+    maxAttempts: Math.max(1, Number(row.max_attempts) || 1),
+    nextRetryAt: row.next_retry_at === null ? null : Number(row.next_retry_at),
+    deadLetterAt: row.dead_letter_at === null ? null : Number(row.dead_letter_at),
     error: row.error ?? '',
     result: parseJson(row.result_json),
     payload: parseJson(row.payload_json),
@@ -110,29 +120,35 @@ export interface SubmitJobInput {
   readonly title?: string
   readonly payload?: unknown
   readonly total?: number
+  /** 允许的总尝试次数，默认 1；大于 1 时失败会按指数退避重试。 */
+  readonly maxAttempts?: number
 }
 
 /** 提交作业：落库为 queued，并尽量即时唤醒本实例/其它实例的 worker。 */
-export function submitJob(db: Db, input: SubmitJobInput): AsyncJob {
+export async function submitJob(store: RelationalStore, input: SubmitJobInput): Promise<AsyncJob> {
   const id = `job_${randomUUID()}`
   const now = Date.now()
-  db.prepare(
+  await store.execute(
     `INSERT INTO async_jobs
-       (id, company_id, user_id, kind, title, status, payload_json, progress, total, attempts, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, 0, ?, ?)`,
-  ).run(
-    id,
-    input.companyId,
-    input.userId ?? null,
-    input.kind,
-    (input.title ?? input.kind).slice(0, 120),
-    JSON.stringify(input.payload ?? {}),
-    Math.max(0, Math.trunc(input.total ?? 0)),
-    now,
-    now,
+       (id, company_id, user_id, kind, title, status, payload_json, progress, total, attempts, max_attempts, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'queued', ?, 0, ?, 0, ?, ?, ?)`,
+    [
+      id,
+      input.companyId,
+      input.userId ?? null,
+      input.kind,
+      (input.title ?? input.kind).slice(0, 120),
+      JSON.stringify(input.payload ?? {}),
+      Math.max(0, Math.trunc(input.total ?? 0)),
+      Math.max(1, Math.trunc(input.maxAttempts ?? 3)),
+      now,
+      now,
+    ],
   )
   notifyJobQueue()
-  return getJob(db, input.companyId, id) as AsyncJob
+  const job = await getJob(store, input.companyId, id)
+  if (!job) throw new Error(`作业 ${id} 写入后未能读回`)
+  return job
 }
 
 const LOCAL_WAKERS = new Set<() => void>()
@@ -157,6 +173,7 @@ function notifyJobQueue(): void {
 }
 
 export const JOB_WAKE_CHANNEL = 'jobs'
+export const JOB_WORKER_LEADER_KEY = 'jobs:worker'
 
 /** 跨实例唤醒：没有 Redis 时返回空函数。 */
 export function initJobQueueBus(onWake: () => void): () => void {
@@ -189,127 +206,257 @@ export interface ClaimOptions {
  * 抢一个排队中的作业。先查候选 id，再用「status 仍为 queued」的条件更新抢占；
  * 两个实例同时抢同一个 id 时只有一个 changes=1，另一个下一轮再抢。
  */
-export function claimJob(db: Db, options: ClaimOptions): AsyncJob | null {
+export async function claimJob(store: RelationalStore, options: ClaimOptions): Promise<AsyncJob | null> {
   const leaseMs = Math.max(30_000, options.leaseMs ?? 5 * 60_000)
   const kinds = options.kinds && options.kinds.length > 0 ? options.kinds : null
   const now = Date.now()
   const candidateSql = kinds
-    ? `SELECT id FROM async_jobs WHERE status = 'queued' AND kind IN (${kinds.map(() => '?').join(',')})
-        ORDER BY created_at ASC LIMIT 1`
-    : `SELECT id FROM async_jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1`
+    ? `SELECT id FROM async_jobs
+        WHERE status = 'queued' AND attempts < max_attempts
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)
+          AND kind IN (${kinds.map(() => '?').join(',')})
+        ORDER BY COALESCE(next_retry_at, created_at) ASC, created_at ASC LIMIT 1`
+    : `SELECT id FROM async_jobs
+        WHERE status = 'queued' AND attempts < max_attempts
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)
+        ORDER BY COALESCE(next_retry_at, created_at) ASC, created_at ASC LIMIT 1`
   const candidate = (
-    kinds
-      ? db.prepare(candidateSql).get(...kinds)
-      : db.prepare(candidateSql).get()
-  ) as { id: string } | undefined
+    await store.query<{ id: string }>(candidateSql, [now, ...(kinds ?? [])])
+  )[0]
   if (!candidate) return null
-  const updated = db
-    .prepare(
-      `UPDATE async_jobs
-          SET status = 'running', lease_owner = ?, lease_until = ?, attempts = attempts + 1,
-              started_at = COALESCE(started_at, ?), updated_at = ?
-        WHERE id = ? AND status = 'queued'`,
-    )
-    .run(options.workerId, now + leaseMs, now, now, candidate.id)
+  const updated = await store.execute(
+    `UPDATE async_jobs
+        SET status = 'running', lease_owner = ?, lease_until = ?, attempts = attempts + 1,
+            started_at = COALESCE(started_at, ?), next_retry_at = NULL, updated_at = ?
+      WHERE id = ? AND status = 'queued' AND attempts < max_attempts`,
+    [options.workerId, now + leaseMs, now, now, candidate.id],
+  )
   if (updated.changes !== 1) return null
-  return getJobById(db, candidate.id)
+  return getJobById(store, candidate.id)
 }
 
-export function heartbeatJob(db: Db, jobId: string, workerId: string, leaseMs = 5 * 60_000): void {
+export async function heartbeatJob(
+  store: RelationalStore,
+  jobId: string,
+  workerId: string,
+  leaseMs = 5 * 60_000,
+): Promise<void> {
   const now = Date.now()
-  db.prepare(
+  await store.execute(
     `UPDATE async_jobs SET lease_until = ?, updated_at = ?
       WHERE id = ? AND status = 'running' AND lease_owner = ?`,
-  ).run(now + leaseMs, now, jobId, workerId)
-}
-
-export function updateJobProgress(db: Db, jobId: string, patch: { progress?: number; total?: number }): void {
-  const now = Date.now()
-  db.prepare(
-    `UPDATE async_jobs
-        SET progress = COALESCE(?, progress), total = COALESCE(?, total), updated_at = ?
-      WHERE id = ? AND status = 'running'`,
-  ).run(
-    patch.progress === undefined ? null : Math.max(0, Math.trunc(patch.progress)),
-    patch.total === undefined ? null : Math.max(0, Math.trunc(patch.total)),
-    now,
-    jobId,
+    [now + leaseMs, now, jobId, workerId],
   )
 }
 
-export function completeJob(db: Db, jobId: string, workerId: string, result: unknown): void {
+export async function updateJobProgress(
+  store: RelationalStore,
+  jobId: string,
+  patch: { progress?: number; total?: number },
+): Promise<void> {
   const now = Date.now()
-  const payload = result === undefined ? null : JSON.stringify(result)
-  db.prepare(
+  await store.execute(
     `UPDATE async_jobs
-        SET status = 'succeeded', result_json = ?, error = '', progress = total,
-            finished_at = ?, updated_at = ?, lease_owner = NULL, lease_until = NULL
-      WHERE id = ? AND status = 'running' AND lease_owner = ?`,
-  ).run(payload, now, now, jobId, workerId)
+        SET progress = COALESCE(?, progress), total = COALESCE(?, total), updated_at = ?
+      WHERE id = ? AND status = 'running'`,
+    [
+      patch.progress === undefined ? null : Math.max(0, Math.trunc(patch.progress)),
+      patch.total === undefined ? null : Math.max(0, Math.trunc(patch.total)),
+      now,
+      jobId,
+    ],
+  )
 }
 
-export function failJob(db: Db, jobId: string, workerId: string | null, error: string): void {
+export async function completeJob(
+  store: RelationalStore,
+  jobId: string,
+  workerId: string,
+  result: unknown,
+): Promise<void> {
   const now = Date.now()
-  if (workerId === null) {
-    db.prepare(
-      `UPDATE async_jobs
-          SET status = 'failed', error = ?, finished_at = ?, updated_at = ?,
-              lease_owner = NULL, lease_until = NULL
-        WHERE id = ? AND status IN ('queued', 'running')`,
-    ).run(error.slice(0, 500), now, now, jobId)
-    return
-  }
-  db.prepare(
+  const payload = result === undefined ? null : JSON.stringify(result)
+  await store.execute(
     `UPDATE async_jobs
-        SET status = 'failed', error = ?, finished_at = ?, updated_at = ?,
+        SET status = 'succeeded', result_json = ?, error = '', progress = total,
+            finished_at = ?, updated_at = ?, next_retry_at = NULL, dead_letter_at = NULL,
             lease_owner = NULL, lease_until = NULL
       WHERE id = ? AND status = 'running' AND lease_owner = ?`,
-  ).run(error.slice(0, 500), now, now, jobId, workerId)
+    [payload, now, now, jobId, workerId],
+  )
+}
+
+export interface FailJobOptions {
+  /** 覆盖默认指数退避；仅对还没用完最大尝试次数的作业生效。 */
+  readonly retryDelayMs?: number
+}
+
+/**
+ * 标记作业失败。还有剩余尝试次数时放回队列并写入 `next_retry_at`；
+ * 次数耗尽则保持 `failed` 并写 `dead_letter_at`，不再被 worker 抢占。
+ */
+export async function failJob(
+  store: RelationalStore,
+  jobId: string,
+  workerId: string | null,
+  error: string,
+  options: FailJobOptions = {},
+): Promise<void> {
+  const now = Date.now()
+  const message = error.slice(0, 500)
+  if (workerId === null) {
+    await store.execute(
+      `UPDATE async_jobs
+          SET status = 'failed', error = ?, finished_at = ?, updated_at = ?,
+              next_retry_at = NULL, dead_letter_at = ?, lease_owner = NULL, lease_until = NULL
+        WHERE id = ? AND status IN ('queued', 'running')`,
+      [message, now, now, now, jobId],
+    )
+    return
+  }
+
+  const row = (
+    await store.query<{
+      attempts: number
+      max_attempts: number
+      status: string
+      lease_owner: string | null
+    }>('SELECT attempts, max_attempts, status, lease_owner FROM async_jobs WHERE id = ?', [jobId])
+  )[0]
+  if (!row || row.status !== 'running' || row.lease_owner !== workerId) return
+
+  const attempts = Number(row.attempts) || 0
+  const maxAttempts = Math.max(1, Number(row.max_attempts) || 1)
+  if (attempts < maxAttempts) {
+    const delayMs = Math.max(
+      0,
+      Math.trunc(options.retryDelayMs ?? Math.min(60_000, 2_000 * 2 ** Math.max(0, attempts - 1))),
+    )
+    await store.execute(
+      `UPDATE async_jobs
+          SET status = 'queued', error = ?, finished_at = NULL, updated_at = ?,
+              next_retry_at = ?, dead_letter_at = NULL, lease_owner = NULL, lease_until = NULL
+        WHERE id = ? AND status = 'running' AND lease_owner = ?`,
+      [message, now, now + delayMs, jobId, workerId],
+    )
+    return
+  }
+
+  await store.execute(
+    `UPDATE async_jobs
+        SET status = 'failed', error = ?, finished_at = ?, updated_at = ?,
+            next_retry_at = NULL, dead_letter_at = ?, lease_owner = NULL, lease_until = NULL
+      WHERE id = ? AND status = 'running' AND lease_owner = ?`,
+    [message, now, now, now, jobId, workerId],
+  )
 }
 
 /** 只取消还没开跑的作业；running 作业交给处理器自己的取消信号。 */
-export function cancelJob(db: Db, jobId: string): boolean {
+export async function cancelJob(store: RelationalStore, jobId: string): Promise<boolean> {
   const now = Date.now()
-  const updated = db
-    .prepare(
-      `UPDATE async_jobs SET status = 'cancelled', finished_at = ?, updated_at = ?
-        WHERE id = ? AND status = 'queued'`,
-    )
-    .run(now, now, jobId)
+  const updated = await store.execute(
+    `UPDATE async_jobs SET status = 'cancelled', finished_at = ?, updated_at = ?,
+        next_retry_at = NULL, lease_owner = NULL, lease_until = NULL
+      WHERE id = ? AND status = 'queued'`,
+    [now, now, jobId],
+  )
   return updated.changes === 1
 }
 
-/** 实例崩溃后把过期租约的 running 作业放回 queued；返回回收数量。 */
-export function recoverStaleJobs(db: Db, now = Date.now()): number {
-  const updated = db
-    .prepare(
-      `UPDATE async_jobs
-          SET status = 'queued', lease_owner = NULL, lease_until = NULL, updated_at = ?
-        WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < ?`,
-    )
-    .run(now, now)
-  return Number(updated.changes) || 0
+/** 实例崩溃后把过期租约的 running 作业放回 queued；次数耗尽的直接进 dead-letter。 */
+export async function recoverStaleJobs(store: RelationalStore, now = Date.now()): Promise<number> {
+  const expired = await store.execute(
+    `UPDATE async_jobs
+        SET status = 'failed', error = CASE WHEN COALESCE(error, '') = '' THEN '租约过期且尝试次数已用尽'
+            ELSE error || '；租约过期且尝试次数已用尽' END,
+            finished_at = ?, updated_at = ?, next_retry_at = NULL, dead_letter_at = ?,
+            lease_owner = NULL, lease_until = NULL
+      WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < ?
+        AND attempts >= max_attempts`,
+    [now, now, now, now],
+  )
+  const requeued = await store.execute(
+    `UPDATE async_jobs
+        SET status = 'queued', lease_owner = NULL, lease_until = NULL,
+            next_retry_at = NULL, updated_at = ?
+      WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < ?
+        AND attempts < max_attempts`,
+    [now, now],
+  )
+  return (Number(expired.changes) || 0) + (Number(requeued.changes) || 0)
 }
 
-function getJobById(db: Db, jobId: string): AsyncJob | null {
-  const row = db.prepare('SELECT * FROM async_jobs WHERE id = ?').get(jobId) as JobRow | undefined
+async function getJobById(store: RelationalStore, jobId: string): Promise<AsyncJob | null> {
+  const row = (await store.query<JobRow>('SELECT * FROM async_jobs WHERE id = ?', [jobId]))[0]
   return row ? toJob(row) : null
 }
 
-export function getJob(db: Db, companyId: string, jobId: string): AsyncJob | null {
-  const row = db
-    .prepare('SELECT * FROM async_jobs WHERE id = ? AND company_id = ?')
-    .get(jobId, companyId) as JobRow | undefined
+export async function getJob(
+  store: RelationalStore,
+  companyId: string,
+  jobId: string,
+): Promise<AsyncJob | null> {
+  const row = (
+    await store.query<JobRow>('SELECT * FROM async_jobs WHERE id = ? AND company_id = ?', [
+      jobId,
+      companyId,
+    ])
+  )[0]
   return row ? toJob(row) : null
 }
 
-export function listJobs(db: Db, companyId: string, limit = 20): AsyncJob[] {
-  const rows = db
-    .prepare(
-      `SELECT * FROM async_jobs WHERE company_id = ? ORDER BY created_at DESC LIMIT ?`,
-    )
-    .all(companyId, Math.min(100, Math.max(1, Math.trunc(limit)))) as unknown as JobRow[]
+export async function listJobs(
+  store: RelationalStore,
+  companyId: string,
+  limit = 20,
+): Promise<AsyncJob[]> {
+  const rows = await store.query<JobRow>(
+    `SELECT * FROM async_jobs WHERE company_id = ? ORDER BY created_at DESC LIMIT ?`,
+    [companyId, Math.min(100, Math.max(1, Math.trunc(limit)))],
+  )
   return rows.map(toJob)
+}
+
+export interface JobQueueStats {
+  readonly queued: number
+  readonly running: number
+  readonly succeeded: number
+  readonly failed: number
+  readonly cancelled: number
+  readonly deadLetter: number
+  readonly oldestQueuedAt: number | null
+}
+
+/** 控制台队列深度：按公司统计各状态数量，dead-letter 单列。 */
+export async function jobQueueStats(
+  store: RelationalStore,
+  companyId: string,
+): Promise<JobQueueStats> {
+  const rows = await store.query<{ status: string; n: number | string }>(
+    `SELECT status, COUNT(*) AS n FROM async_jobs WHERE company_id = ? GROUP BY status`,
+    [companyId],
+  )
+  const counts = new Map(rows.map((row) => [row.status, Number(row.n) || 0]))
+  const dead = await store.query<{ n: number | string }>(
+    `SELECT COUNT(*) AS n FROM async_jobs
+      WHERE company_id = ? AND status = 'failed' AND dead_letter_at IS NOT NULL`,
+    [companyId],
+  )
+  const oldest = await store.query<{ n: number | string | null }>(
+    `SELECT MIN(created_at) AS n FROM async_jobs
+      WHERE company_id = ? AND status = 'queued'`,
+    [companyId],
+  )
+  const oldestValue = oldest[0]?.n
+  return {
+    queued: counts.get('queued') ?? 0,
+    running: counts.get('running') ?? 0,
+    succeeded: counts.get('succeeded') ?? 0,
+    failed: counts.get('failed') ?? 0,
+    cancelled: counts.get('cancelled') ?? 0,
+    deadLetter: Number(dead[0]?.n) || 0,
+    oldestQueuedAt: oldestValue === null || oldestValue === undefined ? null : Number(oldestValue),
+  }
 }
 
 export interface JobReport {
@@ -319,12 +466,14 @@ export interface JobReport {
 export type JobHandler = (job: AsyncJob, report: JobReport) => Promise<unknown>
 
 export interface JobWorkerOptions {
-  readonly db: Db
+  readonly store: RelationalStore
   readonly handlers: Readonly<Record<string, JobHandler>>
   readonly pollMs?: number
   readonly leaseMs?: number
   readonly concurrency?: number
   readonly instanceId?: string
+  /** 领导权 key；传 false 可关闭单活，默认所有共享实例争同一个 job worker。 */
+  readonly leaderKey?: string | false
 }
 
 /**
@@ -337,34 +486,54 @@ export function startJobWorker(options: JobWorkerOptions): () => void {
   const leaseMs = Math.max(30_000, options.leaseMs ?? 5 * 60_000)
   const concurrency = Math.max(1, Math.min(8, options.concurrency ?? 2))
   const kinds = Object.keys(options.handlers)
+  const leaderKey = options.leaderKey === undefined ? JOB_WORKER_LEADER_KEY : options.leaderKey
+  let leaderHold: LeaderHold | null = null
+  let leaderPending = false
   let running = 0
   let stopped = false
   let ticking = false
 
+  /** 共享部署下只允许一个实例消费队列；单实例时 acquireLeaderHold 恒为持有。 */
+  const ensureLeader = async (): Promise<boolean> => {
+    if (!leaderKey) return true
+    if (leaderHold?.isHeld()) return true
+    leaderHold?.release()
+    leaderHold = null
+    if (leaderPending) return false
+    leaderPending = true
+    try {
+      leaderHold = await acquireLeaderHold(leaderKey, {
+        ttlMs: Math.max(90_000, leaseMs),
+        waitMs: 0,
+      })
+      return leaderHold !== null
+    } finally {
+      leaderPending = false
+    }
+  }
+
   const runJob = async (job: AsyncJob): Promise<void> => {
     const handler = options.handlers[job.kind]
     if (!handler) {
-      failJob(options.db, job.id, workerId, `没有注册作业类型 ${job.kind} 的处理器`)
+      await failJob(options.store, job.id, workerId, `没有注册作业类型 ${job.kind} 的处理器`)
       return
     }
     const leaseTimer = setInterval(() => {
-      try {
-        heartbeatJob(options.db, job.id, workerId, leaseMs)
-      } catch {
+      void heartbeatJob(options.store, job.id, workerId, leaseMs).catch(() => {
         // 心跳失败等租约过期后由 recoverStaleJobs 回收
-      }
+      })
     }, Math.max(10_000, Math.floor(leaseMs / 3)))
     leaseTimer.unref?.()
     try {
       const result = await handler(job, {
         progress: (completed, total) => {
-          updateJobProgress(options.db, job.id, { progress: completed, total })
+          void updateJobProgress(options.store, job.id, { progress: completed, total }).catch(() => undefined)
         },
       })
-      completeJob(options.db, job.id, workerId, result)
+      await completeJob(options.store, job.id, workerId, result)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      failJob(options.db, job.id, workerId, message || '作业执行失败')
+      await failJob(options.store, job.id, workerId, message || '作业执行失败')
     } finally {
       clearInterval(leaseTimer)
     }
@@ -374,8 +543,10 @@ export function startJobWorker(options: JobWorkerOptions): () => void {
     if (stopped || ticking) return
     ticking = true
     try {
+      if (!(await ensureLeader())) return
       while (!stopped && running < concurrency) {
-        const job = claimJob(options.db, { workerId, leaseMs, kinds })
+        if (!leaderHold?.isHeld()) break
+        const job = await claimJob(options.store, { workerId, leaseMs, kinds })
         if (!job) break
         running += 1
         void runJob(job).finally(() => {
@@ -399,5 +570,7 @@ export function startJobWorker(options: JobWorkerOptions): () => void {
     clearInterval(timer)
     unwakeLocal()
     unbus()
+    leaderHold?.release()
+    leaderHold = null
   }
 }

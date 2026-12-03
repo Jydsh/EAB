@@ -1540,6 +1540,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
     },
   )
 
+
   app.post('/api/auth/logout', async (req, reply) => {
     const userId = readSessionUserId(deps.db, req)
     revokeCurrentSession(deps.db, req)

@@ -9273,6 +9273,29 @@ table.data.role-tools-table td:first-child { text-align: center; }
   color: #0f766e;
   font-size: 10.5px;
 }
+/* 数据连接页占满可视区：表头/筛选固定，列表吃掉剩余高度，长列表只在表内滚动。 */
+.db-page-panel {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 198px);
+  height: calc(100dvh - 198px);
+  min-height: 400px;
+  margin-bottom: 0;
+}
+body.has-nav-pin .db-page-panel {
+  height: calc(100vh - 242px);
+  height: calc(100dvh - 242px);
+}
+.db-page-panel > .panel-head,
+.db-page-panel > .db-driver-strip,
+.db-page-panel > .inline-note {
+  flex: none;
+}
+.db-page-panel > .table-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
 .db-table .row-actions { display: inline-flex; gap: 8px; flex-wrap: nowrap; }
 .db-table .row-actions .link-btn { white-space: nowrap; }
 .db-title { padding: 0; text-align: left; font-weight: 600; color: var(--ink-2); }

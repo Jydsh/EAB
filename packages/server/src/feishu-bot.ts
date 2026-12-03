@@ -34,8 +34,9 @@ import {
   type AgentTurnResult,
 } from './routes/chat.js'
 import { assertChatQuota } from './quota.js'
+import { chatWriteStoreOf } from './chat-write.js'
 import { planChannelModelCommand } from './channel-model-command.js'
-import { memoryQueryForTurn, recentMessageIds, searchChatMemory, shouldRecallPastConversations } from './chat-memory.js'
+import { memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldRecallPastConversations } from './chat-memory.js'
 import { refreshSessionSummary, sessionSummaryForPrompt } from './chat-summary.js'
 import { extractMemoryShadow } from './memory-extractor.js'
 import { SWITCH_CHAT_MODEL_TOOL_SPEC, updateConversationModelPreference, type ModelSwitchContext } from './channel-model-switch.js'
@@ -589,6 +590,7 @@ export async function handleFeishuEvent(
 
   try {
     const actor = resolveFeishuActor(deps.db, deps.companyId, senderId)
+    const writeStore = chatWriteStoreOf(deps)
     if (!actor) {
       const text =
         '这个飞书账号还没有对应到 EAB 成员。当前公司已经同步过飞书通讯录，但没找到你的身份；请联系管理员在 EAB 控制台「渠道 → 外部账号绑定」完成绑定。若公司还没有飞书组织架构，请让管理员确认 EAB 中存在公司根部门后重试。'
@@ -611,7 +613,7 @@ export async function handleFeishuEvent(
       return finish(deps, eventKey, { handled: true, text, sessionId: null, reason: 'no-model-visible' })
     }
 
-    const commandSessionId = ensureChannelSession(deps.db, actor, 'feishu', senderId, rawText)
+    const commandSessionId = await ensureChannelSession(deps, actor, 'feishu', senderId, rawText)
     const storedModelId =
       (deps.db
         .prepare('SELECT model_id FROM chat_sessions WHERE id = ? AND deleted_at IS NULL')
@@ -621,9 +623,10 @@ export async function handleFeishuEvent(
     const modelCommand = planChannelModelCommand(rawText, available, currentModelId)
     if (modelCommand) {
       if (modelCommand.modelId !== undefined) {
-        deps.db
-          .prepare('UPDATE chat_sessions SET model_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL')
-          .run(modelCommand.modelId, Date.now(), commandSessionId)
+        await writeStore.updateSession(commandSessionId, {
+          modelId: modelCommand.modelId,
+          updatedAt: Date.now(),
+        })
       }
       await sendFeishuReply(deps, message, modelCommand.text)
       return finish(deps, eventKey, {
@@ -647,16 +650,17 @@ export async function handleFeishuEvent(
       return finish(deps, eventKey, { handled: true, text, sessionId: null, reason: 'quota-exceeded' })
     }
 
-    const sessionId = ensureChannelSession(deps.db, actor, 'feishu', senderId, rawText)
+    const sessionId = await ensureChannelSession(deps, actor, 'feishu', senderId, rawText)
     let sessionModelId =
       (deps.db
         .prepare('SELECT model_id FROM chat_sessions WHERE id = ? AND deleted_at IS NULL')
         .get(sessionId) as { model_id: string | null } | undefined)?.model_id ?? null
     const preferredModel = sessionModelId ? available.find((item) => item.id === sessionModelId) : undefined
     if (sessionModelId && !preferredModel) {
-      deps.db
-        .prepare('UPDATE chat_sessions SET model_id = NULL, updated_at = ? WHERE id = ?')
-        .run(Date.now(), sessionId)
+      await writeStore.updateSession(sessionId, {
+        modelId: null,
+        updatedAt: Date.now(),
+      })
       sessionModelId = null
     }
     const preferredChatModel = preferredModel?.endpointKind === 'chat' ? preferredModel : undefined
@@ -696,7 +700,7 @@ export async function handleFeishuEvent(
     const channelChatTools = [...chatTools, SWITCH_CHAT_MODEL_TOOL_SPEC]
     const channelHistory = historyOf(deps.db, sessionId, 8, 'feishu')
     const memoryCrossSession = shouldRecallPastConversations(rawText)
-    const memoryHits = searchChatMemory({
+    const memoryHits = await searchChatMemoryForDeps(deps, {
       db: deps.db,
       companyId: actor.subject.companyId,
       userId: actor.person.id,
@@ -730,30 +734,26 @@ export async function handleFeishuEvent(
 
     const now = Date.now()
     const userMessageId = `msg_${randomUUID()}`
-    deps.db
-      .prepare(
-        `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-         VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        userMessageId,
-        actor.subject.companyId,
-        sessionId,
-        actor.person.id,
-        rawText,
-        model.id,
-        model.name,
-        JSON.stringify({ channel: 'feishu', externalUserId: senderId }),
-        now,
-      )
+    await writeStore.createMessage({
+      id: userMessageId,
+      companyId: actor.subject.companyId,
+      sessionId,
+      userId: actor.person.id,
+      role: 'user',
+      text: rawText,
+      modelId: model.id,
+      modelName: model.name,
+      metaJson: JSON.stringify({ channel: 'feishu', externalUserId: senderId }),
+      createdAt: now,
+    })
 
     const turnToken = await acquireTurn(sessionId)
     const modelSwitchContext: ModelSwitchContext = {
       models: availableChatModels,
       currentModelId: sessionModelId,
       activeModelId: model.id,
-      onChange: (modelId) => {
-        updateConversationModelPreference(deps.db, {
+      onChange: async (modelId) => {
+        await updateConversationModelPreference(deps, {
           companyId: actor.subject.companyId,
           userId: actor.person.id,
           sessionId,
@@ -822,25 +822,20 @@ export async function handleFeishuEvent(
       toolCalls: agentResult?.toolCalls ?? [],
       rounds: agentResult?.rounds ?? 0,
     }
-    deps.db
-      .prepare(
-        `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-         VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        assistantMessageId,
-        actor.subject.companyId,
-        sessionId,
-        actor.person.id,
-        answerText,
-        effectiveModel.id,
-        effectiveModel.name,
-        JSON.stringify(assistantMeta),
-        assistantCreatedAt,
-      )
-    deps.db
-      .prepare('UPDATE chat_sessions SET updated_at = ?, last_message_at = ? WHERE id = ?')
-      .run(Date.now(), Date.now(), sessionId)
+    await writeStore.createMessage({
+      id: assistantMessageId,
+      companyId: actor.subject.companyId,
+      sessionId,
+      userId: actor.person.id,
+      role: 'assistant',
+      text: answerText,
+      modelId: effectiveModel.id,
+      modelName: effectiveModel.name,
+      metaJson: JSON.stringify(assistantMeta),
+      createdAt: assistantCreatedAt,
+    })
+    const answeredAt = Date.now()
+    await writeStore.updateSession(sessionId, { updatedAt: answeredAt, lastMessageAt: answeredAt })
     bumpUsage(
       deps.db,
       actor.subject.companyId,

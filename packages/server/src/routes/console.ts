@@ -19,10 +19,18 @@ import { effectiveNetwork } from '../network-settings.js'
 import { readSecurePayload } from '../secure-login.js'
 import { resolveSecret, secretConfigured, storeSecret } from '../secrets.js'
 import {
+  DEFAULT_COMPANY_QUOTA,
   defaultWorkspaceQuota,
   readWorkspaceQuotaPolicy,
   resolveUserWorkspaceQuota,
 } from '../workspace-quota.js'
+import {
+  reconcileWorkspaceStorage,
+  repairWorkspaceQuotaLedger,
+} from '../backends/workspace-storage-reconcile.js'
+import { workspaceRootOf, workspaceStoragePoolFor } from './workspace.js'
+import { resolveLogDir } from '../log-sink.js'
+import { queryLocalLogs, queryLokiLogs } from '../log-query.js'
 import { applyOrgSync, fetchChannelOrg, fetchDingTalkTenant, mapRemoteOrg, pollFeishuScanNative, pollWecomScan, startFeishuScanNative, startWecomScan, verifyFeishuApp } from '@eab/channel'
 import { resolveOrgSyncIntervalMs, syncChannelOrg, type ChannelProvider } from '../org-sync-scheduler.js'
 import { dispatchPluginRpc } from '../plugin-host.js'
@@ -79,7 +87,9 @@ import {
 } from '../tool-role-access.js'
 import { TOOLS } from './tools.js'
 import { filterHealthyModels, hydrateModelHealth } from '../model-health.js'
-import { JOB_KINDS, cancelJob, getJob, listJobs, submitJob } from '../job-queue.js'
+import { JOB_KINDS, JOB_WORKER_LEADER_KEY, cancelJob, getJob, jobQueueStats, listJobs, submitJob } from '../job-queue.js'
+import { relationalStoreFor } from '../backends/relational-store.js'
+import { readLeaderOwner } from '../backends/coordination.js'
 import {
   DEFAULT_PLUGIN_MODEL_ROLES,
   applyPluginModelSettings,
@@ -1845,6 +1855,102 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
           fileLimitBytes: Number(row.file_limit_bytes),
         })),
     })
+  })
+
+  app.get<{ Querystring: { sampleLimit?: string } }>(
+    '/api/console/workspace-storage/reconcile',
+    async (req) => {
+      requireConsole(req, deps)
+      const companyId = companyOf(req, deps)
+      const report = await reconcileWorkspaceStorage({
+        db: deps.db,
+        pool: workspaceStoragePoolFor(deps),
+        root: workspaceRootOf(deps),
+        companyId,
+        companyLimitBytes: deps.config.workspaceCompanyQuotaBytes ?? DEFAULT_COMPANY_QUOTA,
+        sampleLimit: Number(req.query?.sampleLimit) || 20,
+      })
+      return ok(report)
+    },
+  )
+
+  app.post<{ Body: { repair?: boolean; sampleLimit?: number } }>(
+    '/api/console/workspace-storage/reconcile',
+    async (req) => {
+      requireConsole(req, deps)
+      const companyId = companyOf(req, deps)
+      const report = await reconcileWorkspaceStorage({
+        db: deps.db,
+        pool: workspaceStoragePoolFor(deps),
+        root: workspaceRootOf(deps),
+        companyId,
+        companyLimitBytes: deps.config.workspaceCompanyQuotaBytes ?? DEFAULT_COMPANY_QUOTA,
+        sampleLimit: Number(req.body?.sampleLimit) || 20,
+      })
+      const repair = req.body?.repair === true ? repairWorkspaceQuotaLedger(deps.db, report) : null
+      if (repair) {
+        appendAudit(deps.db, {
+          companyId,
+          actorUserId: 'console-operator',
+          action: 'workspace.storage.reconcile.repair',
+          resourceType: 'workspace_storage',
+          resourceId: companyId,
+          result: 'success',
+          detail: {
+            updated: repair.updated.length,
+            skipped: repair.skipped,
+            missingObjects: report.missingObjects,
+            orphanObjects: report.orphanObjects,
+          },
+        })
+      }
+      return ok({ ...report, repair })
+    },
+  )
+
+  app.get<{
+    Querystring: {
+      source?: string
+      instance?: string
+      trace?: string
+      level?: string
+      since?: string
+      limit?: string
+    }
+  }>('/api/console/logs', async (req) => {
+    requireConsole(req, deps)
+    const source = String(req.query?.source ?? 'auto')
+    if (!['auto', 'local', 'loki'].includes(source)) {
+      throw new EabError(EC.VALIDATION, `未知日志来源：${source}`)
+    }
+    const since = req.query?.since ? Date.parse(req.query.since) : undefined
+    if (req.query?.since && !Number.isFinite(since)) {
+      throw new EabError(EC.VALIDATION, 'since 必须是 ISO 时间')
+    }
+    const limit = Number(req.query?.limit ?? 100)
+    if (!Number.isFinite(limit) || limit < 1) {
+      throw new EabError(EC.VALIDATION, 'limit 必须是正整数')
+    }
+    const filters = {
+      instance: req.query?.instance?.trim() || undefined,
+      trace: req.query?.trace?.trim() || undefined,
+      level: req.query?.level?.trim() || undefined,
+      since,
+      limit: Math.min(Math.floor(limit), 500),
+    }
+    const lokiUrl = deps.config.logLokiUrl?.trim()
+    if (source === 'loki' && !lokiUrl) {
+      throw new EabError(EC.VALIDATION, '未配置 EAB_LOG_LOKI_URL')
+    }
+    if (source === 'loki' || (source === 'auto' && lokiUrl)) {
+      try {
+        return ok(await queryLokiLogs(lokiUrl!, filters))
+      } catch (error) {
+        if (source === 'loki') throw error
+        // auto 模式下 Loki 不可用时回退本地，避免控制台因采集器故障完全看不到日志。
+      }
+    }
+    return ok(queryLocalLogs({ dir: resolveLogDir(deps.config), ...filters }))
   })
 
   app.put<{
@@ -3793,7 +3899,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
      * 改成提交异步作业：接口立刻返回 jobId，由 worker 在后台跑，
      * 页面轮询 /api/console/jobs/:jobId 拿最终结果。
      */
-    const job = submitJob(deps.db, {
+    const job = await submitJob(relationalStoreFor(deps.db), {
       companyId,
       kind: JOB_KINDS.pluginChannelRefresh,
       title: `刷新插件通道 ${channelId}`,
@@ -3807,7 +3913,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
   app.get<{ Params: { jobId: string } }>('/api/console/jobs/:jobId', async (req) => {
     requireConsole(req, deps)
     const companyId = companyOf(req, deps)
-    const job = getJob(deps.db, companyId, String(req.params.jobId))
+    const job = await getJob(relationalStoreFor(deps.db), companyId, String(req.params.jobId))
     if (!job) throw new EabError(EC.NOT_FOUND, '作业不存在或已过期')
     return ok({
       jobId: job.id,
@@ -3816,6 +3922,10 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       status: job.status,
       progress: job.progress,
       total: job.total,
+      attempts: job.attempts,
+      maxAttempts: job.maxAttempts,
+      nextRetryAt: job.nextRetryAt,
+      deadLetterAt: job.deadLetterAt,
       error: job.error,
       result: job.result,
       createdAt: job.createdAt,
@@ -3828,7 +3938,11 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     requireConsole(req, deps)
     const companyId = companyOf(req, deps)
     const limit = Number(req.query?.limit ?? 20)
-    return ok({ jobs: listJobs(deps.db, companyId, Number.isFinite(limit) ? limit : 20) })
+    return ok({
+      jobs: await listJobs(relationalStoreFor(deps.db), companyId, Number.isFinite(limit) ? limit : 20),
+      stats: await jobQueueStats(relationalStoreFor(deps.db), companyId),
+      leader: await readLeaderOwner(JOB_WORKER_LEADER_KEY),
+    })
   })
 
   /** 取消排队中的作业；已经跑起来的作业由处理器自己收尾，不在这里强杀。 */
@@ -3836,12 +3950,12 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     requireConsole(req, deps)
     const companyId = companyOf(req, deps)
     const jobId = String(req.params.jobId)
-    const job = getJob(deps.db, companyId, jobId)
+    const job = await getJob(relationalStoreFor(deps.db), companyId, jobId)
     if (!job) throw new EabError(EC.NOT_FOUND, '作业不存在或已过期')
     if (job.status !== 'queued') {
       throw new EabError(EC.CONFLICT, '只有还在排队的作业可以取消；已经在执行的作业请等它结束')
     }
-    return ok({ cancelled: cancelJob(deps.db, jobId) })
+    return ok({ cancelled: await cancelJob(relationalStoreFor(deps.db), jobId) })
   })
 
   app.post<{

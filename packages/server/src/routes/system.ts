@@ -4,6 +4,7 @@ import { EC, EabError, resolveVisibleCollections, SC, scopeAllows, chartCatalogF
 import { loadKbCollectionAcls, sqliteBusyStats } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { coordinationBackendStatus } from '../backends/coordination.js'
+import { capabilitiesReady } from '../backends/capabilities.js'
 import { ensureDingTalkUserAvatar } from '../dingtalk-avatar.js'
 import {
   companyAssistantView,
@@ -17,6 +18,7 @@ import { sharedToolCapacityStats, toolConcurrencyStats } from './tools.js'
 import { activeAgentRunCount, cancelAgentRunTree, getAgentRunDetail, listAgentRuns } from '../agent-runtime.js'
 import { toolDurationStats } from '../tool-metrics.js'
 import { getTrace, listTraces, traceMetrics } from '../runtime-trace.js'
+import { relationalStoreFor } from '../backends/relational-store.js'
 import { runtimeBreaker } from '../breaker-registry.js'
 import { toolInflightCount, toolInflightSnapshot } from '../tool-inflight.js'
 import { requestCancelAgentRun } from '../realtime-control.js'
@@ -130,11 +132,14 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
     }
     return ok({
       backends: [...(deps.backends?.statuses() ?? []), coordinationBackendStatus()],
+      capabilities: deps.backends?.capabilities() ?? [],
       config: {
+        runtimeProfile: deps.config.runtimeProfile,
         cache: deps.config.cacheBackend,
         postgres: deps.config.postgresBackend,
         auditRead: deps.config.auditRead,
         chatRead: deps.config.chatRead,
+        chatWrite: deps.config.chatWrite,
         strict: deps.config.backendsStrict,
       },
     })
@@ -142,14 +147,27 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
 
   app.get('/healthz', async () => ok({ status: 'ok', version: readVersion() }))
 
-  app.get('/readyz', async () => {
+  app.get('/readyz', async (_req, reply) => {
     deps.db.prepare('SELECT 1 AS ok').get()
-    return ok({
-      status: 'ready',
+    const capabilities = deps.backends?.capabilities() ?? []
+    const ready = capabilitiesReady(capabilities)
+    const body = {
+      status: ready ? 'ready' : 'not-ready',
       version: readVersion(),
+      profile: deps.config.runtimeProfile,
       role: deps.config.serverRole ?? 'all',
+      capabilities,
       instanceId: (process.env.EAB_INSTANCE_ID ?? '').trim() || `${hostname()}:${process.pid}`,
-    })
+    }
+    if (!ready) {
+      reply.code(503)
+      return {
+        ok: false,
+        error: { code: 'NOT_READY', message: '当前运行时能力未就绪，请查看 capabilities' },
+        data: body,
+      }
+    }
+    return ok(body)
   })
 
   /** Prometheus 文本格式指标（OPS-08）：库内计数 + 进程内存/运行时长 */
@@ -164,8 +182,14 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
     const pluginStats = pluginToolSemaphore.stats()
     const sandboxPool = pluginSandboxPoolStats()
     const sqliteBusy = sqliteBusyStats().count
-    const trace = traceMetrics(deps.db, deps.companyId, 7)
+    const trace = await traceMetrics(relationalStoreFor(deps.db), deps.companyId, 7)
     const breakerOpenTotal = runtimeBreaker.list().reduce((sum, entry) => sum + entry.openCount, 0)
+    const capabilities = deps.backends?.capabilities() ?? []
+    const runtimeProfile = deps.backends?.profile ?? deps.config.runtimeProfile
+    const capabilityLines = capabilities.map(
+      (capability) =>
+        `eab_capability_state{capability="${capability.id}",provider="${capability.provider}",state="${capability.state}"} 1`,
+    )
     const capacityLines = capacity
       ? [
           '# HELP eab_chat_turns_active 当前正在生成的对话 turn 数',
@@ -265,6 +289,12 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
       '# HELP eab_audit_entries_total 累计审计条目数',
       '# TYPE eab_audit_entries_total counter',
       `eab_audit_entries_total ${audits}`,
+      '# HELP eab_runtime_profile_info 当前运行时形态（1 表示当前 profile）',
+      '# TYPE eab_runtime_profile_info gauge',
+      `eab_runtime_profile_info{profile="${runtimeProfile}"} 1`,
+      '# HELP eab_capability_state 运行时能力健康状态（1 表示当前状态）',
+      '# TYPE eab_capability_state gauge',
+      ...capabilityLines,
       '# HELP eab_process_resident_memory_bytes 常驻内存',
       '# TYPE eab_process_resident_memory_bytes gauge',
       `eab_process_resident_memory_bytes ${memory.rss}`,
@@ -367,7 +397,7 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
       ? query.status
       : undefined
     return ok({
-      items: listTraces(deps.db, deps.companyId, {
+      items: await listTraces(relationalStoreFor(deps.db), deps.companyId, {
         limit: Number.isFinite(limit) ? limit : 20,
         ...(status ? { status } : {}),
       }),
@@ -380,11 +410,11 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
       throw new EabError(EC.FORBIDDEN, '需要控制台登录后再查看链路追踪')
     }
     const id = (req.params as { id?: string }).id ?? ''
-    const detail = getTrace(deps.db, deps.companyId, id)
+    const detail = await getTrace(relationalStoreFor(deps.db), deps.companyId, id)
     if (!detail) throw new EabError(EC.NOT_FOUND, '链路不存在或不属于当前公司')
     return ok({
       ...detail,
-      metrics: traceMetrics(deps.db, deps.companyId, 7),
+      metrics: await traceMetrics(relationalStoreFor(deps.db), deps.companyId, 7),
     })
   })
 
@@ -394,7 +424,7 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
     }
     const query = req.query as { days?: string } | undefined
     const days = Number(query?.days ?? 7)
-    return ok(traceMetrics(deps.db, deps.companyId, Number.isFinite(days) ? days : 7))
+    return ok(await traceMetrics(relationalStoreFor(deps.db), deps.companyId, Number.isFinite(days) ? days : 7))
   })
 
   app.get('/api/console/agent-runs', async (req) => {
@@ -484,8 +514,8 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
   /** 当前员工的语音回复配置；网页与钉钉共用。 */
   app.get('/api/me/voice', async (req) => {
     const { person } = resolveActor(deps.db, deps.config, req, deps.companyId)
-    const profile = resolveVoiceProfile(deps.db, person.companyId, person.id)
-    const presets = listVoicePresets(deps.db, person.companyId, person.id)
+    const profile = await resolveVoiceProfile(relationalStoreFor(deps.db), person.companyId, person.id)
+    const presets = await listVoicePresets(relationalStoreFor(deps.db), person.companyId, person.id)
     const tts = resolveModelForPurpose(deps.db, person.companyId, 'tts.default')
     return ok({
       ...voiceProfileView(profile, presets),
@@ -513,8 +543,8 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
         }
         patch.speechMode = mode
       }
-      const profile = saveVoiceProfile(deps.db, person.companyId, person.id, patch)
-      return ok(voiceProfileView(profile, listVoicePresets(deps.db, person.companyId, person.id)))
+      const profile = await saveVoiceProfile(relationalStoreFor(deps.db), person.companyId, person.id, patch)
+      return ok(voiceProfileView(profile, await listVoicePresets(relationalStoreFor(deps.db), person.companyId, person.id)))
     },
   )
 
@@ -524,11 +554,11 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
     async (req) => {
       const { person } = resolveActor(deps.db, deps.config, req, deps.companyId)
       const body = req.body ?? {}
-      const profile = createVoicePreset(deps.db, person.companyId, person.id, {
+      const profile = await createVoicePreset(relationalStoreFor(deps.db), person.companyId, person.id, {
         name: body.name === undefined ? undefined : String(body.name ?? ''),
         instructions: String(body.instructions ?? ''),
       })
-      return ok(voiceProfileView(profile, listVoicePresets(deps.db, person.companyId, person.id)))
+      return ok(voiceProfileView(profile, await listVoicePresets(relationalStoreFor(deps.db), person.companyId, person.id)))
     },
   )
 
@@ -538,19 +568,19 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
     async (req) => {
       const { person } = resolveActor(deps.db, deps.config, req, deps.companyId)
       const body = req.body ?? {}
-      const profile = updateVoicePreset(deps.db, person.companyId, person.id, req.params.id, {
+      const profile = await updateVoicePreset(relationalStoreFor(deps.db), person.companyId, person.id, req.params.id, {
         name: body.name === undefined ? undefined : String(body.name ?? ''),
         instructions: body.instructions === undefined ? undefined : String(body.instructions ?? ''),
       })
-      return ok(voiceProfileView(profile, listVoicePresets(deps.db, person.companyId, person.id)))
+      return ok(voiceProfileView(profile, await listVoicePresets(relationalStoreFor(deps.db), person.companyId, person.id)))
     },
   )
 
   /** 删除声音方案；删除当前默认时自动回到系统默认。 */
   app.delete<{ Params: { id: string } }>('/api/me/voice/presets/:id', async (req) => {
     const { person } = resolveActor(deps.db, deps.config, req, deps.companyId)
-    const profile = deleteVoicePreset(deps.db, person.companyId, person.id, req.params.id)
-    return ok(voiceProfileView(profile, listVoicePresets(deps.db, person.companyId, person.id)))
+    const profile = await deleteVoicePreset(relationalStoreFor(deps.db), person.companyId, person.id, req.params.id)
+    return ok(voiceProfileView(profile, await listVoicePresets(relationalStoreFor(deps.db), person.companyId, person.id)))
   })
 
   /** 设置页试听：不保存配置，固定文本，最多 200 字描述。 */
@@ -565,7 +595,7 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
         instructions = instructions.slice(0, MAX_VOICE_INSTRUCTIONS)
       }
       if (!instructions && voiceId !== DEFAULT_VOICE_ID) {
-        const preset = listVoicePresets(deps.db, person.companyId, person.id).find(
+        const preset = (await listVoicePresets(relationalStoreFor(deps.db), person.companyId, person.id)).find(
           (item) => item.id === voiceId,
         )
         if (!preset) throw new EabError(EC.VALIDATION, '没有找到这个声音方案')
@@ -575,7 +605,7 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
       if (!instructions && voiceId === DEFAULT_VOICE_ID) instructions = DEFAULT_VOICE_INSTRUCTIONS
       const tts = resolveModelForPurpose(deps.db, person.companyId, 'tts.default')
       if (!tts) throw new EabError(EC.VALIDATION, '还没有配置语音合成模型 tts.default')
-      const profile = resolveVoiceProfile(deps.db, person.companyId, person.id)
+      const profile = await resolveVoiceProfile(relationalStoreFor(deps.db), person.companyId, person.id)
       const anchorProfile =
         voiceId === profile.activeVoiceId && (!instructions || instructions === profile.instructions)
           ? profile

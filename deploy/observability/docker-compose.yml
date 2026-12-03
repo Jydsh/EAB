@@ -1,0 +1,28 @@
+# EAB 日志可观测性最小生产拓扑：Loki + Vector
+# 用法：在本目录执行 `docker compose up -d`
+# EAB 侧需要设置 EAB_LOG_LOKI_URL=http://127.0.0.1:3100（或跨主机地址）
+services:
+  loki:
+    image: grafana/loki:3.7.11
+    command: -config.file=/etc/loki/loki-config.yaml
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./loki-config.yaml:/etc/loki/loki-config.yaml:ro
+      - loki-data:/loki
+    restart: unless-stopped
+
+  vector:
+    image: timberio/vector:0.63.0-debian
+    depends_on:
+      - loki
+    environment:
+      EAB_LOG_DIR: /var/lib/eab/logs
+      EAB_LOG_ENDPOINT: http://loki:3100
+    volumes:
+      - ../../deploy/vector-eab.yaml:/etc/vector/vector.yaml:ro
+      - ${EAB_LOG_DIR:-/var/lib/eab/logs}:/var/lib/eab/logs:ro
+    restart: unless-stopped
+
+volumes:
+  loki-data:

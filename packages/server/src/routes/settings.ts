@@ -15,6 +15,7 @@ import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { isConsoleRequest } from '../console-auth.js'
+import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
 import { effectiveNetwork } from '../network-settings.js'
 import { runRetention } from '../retention.js'
 import { pruneWorkspaceRecycle, workspaceRootFor } from '../workspace-recycle.js'
@@ -691,6 +692,7 @@ export function registerSettingsRoutes(app: FastifyInstance, deps: ServerDeps): 
 
   app.post('/api/console/settings/retention/run', async (req) => {
     requireConsole(req, deps)
+    await assertChatPrimaryWritable(deps)
     const settings = readConsoleSettings()
     const workspaceRoot = workspaceRootFor(deps.config.dbPath, deps.config.workspacesDir)
     const result = runRetention(
@@ -700,6 +702,7 @@ export function registerSettingsRoutes(app: FastifyInstance, deps: ServerDeps): 
       settings.agentRetentionDays,
       settings.recordRetentionDays,
       workspaceRoot,
+      deps.backends?.chatTxStore,
     )
     const workspaceRecycle = pruneWorkspaceRecycle(
       deps.db,

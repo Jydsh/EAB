@@ -26,6 +26,8 @@ import {
   type WorkTaskStatus,
 } from '../work-tasks.js'
 import { getLocalProject } from '../local-project.js'
+import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
+import { relationalStoreFor } from '../backends/relational-store.js'
 import {
   requestWorkTaskCancel,
   requestWorkTaskPause,
@@ -68,6 +70,7 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     const query = (req.query ?? {}) as { sessionId?: string; projectId?: string; status?: string; limit?: string; offset?: string; q?: string }
     const sessionId = String(query.sessionId ?? '').trim()
     const projectId = String(query.projectId ?? '').trim()
+    const store = relationalStoreFor(deps.db)
     if (projectId) {
       const project = getLocalProject(
         deps.db,
@@ -79,22 +82,22 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
       const limit = Math.min(Math.max(Number(query.limit) || 200, 1), 500)
       const offset = Math.max(Number(query.offset) || 0, 0)
       const searchText = String(query.q ?? '').trim().slice(0, 120)
-      const tasks = listWorkTasksByProject(
-        deps.db,
+      const tasks = await listWorkTasksByProject(
+        store,
         actor.subject.companyId,
         actor.person.id,
         projectId,
         { limit, offset, query: searchText },
       )
-      const stats = getWorkTaskProjectStats(
-        deps.db,
+      const stats = await getWorkTaskProjectStats(
+        store,
         actor.subject.companyId,
         actor.person.id,
         projectId,
         searchText,
       )
       const task = sessionId
-        ? getWorkTaskBySession(deps.db, actor.subject.companyId, actor.person.id, sessionId)
+        ? await getWorkTaskBySession(store, actor.subject.companyId, actor.person.id, sessionId)
         : null
       return ok({
         scope: 'project',
@@ -115,22 +118,22 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
       const limit = Math.min(Math.max(Number(query.limit) || 200, 1), 500)
       const offset = Math.max(Number(query.offset) || 0, 0)
       const searchText = String(query.q ?? '').trim().slice(0, 120)
-      const tasks = listWorkTasksBySession(
-        deps.db,
+      const tasks = await listWorkTasksBySession(
+        store,
         actor.subject.companyId,
         actor.person.id,
         sessionId,
         { limit, offset, query: searchText },
       )
-      const stats = getWorkTaskSessionStats(
-        deps.db,
+      const stats = await getWorkTaskSessionStats(
+        store,
         actor.subject.companyId,
         actor.person.id,
         sessionId,
         searchText,
       )
-      const task = getWorkTaskBySession(
-        deps.db,
+      const task = await getWorkTaskBySession(
+        store,
         actor.subject.companyId,
         actor.person.id,
         sessionId,
@@ -151,7 +154,7 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
       ? query.status
       : null
     return ok({
-      tasks: listWorkTasks(deps.db, actor.subject.companyId, actor.person.id, {
+      tasks: await listWorkTasks(store, actor.subject.companyId, actor.person.id, {
         status,
         limit: Number(query.limit) || 50,
       }),
@@ -165,11 +168,14 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     const body = (req.body ?? {}) as Record<string, unknown>
     const sessionId = String(body.sessionId ?? '').trim()
     if (!sessionId) throw new EabError(EC.VALIDATION, '需要 sessionId')
-    const session = deps.db.prepare(
-      `SELECT id, space_kind, space_id FROM chat_sessions
-        WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-    ).get(sessionId, actor.subject.companyId, actor.person.id) as
-      { id: string; space_kind: string | null; space_id: string | null } | undefined
+    const store = relationalStoreFor(deps.db)
+    const session = (
+      await store.query<{ id: string; space_kind: string | null; space_id: string | null }>(
+        `SELECT id, space_kind, space_id FROM chat_sessions
+          WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
+        [sessionId, actor.subject.companyId, actor.person.id],
+      )
+    )[0]
     if (!session) throw new EabError(EC.NOT_FOUND, '会话不存在或无权访问')
     const kind = session.space_kind === 'local' ? 'local' : session.space_kind === 'none' ? 'none' : 'cloud'
     const project = kind === 'local' && session.space_id
@@ -182,7 +188,7 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
       || '新工作任务'
     const parentTaskId = String(body.parentTaskId ?? '').trim() || null
     if (parentTaskId) {
-      const parent = getWorkTask(deps.db, actor.subject.companyId, actor.person.id, parentTaskId)
+      const parent = await getWorkTask(store, actor.subject.companyId, actor.person.id, parentTaskId)
       if (parent.sessionId !== sessionId) {
         throw new EabError(EC.VALIDATION, '父任务不属于当前会话')
       }
@@ -191,12 +197,13 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
       ? body.dependsOn.map((item) => String(item ?? '').trim()).filter(Boolean)
       : []
     for (const dependencyId of dependsOn) {
-      const dependency = getWorkTask(deps.db, actor.subject.companyId, actor.person.id, dependencyId)
+      const dependency = await getWorkTask(store, actor.subject.companyId, actor.person.id, dependencyId)
       if (dependency.sessionId !== sessionId) {
         throw new EabError(EC.VALIDATION, '依赖任务不属于当前会话')
       }
     }
-    const task = createWorkTask(deps.db, {
+    await assertChatPrimaryWritable(deps)
+    const task = await createWorkTask(store, {
       companyId: actor.subject.companyId,
       userId: actor.person.id,
       sessionId,
@@ -215,8 +222,8 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
       taskRole: String(body.taskRole ?? 'work'),
       activate: body.activate !== false,
     })
-    return ok({ task, tasks: listWorkTasksBySession(
-      deps.db,
+    return ok({ task, tasks: await listWorkTasksBySession(
+      store,
       actor.subject.companyId,
       actor.person.id,
       sessionId,
@@ -228,8 +235,9 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
     requireScope(actor.subject, SC.CHAT_USE)
     const taskId = taskIdOf(req.params)
-    const task = activateWorkTask(
-      deps.db,
+    await assertChatPrimaryWritable(deps)
+    const task = await activateWorkTask(
+      relationalStoreFor(deps.db),
       actor.subject.companyId,
       actor.person.id,
       taskId,
@@ -242,14 +250,16 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
     requireScope(actor.subject, SC.CHAT_USE)
     const taskId = taskIdOf(req.params)
-    const task = getWorkTask(deps.db, actor.subject.companyId, actor.person.id, taskId)
+    const store = relationalStoreFor(deps.db)
+    const task = await getWorkTask(store, actor.subject.companyId, actor.person.id, taskId)
+    await assertChatPrimaryWritable(deps)
     if (
       task.status === 'running'
       || task.status === 'planning'
       || task.status === 'waiting_user'
       || task.status === 'waiting_approval'
     ) {
-      requestWorkTaskCancel(
+      await requestWorkTaskCancel(
         deps.db,
         actor.subject.companyId,
         actor.person.id,
@@ -257,23 +267,17 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
         '用户删除了任务',
       )
     }
-    deps.db.exec('BEGIN IMMEDIATE')
-    let deleted: ReturnType<typeof softDeleteWorkTask>
-    try {
-      deleted = softDeleteWorkTask(
-        deps.db,
-        actor.subject.companyId,
-        actor.person.id,
-        taskId,
-        '用户删除了任务',
-      )
-      deps.db.exec('COMMIT')
-    } catch (error) {
-      deps.db.exec('ROLLBACK')
-      throw error
-    }
-    const tasks = listWorkTasksBySession(
-      deps.db,
+    let deleted: Awaited<ReturnType<typeof softDeleteWorkTask>>
+    deleted = await store.transaction((tx) => softDeleteWorkTask(
+      tx,
+      actor.subject.companyId,
+      actor.person.id,
+      taskId,
+      '用户删除了任务',
+      Date.now(),
+    ))
+    const tasks = await listWorkTasksBySession(
+      store,
       actor.subject.companyId,
       actor.person.id,
       task.sessionId,
@@ -289,7 +293,7 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     requireScope(actor.subject, SC.CHAT_USE)
     const taskId = taskIdOf(req.params)
     const query = (req.query ?? {}) as { events?: string; runs?: string }
-    const detail = getWorkTaskDetail(deps.db, actor.subject.companyId, actor.person.id, taskId, {
+    const detail = await getWorkTaskDetail(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id, taskId, {
       eventsLimit: Number(query.events) || 60,
       runsLimit: Number(query.runs) || 20,
     })
@@ -301,22 +305,24 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     requireScope(actor.subject, SC.CHAT_USE)
     const taskId = taskIdOf(req.params)
     // 先做一次归属校验；查询事件时不再重复解析任务行。
-    getWorkTask(deps.db, actor.subject.companyId, actor.person.id, taskId)
+    const store = relationalStoreFor(deps.db)
+    await getWorkTask(store, actor.subject.companyId, actor.person.id, taskId)
     const query = (req.query ?? {}) as { after?: string }
     const after = Math.max(0, Number(query.after) || 0)
-    const rows = deps.db.prepare(
-      `SELECT seq, type, payload_json, run_id, created_at
-         FROM work_task_events
-        WHERE task_id = ? AND seq > ?
-        ORDER BY seq ASC
-        LIMIT 200`,
-    ).all(taskId, after) as unknown as Array<{
+    const rows = await store.query<{
       seq: number
       type: string
       payload_json: string
       run_id: string | null
       created_at: number
-    }>
+    }>(
+      `SELECT seq, type, payload_json, run_id, created_at
+         FROM work_task_events
+        WHERE task_id = ? AND seq > ?
+        ORDER BY seq ASC
+        LIMIT 200`,
+      [taskId, after],
+    )
     return ok({
       events: rows.map((row) => ({
         seq: row.seq,
@@ -334,7 +340,8 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
     requireScope(actor.subject, SC.CHAT_USE)
     const taskId = taskIdOf(req.params)
-    getWorkTask(deps.db, actor.subject.companyId, actor.person.id, taskId)
+    const store = relationalStoreFor(deps.db)
+    await getWorkTask(store, actor.subject.companyId, actor.person.id, taskId)
     const query = (req.query ?? {}) as { after?: string }
     let lastSeq = Math.max(0, Number(query.after) || 0)
     reply.hijack()
@@ -348,34 +355,35 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     reply.raw.socket?.setNoDelay(true)
     reply.raw.flushHeaders?.()
     sseWrite(reply, 'ready', { taskId, after: lastSeq })
-    const read = () => {
-      const rows = deps.db.prepare(
-        `SELECT seq, type, payload_json, run_id, created_at
-           FROM work_task_events
-          WHERE task_id = ? AND seq > ?
-          ORDER BY seq ASC
-          LIMIT 100`,
-      ).all(taskId, lastSeq) as unknown as Array<{
+    const read = async () => {
+      const rows = await store.query<{
         seq: number
         type: string
         payload_json: string
         run_id: string | null
         created_at: number
-      }>
+      }>(
+        `SELECT seq, type, payload_json, run_id, created_at
+           FROM work_task_events
+          WHERE task_id = ? AND seq > ?
+          ORDER BY seq ASC
+          LIMIT 100`,
+        [taskId, lastSeq],
+      )
       for (const row of rows) {
-        lastSeq = row.seq
+        lastSeq = Number(row.seq) || lastSeq
         sseWrite(reply, 'task-event', {
-          seq: row.seq,
+          seq: Number(row.seq) || 0,
           type: row.type,
           runId: row.run_id,
           payload: JSON.parse(row.payload_json || '{}'),
-          createdAt: row.created_at,
+          createdAt: Number(row.created_at) || 0,
         })
       }
       if (rows.length > 0) {
         let task
         try {
-          task = getWorkTask(deps.db, actor.subject.companyId, actor.person.id, taskId)
+          task = await getWorkTask(store, actor.subject.companyId, actor.person.id, taskId)
         } catch {
           // 任务被删除：把已写入的 task.deleted 送出去后主动断流，避免定时器继续抛错。
           cleanup()
@@ -392,7 +400,7 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
         })
       }
     }
-    const timer = setInterval(read, 1000)
+    const timer = setInterval(() => { void read() }, 1000)
     const heartbeat = setInterval(() => {
       if (!reply.raw.destroyed) reply.raw.write(': ping\n\n')
     }, 15000)
@@ -403,7 +411,7 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     reply.raw.once('close', cleanup)
     reply.raw.once('error', cleanup)
     // 首轮立即回放一次，避免客户端刚连上时停在旧状态。
-    read()
+    await read()
     return reply
   })
 
@@ -412,25 +420,27 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     requireScope(actor.subject, SC.CHAT_USE)
     const taskId = taskIdOf(req.params)
     const body = (req.body ?? {}) as Record<string, unknown>
+    const store = relationalStoreFor(deps.db)
     if (body.title !== undefined) {
       // 先按公司/用户归属取一次，避免只凭 taskId 改到别人的任务。
-      getWorkTask(deps.db, actor.subject.companyId, actor.person.id, taskId)
-      const task = renameWorkTask(deps.db, taskId, String(body.title))
+      await getWorkTask(store, actor.subject.companyId, actor.person.id, taskId)
+      await assertChatPrimaryWritable(deps)
+      const task = await renameWorkTask(store, taskId, String(body.title))
       return ok({ task })
     }
-    return ok({ task: getWorkTask(deps.db, actor.subject.companyId, actor.person.id, taskId) })
+    return ok({ task: await getWorkTask(store, actor.subject.companyId, actor.person.id, taskId) })
   })
 
   app.post('/api/work-tasks/:id/pause', async (req) => {
     const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
     requireScope(actor.subject, SC.CHAT_USE)
     const taskId = taskIdOf(req.params)
-    const task = getWorkTask(deps.db, actor.subject.companyId, actor.person.id, taskId)
+    const task = await getWorkTask(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id, taskId)
     if (isTerminalWorkTaskStatus(task.status)) {
       return ok({ task, changed: false, reason: '任务已经结束，不能暂停' })
     }
     const body = (req.body ?? {}) as Record<string, unknown>
-    const next = requestWorkTaskPause(
+    const next = await requestWorkTaskPause(
       deps.db,
       actor.subject.companyId,
       actor.person.id,
@@ -444,10 +454,10 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
     requireScope(actor.subject, SC.CHAT_USE)
     const taskId = taskIdOf(req.params)
-    const task = getWorkTask(deps.db, actor.subject.companyId, actor.person.id, taskId)
+    const task = await getWorkTask(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id, taskId)
     if (task.status === 'cancelled') return ok({ task, changed: false })
     const body = (req.body ?? {}) as Record<string, unknown>
-    const next = requestWorkTaskCancel(
+    const next = await requestWorkTaskCancel(
       deps.db,
       actor.subject.companyId,
       actor.person.id,
@@ -461,7 +471,7 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
     requireScope(actor.subject, SC.CHAT_USE)
     const taskId = taskIdOf(req.params)
-    const task = getWorkTask(deps.db, actor.subject.companyId, actor.person.id, taskId)
+    const task = await getWorkTask(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id, taskId)
     if (task.environment === 'local') {
       const project = task.projectId
         ? getLocalProject(deps.db, actor.subject.companyId, actor.person.id, task.projectId)
@@ -471,7 +481,7 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
           details: { taskId, projectId: task.projectId },
         })
       }
-      if (!deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, project.deviceId)) {
+      if (!(await deps.desktopBridge?.isOnlineAsync(actor.subject.companyId, actor.person.id, project.deviceId))) {
         throw new EabError(EC.CONFLICT, '项目所在电脑当前离线，只能查看历史，连线后才能继续任务', {
           details: { taskId, deviceId: project.deviceId },
         })

@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { hostname } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
@@ -16,6 +17,7 @@ import multipart from '@fastify/multipart'
 import { EC, EabError, toEabError } from '@eab/domain'
 import type { ServerDeps } from './deps.js'
 import { createChatCapacity } from './chat-capacity.js'
+import { processLogStream, resolveLogDir } from './log-sink.js'
 import { readVersion } from './http.js'
 import { buildSecurityHeaders, requestIsSecure } from './security-headers.js'
 import { hasConsoleSession, configureConsoleAuth, memberSessionFromRequest } from './console-auth.js'
@@ -325,8 +327,23 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
         ...(deps.config.tls.caPath ? { ca: readFileSync(deps.config.tls.caPath) } : {}),
       }
     : undefined
+  const localHost = hostname()
+  const instanceId =
+    (process.env.EAB_INSTANCE_ID ?? '').trim() || `${localHost}:${process.pid}`
+  const logDir = resolveLogDir(deps.config)
   const app = Fastify({
-    logger: { level: deps.config.logLevel },
+    logger: {
+      level: deps.config.logLevel,
+      stream: processLogStream(deps.config),
+      base: {
+        pid: process.pid,
+        hostname: localHost,
+        instance: instanceId,
+        role: deps.config.serverRole ?? 'all',
+        logDir,
+      },
+      timestamp: () => `,"time":"${new Date().toISOString()}"`,
+    },
     // OnlyOffice 内容/回调令牌约 300+ 字符，Fastify 默认 100 会在进入路由前返回 414。
     routerOptions: { maxParamLength: MAX_ROUTE_PARAM_LENGTH },
     ...(httpsOptions ? { https: httpsOptions } : {}),

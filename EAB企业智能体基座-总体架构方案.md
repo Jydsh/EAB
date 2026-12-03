@@ -4730,7 +4730,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 
 1. **D1：桌面壳与手动原生浏览（2026-11-25 已落地）**。新增 `packages/desktop`，Electron 主进程加载现有 EAB Chat，提供 `window.eabDesktop`；网页标签改为原生 `WebContentsView`；标签条、地址栏、前进后退刷新、关闭标签已跑通；桌面模式停止取帧。此阶段 Agent 仍走服务端浏览器，但桌面手动浏览已经不再投屏。
 2. **D2：Agent 原生控制（2026-11-26 第十三轮已落地）**。没有另起 localhost 控制桥，而是把桌面文件桥扩成通用任务桥：`kind='browser'` 任务经 `register / jobs / result` 下发到 Electron 主进程，对右侧 `WebContentsView` 执行 `list/open/activate/snapshot/click/type/scroll/navigate/back/forward/reload/screenshot/close`。服务端在 `browser` 工具里按桌面设备头路由；桌面离线或没有设备时，`list/activate` 返回 409，不偷偷回退到另一个页面。详见 §5.5 与 23.3.7.5。
-3. **D3：桌面交付（2026-11-26 第一版已落地）**。桌面壳不随包启动本地服务，首次启动填写已有 EAB 地址；Windows 安装包由 `pnpm desktop:build` 生成，服务端提供 `/download/desktop` 下载页；便携分发已于 2026-11-29 移除，桌面端只保留 NSIS 安装包；自动更新、代码签名和崩溃恢复待补。
+3. **D3：桌面交付（2026-11-26 第一版已落地）**。桌面壳不随包启动本地服务，首次启动填写已有 EAB 地址；Windows 安装包由 `pnpm desktop:build` 生成，服务端提供 `/download/desktop` 下载页；便携分发已于 2026-11-29 移除，桌面端只保留 NSIS 安装包；自动更新已落地，崩溃报告、日志、深链和桌面免登录码已于 2026-12-03 补齐（见 23.3.7.67），代码签名和多平台待补。
 
 #### D1 实现与验收（2026-11-25）
 
@@ -4791,7 +4791,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 - 分发：服务端 `GET /download/desktop` 提供下载中心；`GET /download/desktop/windows` 返回最新 Setup EXE；`GET /download/desktop/setup` 只返回 EXE，支持 `?version=<版本号>` 按版本返回历史包。便携版入口和 zip 归档已于 2026-11-29 移除。路由在 `packages/server/src/routes/desktop-download.ts`，整页 HTML 拆到 `desktop-download-page.ts`，由 `app.ts` 注册。
 - 本机验收：默认 `C:\Program Files\EAB` 和自定义 `D:\...\install-test` 两条路径都安装成功；自定义路径安装后 `InstallLocation`、`UninstallString`、开始菜单和公共桌面快捷方式均指向自定义目录。卸载向导五页可走通，默认保留 `%APPDATA%\EAB\desktop-config.json`；程序目录、注册表卸载项、开始菜单和桌面快捷方式均被清理。安装器资源包含 `eab.ico`、`wizard.bmp`、`header.bmp`，窗口、快捷方式和卸载项共用该图标。
 - 图标资源：`installer/assets/eab.ico` 必须是 Windows 能解析的多尺寸 ICO，由同目录 `eab.png` 生成 16/24/32/48/64/128/256 七个尺寸；安装段创建 `$INSTDIR\assets` 并释放该文件，快捷方式与 `DisplayIcon` 才能稳定显示品牌图标。
-- 未完成：`dp_*` / `bp_*` pageId 统一、Web 到桌面的免登录握手、安装包代码签名、macOS/Linux 构建。安装包未签名，Windows 可能提示“未知发布者”；自动更新链路已落地，见下节。
+- 未完成：安装包代码签名（签名流水线已接，缺证书）、macOS/Linux 构建；深链、崩溃报告、诊断导出、桌面设置分类和持久登录态已于 2026-12-03 落地（见 23.3.7.67 与 23.3.7.68）；桌面免登录码已删除。安装包未签名，Windows 可能提示“未知发布者”；自动更新链路已落地，见下节。
 
 #### 23.3.7.1 原生标签页对齐豆包浏览器（2026-11-26 第十一轮）
 
@@ -6849,6 +6849,137 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 - 服务端尚未保存用户选择了哪个选项，已答复节点只显示“已答复”，不展示答案文本。
 - 钉钉侧引导卡片本轮未改，仍走原有链路。
 
+#### 23.3.7.66 桌面端常驻生命周期、常驻体验与视觉壳（2026-12-02）
+
+**目标**
+
+桌面端按“先生命周期、再常驻体验、最后视觉壳”推进，不另做第二套业务界面：仍然加载同一个 `/chat`，只补 Windows 宿主能力。三阶段都以“关闭不是退出、恢复不重载”为底线，保证 Agent 任务、SSE、终端 PTY 和原生网页标签在窗口隐藏后继续存活。
+
+**第一阶段：常驻生命周期**
+
+- 点击窗口关闭按钮时拦截 `close`，`persistWindowStateNow()` 后 `hide()` 并 `setSkipTaskbar(true)`；Electron 主进程、桌面桥、终端宿主和 `WebContentsView` 不销毁。
+- 托盘常驻：左键/双击或菜单「打开 EAB」调用 `showMainWindow()` 恢复原窗口，不重新加载；菜单提供检查更新和「退出 EAB」。
+- 单实例：第二次启动只通过 `second-instance` 唤回已有窗口，不产生第二个进程；托盘创建失败时不隐藏窗口，避免出现无法恢复的幽灵进程。
+- 真正退出统一走 `isQuitting` + `shutdownDesktop()`，清理窗口状态、浏览器标签、终端、桌面桥和托盘；Windows 注销/关机不拦截退出。
+
+**第二阶段：常驻体验**
+
+- 开机自启：安装版写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 `com.eab.desktop`，带 `--background` 参数静默进托盘；开发态和未安装环境不写注册表。
+- 全局唤回：`Ctrl+Alt+E` 注册 `globalShortcut`，窗口隐藏、最小化或在其他应用前台时都能恢复；快捷键注册失败只降级，不影响启动。
+- 窗口记忆：保存 `x / y / width / height / maximized`，普通窗口恢复位置与大小，最大化状态单独恢复；`resize / move / maximize / unmaximize` 防抖落盘。
+- 后台通知：任务完成、失败/部分完成、工具审批和需要用户补充信息时，在窗口隐藏、最小化或用户不在对应会话时发系统通知；团队进度消息 `meta.progress === true`、`waiting_children` 不发通知，避免刷屏。通知点击恢复窗口并切到对应会话，再滚动到触发通知的消息；找不到消息时聚焦输入框。通知文案只保留一行状态文案，按会话 `projectMode` 分为「你有一条工作任务已完成」和「你有一条对话任务已经完成」，正文统一为「点击查看结果」，不再拼接会话标题和回答正文；失败使用「未完成 / 点击查看原因」，补充信息使用「需要补充信息 / 点击回答后继续」，审批使用「待审批 / 点击查看并处理」。
+- P1 通知与桌面状态：`desktopPrefs` 增加 `notificationSound`、`notificationCategories`（完成/失败/审批/补充信息）、`quietHours`（默认关闭，默认时段 22:00–08:00）；免打扰拦截完成、失败、补充信息，审批始终放行；连续 1.2 秒内的多条完成提醒聚合为「N 条任务已完成」，失败/审批/补充信息不聚合。托盘 tooltip 和菜单显示“N 个任务执行中 · N 条未读提醒”；后台提醒触发 `flashFrame(true)`，窗口获得焦点或从托盘恢复后停止；运行中任务用 `setProgressBar(2)`，归零清除；渲染层每 2 秒上报任务数，主进程用 `powerSaveBlocker('prevent-app-suspension')` 保持运行；SSE 断开 1.5 秒未恢复时窗口标题与托盘显示“连接中断/正在重连”。
+- 设置页集中到左侧分类导航：桌面端分类为`账户`、`对话与语音`、`通知`、`客户端`、`诊断`；`通知`提供任务提醒、四类提醒范围、提醒声音、免打扰与免打扰时段，`客户端`提供服务连接、检查更新、关闭窗口、开机自动启动、快捷唤回，`诊断`提供打开日志目录、导出诊断包；Web 端只显示账户和对话语音，桌面专属分类隐藏；打包版不提供测试提醒入口。
+
+**第三阶段：Windows 视觉壳**
+
+- 主窗口仅在 `process.platform === 'win32'` 时使用 `frame:false`、`thickFrame:true`、`hasShadow:true`：去掉系统标题栏，保留原生缩放边框和系统阴影；macOS 继续用原生标题栏，不启用自绘。
+- `preload.cjs` 暴露 `usesCustomWindowChrome`，页面首屏同步判断是否 Windows 自绘窗口；`chat.html` 在 `body` 最前面放 `#desktop-titlebar`，内联脚本在检测到桌面自绘窗口时立即加 `has-desktop-titlebar` 并显示标题栏，避免首屏高度跳动。
+- 标题栏高 38px，左侧 `EAB` 品牌和“企业AI智能体基座 / 桌面工作台”，右侧最小化、最大化/还原、关闭；按钮各 46×38，带 `title` 和 `aria-label`，关闭按钮 hover/active 为 `#c42b1c`。
+- 拖动与双击：标题栏 `-webkit-app-region: drag`，按钮和控件区 `no-drag`；双击非按钮区域切换最大化/还原；最大化时图标切为还原图标，`aria-label` 同步为“还原窗口”。
+- IPC：`eab:window-minimize`、`eab:window-toggle-maximize`、`eab:window-close`、`eab:window-chrome-state`；状态事件 `eab:window-chrome-state` 广播 `{ maximized, focused, fullscreen }`，在 `maximize / unmaximize / minimize / restore / focus / blur / show`、`ready-to-show` 和 `did-finish-load` 时刷新。
+- 布局统一：`chat-body.has-desktop-titlebar` 使用 `box-sizing:border-box; padding-top:38px`，侧栏、聊天区、设置页整体下移；桌面端隐藏原 `.side-brand`，品牌只保留在标题栏；登录浮层 `.login-gate` 从标题栏下缘开始，不被遮住。
+- Web 模式不带 `eabDesktop`，标题栏保持 `hidden`、`display:none`，`body` 不加顶部 padding；深色主题复用 `--surface / --text / --line`，失焦时品牌和按钮降透明度、关闭按钮保持可辨认，`prefers-reduced-motion` 关闭过渡。
+
+**验收（2026-12-02，Windows 1920×1080 / 125%）**
+
+- `node --check` 通过 `packages/server/public/chat.js`、`packages/desktop/main.mjs`、`packages/desktop/preload.cjs`。
+- 源码实例（Electron 45.4.1，独立 `--user-data-dir`）：标题栏宽 1441.6、高 38，三个按钮 `display:grid`；登录页、聊天页、设置页截图均无遮挡，侧栏和输入区完整下移。
+- 真实窗口操作：最大化和还原按钮均成功切换 `IsZoomed`，图标与标签同步；最小化后 `IsIconic=true` 并能恢复；双击标题栏正向和反向都只切换一次；拖动标题栏窗口位移 `175×69`；拖右下角缩放边框宽度增加 100px；关闭按钮后进程仍存活、窗口隐藏，第二次启动成功唤回原窗口。
+- 焦点态：切到 Notepad 后 `is-inactive=true`，回到 EAB 后恢复 `false`；深色主题截图标题栏和按钮对比度正常；关闭按钮 hover 为整块红色，最小化/最大化 hover 为浅色底。
+- Web 模式（Chrome headless，无 preload）：`window.eabDesktop` 不存在，标题栏 `hidden=true`、`display:none`，`body.paddingTop=0px`。
+- 构建：`pnpm --filter @eab/desktop build:app` 生成 `packages/desktop/release/EAB-Windows-x64-app`；构建目录需重新执行 `icacls "...EAB-Windows-x64-app" /grant "*S-1-15-2-1:(OI)(CI)(RX)"`，否则沙箱进程报 `Sandboxed processes cannot read ... ACL ... ALL APPLICATION PACKAGES` 并直接退出。修复后打包实例正常加载 `127.0.0.1:8787/chat?company=c1`，`usesCustomWindowChrome=true`、标题栏可见，聊天页与登录页截图正常。
+
+**边界**
+
+- 尚未接入 Windows 原生 Snap Layout 悬停热区：最大化按钮 hover 不会弹出贴边布局选择；拖拽贴边、缩放、双击和系统阴影可用。
+- 本轮只生成应用目录，没有重打 NSIS 安装包，也没有替换 `C:\Program Files\EAB` 的旧安装版；产品版本仍为 `2026.12.01`，未提交、未推送。
+- 自绘只覆盖 Windows；macOS 继续原生标题栏，Linux 未构建。全屏状态虽下发 `fullscreen`，但标题栏当前不隐藏，后续如需影院式全屏再单独处理。
+
+#### 23.3.7.67 桌面 P2：深链、崩溃日志、诊断与登录态（2026-12-03）
+
+**构建与安装**
+
+- 产品版本仍为 `2026.12.01`，未改版本号；最终安装包 `packages/desktop/release/EAB-Setup-2026.12.01-x64.exe`，113,871,970 字节，SHA256 `bb95da5ff3f197c52d4da9b64f9519cacbf16eab9a6ad35c6335d15d2abcd5ff`，`signed:false`。
+- 使用 `Start-Process -Verb RunAs` 静默覆盖安装，退出码 0；`C:\Program Files\EAB\EAB.exe` 文件版本 `2026.12.01`，安装资源 `resources/app/main.mjs` 与构建源码一致。
+
+**深链**
+
+- 安装器注册 `HKLM\Software\Classes\eab`，`shell\open\command` 为 `"$INSTDIR\EAB.exe" "%1"`，卸载时清理。
+- 主进程解析 `eab://open?session=<id>&message=<id>`，兼容 `sessionId/messageId`；只接受会话/消息 id，不接受任意跳转 URL；单实例 `second-instance`、`open-url` 和启动 argv 共用解析。
+- 冷启动时序：窗口加载时 `desktopTargetReady=false`，renderer 在会话列表、上次浏览位置和工作台标签恢复完成后发 `eab:desktop-target-ready`，主进程收到后才发 `eab:desktop-notification-open`；`did-start-loading` 重新置 false。修复前启动恢复会覆盖深链落点，修复后不再覆盖。
+- 安装版实测：`taskkill /IM EAB.exe /F` 后执行 `Start-Process 'eab://open?session=chat_2ab78ee8-1e68-494f-9b7a-6504a8c37d8a'`，8 秒内落到“钉钉 · 你好呀”，设置页退出、侧栏选中；已有实例时触发另一会话深链，不重载直接切换。
+
+**崩溃与日志**
+
+- `crashReporter.start({ uploadToServer:false })`；日志 `%APPDATA%\EAB\logs\main.log`，5MB 轮转到 `main.1.log`；崩溃目录 `%APPDATA%\EAB\CrashDumps`；重写 `console.log/warn/error` 并监听 `uncaughtException`、`unhandledRejection`、`render-process-gone`、`child-process-gone`。
+- 设置页「打开日志目录」「导出诊断包」已实测：导出默认到 `Downloads\EAB-diagnostics-<时间戳>.json`，JSON 含 `version/platform/generatedAt`、`app`、`server`、`preferences`、`logs`、`paths`；配置移除 `browserTabs`、`localProjectRoots`，日志数组非空，崩溃列表为空。
+
+**桌面登录态（原桌面免登录码已删除）**
+
+- 曾实现 `POST /api/auth/desktop-code/issue|redeem` 与设置页「桌面免登录码」、登录页「设备码」页签；2026-12-03 按产品口径整体删除，前端入口、服务端路由、常量和审计引用均不再存在。
+- 桌面端改为复用 Electron 默认持久会话：登录一次后保存员工 Cookie，后续启动、覆盖安装和进程重启只要登录态未过期就直接进入工作台；`shutdownDesktop()` 退出前调用 `session.defaultSession.flushStorageData()` 和 `cookies.flushStore()`，避免干净退出丢会话。
+- 登录页只保留「扫码登录」「账号密码」两个入口；员工会话 Cookie 与 `SESSION_DAYS` 仍为 7 天，未改成长周期。
+- 实测：覆盖安装新包后启动 `C:\Program Files\EAB\EAB.exe`，窗口直接进入 `http://127.0.0.1:8787/chat?company=c1`，账号“李鹏”、项目 `cs` 与 P0 会话均保留，未出现登录页。
+- 服务端重启到新进程后，`POST /api/auth/desktop-code/issue` 返回 404 `EAB_NOT_FOUND`「接口不存在」，说明旧运行进程中的设备码路由也已下线；安装版仍保持登录。
+- 回归：`packages/server/test/login-security.test.ts` 删除设备码一次性兑换测试，保留 6 条登录安全测试，全部通过；`pnpm typecheck` 通过。
+
+#### 23.3.7.68 桌面设置页分类与产品化收口（2026-12-03）
+
+- 设置页从单列长列表改为「左侧固定分类导航 + 右侧单类卡片」：`#settings-nav` 放分类，`#settings-content` 放对应分组；分类为用户可感知的「账户」「对话与语音」「通知」「客户端」「诊断」，不再把所有设置纵向堆在一起滚动查找。
+- 分类切换：`selectSettingsTab()` 控制选中态与分组显隐，`bindSettingsNavigation()` 绑定按钮；当前分类写入 `localStorage` 的 `eab.settings.tab`，再次打开设置恢复上次分类；切换分类时重置内容区滚动位置。
+- 分组归属：设置分组通过 `data-settings-tab` 标记类别；通知、客户端、诊断带 `data-desktop-only`，Web 端自动隐藏；账户与对话语音两端都显示。
+- 通知分类：任务提醒、提醒范围、提醒声音、免打扰和免打扰时段合并到同一张「通知」卡片，移除重复标题；不再提供「测试提醒」，打包版不出现测试性入口。
+- 客户端分类：服务连接、检查更新、关闭窗口、开机自动启动、快捷唤回；诊断分类：打开日志目录、导出诊断包；原「桌面免登录码」入口已删除。
+- 视觉：设置主体最大宽度 1040px，188px 左侧导航 + 自适应内容，导航 sticky，分组为圆角卡片；760px 以下导航横向、560px 以下隐藏图标；`settings-content > [hidden]` 强制隐藏，避免 class 的 `display` 覆盖 `hidden`。
+- 验收：网页端只显示「账户」「对话与语音」两个分类；安装版显示五个分类，「账户」为个人资料、个人设置、账号安全、退出登录卡片，「通知」为任务提醒/范围/声音/免打扰，「客户端」为连接/更新/关闭/自启/唤回，「诊断」为日志目录/诊断包，均无「测试提醒」和「桌面免登录码」。
+- 资源版本从 `20261203ui160` 提升到 `20261203ui161`（通知卡合并后）。
+
+**边界**
+
+- Agent 原生页控制桥已在安装版实测：对话输入“用桌面浏览器打开 https://example.com，然后返回页面标题”，9 秒完成，右侧出现 `Example Domain` 原生标签，任务记录为“打开网页 · Example Domain · 1 个可操作元素”，返回 `dp_*` 页面 id；说明桌面在线时 `browser` 工具确实路由到 `WebContentsView`，没有回落服务端 Playwright。
+- Snap Layout 未验证：当前测试机是 Windows 10 1909（`10.0.18363`），Snap Layouts 是 Windows 11 才有的系统能力；自绘标题栏要在 Windows 11 接入还需要原生窗口过程 hook 或系统标题栏覆盖层，本轮无法在 Windows 10 上做出可见热区。
+- 代码签名流水线已接入 `code-sign.mjs`：设置 `EAB_SIGN_CERT` / `EAB_SIGN_PASSWORD` 后，构建先签应用本体 `EAB.exe`，安装器生成后再签安装包，清单记录 `signed`；当前没有可用证书，发布包仍为未签名。
+- macOS/Linux 构建缺对应构建机；本轮只交付 Windows x64。
+- 安装版通过 `gcu` 在 PIP 桌面启动时，Windows toast/托盘/任务栏的视觉点验不可靠；这些能力代码已接，但需要在真实主桌面逐项截图确认。
+
+#### 23.3.7.69 本机 HTML 标签页预览与电脑接管（2026-12-03）
+
+- 本机项目文件入口：项目主页新增「文件」页签，按项目根目录列出文件夹和文件，支持下钻目录与返回上级；`.html/.htm` 行显示「预览」标记，点击后直接在右侧原生标签页打开，不再只把文件路径交给 Explorer。
+- 预览协议：注册独立 `eab-preview` privileged scheme，URL 形如 `eab-preview://project/lp_<项目>/<相对路径>`。协议处理器从 pathname 第一段取 `projectId`（固定 host 为 `project`）、其余段取相对路径，交给 `DesktopLocalProjects.resolvePreview()`；该函数只接受已绑定 `lp_*` 项目，复用 `resolveInRoot` 做 realpath 边界校验，拒绝项目外路径和敏感文件，入口页只允许 `.html/.htm`，目录默认寻找 `index.html`。
+- 资源加载与编码：协议处理器直接读取文件字节并显式返回 MIME，HTML/CSS/JS/JSON 带 `charset=utf-8`，图片、字体、音视频和 wasm 按扩展名映射；避免 `net.fetch(file://)` 不带 charset 导致中文 HTML 被按 Latin-1 解码成乱码。单文件超过 64MB 返回 413，不把大文件读进主进程。
+- 预览会话与显示：协议处理器必须注册在主窗口和原生标签实际使用的 `persist:eab-web-*` 分区 Session（`webSession().protocol.handle`），注册在默认 Session 会让标签页拿到空白页；点击项目文件后 `activateBrowserTab()` 先静默关闭项目主页，再切到右侧工作台，否则原生 `WebContentsView` 已创建但被项目主页遮住。
+- 导航边界：只有当前页本身是 `eab-preview://` 时，`will-navigate` / `will-redirect` 和新标签继承才允许继续导航到 preview；远程网页不能跳到本机项目预览。`validPageUrl()` 新增 `allowPreview`，要求 host 固定为 `project`，pathname 第一段必须匹配 `lp_[A-Za-z0-9]+`；`openNativePage()` 与 `openLinkInNewTab()` 按来源页显式传递。
+- IPC 与前端：主进程新增 `eab:open-local-preview`，只接受主窗口 `mainWindow.webContents` 调用，参数 `projectId/relPath/sessionId`；preload 暴露 `openLocalPreview()`；`openLocalProjectFile()` 对 HTML 优先调用桌面预览，成功后 banner 提示“已在右侧标签页预览 xxx”，失败才回退 `revealPath`；`shortBrowserUrl()` 把 preview URL 显示为“项目预览 · 相对路径”。资源版本 `20261203ui167`。
+- 电脑接管链路：新增 `packages/desktop/computer-control.ps1`，主进程以 `pwsh.exe -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File` 调用，stdin 传 JSON、stdout 回 JSON。支持 `status/windows/focus/window/launch/move/click/drag/scroll/key/type/clipboardRead/clipboardWrite`：
+  - 窗口：枚举可见顶层窗口（windowId、pid、进程名、标题、位置、尺寸、active），聚焦、最小化、最大化、还原、关闭；
+  - 应用：启动 exe/文件/文件夹/网址，支持 `arguments`、`cwd`；
+  - 鼠标：`SetCursorPos` + `mouse_event`，左/右/中键、1–3 次点击、拖拽、滚轮；
+  - 坐标映射：截图返回物理像素（本机 2560×1440），`SetCursorPos` 在 DPI 虚拟化下按 DIP（2048×1152）工作；主进程记住最近一次截图的显示器宽高与偏移，把截图坐标按 `origin + x * displayWidth / screenshotWidth` 换算后再下发，否则 125% 缩放下点击会偏到底部；
+  - 键盘：`keybd_event`，支持 `ctrl+s`、`alt+tab`、`enter`、F1–F12、字母数字和常用符号；
+  - 输入：通过系统剪贴板粘贴，支持中文，输入后可选回车；保存并恢复原剪贴板，原剪贴板为空时清空；helper 启动时把 stdin/stdout 显式设为无 BOM UTF-8，避免中文被本地代码页解码成乱码。
+- 授权模型：配置存 `%APPDATA%\EAB\desktop-config.json` 的 `computerControl`，结构 `{mode:'off'|'session'|'always', sessions:{[sessionId]: expiresAt}, confirmSensitive:boolean}`；默认 `off`、`confirmSensitive:true`；`session` 只授权当前 `sessionId`，TTL 8 小时；`always` 不限对话；设置 → 客户端提供三态分段，保存失败回滚 UI。
+- 多显示器与截图压缩：`captureDesktopScreenshot({displayId,maxDimension})` 从 Electron `screen.getAllDisplays()` 选择目标屏，支持 `displayId` 指定副屏，省略截主屏；`maxDimension` 控制最长边（默认 2560，范围 960–3840），4K/超宽屏按比例缩小，不放大；返回 `physicalWidth/physicalHeight/screenshotWidth/screenshotHeight/maxDimension`，坐标映射继续按 `display.width / screenshotWidth` 换算 DIP。
+- 动作后观察：`executeComputerBridgeJob` 对任意动作支持 `observe:true`，执行成功后等待 260ms 再截屏，把截图字段并入同一动作结果；模型无需再单独调用 `screenshot`。
+- 高危操作确认：`computerActionNeedsConfirmation()` 只拦 `launch` 与 `window state=close`；`confirmComputerAction()` 用 Electron 原生 `dialog.showMessageBox`，按钮「拒绝 / 允许」，默认拒绝；勾选「以后不再确认」写入 `confirmSensitive:false` 并广播 `eab:computer-control-changed`；设置页提供「每次确认 / 不确认」二态，界面监听广播后刷新。连续鼠标、键盘、剪贴板动作不打断。
+- 安全与审计：`status` 不受授权限制，其他动作未授权返回 `forbidden` 并提示去设置 → 客户端开启；每次动作写 `%APPDATA%\EAB\logs\computer-control.log`，记录动作、坐标、`displayId`、`observe`、按键、目标、窗口、文本长度、成功/失败，不记录截图 base64；PowerShell helper 20 秒超时，服务端 `computerCall()` 默认 30 秒超时。
+- 服务端工具：`computer`「电脑接管」只在 `desktopOrigin === true` 时出现在模型工具列表；支持 `status/screenshot/windows/focus/window/launch/click/drag/scroll/type/key/clipboardRead/clipboardWrite/move`；截图走 Electron `desktopCapturer`，保存到个人云空间并返回 `fileId`；工具不叠加服务端逐次审批，授权边界由桌面端本地开关决定，避免连续点击/输入被审批切断。
+- 执行隔离：桌面桥新增 `kind:'computer'` 分支，和终端一样并发执行，不阻塞浏览器/文件轮询。
+- 已验证：安装版项目主页「文件」页签点 `preview-test.html` 后右侧标签页标题 `EAB 预览验收`、正文“本机 HTML 预览成功”、相对 CSS 颜色 `rgb(15, 122, 90)` 全部正确；`computer` 工具真实调用截屏返回 2560×1440、显示器 DIP 2048×1152、截图文件 432KB；按截图坐标点击输入框后光标为 `1311,1024`，输入中文“EAB 接管输入测试”后输入框内容一字不差，全选复制读回同文本；`windows` 返回 EAB 工作台、`mstsc`、python 离屏窗口、输入法应用 4 个窗口；`launch notepad.exe` 后能枚举到“无标题 - 记事本”，`focus` 切前台、`minimize/restore/close` 全部成功且进程退出；关闭电脑接管后 `screenshot` 返回 403，聊天头部「电脑接管中 停止」胶囊隐藏。
+- 待验收：真实大模型在对话中自行规划并连续调用 `computer` 完成任务；副屏截图与多屏点击坐标、UAC 安全桌面、管理员窗口和高危动作二次确认。
+
+#### 23.3.7.70 桌面真实对话的电脑接管修复（2026-12-03）
+
+- 根因：桌面工作台的聊天请求由渲染层 `api()` / `streamChat()` 发往服务端，只有 `state.desktopInfo?.deviceId` 已就绪时才附带 `x-eab-desktop` 与 `x-eab-desktop-device`。页面刚加载或初始化顺序变化时请求缺头，服务端 `desktopOrigin=false`，`toolSpecsForActor()` 过滤掉 `computer` / `terminal`，模型因此回复“我没有桌面操作能力”。
+- 修复：主进程在共享浏览器 Session 上注册 `webRequest.onBeforeSendHeaders`，对所有发往当前 EAB 服务 origin 的请求统一补 `x-eab-desktop: 1` 和当前 `deviceId`，不再依赖渲染层初始化时机；非 EAB origin 请求不改。
+- 修复：能力路由新增 `computer` 组。命中“电脑接管 / 操作电脑 / 鼠标 / 键盘 / 窗口 / 截屏 / 启动应用”等词时直接下发 `computer`，不必先 `tool_search`；`desktopOrigin` 过滤保留，网页端仍拿不到本机工具。
+- 修复：`computer status` 新增 `authorized` 与 `authorization`。`mode=always` 时 `enabled=true` 即长期授权，`sessionEnabled=false` 只表示没有单次会话授权；工具描述同步说明，避免模型反复向用户确认“是否允许”。
+- 实测：EAB 桌面端真实对话发送“用 computer 工具实际操作电脑：先 status，然后按 Win 键打开开始菜单，截屏，再按 Esc 关闭开始菜单”。Agent 自主完成 `status → key(win) → screenshot → key(esc)`，回复截图 `电脑截图-20261203152007.png`（2560×1440，368 KB）；截图里 Windows 开始菜单处于打开状态，证明键盘、桌面截屏与按键关闭都是真实执行。
+- 实测：同一会话继续“打开百度然后在百度搜索框中搜索今日新闻”，Agent 用 `computer` 打开开始菜单、输入 `edge`、截图并继续启动浏览器，说明连续多步桌面接管可用。
+- 回归：`capability-route.test.ts` 新增电脑接管路由用例；`pnpm typecheck` 通过。
+
+
+
 
 
 1. 服务端加密凭据库：账号密码只在浏览器进程注入，模型上下文不接触明文。
@@ -7046,6 +7177,7 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 5. 生产监控、灾难恢复演练、真实员工大样本验收。
 
 使用方式见同目录 `EAB使用说明.md`。
+
 
 
 

@@ -31,6 +31,7 @@ export type BrowserAction =
   | 'snapshot'
   | 'click'
   | 'type'
+  | 'press'
   | 'fill'
   | 'scroll'
   | 'back'
@@ -52,11 +53,13 @@ interface BrowserDomElement {
   href: string
   getAttribute(name: string): string | null
   setAttribute(name: string, value: string): void
+  querySelectorAll(selector: string): ArrayLike<BrowserDomElement>
   getBoundingClientRect(): { width: number; height: number }
   closest(selector: string): BrowserDomElement | null
 }
 
 declare const document: {
+  activeElement: BrowserDomElement | null
   querySelectorAll(selector: string): ArrayLike<BrowserDomElement>
   querySelector(selector: string): BrowserDomElement | null
   body: { innerText: string } | null
@@ -71,6 +74,7 @@ export interface BrowserInput {
   pageId?: string
   ref?: string
   text?: string
+  key?: string
   direction?: 'up' | 'down'
   fullPage?: boolean
 }
@@ -931,6 +935,26 @@ async function capture(
   return { ...result, action: 'screenshot', pageId: state.pageId, screenshot }
 }
 
+function normalizeBrowserKey(raw: unknown): string | null {
+  const key = String(raw ?? '').trim()
+  const allowed = new Set([
+    'Enter',
+    'Tab',
+    'Escape',
+    'Backspace',
+    'Delete',
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+    'Home',
+    'End',
+    'PageUp',
+    'PageDown',
+  ])
+  return allowed.has(key) ? key : null
+}
+
 function validAction(value: unknown): BrowserAction {
   const action = String(value ?? '').trim() as BrowserAction
   if (
@@ -938,6 +962,7 @@ function validAction(value: unknown): BrowserAction {
     action === 'snapshot' ||
     action === 'click' ||
     action === 'type' ||
+    action === 'press' ||
     action === 'scroll' ||
     action === 'back' ||
     action === 'forward' ||
@@ -949,7 +974,7 @@ function validAction(value: unknown): BrowserAction {
     return action
   }
   throw new EabError(EC.VALIDATION, 'browser action 不支持', {
-    hint: '可用动作：open / snapshot / click / type / scroll / back / forward / reload / navigate / screenshot / close',
+    hint: '可用动作：open / snapshot / click / type / press / scroll / back / forward / reload / navigate / screenshot / close',
   })
 }
 
@@ -1226,25 +1251,124 @@ export async function executeBrowserAction(
     const info = await state.page.evaluate((targetRef: string) => {
       const node = document.querySelector(`[data-eab-ref="${targetRef}"]`)
       if (!node) return null
+      const tag = node.tagName.toLowerCase()
+      const type = node.type ?? null
+      const form = node.closest('form')
+      const formFields = form
+        ? Array.from(form.querySelectorAll('input, textarea, [contenteditable="true"]'))
+        : []
+      const sensitive = formFields.some((item) =>
+        ['password', 'email', 'file', 'tel', 'number', 'date'].includes(String(item.type || '').toLowerCase()),
+      )
+      const textInputs = formFields.filter((item) => {
+        const tagName = item.tagName.toLowerCase()
+        if (tagName === 'textarea') return true
+        if (tagName === 'input') {
+          return ['text', 'search'].includes(String(item.type || 'text').toLowerCase())
+        }
+        return item.getAttribute('contenteditable') === 'true'
+      })
+      const buttonLabel = [
+        node.innerText,
+        node.getAttribute('value'),
+        node.getAttribute('aria-label'),
+        node.getAttribute('title'),
+        node.getAttribute('name'),
+      ].filter(Boolean).join(' ').toLowerCase()
+      const searchInput = textInputs.length === 1
+        ? textInputs[0]
+        : null
+      const searchFieldLabel = searchInput
+        ? [
+            searchInput.getAttribute('name'),
+            searchInput.getAttribute('id'),
+            searchInput.getAttribute('placeholder'),
+            searchInput.type,
+          ].filter(Boolean).join(' ').toLowerCase()
+        : ''
+      const standaloneSearch =
+        !form &&
+        type === 'submit' &&
+        /(百度一下|搜索|搜一下|search|find|query)/.test(buttonLabel)
+      const searchSubmit =
+        (!sensitive &&
+          searchInput !== null &&
+          /(搜索|百度|查询|搜一下|search|find|query|go)/.test(buttonLabel) &&
+          (/(search|query|keyword|word|key|wd|q|搜索|查询)/.test(searchFieldLabel) ||
+            searchInput.tagName.toLowerCase() === 'textarea')) ||
+        standaloneSearch
       return {
-        tag: node.tagName.toLowerCase(),
-        type: node.type ?? null,
-        inForm: Boolean(node.closest('form')),
+        tag,
+        type,
+        inForm: Boolean(form),
+        searchSubmit,
       }
     }, ref)
     if (!info) throw new EabError(EC.NOT_FOUND, '页面元素已变化，请重新 snapshot', { hint: '元素引用只对当前页面状态有效' })
     if (info.tag === 'select' || info.tag === 'textarea') {
       throw new EabError(EC.VALIDATION, '该元素不支持直接点击', { hint: '只支持链接、普通按钮和搜索框' })
     }
-    if (info.tag === 'button' && (info.inForm || info.type === 'submit')) {
-      throw new EabError(EC.VALIDATION, '不允许提交表单', { hint: '当前浏览器只做浏览，不代替用户提交表单' })
+    if (info.tag === 'button' && (info.inForm || info.type === 'submit') && !info.searchSubmit) {
+      throw new EabError(EC.VALIDATION, '不允许提交表单', { hint: '只允许提交搜索表单；登录、支付、上传等表单仍需用户手动操作' })
     }
-    if (info.tag === 'input' && info.type !== 'button') {
+    if (info.tag === 'input' && info.type === 'submit' && !info.searchSubmit) {
+      throw new EabError(EC.VALIDATION, '不允许提交表单', { hint: '只允许提交搜索表单；登录、支付、上传等表单仍需用户手动操作' })
+    }
+    if (info.tag === 'input' && info.type !== 'button' && info.type !== 'submit') {
       throw new EabError(EC.VALIDATION, '该输入框不支持直接点击', { hint: '用 action=type 在搜索框输入' })
     }
     return withPageResult(action, state, async () => {
       await state.page.locator(`[data-eab-ref="${ref}"]`).click({ timeout: ACTION_TIMEOUT_MS })
       await state.page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => undefined)
+      await assertPageUrl(state.page, options)
+    })
+  }
+
+  if (action === 'press') {
+    const key = normalizeBrowserKey(input.key)
+    if (!key) throw new EabError(EC.VALIDATION, 'key 不能为空', { hint: '常用键：Enter / Tab / Escape / ArrowDown' })
+    const ref = String(input.ref ?? '').trim()
+    if (ref) {
+      const focused = await state.page.evaluate((targetRef: string) => {
+        const node = document.querySelector(`[data-eab-ref="${targetRef}"]`)
+        if (!node) return false
+        if (typeof (node as unknown as { focus?: () => void }).focus === 'function') {
+          (node as unknown as { focus: () => void }).focus()
+        }
+        return true
+      }, ref)
+      if (!focused) throw new EabError(EC.NOT_FOUND, '页面元素已变化，请重新 snapshot', { hint: '元素引用只对当前页面状态有效' })
+    }
+    if (key === 'Enter') {
+      const sensitiveForm = await state.page.evaluate(() => {
+        const active = document.activeElement
+        const form = active && 'closest' in active ? active.closest('form') : null
+        if (!form) return false
+        const inputs = Array.from(document.querySelectorAll('input')).filter((item) => item.closest('form') === form)
+        return inputs.some((item) =>
+          ['password', 'email', 'file', 'tel', 'number', 'date'].includes(String(item.type || '').toLowerCase()),
+        )
+      })
+      if (sensitiveForm) {
+        throw new EabError(EC.VALIDATION, '不允许提交登录、支付或上传表单', {
+          hint: '自动化只放行搜索表单；这类表单需要用户本人确认后手动提交',
+        })
+      }
+    }
+    return withPageResult(action, state, async () => {
+      const beforeUrl = state.page.url()
+      if (key === 'Enter') {
+        await state.page.keyboard.press(key)
+        await state.page
+          .waitForURL((url) => url.href !== beforeUrl, { timeout: 3_000 })
+          .catch(() => undefined)
+        await state.page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => undefined)
+        await settleAfterNavigation(state.page)
+      } else {
+        await state.page.keyboard.press(key)
+        await state.page.waitForTimeout(200)
+        await state.page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => undefined)
+      }
       await assertPageUrl(state.page, options)
     })
   }

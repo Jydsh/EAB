@@ -11,7 +11,7 @@ import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import QRCode from 'qrcode'
 import { EC, EabError, isKnownScope, normalizeMobile, ulid } from '@eab/domain'
 import { BUILTIN_ROLES } from '@eab/authz'
-import { appendAudit, verifyAuditChain } from '@eab/storage'
+import { appendAudit, flushAuditWrites, verifyAuditChain } from '@eab/storage'
 import { SqliteAuditReadSource } from '../backends/audit-read.js'
 import {
   applyOrgSync,
@@ -1828,6 +1828,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
     const companyId = companyOf(req, deps)
     const limit = Math.min(Math.max(Number(req.query.limit ?? 50), 1), 500)
     const offset = Math.max(Number(req.query.offset ?? 0), 0)
+    await flushAuditWrites()
     const reader = deps.backends?.auditRead ?? new SqliteAuditReadSource(deps.db)
     const page = await reader.list({
       companyId,
@@ -1870,6 +1871,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
   app.get<{ Querystring: { format?: string } }>('/api/console/audit/export', async (req, reply) => {
     requireConsole(req, deps)
     const companyId = companyOf(req, deps)
+    await flushAuditWrites()
     const reader = deps.backends?.auditRead ?? new SqliteAuditReadSource(deps.db)
     const exported = await reader.export(companyId)
     const rows = exported.rows as Array<Record<string, unknown>>
@@ -1900,6 +1902,8 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
 
   app.get('/api/console/audit/verify', async (req) => {
     requireConsole(req, deps)
+    // PG 主写模式下投影是异步的；校验前先排空队列，避免把正常滞后误报成断链。
+    await flushAuditWrites()
     const result = verifyAuditChain(deps.db)
     return ok(result)
   })

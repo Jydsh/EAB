@@ -26,13 +26,43 @@
     <script src="/brand.js?v=20261115c" defer></script>
     <link rel="stylesheet" href="/vendor/xterm/xterm.css?v=20261128term1" />
     <link rel="stylesheet" href="/app.css?v=20261125uiP29E" />
-    <link rel="stylesheet" href="/chat.css?v=20261201ui128" />
+    <link rel="stylesheet" href="/chat.css?v=20261203ui167" />
     <link rel="stylesheet" href="/theme.css?v=20261201uiP30C" />
     <link rel="stylesheet" href="/ui-motion.css?v=20261124motionE" />
     <link rel="stylesheet" href="/ui-overlay.css?v=20261125uiP28A" />
     <link rel="stylesheet" href="/boot-splash.css?v=20261115i" />
   </head>
   <body class="chat-body">
+    <div class="desktop-titlebar" id="desktop-titlebar" role="banner" aria-label="EAB 窗口标题栏" hidden>
+      <div class="desktop-titlebar-brand">
+        <span class="desktop-titlebar-logo" data-brand-logo>EAB</span>
+        <span class="desktop-titlebar-copy">
+          <strong data-brand-name>企业AI智能体基座</strong>
+          <span>桌面工作台</span>
+        </span>
+      </div>
+      <div class="desktop-titlebar-drag" aria-hidden="true"></div>
+      <div class="desktop-window-controls" role="group" aria-label="窗口控制">
+        <button class="desktop-window-btn" id="desktop-window-minimize" type="button" title="最小化" aria-label="最小化窗口">
+          <svg class="desktop-window-icon" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.4 6.5h7.2" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" /></svg>
+        </button>
+        <button class="desktop-window-btn" id="desktop-window-maximize" type="button" title="最大化" aria-label="最大化窗口">
+          <svg class="desktop-window-icon desktop-window-icon-max" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.6" y="2.6" width="6.8" height="6.8" rx="0.2" fill="none" stroke="currentColor" stroke-width="1" /></svg>
+          <svg class="desktop-window-icon desktop-window-icon-restore" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.2" y="3.7" width="5.5" height="5.5" rx="0.2" fill="none" stroke="currentColor" stroke-width="1" /><path d="M4.2 3.7V2.2h5.5v5.5h-1.5" fill="none" stroke="currentColor" stroke-width="1" /></svg>
+        </button>
+        <button class="desktop-window-btn desktop-window-close" id="desktop-window-close" type="button" title="关闭" aria-label="关闭窗口">
+          <svg class="desktop-window-icon" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.8 2.8 9.2 9.2M9.2 2.8 2.8 9.2" fill="none" stroke="currentColor" stroke-width="1.05" stroke-linecap="round" /></svg>
+        </button>
+      </div>
+    </div>
+    <script>
+      (function () {
+        if (!window.eabDesktop || !window.eabDesktop.usesCustomWindowChrome) return
+        document.body.classList.add('has-desktop-titlebar')
+        var titlebar = document.getElementById('desktop-titlebar')
+        if (titlebar) titlebar.hidden = false
+      })()
+    </script>
     <script src="/boot/config.js?surface=chat" defer></script>
     <button class="side-drawer-scrim" id="side-drawer-scrim" type="button" aria-label="关闭侧边栏" tabindex="-1" aria-hidden="true"></button>
     <div class="eab-boot" id="eab-boot" hidden aria-hidden="true" aria-live="polite">
@@ -238,6 +268,11 @@
             <div class="chat-head-subline" id="chat-head-subline"></div>
           </div>
           <div class="chat-head-right">
+            <button class="computer-takeover-badge" id="chat-computer-badge" type="button" title="电脑接管已开启，点击立即停止" aria-label="电脑接管已开启，点击立即停止" hidden>
+              <span class="computer-takeover-dot" aria-hidden="true"></span>
+              <span>电脑接管中</span>
+              <span class="computer-takeover-stop">停止</span>
+            </button>
             <button class="chat-icon-btn" id="chat-more" type="button" title="更多" aria-label="更多" aria-haspopup="menu" aria-expanded="false">
               <svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><circle cx="3.2" cy="8" r="1.05"/><circle cx="8" cy="8" r="1.05"/><circle cx="12.8" cy="8" r="1.05"/></svg>
             </button>
@@ -376,11 +411,9 @@
                   <span id="task-pane-status"></span>
                 </div>
                 <div class="task-pane-head-actions">
-                  <button class="task-pane-add" id="task-pane-new" type="button" data-task-new aria-label="新建任务" title="在这个会话里新建任务">+</button>
                   <button class="task-pane-close" id="task-pane-close" type="button" aria-label="关闭任务详情" title="关闭">×</button>
                 </div>
               </div>
-              <div class="task-pane-switcher" id="task-pane-switcher" hidden aria-label="本会话任务"></div>
               <div class="task-pane-tabs" id="task-pane-tabs" role="tablist" aria-label="任务详情视图">
                 <button class="is-active" type="button" role="tab" aria-selected="true" data-task-tab="events">事件</button>
                 <button type="button" role="tab" aria-selected="false" data-task-tab="artifacts">产物</button>
@@ -1211,9 +1244,32 @@
           <span class="settings-head-spacer"></span>
         </header>
         <div class="settings-main">
-          <div class="settings-profile" id="settings-profile"></div>
+          <aside class="settings-nav" id="settings-nav" aria-label="设置分类">
+            <button class="settings-nav-item is-active" type="button" data-settings-tab="account" aria-current="page">
+              <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.4" /><path d="M5.5 19.2c.6-3.3 3.1-5.2 6.5-5.2s5.9 1.9 6.5 5.2" /></svg>
+              <span>账户</span>
+            </button>
+            <button class="settings-nav-item" type="button" data-settings-tab="chat">
+              <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 6.4h14.8v9.4H10l-4.2 3.1v-3.1H4.6z" /></svg>
+              <span>对话与语音</span>
+            </button>
+            <button class="settings-nav-item" type="button" data-settings-tab="notifications" data-desktop-only>
+              <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.2 9.8a4.8 4.8 0 0 1 9.6 0c0 4.2 1.5 5.1 1.5 5.1H5.7s1.5-.9 1.5-5.1" /><path d="M10 18.1a2.2 2.2 0 0 0 4 0" /></svg>
+              <span>通知</span>
+            </button>
+            <button class="settings-nav-item" type="button" data-settings-tab="client" data-desktop-only>
+              <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.2" y="5.2" width="15.6" height="10.8" rx="1.6" /><path d="M8.4 19.1h7.2M12 16v3.1" /></svg>
+              <span>客户端</span>
+            </button>
+            <button class="settings-nav-item" type="button" data-settings-tab="diagnostics" data-desktop-only>
+              <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.8 12h3.1l2-4.6 3.1 9.2 2.5-6.1 1.7 3.4h4" /></svg>
+              <span>诊断</span>
+            </button>
+          </aside>
+          <div class="settings-content" id="settings-content">
+          <div class="settings-profile" id="settings-profile" data-settings-tab="account"></div>
 
-          <div class="settings-group">
+          <div class="settings-group" data-settings-tab="account">
             <div class="settings-group-title">个人设置</div>
             <button class="settings-row" id="settings-memories" type="button">
               <span class="settings-row-text">
@@ -1229,7 +1285,7 @@
             </button>
           </div>
 
-          <div class="settings-group">
+          <div class="settings-group" data-settings-tab="chat">
             <div class="settings-group-title">对话</div>
             <div class="settings-row is-static" id="settings-send-mode">
               <span class="settings-row-text">
@@ -1243,7 +1299,7 @@
             </div>
           </div>
 
-          <div class="settings-group">
+          <div class="settings-group" data-settings-tab="chat">
             <div class="settings-group-title">语音</div>
             <div class="settings-row is-static" id="settings-voice-enabled">
               <span class="settings-row-text">
@@ -1283,8 +1339,65 @@
             </button>
           </div>
 
-          <div class="settings-group" id="settings-client-group" hidden>
-            <div class="settings-group-title">客户端</div>
+          <div class="settings-group" data-settings-tab="notifications" data-desktop-only hidden>
+            <div class="settings-group-title">通知</div>
+            <div class="settings-row is-static" id="settings-desktop-notify">
+              <span class="settings-row-text">
+                <strong>任务提醒</strong>
+                <em>窗口在后台时，任务完成、未完成、待审批或需要补充信息会发出系统通知</em>
+              </span>
+              <div class="settings-segment" data-desktop-pref="taskNotifications" role="group" aria-label="任务提醒">
+                <button type="button" data-desktop-value="false">关闭</button>
+                <button type="button" data-desktop-value="true">开启</button>
+              </div>
+            </div>
+            <div class="settings-row is-static" id="settings-desktop-categories">
+              <span class="settings-row-text">
+                <strong>提醒范围</strong>
+                <em id="settings-desktop-categories-hint">选择哪些情况需要弹出系统通知</em>
+              </span>
+              <div class="settings-category-toggles" role="group" aria-label="提醒范围">
+                <button type="button" data-notify-category="done">完成</button>
+                <button type="button" data-notify-category="failed">未完成</button>
+                <button type="button" data-notify-category="approval">审批</button>
+                <button type="button" data-notify-category="clarify">补充信息</button>
+              </div>
+            </div>
+            <div class="settings-row is-static" id="settings-desktop-sound">
+              <span class="settings-row-text">
+                <strong>提醒声音</strong>
+                <em id="settings-desktop-sound-hint">系统通知弹出时播放默认提示音</em>
+              </span>
+              <div class="settings-segment" data-desktop-pref="notificationSound" role="group" aria-label="提醒声音">
+                <button type="button" data-desktop-value="false">静音</button>
+                <button type="button" data-desktop-value="true">响铃</button>
+              </div>
+            </div>
+            <div class="settings-row is-static" id="settings-desktop-quiet">
+              <span class="settings-row-text">
+                <strong>免打扰</strong>
+                <em id="settings-desktop-quiet-hint">免打扰时段内不弹完成、失败和补充信息提醒</em>
+              </span>
+              <div class="settings-segment" data-desktop-pref="quietHours.enabled" role="group" aria-label="免打扰">
+                <button type="button" data-desktop-value="false">关闭</button>
+                <button type="button" data-desktop-value="true">开启</button>
+              </div>
+            </div>
+            <div class="settings-row is-static" id="settings-desktop-quiet-time" hidden>
+              <span class="settings-row-text">
+                <strong>免打扰时段</strong>
+                <em>跨午夜时段同样生效；审批提醒不受免打扰影响</em>
+              </span>
+              <div class="settings-time-range">
+                <input type="time" id="settings-quiet-start" value="22:00" aria-label="免打扰开始时间" />
+                <span>至</span>
+                <input type="time" id="settings-quiet-end" value="08:00" aria-label="免打扰结束时间" />
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-group" id="settings-client-group" data-settings-tab="client" data-desktop-only hidden>
+            <div class="settings-group-title">客户端与启动</div>
             <button class="settings-row" id="settings-server" type="button">
               <span class="settings-row-text">
                 <strong>服务连接</strong>
@@ -1297,9 +1410,72 @@
                 <em id="settings-update-hint">从当前 EAB 服务器检查桌面版更新</em>
               </span>
             </button>
+            <div class="settings-row is-static" id="settings-desktop-close">
+              <span class="settings-row-text">
+                <strong>关闭窗口</strong>
+                <em>收起到系统托盘，后台任务继续运行；从托盘菜单可真正退出</em>
+              </span>
+            </div>
+            <div class="settings-row is-static" id="settings-desktop-launch">
+              <span class="settings-row-text">
+                <strong>开机自动启动</strong>
+                <em id="settings-desktop-launch-hint">登录 Windows 后在托盘静默运行，不抢当前窗口</em>
+              </span>
+              <div class="settings-segment" data-desktop-pref="launchAtLogin" role="group" aria-label="开机自动启动">
+                <button type="button" data-desktop-value="false">关闭</button>
+                <button type="button" data-desktop-value="true">开启</button>
+              </div>
+            </div>
+            <div class="settings-row is-static" id="settings-desktop-shortcut">
+              <span class="settings-row-text">
+                <strong>快捷唤回</strong>
+                <em id="settings-desktop-shortcut-hint">按下快捷键可从后台唤回 EAB 窗口</em>
+              </span>
+              <div class="settings-segment" data-desktop-pref="globalShortcut" role="group" aria-label="快捷唤回">
+                <button type="button" data-desktop-value="false">关闭</button>
+                <button type="button" data-desktop-value="true">开启</button>
+              </div>
+            </div>
+            <div class="settings-row is-static" id="settings-desktop-computer">
+              <span class="settings-row-text">
+                <strong>电脑接管</strong>
+                <em id="settings-desktop-computer-hint">允许 Agent 截屏、点击、输入和启动应用；默认关闭</em>
+              </span>
+              <div class="settings-segment" id="settings-computer-segment" role="group" aria-label="电脑接管">
+                <button type="button" data-computer-mode="off">关闭</button>
+                <button type="button" data-computer-mode="session">本次对话</button>
+                <button type="button" data-computer-mode="always">始终允许</button>
+              </div>
+            </div>
+            <div class="settings-row is-static" id="settings-desktop-computer-confirm">
+              <span class="settings-row-text">
+                <strong>高危操作确认</strong>
+                <em>启动应用、关闭窗口前弹窗确认；关闭后 Agent 可连续执行</em>
+              </span>
+              <div class="settings-segment" id="settings-computer-confirm-segment" role="group" aria-label="高危操作确认">
+                <button type="button" data-computer-confirm="true">每次确认</button>
+                <button type="button" data-computer-confirm="false">不确认</button>
+              </div>
+            </div>
           </div>
 
-          <div class="settings-group">
+          <div class="settings-group" data-settings-tab="diagnostics" data-desktop-only hidden>
+            <div class="settings-group-title">诊断</div>
+            <button class="settings-row" id="settings-diagnostics-open" type="button">
+              <span class="settings-row-text">
+                <strong>打开日志目录</strong>
+                <em>查看本地运行日志和崩溃转储文件夹</em>
+              </span>
+            </button>
+            <button class="settings-row" id="settings-diagnostics-export" type="button">
+              <span class="settings-row-text">
+                <strong>导出诊断包</strong>
+                <em>导出版本、连接状态、最近日志和崩溃记录；不会上传</em>
+              </span>
+            </button>
+          </div>
+
+          <div class="settings-group" data-settings-tab="account">
             <div class="settings-group-title">账号安全</div>
             <button class="settings-row" id="settings-login-account" type="button">
               <span class="settings-row-text">
@@ -1315,14 +1491,15 @@
             </button>
           </div>
 
-          <div class="settings-group settings-group-danger">
+          <div class="settings-group settings-group-danger" data-settings-tab="account">
             <div class="settings-group-title">会话</div>
             <button class="settings-row danger" id="settings-logout" type="button">
               <span class="settings-row-text">
                 <strong>退出登录</strong>
-                <em>结束当前浏览器会话，回到登录页</em>
+                <em>结束当前设备的登录会话，回到登录页</em>
               </span>
             </button>
+          </div>
           </div>
         </div>
       </section>
@@ -1517,7 +1694,7 @@
             <button class="login-submit" id="login-submit" type="submit">登录</button>
             <div class="login-error" id="login-error" hidden></div>
           </form>
-          <div class="login-foot muted">浏览器会话 7 天有效；账号停用后立即失效。</div>
+          <div class="login-foot muted">当前设备登录一次后会保留登录态；账号停用或退出登录后失效。</div>
         </section>
       </div>
     </div>
@@ -1538,7 +1715,9 @@
     <script src="/ui-overlay.js?v=20261125uiP27G" defer></script>
     <script src="/vendor/xterm/xterm.js?v=20261128term1" defer></script>
     <script src="/vendor/xterm/addon-fit.js?v=20261128term1" defer></script>
-    <script src="/chat.js?v=20261201ui126" defer></script>
+    <script src="/chat.js?v=20261203ui167" defer></script>
     <script src="/task-workspace.js?v=20261201ui126" defer></script>
   </body>
 </html>
+
+

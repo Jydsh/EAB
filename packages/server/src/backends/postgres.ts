@@ -31,7 +31,40 @@ export interface AuditMirrorRecord {
 
 export interface PgQueryable {
   query(text: string, values?: readonly unknown[]): Promise<{ rows: unknown[] }>
+  /** 连接池可提供独占连接；单连接实现可省略。 */
+  connect?(): Promise<PgQueryableClient>
   end?(): Promise<void>
+}
+
+export interface PgQueryableClient extends PgQueryable {
+  release?(): void
+}
+
+/**
+ * 多实例同时启动时，建表/建函数/建触发器/建索引会争抢 PostgreSQL 系统目录，
+ * 轻则 duplicate_object，重则 `tuple concurrently updated`。
+ * 把整套 backend init 放进同一个事务，并用事务级 advisory lock 串行化；
+ * DDL 在 PostgreSQL 里可回滚，后到实例等前一个提交后再检查，避免半成品状态。
+ */
+export async function withPgInitLock<T>(
+  pg: PgQueryable,
+  run: (queryable: PgQueryable) => Promise<T>,
+): Promise<T> {
+  const connect = pg.connect?.bind(pg)
+  if (!connect) return run(pg)
+  const client = await connect()
+  try {
+    await client.query('BEGIN')
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('eab:pg-backend-init'))")
+    const result = await run(client)
+    await client.query('COMMIT')
+    return result
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined)
+    throw error
+  } finally {
+    client.release?.()
+  }
 }
 
 /** 审计只读查询条件；字段是控制台现有筛选器的直接映射。 */

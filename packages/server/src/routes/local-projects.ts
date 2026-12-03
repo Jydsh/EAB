@@ -11,6 +11,7 @@ import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor } from '../session.js'
 import { assertDesktopOrigin } from '../desktop-bridge.js'
+import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
 import { describeDesktopRoot, listProjectEntries, readProjectText } from '../project-files.js'
 import {
   createLocalProject,
@@ -41,7 +42,25 @@ function canReadProjectOnServer(
   }
 }
 
-function projectPublicView(project: ReturnType<typeof listLocalProjects>[number], online: boolean) {
+function deviceNameOf(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string | null,
+): string {
+  if (!deviceId) return ''
+  try {
+    return deps.desktopBridge?.status(companyId, userId, deviceId).name || ''
+  } catch {
+    return ''
+  }
+}
+
+function projectPublicView(
+  project: ReturnType<typeof listLocalProjects>[number],
+  online: boolean,
+  deviceName = '',
+) {
   return {
     id: project.id,
     name: project.name,
@@ -50,6 +69,7 @@ function projectPublicView(project: ReturnType<typeof listLocalProjects>[number]
     mode: project.mode,
     allowSensitive: project.allowSensitive,
     deviceId: project.deviceId,
+    deviceName,
     deviceOnline: online,
     instructions: project.instructions,
     cloudRefs: project.cloudRefs,
@@ -69,10 +89,13 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
     const { actor, companyId, userId } = ownerOf(req)
     requireScope(actor.subject, SC.LOCAL_SPACE_READ)
     return ok({
-      projects: listLocalProjects(deps.db, companyId, userId).map((project) =>
-        projectPublicView(
-          project,
-          Boolean(project.deviceId && deps.desktopBridge?.isOnline(companyId, userId, project.deviceId)),
+      projects: await Promise.all(
+        listLocalProjects(deps.db, companyId, userId).map(async (project) =>
+          projectPublicView(
+            project,
+            await deps.desktopBridge?.isOnlineAsync(companyId, userId, project.deviceId) === true,
+            deviceNameOf(deps, companyId, userId, project.deviceId),
+          ),
         ),
       ),
     })
@@ -96,7 +119,7 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
     if (!rawPath) throw new EabError(EC.VALIDATION, '需要项目文件夹路径')
     const deviceId = String(req.body?.deviceId ?? '').trim()
     if (!deviceId) throw new EabError(EC.VALIDATION, '缺少桌面设备标识')
-    if (!deps.desktopBridge?.isOnline(companyId, userId, deviceId)) {
+    if (!(await deps.desktopBridge?.isOnlineAsync(companyId, userId, deviceId))) {
       throw new EabError(EC.CONFLICT, '桌面端文件服务未连接，请保持 EAB 桌面端打开后重试', {
         hint: '本地项目目录在桌面客户端电脑上，服务端无法直接选择或访问。',
       })
@@ -123,7 +146,14 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       detail: { rootPath: project.rootPath, name: project.name, mode: project.mode, deviceId },
       ip: req.ip,
     })
-    return ok({ project: projectPublicView(project, true), created })
+    return ok({
+      project: projectPublicView(
+        project,
+        true,
+        deviceNameOf(deps, companyId, userId, project.deviceId),
+      ),
+      created,
+    })
   })
 
   app.patch<{
@@ -158,7 +188,8 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
     return ok({
       project: projectPublicView(
         project,
-        Boolean(project.deviceId && deps.desktopBridge?.isOnline(companyId, userId, project.deviceId)),
+        await deps.desktopBridge?.isOnlineAsync(companyId, userId, project.deviceId) === true,
+        deviceNameOf(deps, companyId, userId, project.deviceId),
       ),
     })
   })
@@ -168,7 +199,8 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
     requireScope(actor.subject, SC.LOCAL_SPACE_WRITE)
     const project = getLocalProject(deps.db, companyId, userId, req.params.id)
     if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
-    deleteLocalProject(deps.db, companyId, userId, req.params.id)
+    await assertChatPrimaryWritable(deps)
+    deleteLocalProject(deps.db, companyId, userId, req.params.id, deps.backends?.chatTxStore)
     appendAudit(deps.db, {
       companyId,
       actorUserId: userId,

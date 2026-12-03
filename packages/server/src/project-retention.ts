@@ -18,6 +18,8 @@ import { existsSync, lstatSync, realpathSync, rmSync } from 'node:fs'
 import { isAbsolute, relative, resolve } from 'node:path'
 import type { Db } from '@eab/storage'
 import { withTransaction } from '@eab/storage'
+import { SqliteChatStore } from './backends/sqlite-chat-store.js'
+import type { ChatTxStore } from './chat-tx-store.js'
 
 export interface ProjectRetentionResult {
   /** 生效的项目记录保留天数；0 表示永久保留 */
@@ -142,6 +144,7 @@ export function runProjectRetention(
   db: Db,
   days: number,
   workspaceRoot?: string,
+  chatTx?: ChatTxStore,
 ): ProjectRetentionResult {
   const keepDays = Number.isFinite(days) && days > 0 ? Math.trunc(days) : 0
   if (keepDays === 0) {
@@ -165,29 +168,9 @@ export function runProjectRetention(
 
   withTransaction(db, () => {
     // 会话按“整段过期”处理：只要会话仍在活跃使用，就不拆掉其中的旧消息。
-    deleted.chatMessages = Number(
-      (
-        db
-          .prepare(
-            `DELETE FROM chat_messages
-              WHERE session_id IN (
-                SELECT id FROM chat_sessions
-                 WHERE COALESCE(last_message_at, updated_at, created_at) < ?
-              )`,
-          )
-          .run(cutoffMs) as { changes?: number }
-      ).changes ?? 0,
-    )
-    deleted.chatSessions = Number(
-      (
-        db
-          .prepare(
-            `DELETE FROM chat_sessions
-              WHERE COALESCE(last_message_at, updated_at, created_at) < ?`,
-          )
-          .run(cutoffMs) as { changes?: number }
-      ).changes ?? 0,
-    )
+    const chat = (chatTx ?? new SqliteChatStore(db)).txDeleteSessionsAndMessagesBefore(cutoffMs)
+    deleted.chatMessages = chat.messages
+    deleted.chatSessions = chat.sessions
 
     deleted.toolOperations = deleteOlder(
       db,

@@ -2074,6 +2074,7 @@ const state = {
   sessionSummaryError: '',
   sessionSummaryLoadedAt: 0,
   sessionSummaryRefreshTimer: 0,
+  sessionSummaryFilesTimer: 0,
   /** 模型目录并发刷新：同一时刻只发一个请求 */
   modelRefreshPromise: null,
   /** 当前会话选中的思考档位；模型没有思考菜单时为空 */
@@ -2107,6 +2108,28 @@ const state = {
     latest: '',
     progress: 0,
     error: '',
+  },
+  /** 桌面端常驻设置：开机自启、全局唤回、任务通知；网页端保持默认值。 */
+  desktopPreferences: {
+    launchAtLogin: false,
+    launchAtLoginSupported: false,
+    globalShortcut: true,
+    globalShortcutRegistered: false,
+    shortcut: 'Ctrl+Alt+E',
+    taskNotifications: true,
+    notificationSound: true,
+    notificationCategories: { done: true, failed: true, approval: true, clarify: true },
+    quietHours: { enabled: false, start: '22:00', end: '08:00' },
+    closeToTray: true,
+  },
+  /** 电脑接管授权：默认关闭，用户在客户端设置里显式打开。 */
+  computerControl: {
+    mode: 'off',
+    enabled: false,
+    sessionEnabled: false,
+    expiresAt: 0,
+    ttlHours: 8,
+    confirmSensitive: true,
   },
   /** 当前正在播放的语音，避免连续回答叠加播放。 */
   activeVoiceAudio: null,
@@ -2220,6 +2243,8 @@ const state = {
   localFilePath: '',
   localFileEntries: [],
   localFilesLoading: false,
+  /** 项目主页“文件”页签：项目路径、条目与加载状态 */
+  projectHomeFiles: { projectId: '', path: '', entries: [], loading: false, error: '' },
   localProjectsLoaded: false,
   /** 项目文件夹折叠状态；按用户持久化，默认展开 */
   projectCollapsed: {},
@@ -2308,6 +2333,11 @@ const state = {
   workbenchTab: 'team',
   /** 关掉最后一个网页标签且没有其它面板时，右栏整体关闭，不回落成摘要 */
   workbenchClosed: false,
+  /**
+   * 右栏返回栈：记录用户进入任务详情前实际停留的面板。
+   * 关闭任务详情时按 LIFO 回到上一步，而不是固定回退到摘要。
+   */
+  workbenchBackStack: [],
   /** 工作台当前网页；pageId 与 Agent browser 工具复用同一 Playwright 页面 */
   browserPage: null,
   /** 右侧网页标签页；每个条目是一个独立 pageId，切换时只换画面不关页面 */
@@ -2453,6 +2483,152 @@ function notifySessionRead(sessionId) {
   }).catch(() => {
     /* 已读标记失败不阻塞对话；下次打开会话会再次标记 */
   })
+}
+
+/** 桌面端后台通知：主进程再判断窗口是否在前台，避免用户正在看页面时重复弹窗。 */
+const desktopTaskNotifyGate = new Map()
+
+function desktopNotificationCopy(session, kind) {
+  const taskMode = session?.projectMode === 'task'
+  if (kind === 'approval') {
+    return taskMode
+      ? { title: '你有一条工作任务待审批', body: '点击查看并处理。' }
+      : { title: '你有一条对话任务待审批', body: '点击查看并处理。' }
+  }
+  if (kind === 'failed') {
+    return taskMode
+      ? { title: '你有一条工作任务未完成', body: '点击查看原因。' }
+      : { title: '你有一条对话没有完成', body: '点击查看原因。' }
+  }
+  if (kind === 'clarify') {
+    return taskMode
+      ? { title: '你有一条工作任务需要补充信息', body: '点击回答后继续。' }
+      : { title: '你有一条对话需要补充信息', body: '点击回答后继续。' }
+  }
+  return taskMode
+    ? { title: '你有一条工作任务已完成', body: '点击查看结果。' }
+    : { title: '你有一条对话任务已经完成', body: '点击查看结果。' }
+}
+
+/** 只有真正结束、需要人处理的消息才发桌面通知；进行中的团队进度不弹。 */
+function desktopNotificationKindForMessage(message) {
+  const meta = message?.meta && typeof message.meta === 'object' ? message.meta : {}
+  if (meta.progress === true || meta.turnState === 'waiting_children') return 'none'
+  if (meta.clarify && typeof meta.clarify === 'object') return 'clarify'
+  if (meta.turnState === 'failed' || meta.partial === true) return 'failed'
+  return 'done'
+}
+
+/**
+ * 短时间内连续完成的多个任务合并成一条提醒，避免后台批处理连炸十几个系统通知。
+ * 失败、审批、补充信息不合并，必须逐条即时呈现。
+ */
+const desktopDoneBatch = []
+let desktopDoneBatchTimer = 0
+
+function deliverDesktopNotification(item) {
+  if (!desktopBrowserHost?.notifyTask) return
+  void desktopBrowserHost.notifyTask({
+    title: item.title,
+    body: item.body,
+    sessionId: item.sessionId,
+    messageId: item.messageId,
+    category: item.kind,
+    force: item.force,
+  }).catch(() => undefined)
+}
+
+function flushDesktopDoneBatch() {
+  desktopDoneBatchTimer = 0
+  const items = desktopDoneBatch.splice(0, desktopDoneBatch.length)
+  if (!items.length) return
+  if (items.length === 1) {
+    deliverDesktopNotification(items[0])
+    return
+  }
+  const taskCount = items.filter((item) => item.taskMode).length
+  const chatCount = items.length - taskCount
+  const title = taskCount && chatCount
+    ? `${items.length} 条任务已完成`
+    : taskCount
+      ? `${taskCount} 条工作任务已完成`
+      : `${chatCount} 条对话任务已完成`
+  const anchor = items[items.length - 1]
+  deliverDesktopNotification({
+    ...anchor,
+    title,
+    body: '点击查看结果。',
+    force: true,
+  })
+}
+
+function notifyDesktopTask(payload = {}) {
+  if (!desktopBrowserHost?.notifyTask) return
+  if (!state.desktopPreferences?.taskNotifications) return
+  const kind = String(payload.kind || 'done')
+  if (kind === 'none') return
+  if (state.desktopPreferences?.notificationCategories?.[kind] === false) return
+  const sessionId = String(payload.sessionId || '')
+  const gateKey = String(payload.gateKey || `${sessionId}:${payload.messageId || ''}`)
+  const now = Date.now()
+  const last = desktopTaskNotifyGate.get(gateKey) || 0
+  if (now - last < 2500) return
+  desktopTaskNotifyGate.set(gateKey, now)
+  if (desktopTaskNotifyGate.size > 40) {
+    for (const [key, at] of desktopTaskNotifyGate) {
+      if (now - at > 60_000) desktopTaskNotifyGate.delete(key)
+    }
+  }
+  const session = state.sessions.find((item) => item.id === sessionId)
+  const copy = desktopNotificationCopy(session, kind)
+  const force = payload.force === true || (sessionId && sessionId !== state.sessionId)
+  const item = {
+    title: copy.title,
+    body: copy.body,
+    sessionId,
+    messageId: String(payload.messageId || ''),
+    kind,
+    force,
+    taskMode: session?.projectMode === 'task',
+  }
+  if (kind !== 'done') {
+    deliverDesktopNotification(item)
+    return
+  }
+  desktopDoneBatch.push(item)
+  if (!desktopDoneBatchTimer) {
+    desktopDoneBatchTimer = window.setTimeout(flushDesktopDoneBatch, 1200)
+  }
+}
+
+/** 通知点击后落到具体消息，而不是只打开会话让用户自己找。 */
+function focusNotificationMessage(messageId) {
+  const id = String(messageId || '')
+  const thread = $('#thread')
+  if (!id || !thread) return false
+  const node = Array.from(thread.querySelectorAll('.msg[data-message-id]')).find(
+    (item) => item.dataset.messageId === id,
+  )
+  if (!node) return false
+  node.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  return true
+}
+
+async function openNotificationTarget(payload = {}) {
+  const sessionId = String(payload?.sessionId || '')
+  const messageId = String(payload?.messageId || '')
+  if (sessionId && sessionId !== state.sessionId) {
+    await openSession(sessionId).catch(() => undefined)
+  }
+  const settingsStage = $('#settings-stage')
+  if (settingsStage && !settingsStage.hidden) hideSettings({ restoreFocus: false })
+  else if (state.view !== 'chat') hideSettings({ restoreFocus: false })
+  if (messageId) {
+    // openSession 的历史渲染在下一帧才落 DOM，等一帧再定位。
+    await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)))
+    if (focusNotificationMessage(messageId)) return
+  }
+  $('#input')?.focus({ preventScroll: true })
 }
 
 function chatLocationStorageKey() {
@@ -2711,14 +2887,21 @@ function sessionIsRunning(sessionId) {
 }
 
 /**
- * 侧栏图标跟随“归属关系”，而不是只看 projectMode：
- * 已经绑进项目的会话，不管建的是对话还是工作任务，都用工作任务图标；
- * 从项目里移出、回到云空间或纯对话后，再恢复成对话气泡。
+ * 侧栏图标只跟随“当前会话类型”：
+ * 工作任务用任务图标，切回对话后立即恢复成对话气泡。
+ * 不再因为会话仍绑定着项目，就把对话误画成任务。
  */
 function sessionShowsTaskGlyph(session) {
-  if (!session) return false
-  if (session.projectMode === 'task') return true
-  return session.spaceKind === 'local' && Boolean(session.spaceId || session.projectId)
+  return Boolean(session && session.projectMode === 'task')
+}
+
+/**
+ * 是否挂在项目树里：只有“本地项目 + 工作任务”才进项目分组。
+ * 同一会话切成对话后留在最近列表，保留项目徽标，但不再占用项目树。
+ */
+function sessionInProjectTree(session) {
+  if (!session || session.projectMode !== 'task' || session.spaceKind !== 'local') return false
+  return Boolean(String(session.spaceId || session.projectId || '').trim())
 }
 
 function sideSessionGlyph(task = false) {
@@ -2867,9 +3050,10 @@ function sessionTaskDot(session) {
 function renderSessions() {
   const box = $('#session-list')
   if (state.view === 'workspace') renderWorkspaceHome()
-  // 项目会话统一挂在项目树里，最近只放未归属项目的会话；任务和对话完全同一套行。
+  // 最近只放“不属于项目树”的会话：普通对话、云任务、以及从项目任务切回对话的会话；
+  // 本地项目工作任务统一挂在下面的项目分组里，任务/对话共用同一套行样式。
   const sessions = sortSessionsByRecent(state.sessions).filter(
-    (session) => session.spaceKind !== 'local',
+    (session) => !sessionInProjectTree(session),
   )
   $('#side-sessions').hidden = sessions.length === 0 && !state.me
   if (sessions.length === 0) {
@@ -2884,12 +3068,12 @@ function renderSessions() {
         session.source === 'dingtalk' ? String(session.title || '').replace(/^钉钉\s*·\s*/, '') : session.title
       const running = sessionIsRunning(session.id)
       const task = sessionShowsTaskGlyph(session)
-      // 项目名本身就是新会话标题时，不再重复挂一次项目徽标。
-      const projectName = session.spaceKind === 'local' ? String(session.projectName || '本地项目') : ''
+      // 从项目任务切回对话后仍在最近列表，保留项目徽标，方便看出它来自哪个项目。
+      const projectName = session.spaceKind === 'local' ? projectNameForSession(session) || '本地项目' : ''
       const showProjectBadge = Boolean(projectName) && displayTitle !== projectName
-      return `<div class="side-session ${session.id === state.sessionId ? 'active' : ''} ${session.pinnedAt ? 'is-pinned' : ''}" data-session="${esc(session.id)}" draggable="true">
+      return `<div class="side-session ${session.id === state.sessionId ? 'active' : ''} ${session.pinnedAt ? 'is-pinned' : ''}" data-session="${esc(session.id)}">
         <button class="side-session-main" type="button" data-open="${esc(session.id)}" title="${esc(session.title)}">
-          <span class="side-session-icon ${task ? 'is-task' : ''}" aria-hidden="true">${sideSessionGlyph(task)}</span>${
+          <span class="side-session-icon side-session-drag ${task ? 'is-task' : ''}" draggable="true" title="拖动到对话区可发起新会话" aria-hidden="true">${sideSessionGlyph(task)}</span>${
           running
             ? '<span class="side-session-running" role="status" aria-label="正在回复" title="正在回复"></span>'
             : session.unread && session.id !== state.sessionId
@@ -2921,12 +3105,11 @@ function renderSessions() {
       void toggleSessionPin(button.dataset.sessionPin)
     })
   }
-  for (const row of box.querySelectorAll('.side-session')) {
-    row.addEventListener('contextmenu', (event) => {
-      event.preventDefault()
-      showSessionMenu(row.dataset.session, row.getBoundingClientRect())
-    })
-    row.addEventListener('dragstart', (event) => {
+  // 只有图标是拖拽手柄：整行可拖动时，轻微手抖会把点击变成 dragstart，导致点击不切换会话。
+  for (const handle of box.querySelectorAll('.side-session-drag')) {
+    handle.addEventListener('dragstart', (event) => {
+      const row = handle.closest('.side-session')
+      if (!row) return
       const session = state.sessions.find((item) => item.id === row.dataset.session)
       if (!session) return
       const displayTitle =
@@ -2941,10 +3124,28 @@ function renderSessions() {
         row,
       )
     })
-    row.addEventListener('dragend', () => row.classList.remove('is-dragging'))
+    handle.addEventListener('dragend', () => handle.closest('.side-session')?.classList.remove('is-dragging'))
+  }
+  for (const row of box.querySelectorAll('.side-session')) {
+    row.addEventListener('contextmenu', (event) => {
+      event.preventDefault()
+      showSessionMenu(row.dataset.session, row.getBoundingClientRect())
+    })
   }
   syncSessionTitleMarquees(box)
   syncSideSectionSplit()
+}
+
+/** 切换会话/模式后把当前会话滚到可见位置：最近列表和项目树共用一次定位。 */
+function revealActiveSession() {
+  const run = () => {
+    const row =
+      document.querySelector('#session-list .side-session.active')
+      || document.querySelector('#project-list .project-child-row.is-active')
+    if (!row) return
+    row.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+  window.requestAnimationFrame(() => window.requestAnimationFrame(run))
 }
 
 const SESSION_TOMBSTONE_TTL_MS = 60_000
@@ -3838,11 +4039,55 @@ function clearRemoteLive(sessionId) {
   renderRemoteLive()
 }
 
+let desktopTaskActivityCount = -1
+let desktopTaskActivityTimer = 0
+let desktopServiceState = 'online'
+let desktopServiceStateTimer = 0
+
+function desktopRunningTaskCount() {
+  const running = new Set()
+  for (const [key, runtime] of state.runtimes) {
+    if (runtime?.sending) running.add(key)
+  }
+  for (const snapshot of state.activeRunSnapshots.values()) {
+    if (snapshot?.status === 'running' && snapshot.sessionId) running.add(snapshot.sessionId)
+  }
+  return running.size
+}
+
+function syncDesktopTaskActivity(force = false) {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.reportTaskActivity !== 'function') return
+  const count = desktopRunningTaskCount()
+  if (!force && count === desktopTaskActivityCount) return
+  desktopTaskActivityCount = count
+  desktopBrowserHost.reportTaskActivity(count)
+}
+
+function startDesktopTaskActivityReporter() {
+  if (!desktopBrowserHost || desktopTaskActivityTimer) return
+  syncDesktopTaskActivity(true)
+  // 任务开始/结束分散在多个入口，定时汇总比逐处打点更不容易漏报。
+  desktopTaskActivityTimer = window.setInterval(() => syncDesktopTaskActivity(), 2000)
+}
+
+function reportDesktopServiceState(status, message = '') {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.reportServiceHealth !== 'function') return
+  if (desktopServiceState === status) return
+  desktopServiceState = status
+  desktopBrowserHost.reportServiceHealth({ status, message })
+}
+
 function setupChatEvents() {
   if (state.liveEventSource || typeof EventSource === 'undefined') return
+  startDesktopTaskActivityReporter()
   const source = new EventSource(`/api/chat/events${qs()}`)
   state.liveEventSource = source
   source.onopen = () => {
+    if (desktopServiceStateTimer) {
+      clearTimeout(desktopServiceStateTimer)
+      desktopServiceStateTimer = 0
+    }
+    reportDesktopServiceState('online')
     if (!state.liveEventSourceOpenedOnce) {
       state.liveEventSourceOpenedOnce = true
       return
@@ -3850,6 +4095,14 @@ function setupChatEvents() {
     void reconcileActiveRunsAfterReconnect()
     void catchUpCurrentSessionAfterReconnect()
     scheduleSessionRefresh()
+  }
+  source.onerror = () => {
+    // EventSource 自带重连；短暂抖动延迟 1.5 秒再判断，避免标题栏反复闪断线。
+    if (desktopServiceStateTimer) clearTimeout(desktopServiceStateTimer)
+    desktopServiceStateTimer = window.setTimeout(() => {
+      desktopServiceStateTimer = 0
+      if (source.readyState !== 1) reportDesktopServiceState('offline', '实时连接已断开，正在重连')
+    }, 1500)
   }
   const remoteLive = $('#remote-live')
   if (remoteLive) {
@@ -4134,6 +4387,14 @@ function setupChatEvents() {
     }
 
     if (payload.type === 'approval' && payload.approval) {
+      if (!payload.approval.status || payload.approval.status === 'pending') {
+        notifyDesktopTask({
+          kind: 'approval',
+          sessionId: payload.sessionId,
+          messageId: payload.messageId,
+          gateKey: `approval:${payload.approval.id || payload.messageId || ''}`,
+        })
+      }
       if (payload.messageId && state.localLiveMessageIds.has(String(payload.messageId))) return
       if (payload.sessionId !== state.sessionId) return
       // 审批决定事件到达时，卡片可能已经从历史气泡恢复出来。
@@ -4171,6 +4432,14 @@ function setupChatEvents() {
       return
     }
     if (payload.type !== 'message' || !payload.message) return
+    if (payload.message.role === 'assistant' && payload.message.meta?.progress !== true) {
+      notifyDesktopTask({
+        kind: desktopNotificationKindForMessage(payload.message),
+        sessionId: payload.sessionId,
+        messageId: payload.message.id,
+        gateKey: `final:${payload.sessionId || ''}:${payload.message.id || ''}`,
+      })
+    }
     if (payload.message.role === 'assistant') clearRemoteLive(payload.sessionId)
     if (payload.message.id) state.activeRunSnapshots.delete(String(payload.message.id))
     if (payload.sessionId === state.sessionId) {
@@ -4758,6 +5027,12 @@ async function openSession(sessionId) {
   if (state.voiceConversation.active) exitVoiceConversation({ silent: true, reason: '切换会话后，语音对话已结束' })
   clearRemoteLive()
   hideSettings()
+  // 切换会话时收起上一个会话遗留的菜单和输入栏浮层，避免浮层停留在旧胶囊位置。
+  closeComposerPopovers()
+  hideSessionMenu()
+  hideMessageMenu()
+  hideProjectMenu()
+  hideFileMenu()
   setChatMode('chat')
   closeProjectHome({ silent: true })
   resetAgentRuns()
@@ -4808,6 +5083,7 @@ async function openSession(sessionId) {
     markSessionReadLocally(data.session.id)
     renderSessions()
     renderLocalProjects()
+    revealActiveSession()
     $('#chat-title').textContent = data.session.title || (state.spaceKind === 'local' && state.localProject ? '新对话' : '会话')
     renderChatContextBadges(
       state.spaceKind === 'local' ? state.localProject : null,
@@ -6133,7 +6409,7 @@ function workspaceTodayDate() {
 function workspaceSessionLabel(session) {
   if (session.projectMode === 'task') return '工作任务'
   if (session.source === 'dingtalk') return '钉钉'
-  if (session.spaceKind === 'local') return String(session.projectName || '项目')
+  if (session.spaceKind === 'local') return projectNameForSession(session) || '项目'
   return '对话'
 }
 
@@ -6187,7 +6463,7 @@ function renderWorkspaceHome() {
       projectBox.innerHTML = projects
         .slice(0, 6)
         .map((project) => {
-          const sessionCount = projectSessionsFor(project.id).length
+          const sessionCount = projectLinkedSessions(project.id).length
           const path = String(project.rootPath || project.rootRealPath || '')
           const online = project.deviceOnline !== false
           const stateLabel = online ? '桌面在线' : '桌面离线'
@@ -7379,8 +7655,15 @@ function sessionMenuHeaderRow(action, label, icon, options = {}) {
 
 function projectForSession(session) {
   if (session?.project) return session.project
-  const projectId = session?.projectId || ''
-  return (state.localProjects || []).find((item) => item.id === projectId) || (state.localProject || null)
+  const projectId = String(session?.projectId || session?.spaceId || '').trim()
+  if (!projectId) return null
+  return (state.localProjects || []).find((item) => item.id === projectId)
+    || (state.localProject?.id === projectId ? state.localProject : null)
+}
+
+/** 会话所属项目名；列表接口只带 spaceId，这里统一回查项目名。 */
+function projectNameForSession(session) {
+  return String(projectForSession(session)?.name || session?.projectName || '').trim()
 }
 
 function showSessionMenu(sessionId, anchor, options = {}) {
@@ -7754,19 +8037,37 @@ function openConfirmCard({ eyebrow = '危险操作', title, targetLabel = '目�
   })
 }
 
-function openDeleteSessionConfirm({ title, message, confirmText = '删除' }) {
+let dangerConfirmSeq = 0
+
+/** 统一危险操作确认卡：删除对话、文件、文件夹共用一套标题、说明与胶囊按钮。 */
+function openDangerConfirm({
+  title,
+  message,
+  confirmText = '删除',
+  progressLabel = '',
+  successLabel = '已完成',
+  onConfirm = null,
+}) {
   return new Promise((resolve) => {
     const previousFocus = document.activeElement
+    const dialogId = `danger-confirm-${++dangerConfirmSeq}`
     const overlay = document.createElement('div')
     overlay.className = 'modal-overlay session-delete-overlay'
-    overlay.innerHTML = `<div class="session-delete-modal" role="dialog" aria-modal="true" aria-labelledby="session-delete-title" aria-describedby="session-delete-message" data-eab-focus-owned="1">
+    overlay.innerHTML = `<div class="session-delete-modal" role="dialog" aria-modal="true" aria-labelledby="${dialogId}-title" aria-describedby="${dialogId}-message" data-eab-focus-owned="1">
       <div class="session-delete-head">
         <span class="session-delete-icon" aria-hidden="true">
           <svg viewBox="0 0 22 22"><circle cx="11" cy="11" r="11" fill="#ff9500"/><path d="M11 5.4v6.5" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/><circle cx="11" cy="16.2" r="1.25" fill="#fff"/></svg>
         </span>
-        <h2 id="session-delete-title">${esc(title)}</h2>
+        <h2 id="${dialogId}-title">${esc(title)}</h2>
       </div>
-      <p class="session-delete-message" id="session-delete-message">${esc(message)}</p>
+      <p class="session-delete-message" id="${dialogId}-message">${esc(message)}</p>
+      ${progressLabel
+        ? `<div class="install-progress session-delete-progress" hidden role="progressbar" aria-label="${esc(progressLabel)}" aria-live="polite">
+            <div class="install-progress-track"><span class="install-progress-bar"></span></div>
+            <div class="install-progress-meta"><span class="session-delete-progress-text">${esc(progressLabel)}</span><span class="session-delete-progress-time mono">0s</span></div>
+          </div>`
+        : ''}
+      <div class="session-delete-state modal-state" role="status" aria-live="polite"></div>
       <div class="session-delete-actions">
         <button class="session-delete-btn is-ghost" type="button">取消</button>
         <button class="session-delete-btn is-danger" type="button">${esc(confirmText)}</button>
@@ -7774,13 +8075,26 @@ function openDeleteSessionConfirm({ title, message, confirmText = '删除' }) {
     </div>`
     document.body.appendChild(overlay)
 
+    const stateEl = overlay.querySelector('.session-delete-state')
+    const progressEl = overlay.querySelector('.session-delete-progress')
+    const progressText = overlay.querySelector('.session-delete-progress-text')
+    const progressTime = overlay.querySelector('.session-delete-progress-time')
     const cancelBtn = overlay.querySelector('.session-delete-btn.is-ghost')
     const confirmBtn = overlay.querySelector('.session-delete-btn.is-danger')
+    let progressTimer = null
+    let progressStartedAt = 0
+    let busy = false
     let settled = false
 
-    const finish = (confirmed) => {
+    const stopProgress = () => {
+      if (progressTimer) clearInterval(progressTimer)
+      progressTimer = null
+    }
+
+    const finish = (value) => {
       if (settled) return
       settled = true
+      stopProgress()
       document.removeEventListener('keydown', onKeydown, true)
       overlay.remove()
       if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
@@ -7788,13 +8102,41 @@ function openDeleteSessionConfirm({ title, message, confirmText = '删除' }) {
       } else {
         $('#input')?.focus()
       }
-      resolve(confirmed)
+      resolve(value)
+    }
+
+    const setBusy = (value) => {
+      busy = value
+      cancelBtn.disabled = value
+      confirmBtn.disabled = value
+    }
+
+    const startProgress = () => {
+      if (!progressEl) return
+      progressEl.hidden = false
+      progressEl.classList.remove('is-done')
+      progressText.textContent = progressLabel
+      progressTime.textContent = '0s'
+      progressStartedAt = Date.now()
+      stopProgress()
+      progressTimer = setInterval(() => {
+        progressTime.textContent = `${Math.max(0, Math.floor((Date.now() - progressStartedAt) / 1000))}s`
+      }, 1000)
+    }
+
+    const finishProgress = () => {
+      if (!progressEl) return
+      stopProgress()
+      progressEl.hidden = false
+      progressEl.classList.add('is-done')
+      progressText.textContent = successLabel
+      progressTime.textContent = '完成'
     }
 
     function onKeydown(event) {
       if (event.key === 'Escape') {
         event.preventDefault()
-        finish(false)
+        if (!busy) finish(false)
         return
       }
       if (event.key !== 'Tab') return
@@ -7810,10 +8152,34 @@ function openDeleteSessionConfirm({ title, message, confirmText = '删除' }) {
       }
     }
 
-    cancelBtn.addEventListener('click', () => finish(false))
-    confirmBtn.addEventListener('click', () => finish(true))
+    cancelBtn.addEventListener('click', () => {
+      if (!busy) finish(false)
+    })
     overlay.addEventListener('mousedown', (event) => {
-      if (event.target === overlay) finish(false)
+      if (event.target === overlay && !busy) finish(false)
+    })
+    confirmBtn.addEventListener('click', async () => {
+      if (busy) return
+      if (!onConfirm) {
+        finish(true)
+        return
+      }
+      setBusy(true)
+      stateEl.className = 'session-delete-state modal-state'
+      stateEl.textContent = ''
+      startProgress()
+      try {
+        const result = await onConfirm()
+        finishProgress()
+        if (progressEl) await new Promise((done) => setTimeout(done, 240))
+        finish(result ?? true)
+      } catch (err) {
+        stopProgress()
+        if (progressEl) progressEl.hidden = true
+        setBusy(false)
+        stateEl.className = 'session-delete-state modal-state bad'
+        stateEl.textContent = err.message || '操作失败'
+      }
     })
     document.addEventListener('keydown', onKeydown, true)
     requestAnimationFrame(() => cancelBtn.focus())
@@ -8070,7 +8436,7 @@ async function deleteSession(sessionId) {
   const isTask = Boolean(session?.workTask) || session?.projectMode === 'task'
   const status = session?.workTask?.status || ''
   const running = ['draft', 'planning', 'waiting_plan_confirm', 'running', 'waiting_user', 'waiting_approval'].includes(status)
-  const confirmed = await openDeleteSessionConfirm({
+  const confirmed = await openDangerConfirm({
     title: isTask ? '确定删除工作任务？' : '确定删除对话？',
     message: isTask
       ? `${running ? '任务正在执行，删除会先停止当前回合。' : ''}任务记录和对话将不可恢复，已生成的文件仍保留在项目文件夹。`
@@ -8181,6 +8547,7 @@ function handleWorkspaceFilesEvent(payload) {
       closeWorkspaceFile()
       banner('当前预览的文件已从云空间删除', 'warn')
     }
+    refreshSessionSummaryAfterFileChange()
   }
   scheduleWorkspaceRefresh()
 }
@@ -8393,7 +8760,7 @@ function positionComposerPopover(menu, trigger) {
   const parentRect = parent.getBoundingClientRect()
   menu.style.maxHeight = ''
   const cssMax = parseFloat(getComputedStyle(menu).maxHeight)
-  const cap = Number.isFinite(cssMax) ? Math.min(420, cssMax) : 420
+  const cap = Number.isFinite(cssMax) ? Math.min(360, cssMax) : 360
   const available = Math.max(120, composerRect.top - 20)
   menu.style.maxHeight = `${Math.max(120, Math.min(cap, available))}px`
   const height = Math.min(menu.offsetHeight, available)
@@ -8578,10 +8945,11 @@ function isComposerItemVisible(element) {
 function syncComposerMoreRows() {
   const menu = $('#composer-more-menu')
   if (!menu) return
+  const projectAvailable = state.projectMode === 'task'
   let activeHidden = false
   for (const row of menu.querySelectorAll('[data-more-row]')) {
     const key = row.dataset.moreRow === 'projects' ? 'project' : 'approval'
-    row.hidden = !composerOverflowCollapsed[key]
+    row.hidden = !composerOverflowCollapsed[key] || (key === 'project' && !projectAvailable)
     if (row.hidden) {
       if (row.getAttribute('aria-expanded') === 'true') activeHidden = true
       row.setAttribute('aria-expanded', 'false')
@@ -8594,11 +8962,12 @@ function applyComposerOverflowState() {
   const projectPicker = $('.space-picker')
   const approvalPicker = $('.terminal-approval-picker')
   const more = $('#composer-overflow')
-  if (projectPicker) projectPicker.hidden = composerOverflowCollapsed.project
+  const projectAvailable = state.projectMode === 'task'
+  if (projectPicker) projectPicker.hidden = !projectAvailable || composerOverflowCollapsed.project
   if (approvalPicker) approvalPicker.hidden = composerOverflowCollapsed.approval
-  const hasCollapsed = composerOverflowCollapsed.project || composerOverflowCollapsed.approval
+  const hasCollapsed = (projectAvailable && composerOverflowCollapsed.project) || composerOverflowCollapsed.approval
   if (more) more.hidden = !hasCollapsed
-  if (composerOverflowCollapsed.project) hideSpaceMenu()
+  if (!projectAvailable || composerOverflowCollapsed.project) hideSpaceMenu()
   if (composerOverflowCollapsed.approval) hideTerminalApprovalMenu()
   if (!hasCollapsed) hideComposerMoreMenu()
   renderComposerMoreState()
@@ -8615,7 +8984,7 @@ function syncComposerOverflowLayout() {
   const options = COMPOSER_OVERFLOW_OPTIONS.map((item) => {
     const element = $(item.selector)
     return { ...item, element, width: composerItemWidth(element) }
-  }).filter((item) => item.element)
+  }).filter((item) => item.element && (item.key !== 'project' || state.projectMode === 'task'))
   const optionElements = new Set(options.map((item) => item.element))
   const baseItems = [...left.children].filter(
     (item) => item !== more && !optionElements.has(item) && isComposerItemVisible(item),
@@ -8662,9 +9031,10 @@ function renderComposerMoreState() {
   const button = $('#composer-more')
   if (!button) return
   const projectName = state.spaceKind === 'local' ? state.localProject?.name || '' : ''
+  const projectVisible = state.projectMode === 'task'
   const approval = TERMINAL_APPROVAL_META[normalizeTerminalApprovalMode(state.terminalApprovalMode)]
   const parts = []
-  if (composerOverflowCollapsed.project) {
+  if (projectVisible && composerOverflowCollapsed.project) {
     parts.push(projectName ? `项目：${projectName}` : '项目')
   }
   if (composerOverflowCollapsed.approval) {
@@ -8672,7 +9042,7 @@ function renderComposerMoreState() {
   }
   button.dataset.tip = parts.length ? `更多输入设置 · ${parts.join(' · ')}` : '更多输入设置'
   button.setAttribute('aria-label', parts.length ? `更多输入设置，${parts.join('，')}` : '更多输入设置')
-  button.classList.toggle('has-context', Boolean(projectName && composerOverflowCollapsed.project))
+  button.classList.toggle('has-context', Boolean(projectVisible && projectName && composerOverflowCollapsed.project))
   syncComposerMoreRows()
   const projectValue = $('#composer-more-project-value')
   if (projectValue) projectValue.textContent = projectName || '不使用项目'
@@ -8840,7 +9210,7 @@ function runtimeDeviceName(deviceId) {
     return String(state.offlineRuntimeDevice.name)
   }
   const project = (state.localProjects || []).find((item) => item.deviceId === id)
-  return String(project?.deviceName || '').trim()
+  return String(project?.deviceName || project?.name || '').trim()
 }
 
 /** 当前是不是这台桌面端本机；网页端恒为 false。 */
@@ -8856,7 +9226,8 @@ function runtimeDeviceIsOnline(deviceId) {
   const id = String(deviceId || '').trim()
   if (!id) return false
   if (isOwnDesktopDevice(id)) return true
-  return (state.desktopDevices || []).some((device) => device.deviceId === id)
+  const listed = (state.desktopDevices || []).find((device) => device.deviceId === id)
+  return Boolean(listed && listed.online !== false)
 }
 
 function runtimeDeviceDisplayName(deviceId) {
@@ -8920,24 +9291,55 @@ function runtimeDeviceOption(device, currentDeviceId) {
 
 function runtimeDeviceChoices() {
   const currentDeviceId = currentRuntimeDeviceId()
-  const devices = []
   const ownId = String(state.desktopInfo?.deviceId || '').trim()
+  const byId = new Map()
+  const add = (device) => {
+    const deviceId = String(device?.deviceId || '').trim()
+    if (!deviceId) return
+    const online = device.online !== false
+    const existing = byId.get(deviceId)
+    if (!existing) {
+      byId.set(deviceId, {
+        ...device,
+        deviceId,
+        name: String(device.name || '').trim(),
+        online,
+        lastSeenAt: Number(device.lastSeenAt) || 0,
+      })
+      return
+    }
+    // 同一台电脑可能同时来自在线列表、本机信息和本地项目；只要任一来源在线就按在线展示。
+    if (!existing.name && device.name) existing.name = String(device.name).trim()
+    if (online) existing.online = true
+    existing.lastSeenAt = Math.max(existing.lastSeenAt, Number(device.lastSeenAt) || 0)
+  }
+
   if (desktopBrowserHost && ownId) {
-    devices.push({
+    add({
       deviceId: ownId,
       name: String(state.desktopInfo?.deviceName || '').trim(),
       online: true,
     })
   }
   for (const device of state.desktopDevices || []) {
-    if (device.deviceId === ownId) continue
-    devices.push({ ...device, online: true })
+    add({ ...device, online: device.online !== false })
   }
+  // 桌面端离线后仍保留项目绑定关系：即使不在在线设备列表里，也按项目记录显示名字和灰点。
+  for (const project of state.localProjects || []) {
+    if (!project?.deviceId) continue
+    add({
+      deviceId: project.deviceId,
+      name: String(project.deviceName || project.name || runtimeDeviceName(project.deviceId) || '').trim(),
+      online: runtimeDeviceIsOnline(project.deviceId),
+      lastSeenAt: Date.parse(project.lastUsedAt || project.updatedAt || '') || 0,
+    })
+  }
+
   const currentMissing = currentDeviceId
     && currentDeviceId !== ownId
-    && !devices.some((device) => device.deviceId === currentDeviceId)
+    && !byId.has(currentDeviceId)
   if (currentMissing) {
-    devices.push({
+    add({
       deviceId: currentDeviceId,
       name: state.offlineRuntimeDevice?.deviceId === currentDeviceId
         ? state.offlineRuntimeDevice.name
@@ -8945,7 +9347,14 @@ function runtimeDeviceChoices() {
       online: false,
     })
   }
-  return devices
+
+  return [...byId.values()].sort((a, b) => {
+    if (a.deviceId === ownId && b.deviceId !== ownId) return -1
+    if (b.deviceId === ownId && a.deviceId !== ownId) return 1
+    if (a.online !== b.online) return a.online ? -1 : 1
+    if (a.lastSeenAt !== b.lastSeenAt) return b.lastSeenAt - a.lastSeenAt
+    return a.deviceId.localeCompare(b.deviceId)
+  })
 }
 
 function renderRuntimeMenu() {
@@ -8992,13 +9401,30 @@ function hideRuntimeMenu() {
   $('#runtime-chip')?.setAttribute('aria-expanded', 'false')
 }
 
+// 只比较“设备身份 + 在线状态 + 名称”，心跳时间变化不应触发菜单重绘。
+function desktopPresenceSignature() {
+  return JSON.stringify((state.desktopDevices || [])
+    .map((device) => [
+      String(device.deviceId || ''),
+      device.online !== false,
+      String(device.name || ''),
+    ])
+    .sort((a, b) => a[0].localeCompare(b[0])))
+}
+
 /** 拉取同账号在线桌面设备；当前绑定设备掉线时补一条只读离线状态。 */
 async function loadDesktopDevices(options = {}) {
   if (state.desktopDevicesLoading && !options.force) return
+  const previousSignature = desktopPresenceSignature()
   state.desktopDevicesLoading = true
   try {
     const data = await api('/api/desktop/devices')
     state.desktopDevices = Array.isArray(data?.devices) ? data.devices : []
+    // 项目上的在线标记也跟随设备心跳刷新，避免侧栏和运行位置菜单出现两套状态。
+    for (const project of state.localProjects || []) {
+      if (!project?.deviceId) continue
+      project.deviceOnline = runtimeDeviceIsOnline(project.deviceId)
+    }
     const bound = currentRuntimeDeviceId()
     if (bound && !isOwnDesktopDevice(bound) && !state.desktopDevices.some((device) => device.deviceId === bound)) {
       try {
@@ -9024,10 +9450,35 @@ async function loadDesktopDevices(options = {}) {
     if (options.strict) throw err
   } finally {
     state.desktopDevicesLoading = false
-    renderRuntimeChip()
-    const menu = $('#runtime-menu')
-    if (menu && !menu.hidden) renderRuntimeMenu()
+    const changed = desktopPresenceSignature() !== previousSignature
+    if (!options.silent || changed) {
+      renderRuntimeChip()
+      const menu = $('#runtime-menu')
+      if (menu && !menu.hidden) renderRuntimeMenu()
+      if (changed && state.spaceKind === 'local' && state.localProject) {
+        renderChatContextBadges(
+          state.localProject,
+          state.projectMode === 'task',
+          projectOnlineState(state.localProject),
+        )
+      }
+    }
   }
+}
+
+/** 页面打开期间持续对齐设备心跳；不刷新页面，在线↔离线变化会在 5 秒内反映到圆点。 */
+let desktopPresencePollTimer = null
+function startDesktopPresencePolling() {
+  if (desktopPresencePollTimer) return
+  const tick = () => {
+    if (document.hidden) return
+    void loadDesktopDevices({ force: true, silent: true })
+  }
+  desktopPresencePollTimer = window.setInterval(tick, 5000)
+  window.addEventListener('focus', tick)
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) tick()
+  })
 }
 
 function bindRuntimePicker() {
@@ -9070,6 +9521,10 @@ function projectFitsRuntime(project, target, deviceId) {
 async function switchRuntimeTarget(target, requestedDeviceId = null) {
   if (target !== 'chat' && target !== 'local' && target !== 'cloud') return
   hideRuntimeMenu()
+  if (state.sessionId && state.projectMode === 'task' && state.spaceKind === 'local' && target === 'cloud') {
+    banner('这个任务会话已归入项目，不能切到云空间；请新建对话', 'warn')
+    return
+  }
   if (state.sessionId) {
     // 当前回复还没结束就切执行位置，历史能保留但新环境要下一条消息才生效；
     // 直接拦在前端，避免用户以为这条回复也跟着换了电脑。
@@ -9118,6 +9573,8 @@ async function switchRuntimeTarget(target, requestedDeviceId = null) {
       renderSpaceChip()
       await loadSessions()
       renderSessions()
+      renderLocalProjects()
+      revealActiveSession()
       renderChatContextBadges(
         state.spaceKind === 'local' ? state.localProject : null,
         state.projectMode === 'task',
@@ -9132,7 +9589,12 @@ async function switchRuntimeTarget(target, requestedDeviceId = null) {
         projectId: state.spaceKind === 'local' ? state.localProject?.id ?? null : null,
         projectName: state.spaceKind === 'local' ? state.localProject?.name ?? null : null,
       })
-      banner(`已切换到「${runtimeTargetLabel(target, deviceId)}」，从下一条消息起生效`, 'ok')
+      const destination = target === 'chat'
+        ? '已切换为对话，会话已移到「最近」'
+        : state.spaceKind === 'local' && state.localProject
+          ? `已切换为工作任务，归入「${state.localProject.name}」`
+          : `已切换为工作任务 · ${runtimeTargetLabel(target, deviceId)}`
+      banner(`${destination}，从下一条消息起生效`, 'ok')
       $('#input')?.focus()
     } catch (err) {
       banner(err.message || '切换执行位置失败', 'bad')
@@ -9192,16 +9654,21 @@ function renderSpaceChip() {
   const label = $('#space-chip-label')
   const chip = $('#space-chip')
   const icon = $('#space-chip-icon')
+  const picker = chip?.closest('.space-picker')
   if (!label || !chip) return
   const kind =
     state.spaceKind === 'none' ? 'none' : state.spaceKind === 'local' && state.localProject ? 'local' : 'cloud'
   state.spaceKind = kind
   state.spaceLabel = spaceLabelFor(kind)
-  const cloudTask = state.projectMode === 'task' && state.environment === 'cloud'
+  // 项目胶囊只属于工作任务：普通对话的执行位置在“对话”胶囊里已经表达，不再单独选项目。
+  const showProjectPicker = state.projectMode === 'task'
+  if (picker) picker.hidden = !showProjectPicker
+  if (!showProjectPicker) hideSpaceMenu()
+  const cloudTask = showProjectPicker && state.environment === 'cloud'
   // 普通对话也保留项目入口；云电脑固定以个人云空间作为项目，不再让用户改选本机项目。
   label.textContent = cloudTask
     ? '个人云空间'
-    : kind === 'local' ? state.localProject?.name || '项目' : '项目'
+    : kind === 'local' ? state.localProject?.name || '项目' : '不适用项目'
   if (icon) {
     icon.innerHTML = cloudTask
       ? '<svg viewBox="0 0 16 16"><path d="M4.5 11.5h7a2.4 2.4 0 0 0 .3-4.8A3.6 3.6 0 0 0 5 5.5a3 3 0 0 0-.5 6Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'
@@ -9214,8 +9681,8 @@ function renderSpaceChip() {
     ? '云电脑使用个人云空间作为项目；点击查看'
     : kind === 'local'
       ? `当前对话属于「${state.spaceLabel}」；点击可切换项目`
-      : '选择当前对话归属的项目'
-  chip.setAttribute('aria-label', cloudTask ? '项目：个人云空间' : kind === 'local' ? `项目：${state.spaceLabel}` : '项目')
+      : '当前对话不属于任何项目；点击可归属项目'
+  chip.setAttribute('aria-label', cloudTask ? '项目：个人云空间' : kind === 'local' ? `项目：${state.spaceLabel}` : '项目：不适用项目')
   renderComposerMoreState()
   scheduleComposerOverflowLayout()
 }
@@ -9246,7 +9713,8 @@ function applySessionSpace(session) {
     state.spaceId = session.project.id
     state.localFilePath = ''
     state.localFileEntries = []
-    setProjectCollapsed(session.project.id, false)
+    // 项目对话已移到“最近”，不再自动展开项目树；只有工作任务才回到项目分组里。
+    if (state.projectMode === 'task') setProjectCollapsed(session.project.id, false)
     stopLocalFilesWatcher()
   } else {
     state.localProject = null
@@ -9402,6 +9870,13 @@ function renderSpaceMenu() {
 /** 当前对话直接归入某个本地项目，或退回云空间；已有会话同步回写服务端。 */
 async function assignConversationSpace(kind, project, options = {}) {
   hideSpaceMenu()
+  const taskProjectId = state.sessionId && state.projectMode === 'task' && state.spaceKind === 'local'
+    ? state.localProject?.id || state.spaceId || null
+    : null
+  if (taskProjectId && (kind !== 'local' || project?.id !== taskProjectId)) {
+    banner('这个任务会话已归入项目，不能切换到其他项目或云空间；请新建对话', 'warn')
+    return
+  }
   const sameProject = kind === 'local' && state.spaceKind === 'local' && state.localProject?.id === project?.id
   if (sameProject || (kind === 'cloud' && state.spaceKind === 'cloud')) {
     if (project) {
@@ -9585,12 +10060,24 @@ function setProjectCollapsed(projectId, collapsed) {
   }
 }
 
-function projectSessionsFor(projectId) {
+/** 项目下所有会话（任务 + 对话）；项目主页统计和列表使用，侧栏项目树只取任务。 */
+function projectLinkedSessions(projectId) {
+  const pid = String(projectId || '')
+  if (!pid) return []
   return sortSessionsByRecent(
-    (state.sessions || []).filter(
-      (session) => session.spaceKind === 'local' && session.spaceId === projectId,
-    ),
+    (state.sessions || []).filter((session) => {
+      const sessionProjectId = String(
+        session.projectId
+        || (session.spaceKind === 'local' ? session.spaceId : '')
+        || '',
+      )
+      return sessionProjectId === pid
+    }),
   )
+}
+
+function projectSessionsFor(projectId) {
+  return projectLinkedSessions(projectId).filter((session) => sessionInProjectTree(session))
 }
 
 function projectSessionRow(session, options = {}) {
@@ -9623,7 +10110,8 @@ function renderLocalProjects() {
   box.innerHTML = projects
     .map((project) => {
       const sessions = projectSessionsFor(project.id)
-      const active = state.projectHomeProject?.id === project.id || state.localProject?.id === project.id
+      const active = state.projectHomeProject?.id === project.id
+        || (state.localProject?.id === project.id && state.projectMode === 'task')
       const collapsed = projectIsCollapsed(project.id)
       return `<div class="project-group ${active ? 'is-active' : ''}" data-project-group="${esc(project.id)}">
         <div class="project-row">
@@ -9642,7 +10130,12 @@ function renderLocalProjects() {
           <button class="project-more" type="button" data-project-more="${esc(project.id)}" aria-label="项目操作" title="项目操作">⋯</button>
         </div>
         <div class="project-children" ${collapsed ? 'hidden' : ''}>
-          ${sessions.map((session) => projectSessionRow(session)).join('')}
+          ${sessions.length
+            ? sessions.map((session) => projectSessionRow(session)).join('')
+            : `<div class="project-empty">
+                <span>暂无工作任务</span>
+                <button type="button" data-project-empty-task="${esc(project.id)}">新建</button>
+              </div>`}
         </div>
       </div>`
     })
@@ -9686,6 +10179,13 @@ function renderLocalProjects() {
     button.addEventListener('click', (event) => {
       event.stopPropagation()
       const project = (state.localProjects || []).find((item) => item.id === button.dataset.projectNewTask)
+      if (project) void createProjectSession(project, 'task')
+    })
+  }
+  for (const button of box.querySelectorAll('[data-project-empty-task]')) {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
+      const project = (state.localProjects || []).find((item) => item.id === button.dataset.projectEmptyTask)
       if (project) void createProjectSession(project, 'task')
     })
   }
@@ -10020,7 +10520,10 @@ function openProjectHome(project) {
   const switchedProject = state.projectHomeProject?.id !== project.id
   state.projectHomeOpen = true
   state.projectHomeProject = project
-  if (switchedProject || !['chat', 'artifacts', 'config'].includes(state.projectHomeTab)) state.projectHomeTab = 'chat'
+  if (switchedProject || !['chat', 'files', 'artifacts', 'config'].includes(state.projectHomeTab)) state.projectHomeTab = 'chat'
+  if (switchedProject) {
+    state.projectHomeFiles = { projectId: project.id, path: '', entries: [], loading: false, error: '' }
+  }
   renderChatContextBadges(project, false, projectOnlineState(project))
   const pane = $('#project-pane')
   const thread = $('#thread')
@@ -10036,11 +10539,89 @@ function openProjectHome(project) {
   renderLocalProjects()
 }
 
+function renderProjectHomeFiles(project) {
+  const files = state.projectHomeFiles
+  if (files.projectId !== project.id) {
+    state.projectHomeFiles = { projectId: project.id, path: '', entries: [], loading: false, error: '' }
+  }
+  const current = state.projectHomeFiles
+  const path = current.path
+  const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+  const rows = []
+  if (path) {
+    rows.push(`<button class="local-file-row local-file-up" type="button" data-project-file-dir="${esc(parent)}">
+      <span class="local-file-icon" aria-hidden="true">↑</span><span class="local-file-name">返回上级</span>
+    </button>`)
+  }
+  for (const entry of current.entries) {
+    const isDir = entry.type === 'dir'
+    const isHtml = !isDir && /\.(html?|htm)$/i.test(entry.name || entry.path)
+    rows.push(`<button class="local-file-row project-file-row" type="button" data-project-file-${isDir ? 'dir' : 'file'}="${esc(entry.path)}" title="${esc(entry.path)}">
+      <span class="local-file-icon ${isDir ? 'is-dir' : 'is-file'}" aria-hidden="true">${isDir ? '▸' : '·'}</span>
+      <span class="local-file-name">${esc(entry.name || localBaseName(entry.path))}</span>
+      ${isHtml ? '<span class="project-file-preview">预览</span>' : ''}
+      ${isDir ? '' : `<span class="local-file-size">${localFileSizeLabel(entry.size)}</span>`}
+    </button>`)
+  }
+  const body = current.loading && current.entries.length === 0
+    ? '<div class="project-home-empty"><strong>正在读取项目文件…</strong></div>'
+    : current.error
+      ? `<div class="project-home-empty"><strong>读取失败</strong><p>${esc(current.error)}</p><button class="project-panel-new" type="button" data-project-files-refresh>重试</button></div>`
+      : rows.length
+        ? `<div class="project-files-list">${rows.join('')}</div>`
+        : '<div class="project-home-empty"><span class="project-home-empty-icon" aria-hidden="true">▤</span><strong>这个文件夹还是空的</strong><p>在项目目录里创建 HTML 后，点文件名即可在右侧标签页预览。</p></div>'
+  return `<div class="project-panel-head">
+      <div><strong>项目文件</strong><span>${esc(path || '项目根目录')}</span></div>
+      <button class="project-panel-new" type="button" data-project-files-refresh>刷新</button>
+    </div>
+    <p class="project-files-hint">HTML 文件会在右侧标签页直接运行，CSS、JS、图片等相对资源一起加载；其他文件用系统默认应用打开。</p>
+    ${body}`
+}
+
+async function loadProjectHomeFiles(path = '') {
+  const project = state.projectHomeProject
+  if (!project?.id) return
+  const targetPath = String(path || '')
+  state.projectHomeFiles = {
+    projectId: project.id,
+    path: targetPath,
+    entries: state.projectHomeFiles.projectId === project.id ? state.projectHomeFiles.entries : [],
+    loading: true,
+    error: '',
+  }
+  if (state.projectHomeTab === 'files') renderProjectHome()
+  try {
+    const data = await api(localApiUrl(`/api/local-projects/${encodeURIComponent(project.id)}/files`, {
+      path: targetPath,
+      depth: 1,
+      limit: 200,
+    }))
+    if (state.projectHomeProject?.id !== project.id || state.projectHomeTab !== 'files') return
+    state.projectHomeFiles = {
+      projectId: project.id,
+      path: String(data.path || targetPath),
+      entries: Array.isArray(data.entries) ? data.entries : [],
+      loading: false,
+      error: '',
+    }
+    renderProjectHome()
+  } catch (err) {
+    if (state.projectHomeProject?.id !== project.id || state.projectHomeTab !== 'files') return
+    state.projectHomeFiles = {
+      ...state.projectHomeFiles,
+      loading: false,
+      error: err.message || '读取项目文件失败',
+    }
+    renderProjectHome()
+  }
+}
+
+
 function renderProjectHome() {
   const inner = $('#project-pane-inner')
   const project = state.projectHomeProject
   if (!inner || !project) return
-  const sessions = projectSessionsFor(project.id)
+  const sessions = projectLinkedSessions(project.id)
   const running = sessions.filter((session) => sessionIsRunning(session.id)).length
   const tab = state.projectHomeTab
   const online = project.deviceOnline !== false
@@ -10133,9 +10714,11 @@ function renderProjectHome() {
 
   const content = tab === 'config'
     ? configContent
-    : tab === 'artifacts'
-      ? renderProjectArtifacts(project)
-      : `<div class="project-panel-head">
+    : tab === 'files'
+      ? renderProjectHomeFiles(project)
+      : tab === 'artifacts'
+        ? renderProjectArtifacts(project)
+        : `<div class="project-panel-head">
           <div><strong>最近对话</strong><span>按最近活跃排序</span></div>
           <button class="project-panel-new" type="button" data-project-new-chat>+ 新建对话</button>
         </div>
@@ -10163,6 +10746,7 @@ function renderProjectHome() {
     </div>
     <div class="project-home-tabs" role="tablist" aria-label="项目主页">
       <button type="button" role="tab" data-project-tab="chat" aria-selected="${tab === 'chat'}" class="${tab === 'chat' ? 'is-active' : ''}">对话<span>${sessions.length}</span></button>
+      <button type="button" role="tab" data-project-tab="files" aria-selected="${tab === 'files'}" class="${tab === 'files' ? 'is-active' : ''}">文件<span>${state.projectHomeFiles.projectId === project.id ? state.projectHomeFiles.entries.length : ''}</span></button>
       <button type="button" role="tab" data-project-tab="artifacts" aria-selected="${tab === 'artifacts'}" class="${tab === 'artifacts' ? 'is-active' : ''}">对话产物${artifactCount ? `<span>${artifactCount}</span>` : ''}</button>
       <button type="button" role="tab" data-project-tab="config" aria-selected="${tab === 'config'}" class="${tab === 'config' ? 'is-active' : ''}">项目配置</button>
     </div>
@@ -10172,10 +10756,24 @@ function renderProjectHome() {
     button.addEventListener('click', () => {
       state.projectHomeTab = button.dataset.projectTab
       renderProjectHome()
+      if (state.projectHomeTab === 'files' && !state.projectHomeFiles.loading
+        && state.projectHomeFiles.projectId === project.id
+        && state.projectHomeFiles.path === '' && state.projectHomeFiles.entries.length === 0) {
+        void loadProjectHomeFiles('')
+      }
     })
   }
   inner.querySelectorAll('[data-project-new-chat]').forEach((button) => {
     button.addEventListener('click', () => void createProjectSession(project, 'chat'))
+  })
+  inner.querySelectorAll('[data-project-file-dir]').forEach((button) => {
+    button.addEventListener('click', () => void loadProjectHomeFiles(button.dataset.projectFileDir || ''))
+  })
+  inner.querySelectorAll('[data-project-file-file]').forEach((button) => {
+    button.addEventListener('click', () => openLocalProjectFile(button.dataset.projectFileFile, project.id))
+  })
+  inner.querySelectorAll('[data-project-files-refresh]').forEach((button) => {
+    button.addEventListener('click', () => void loadProjectHomeFiles(state.projectHomeFiles.path || ''))
   })
   inner.querySelectorAll('[data-project-session]').forEach((button) => {
     button.addEventListener('click', () => openSession(button.dataset.projectSession))
@@ -10575,6 +11173,18 @@ function openLocalProjectFile(relPath, projectId = '') {
     if (!projectId) project = project || state.localProject || state.projectHomeProject
     const rootPath = project?.rootPath || ''
     const absPath = rootPath ? localJoinPath(rootPath, cleanPath) : cleanPath
+    const isHtml = /^(html|htm)$/i.test((cleanPath.split('.').pop() || ''))
+    if (isHtml && project?.id && typeof desktopBrowserHost?.openLocalPreview === 'function') {
+      try {
+        const page = await desktopBrowserHost.openLocalPreview(project.id, cleanPath, state.sessionId || '')
+        if (page?.pageId) {
+          banner(`已在右侧标签页预览 ${cleanPath.split(/[\\/]/).pop() || cleanPath}`, 'ok')
+          return
+        }
+      } catch (err) {
+        banner(err.message || '打开项目预览失败', 'bad')
+      }
+    }
     if (typeof desktopBrowserHost?.revealPath === 'function') {
       void desktopBrowserHost.revealPath(absPath)
       return
@@ -11209,6 +11819,7 @@ function showFileMenu(fileId, anchor, atPoint = false, scope = 'workspace') {
   menu.innerHTML = `<div class="session-menu-title">${esc(file.name)}</div>
     <button type="button" data-file-act="open">打开</button>
     <button type="button" data-file-act="download">下载</button>
+    <button type="button" data-file-act="copy">复制到我的云空间</button>
     ${
       owner
         ? `<button type="button" data-file-act="rename">重命名</button>
@@ -11505,7 +12116,7 @@ function renameWorkspaceFolder(folderPath) {
   })
 }
 
-function deleteWorkspaceFolder(folderPath) {
+async function deleteWorkspaceFolder(folderPath) {
   const folder = workspaceFolderMeta(folderPath)
   if (!folder.path) return
   if (folder.shared) {
@@ -11515,115 +12126,55 @@ function deleteWorkspaceFolder(folderPath) {
   const count = Math.max(0, Number(folder.fileCount) || 0)
   const childFolderCount = Math.max(0, Number(folder.folderCount) || 0)
   const deleteHint = count
-    ? `「${esc(folder.path)}」里的 ${count} 个文件会移到回收区，文件夹本身从云空间列表移除。此操作不可撤销，但回收区会按保留策略保留。`
+    ? `「${folder.path}」里的 ${count} 个文件会移到回收区，文件夹本身从云空间列表移除。此操作不可撤销，但回收区会按保留策略保留。`
     : childFolderCount
-      ? `「${esc(folder.path)}」及其 ${childFolderCount} 个子文件夹会从云空间列表移除，空目录不会保留。`
-      : `「${esc(folder.path)}」是空文件夹，会从云空间列表移除。此操作不可撤销。`
-  const overlay = document.createElement('div')
-  overlay.className = 'modal-overlay'
-  overlay.innerHTML = `<div class="modal">
-    <div class="modal-head"><h3>删除文件夹</h3><button class="modal-x" type="button">×</button></div>
-    <p class="hint">${deleteHint}</p>
-    <div class="install-progress" id="ws-folder-delete-progress" hidden role="progressbar" aria-label="删除文件夹进度" aria-live="polite">
-      <div class="install-progress-track"><span class="install-progress-bar"></span></div>
-      <div class="install-progress-meta"><span id="ws-folder-delete-progress-text">正在删除文件夹…</span><span id="ws-folder-delete-progress-time" class="mono">0s</span></div>
-    </div>
-    <div class="modal-state" id="ws-folder-delete-state"></div>
-    <div class="modal-actions"><button class="btn ghost" type="button" id="ws-folder-delete-cancel">取消</button><button class="btn danger" type="button" id="ws-folder-delete-confirm">删除文件夹</button></div>
-  </div>`
-  document.body.appendChild(overlay)
-  const stateEl = overlay.querySelector('#ws-folder-delete-state')
-  const progressEl = overlay.querySelector('#ws-folder-delete-progress')
-  const progressText = overlay.querySelector('#ws-folder-delete-progress-text')
-  const progressTime = overlay.querySelector('#ws-folder-delete-progress-time')
-  const confirmBtn = overlay.querySelector('#ws-folder-delete-confirm')
-  const cancelBtn = overlay.querySelector('#ws-folder-delete-cancel')
-  const closeBtn = overlay.querySelector('.modal-x')
-  let progressTimer = null
-  let progressStartedAt = 0
-  const stopProgress = () => {
-    if (progressTimer) clearInterval(progressTimer)
-    progressTimer = null
-  }
-  const close = () => {
-    stopProgress()
-    overlay.remove()
-  }
-  const setBusy = (busy) => {
-    confirmBtn.disabled = busy
-    cancelBtn.disabled = busy
-    closeBtn.disabled = busy
-  }
-  const startProgress = () => {
-    progressEl.hidden = false
-    progressEl.classList.remove('is-done')
-    progressText.textContent = '正在删除文件夹…'
-    progressTime.textContent = '0s'
-    progressStartedAt = Date.now()
-    stopProgress()
-    progressTimer = setInterval(() => {
-      progressTime.textContent = `${Math.max(0, Math.floor((Date.now() - progressStartedAt) / 1000))}s`
-    }, 1000)
-  }
-  const finishProgress = (text) => {
-    stopProgress()
-    progressEl.hidden = false
-    progressEl.classList.add('is-done')
-    progressText.textContent = text
-    progressTime.textContent = '完成'
-  }
-  closeBtn.addEventListener('click', close)
-  cancelBtn.addEventListener('click', close)
-  confirmBtn.addEventListener('click', async () => {
-    if (confirmBtn.disabled) return
-    setBusy(true)
-    stateEl.className = 'modal-state muted'
-    stateEl.textContent = ''
-    startProgress()
-    try {
-      const result = await api(`/api/workspace/folders${qs()}`, {
-        method: 'DELETE',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ path: folder.path }),
-      })
-      const deletedCount = Math.max(0, Number(result?.fileCount ?? count) || 0)
-      finishProgress('已移入回收区')
-      const parentPath = folder.path.includes('/')
-        ? folder.path.slice(0, folder.path.lastIndexOf('/'))
-        : ''
-      if (state.workspacePath === folder.path || state.workspacePath.startsWith(`${folder.path}/`)) {
-        state.workspacePath = parentPath
-      }
-      if (
-        state.cloudSpacePath === folder.path ||
-        state.cloudSpacePath.startsWith(`${folder.path}/`)
-      ) {
-        state.cloudSpacePath = parentPath
-      }
-      close()
-      if (
-        state.filePreview &&
-        workspaceFilePath(state.filePreview).startsWith(`${folder.path}/`)
-      ) {
-        closeWorkspaceFile()
-      }
-      await loadWorkspaceFiles()
-      banner(
-        deletedCount
-          ? `文件夹已删除，${deletedCount} 个文件已移到回收区`
-          : childFolderCount
-            ? '文件夹及其空子文件夹已删除'
-            : '空文件夹已删除',
-        'ok',
-      )
-    } catch (err) {
-      stopProgress()
-      progressEl.hidden = true
-      setBusy(false)
-      stateEl.className = 'modal-state bad'
-      stateEl.textContent = err.message || '删除文件夹失败'
-    }
+      ? `「${folder.path}」及其 ${childFolderCount} 个子文件夹会从云空间列表移除，空目录不会保留。`
+      : `「${folder.path}」是空文件夹，会从云空间列表移除。此操作不可撤销。`
+  const result = await openDangerConfirm({
+    title: '确定删除文件夹？',
+    message: deleteHint,
+    confirmText: '删除文件夹',
+    progressLabel: '正在删除文件夹…',
+    successLabel: count ? '已移入回收区' : '已删除文件夹',
+    onConfirm: () => api(`/api/workspace/folders${qs()}`, {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: folder.path }),
+    }),
   })
+  if (!result) return
+  try {
+    const deletedCount = Math.max(0, Number(result?.fileCount ?? count) || 0)
+    const parentPath = folder.path.includes('/')
+      ? folder.path.slice(0, folder.path.lastIndexOf('/'))
+      : ''
+    if (state.workspacePath === folder.path || state.workspacePath.startsWith(`${folder.path}/`)) {
+      state.workspacePath = parentPath
+    }
+    if (
+      state.cloudSpacePath === folder.path ||
+      state.cloudSpacePath.startsWith(`${folder.path}/`)
+    ) {
+      state.cloudSpacePath = parentPath
+    }
+    if (
+      state.filePreview &&
+      workspaceFilePath(state.filePreview).startsWith(`${folder.path}/`)
+    ) {
+      closeWorkspaceFile()
+    }
+    await loadWorkspaceFiles()
+    banner(
+      deletedCount
+        ? `文件夹已删除，${deletedCount} 个文件已移到回收区`
+        : childFolderCount
+          ? '文件夹及其空子文件夹已删除'
+          : '空文件夹已删除',
+      'ok',
+    )
+  } catch (err) {
+    banner(err.message || '删除成功，但刷新文件列表失败', 'bad')
+  }
 }
 
 async function renameWorkspaceFile(file) {  if (!file) return
@@ -11685,6 +12236,21 @@ async function renameWorkspaceFile(file) {  if (!file) return
   })
 }
 
+async function copyWorkspaceFile(file) {
+  if (!file) return
+  try {
+    const copied = await api(`/api/workspace/files/${encodeURIComponent(file.id)}/copy${qs()}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ parentPath: state.workspacePath || '' }),
+    })
+    await loadWorkspaceFiles()
+    banner(`已复制为「${copied.name}」`, 'ok')
+  } catch (err) {
+    banner(err.message || '复制失败', 'bad')
+  }
+}
+
 async function editWorkspaceFile(file) {
   if (!file) return
   if (!isTextLike(file)) {
@@ -11699,86 +12265,25 @@ async function editWorkspaceFile(file) {
   if (state.filePreview?.id === file.id && workspacePreviewTextLoaded) beginWorkspaceEdit()
 }
 
-function deleteWorkspaceFile(file, fromPreview = false) {
+async function deleteWorkspaceFile(file, fromPreview = false) {
   if (!file) return
-  const overlay = document.createElement('div')
-  overlay.className = 'modal-overlay'
-  overlay.innerHTML = `<div class="modal">
-    <div class="modal-head"><h3>删除文件</h3><button class="modal-x" type="button">×</button></div>
-    <p class="hint">「${esc(file.name)}」会移到回收区并保留元数据，后台按回收区保留天数自动物理清理；设为 0 时永久保留。</p>
-    <div class="install-progress" id="ws-delete-progress" hidden role="progressbar" aria-label="删除进度" aria-live="polite">
-      <div class="install-progress-track"><span class="install-progress-bar"></span></div>
-      <div class="install-progress-meta"><span id="ws-delete-progress-text">正在删除…</span><span id="ws-delete-progress-time" class="mono">0s</span></div>
-    </div>
-    <div class="modal-state" id="ws-delete-state"></div>
-    <div class="modal-actions"><button class="btn ghost" type="button" id="ws-delete-cancel">取消</button><button class="btn danger" type="button" id="ws-delete-confirm">删除</button></div>
-  </div>`
-  document.body.appendChild(overlay)
-  const stateEl = overlay.querySelector('#ws-delete-state')
-  const progressEl = overlay.querySelector('#ws-delete-progress')
-  const progressText = overlay.querySelector('#ws-delete-progress-text')
-  const progressTime = overlay.querySelector('#ws-delete-progress-time')
-  const confirmBtn = overlay.querySelector('#ws-delete-confirm')
-  const cancelBtn = overlay.querySelector('#ws-delete-cancel')
-  const closeBtn = overlay.querySelector('.modal-x')
-  let progressTimer = null
-  let progressStartedAt = 0
-  const stopProgress = () => {
-    if (progressTimer) clearInterval(progressTimer)
-    progressTimer = null
-  }
-  const close = () => {
-    stopProgress()
-    overlay.remove()
-  }
-  const setBusy = (busy) => {
-    confirmBtn.disabled = busy
-    cancelBtn.disabled = busy
-    closeBtn.disabled = busy
-  }
-  const startProgress = (text) => {
-    progressEl.hidden = false
-    progressEl.classList.remove('is-done')
-    progressText.textContent = text
-    progressTime.textContent = '0s'
-    progressStartedAt = Date.now()
-    stopProgress()
-    progressTimer = setInterval(() => {
-      progressTime.textContent = `${Math.max(0, Math.floor((Date.now() - progressStartedAt) / 1000))}s`
-    }, 1000)
-  }
-  const finishProgress = (text) => {
-    stopProgress()
-    progressEl.hidden = false
-    progressEl.classList.add('is-done')
-    progressText.textContent = text
-    progressTime.textContent = '完成'
-  }
-  closeBtn.addEventListener('click', close)
-  cancelBtn.addEventListener('click', close)
-  confirmBtn.addEventListener('click', async () => {
-    if (confirmBtn.disabled) return
-    setBusy(true)
-    stateEl.className = 'modal-state muted'
-    stateEl.textContent = ''
-    startProgress('正在删除…')
-    try {
-      await api(`/api/workspace/files/${encodeURIComponent(file.id)}${qs()}`, { method: 'DELETE' })
-      finishProgress('已移入回收区')
-      setBusy(false)
-      await new Promise((resolve) => setTimeout(resolve, 240))
-      close()
-      if (fromPreview && state.filePreview?.id === file.id) closeWorkspaceFile()
-      await loadWorkspaceFiles()
-      banner('文件已移到回收区', 'ok')
-    } catch (err) {
-      stopProgress()
-      progressEl.hidden = true
-      setBusy(false)
-      stateEl.className = 'modal-state bad'
-      stateEl.textContent = err.message || '删除失败'
-    }
+  const deleted = await openDangerConfirm({
+    title: '确定删除文件？',
+    message: `「${file.name}」会移到回收区并保留元数据，后台按回收区保留天数自动物理清理；设为 0 时永久保留。`,
+    confirmText: '删除文件',
+    progressLabel: '正在删除…',
+    successLabel: '已移入回收区',
+    onConfirm: () => api(`/api/workspace/files/${encodeURIComponent(file.id)}${qs()}`, { method: 'DELETE' }),
   })
+  if (!deleted) return
+  try {
+    if (fromPreview && state.filePreview?.id === file.id) closeWorkspaceFile()
+    await loadWorkspaceFiles()
+    refreshSessionSummaryAfterFileChange()
+    banner('文件已移到回收区', 'ok')
+  } catch (err) {
+    banner(err.message || '删除成功，但刷新文件列表失败', 'bad')
+  }
 }
 
 async function sendWorkspaceFileToDingTalk(file) {
@@ -12257,6 +12762,9 @@ function newBrowserDraftTab() {
 function activateBrowserTab(tabId) {
   const tab = state.browserTabs.find((item) => item.tabId === tabId)
   if (!tab) return
+  // 项目主页会遮住右侧工作台；打开/激活网页或项目预览标签时必须先退回聊天区，
+  // 否则原生 WebContentsView 有页面但没有可见的工作台容器。
+  if (state.projectHomeOpen) closeProjectHome({ silent: true })
   state.browserPage = tab
   state.workbenchTab = 'web'
   state.workbenchCollapsed = false
@@ -12736,6 +13244,7 @@ function clearWorkbenchShell() {
   state.workbenchCollapsed = true
   state.workbenchSplit = false
   state.workbenchTab = 'summary'
+  state.workbenchBackStack = []
   state.terminalOpen = false
   state.terminalSessionId = ''
   state.terminalPid = 0
@@ -13221,7 +13730,6 @@ function renderSessionSummary() {
       title: '对话产物',
       rows: artifacts.map(summaryArtifactSummaryRow),
       action: `<button class="summary-section-action" type="button" data-summary-create aria-haspopup="menu" aria-expanded="false" title="创建" aria-label="创建">${SUMMARY_PLUS_ICON}</button>`,
-      note: '仅展示当前对话产生的产物',
       defaultCollapsed: false,
     },
     {
@@ -13393,6 +13901,15 @@ async function loadSessionSummary(sessionId = state.sessionId, options = {}) {
 
 let summaryCreateMenuTrigger = null
 let summaryMemoryTrigger = null
+
+/** 文件删除/回收后，摘要里的“对话产物”可能已经失效；合并 SSE 与本地操作，只重拉一次。 */
+function refreshSessionSummaryAfterFileChange() {
+  if (!state.sessionId) return
+  clearTimeout(state.sessionSummaryFilesTimer)
+  state.sessionSummaryFilesTimer = window.setTimeout(() => {
+    if (state.sessionId) void loadSessionSummary(state.sessionId, { force: true })
+  }, 120)
+}
 
 function formatSummaryMemoryTime(memory) {
   const parsed = Date.parse(String(memory.createdAt || ''))
@@ -13626,10 +14143,59 @@ function bindSummaryPane() {
   })
 }
 
+/** 右栏某个面板当前是否真的存在；返回上一步前要先确认它没有被用户关掉。 */
+function workbenchPaneAvailable(kind) {
+  if (state.mode !== 'chat') return false
+  if (kind === 'summary') return !state.projectHomeOpen
+  if (kind === 'team') return state.teamTabOpen && !state.teamTabDismissed
+  if (kind === 'web') return state.browserTabs.length > 0
+  if (kind === 'file') return Boolean(state.filePreview)
+  if (kind === 'perm') return state.permOpen
+  if (kind === 'cloud') return state.cloudSpaceOpen
+  if (kind === 'terminal') return Boolean(desktopBrowserHost) && state.terminalOpen
+  return false
+}
+
+/** 进入任务详情前，把用户“上一步”看到的面板压栈；收起/关闭的右栏记录为空面板。 */
+function pushWorkbenchBackStep() {
+  if (!state.sessionId) return
+  const collapsedOrClosed = state.workbenchClosed || state.workbenchCollapsed
+  const step = {
+    sessionId: String(state.sessionId),
+    kind: collapsedOrClosed ? '' : String(state.workbenchTab || ''),
+    split: collapsedOrClosed ? false : Boolean(state.workbenchSplit),
+  }
+  // 任务详情已在后台打开、用户从摘要/网页再次切回任务时，只更新这条任务的返回点，
+  // 不重复压栈；否则连续切换会积累一串同一个任务的旧返回记录。
+  if (state.taskPaneOpen && state.workbenchBackStack.length) {
+    state.workbenchBackStack[state.workbenchBackStack.length - 1] = step
+    return
+  }
+  state.workbenchBackStack.push(step)
+  if (state.workbenchBackStack.length > 20) state.workbenchBackStack.shift()
+}
+
+/** 关闭任务详情时恢复上一面板；摘要只有被用户主动展开过才会恢复，收起态直接回到对话。 */
+function restoreWorkbenchBackStep(step) {
+  const kind = step && step.sessionId === state.sessionId ? String(step.kind || '') : ''
+  if (!kind || !workbenchPaneAvailable(kind)) {
+    state.workbenchTab = 'web'
+    state.workbenchCollapsed = true
+    state.workbenchClosed = true
+    state.workbenchSplit = false
+    return
+  }
+  state.workbenchTab = kind
+  state.workbenchCollapsed = false
+  state.workbenchClosed = false
+  state.workbenchSplit = Boolean(step.split)
+}
+
 /** 任务详情只是当前会话的右栏标签；打开/关闭都不改变会话本身。 */
 function openTaskPane(options = {}) {
   const session = sessionById(state.sessionId)
   if (!session?.workTask) return false
+  if (state.workbenchTab !== 'task') pushWorkbenchBackStep()
   state.taskPaneOpen = true
   state.workbenchCollapsed = false
   state.workbenchSplit = false
@@ -13641,8 +14207,14 @@ function openTaskPane(options = {}) {
 }
 
 function closeTaskPane(options = {}) {
+  const wasOpen = state.taskPaneOpen
   state.taskPaneOpen = false
-  if (state.workbenchTab === 'task') state.workbenchTab = nextWorkbenchTab()
+  const step = wasOpen ? state.workbenchBackStack.pop() : undefined
+  if (state.workbenchTab === 'task') {
+    // 从哪个面板进来就回哪个面板；上一刻是收起的对话区就整栏收起，
+    // 不能把并未主动打开的对话摘要当成兜底页面。
+    restoreWorkbenchBackStep(step)
+  }
   syncWorkbenchLayout(true)
   window.dispatchEvent(new CustomEvent('eab:task-pane-hide'))
   if (options.focus) {
@@ -13657,15 +14229,6 @@ async function showTaskDetailForSession(sessionId) {
   if (state.sessionId !== id) await openSession(id)
   if (state.sessionId !== id) return
   openTaskPane({ focus: true })
-}
-
-function nextWorkbenchTab() {
-  if (state.filePreview) return 'file'
-  if (state.teamTabOpen && !state.teamTabDismissed) return 'team'
-  if (state.cloudSpaceOpen) return 'cloud'
-  if (state.browserTabs.length > 0) return 'web'
-  if (state.permOpen) return 'perm'
-  return 'summary'
 }
 
 let chatHeadObserver = null
@@ -18413,6 +18976,15 @@ async function exportWorkspacePreviewPdf(file) {
 
 function shortBrowserUrl(url) {
   const value = String(url || '').trim()
+  if (value.startsWith('eab-preview://')) {
+    try {
+      const parsed = new URL(value)
+      const rel = decodeURIComponent(parsed.pathname || '').replace(/^\/+/, '')
+      return `项目预览 · ${rel || 'index.html'}`
+    } catch {
+      return '项目预览'
+    }
+  }
   if (value.length <= 44) return value
   return `${value.slice(0, 40)}…`
 }
@@ -18488,6 +19060,7 @@ function usesNativeBrowser(page = state.browserPage) {
 
 /** 把原生 WebContentsView 的矩形对齐到 #web-frame-shell；非原生页一律隐藏。 */
 let desktopBrowserViewSyncTimer = 0
+let desktopWindowChromeBound = false
 /**
  * WebContentsView 的矩形依赖工作台 DOM 完成布局。
  * 新标签由主进程在页面自身 window.open 时创建，IPC 到达时标签栏可能还没完成一帧布局；
@@ -18909,6 +19482,268 @@ async function triggerDesktopUpdate() {
   }
 }
 
+/** 桌面常驻设置：主进程持久化，页面只负责渲染和提交开关。 */
+function renderDesktopPreferences() {
+  if (!desktopBrowserHost) return
+  const prefs = state.desktopPreferences || {}
+  const launchHint = $('#settings-desktop-launch-hint')
+  const shortcutHint = $('#settings-desktop-shortcut-hint')
+  if (launchHint) {
+    launchHint.textContent = prefs.launchAtLoginSupported === false
+      ? '安装版支持；当前开发版不会写入开机启动项'
+      : prefs.launchAtLogin
+        ? '已开启：登录 Windows 后在托盘静默运行'
+        : '登录 Windows 后在托盘静默运行，不抢当前窗口'
+  }
+  if (shortcutHint) {
+    const shortcut = prefs.shortcut || 'Ctrl+Alt+E'
+    shortcutHint.textContent = !prefs.globalShortcut
+      ? `已关闭快捷键，仍可从托盘唤回；可用 ${shortcut} 随时恢复`
+      : prefs.globalShortcutRegistered
+        ? `按下 ${shortcut} 可从后台唤回 EAB 窗口`
+        : `${shortcut} 已被其他软件占用，当前未生效；可从托盘唤回`
+  }
+  for (const segment of document.querySelectorAll('.settings-stage .settings-segment[data-desktop-pref]')) {
+    const pref = segment.dataset.desktopPref
+    const supported = pref !== 'launchAtLogin' || prefs.launchAtLoginSupported !== false
+    const current = pref === 'quietHours.enabled' ? prefs.quietHours?.enabled === true : Boolean(prefs[pref])
+    for (const button of segment.querySelectorAll('button')) {
+      const value = button.dataset.desktopValue === 'true'
+      button.classList.toggle('is-active', current === value)
+      button.disabled = !supported || segment.dataset.busy === 'true'
+    }
+  }
+  const soundHint = $('#settings-desktop-sound-hint')
+  if (soundHint) {
+    soundHint.textContent = prefs.notificationSound === false
+      ? '已静音：通知仍会弹出，但不播放提示音'
+      : '系统通知弹出时播放默认提示音'
+  }
+  const quiet = prefs.quietHours || { enabled: false, start: '22:00', end: '08:00' }
+  const quietHint = $('#settings-desktop-quiet-hint')
+  if (quietHint) {
+    quietHint.textContent = quiet.enabled
+      ? `${quiet.start}–${quiet.end} 不弹完成、失败和补充信息提醒；审批仍会提醒`
+      : '免打扰时段内不弹完成、失败和补充信息提醒'
+  }
+  const quietTimeRow = $('#settings-desktop-quiet-time')
+  if (quietTimeRow) quietTimeRow.hidden = quiet.enabled !== true
+  const quietStart = $('#settings-quiet-start')
+  const quietEnd = $('#settings-quiet-end')
+  if (quietStart && document.activeElement !== quietStart) quietStart.value = quiet.start
+  if (quietEnd && document.activeElement !== quietEnd) quietEnd.value = quiet.end
+  const categories = prefs.notificationCategories || {}
+  for (const button of document.querySelectorAll('#settings-desktop-categories [data-notify-category]')) {
+    button.classList.toggle('is-active', categories[button.dataset.notifyCategory] !== false)
+  }
+}
+
+async function refreshDesktopPreferences() {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.getDesktopPreferences !== 'function') return
+  try {
+    const next = await desktopBrowserHost.getDesktopPreferences()
+    if (next && typeof next === 'object') {
+      state.desktopPreferences = { ...state.desktopPreferences, ...next }
+    }
+  } catch {
+    // 读取失败保留默认值，下一次打开设置页会重试。
+  }
+  renderDesktopPreferences()
+}
+
+function formatComputerExpiry(value) {
+  const at = Number(value) || 0
+  if (!at) return ''
+  try {
+    return new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
+/** 电脑接管授权是客户端本地状态，服务端不保存；只允许用户手动切换。 */
+function renderComputerControl() {
+  if (!desktopBrowserHost) return
+  const cc = state.computerControl || { mode: 'off', enabled: false }
+  const segment = $('#settings-computer-segment')
+  const confirmSegment = $('#settings-computer-confirm-segment')
+  const hint = $('#settings-desktop-computer-hint')
+  const current = cc.mode === 'session' && !cc.enabled ? 'off' : cc.mode
+  for (const button of segment?.querySelectorAll('[data-computer-mode]') || []) {
+    button.classList.toggle('is-active', button.dataset.computerMode === current)
+    button.disabled = segment?.dataset.busy === 'true'
+  }
+  for (const button of confirmSegment?.querySelectorAll('[data-computer-confirm]') || []) {
+    button.classList.toggle('is-active', (button.dataset.computerConfirm === 'true') === (cc.confirmSensitive !== false))
+    button.disabled = confirmSegment?.dataset.busy === 'true'
+  }
+  if (hint) {
+    if (cc.mode === 'always') {
+      hint.textContent = `已开启：Agent 可随时截屏、点击、输入和启动应用${cc.confirmSensitive !== false ? '；高危操作会先确认' : '；高危操作不再确认'}`
+    } else if (cc.mode === 'session' && cc.enabled) {
+      const until = formatComputerExpiry(cc.expiresAt)
+      hint.textContent = `本次对话已开启${until ? `，授权到 ${until}` : ''}；切换到其他对话不会继承${cc.confirmSensitive !== false ? '，高危操作会先确认' : ''}`
+    } else if (cc.mode === 'session') {
+      hint.textContent = '这个对话还没有接管授权；点“本次对话”重新开启'
+    } else {
+      hint.textContent = '允许 Agent 截屏、点击、输入和启动应用；默认关闭'
+    }
+  }
+  const badge = $('#chat-computer-badge')
+  if (badge) badge.hidden = cc.enabled !== true
+}
+
+async function refreshComputerControl() {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.getComputerControl !== 'function') return
+  try {
+    const next = await desktopBrowserHost.getComputerControl(state.sessionId || '')
+    if (next && typeof next === 'object') {
+      state.computerControl = { ...state.computerControl, ...next }
+    }
+  } catch {
+    // 读取失败保留默认关闭
+  }
+  renderComputerControl()
+}
+
+async function updateComputerControl(mode) {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.setComputerControl !== 'function') return
+  if (!['off', 'session', 'always'].includes(mode)) return
+  const previous = { ...state.computerControl }
+  state.computerControl = { ...state.computerControl, mode }
+  renderComputerControl()
+  try {
+    const next = await desktopBrowserHost.setComputerControl({ mode, sessionId: state.sessionId || '' })
+    if (next && typeof next === 'object') {
+      state.computerControl = { ...state.computerControl, ...next }
+    }
+    renderComputerControl()
+    banner(
+      mode === 'off'
+        ? '已关闭电脑接管'
+        : mode === 'session'
+          ? '已开启本次对话的电脑接管'
+          : '已允许 Agent 始终接管这台电脑',
+      mode === 'always' ? 'warn' : 'ok',
+    )
+  } catch (err) {
+    state.computerControl = previous
+    renderComputerControl()
+    banner(err.message || '保存电脑接管设置失败', 'bad')
+  }
+}
+
+async function updateComputerConfirm(value) {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.setComputerControl !== 'function') return
+  const previous = { ...state.computerControl }
+  const cc = { ...state.computerControl }
+  const desiredMode = cc.mode === 'session' && !cc.enabled ? 'off' : cc.mode
+  state.computerControl = { ...cc, confirmSensitive: value }
+  renderComputerControl()
+  const segment = $('#settings-computer-confirm-segment')
+  if (segment) segment.dataset.busy = 'true'
+  try {
+    const next = await desktopBrowserHost.setComputerControl({
+      mode: desiredMode,
+      sessionId: state.sessionId || '',
+      confirmSensitive: value,
+    })
+    if (next && typeof next === 'object') {
+      state.computerControl = { ...state.computerControl, ...next }
+    }
+    renderComputerControl()
+    banner(value ? '高危操作将在执行前弹窗确认' : '已关闭高危操作确认，启动应用和关闭窗口将直接执行', value ? 'ok' : 'warn')
+  } catch (err) {
+    state.computerControl = previous
+    renderComputerControl()
+    banner(err.message || '保存高危操作确认设置失败', 'bad')
+  } finally {
+    if (segment) segment.dataset.busy = 'false'
+    renderComputerControl()
+  }
+}
+
+async function updateDesktopPreference(pref, value) {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.setDesktopPreferences !== 'function') return
+  if (!['launchAtLogin', 'globalShortcut', 'taskNotifications', 'notificationSound'].includes(pref)) return
+  if (Boolean(state.desktopPreferences[pref]) === Boolean(value)) return
+  const previous = state.desktopPreferences[pref]
+  state.desktopPreferences[pref] = value
+  renderDesktopPreferences()
+  try {
+    const next = await desktopBrowserHost.setDesktopPreferences({ [pref]: value })
+    if (next && typeof next === 'object') {
+      state.desktopPreferences = { ...state.desktopPreferences, ...next }
+    }
+    renderDesktopPreferences()
+    if (pref === 'globalShortcut' && value && !state.desktopPreferences.globalShortcutRegistered) {
+      banner('快捷键注册失败，可能已被其他软件占用', 'warn')
+    } else if (pref === 'launchAtLogin' && value && state.desktopPreferences.launchAtLoginSupported === false) {
+      banner('当前开发版不写入开机启动项，安装版可用', 'warn')
+    } else if (pref === 'taskNotifications') {
+      banner(value ? '已开启后台任务通知' : '已关闭后台任务通知', 'ok')
+    } else if (pref === 'notificationSound') {
+      banner(value ? '已开启提醒声音' : '已静音提醒声音', 'ok')
+    } else if (pref === 'globalShortcut') {
+      banner(value ? '已开启快捷唤回' : '已关闭快捷唤回', 'ok')
+    } else if (pref === 'launchAtLogin') {
+      banner(value ? '已开启开机自动启动' : '已关闭开机自动启动', 'ok')
+    }
+  } catch (err) {
+    state.desktopPreferences[pref] = previous
+    renderDesktopPreferences()
+    banner(err.message || '保存桌面设置失败', 'bad')
+  }
+}
+
+async function updateDesktopQuietHours(patch = {}) {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.setDesktopPreferences !== 'function') return
+  const previous = { ...(state.desktopPreferences?.quietHours || { enabled: false, start: '22:00', end: '08:00' }) }
+  const next = { ...previous, ...patch }
+  state.desktopPreferences = {
+    ...state.desktopPreferences,
+    quietHours: next,
+  }
+  renderDesktopPreferences()
+  try {
+    const result = await desktopBrowserHost.setDesktopPreferences({ quietHours: next })
+    if (result && typeof result === 'object') {
+      state.desktopPreferences = { ...state.desktopPreferences, ...result }
+    }
+    renderDesktopPreferences()
+    if (typeof patch.enabled === 'boolean') {
+      banner(patch.enabled ? '已开启免打扰' : '已关闭免打扰', 'ok')
+    }
+  } catch (err) {
+    state.desktopPreferences = { ...state.desktopPreferences, quietHours: previous }
+    renderDesktopPreferences()
+    banner(err.message || '保存免打扰设置失败', 'bad')
+  }
+}
+
+async function toggleDesktopNotificationCategory(kind) {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.setDesktopPreferences !== 'function') return
+  if (!['done', 'failed', 'approval', 'clarify'].includes(kind)) return
+  const previous = { ...(state.desktopPreferences?.notificationCategories || {}) }
+  const next = { ...previous, [kind]: previous[kind] === false }
+  state.desktopPreferences = {
+    ...state.desktopPreferences,
+    notificationCategories: next,
+  }
+  renderDesktopPreferences()
+  try {
+    const result = await desktopBrowserHost.setDesktopPreferences({ notificationCategories: { [kind]: next[kind] } })
+    if (result && typeof result === 'object') {
+      state.desktopPreferences = { ...state.desktopPreferences, ...result }
+    }
+    renderDesktopPreferences()
+  } catch (err) {
+    state.desktopPreferences = { ...state.desktopPreferences, notificationCategories: previous }
+    renderDesktopPreferences()
+    banner(err.message || '保存提醒范围失败', 'bad')
+  }
+}
+
 function bindDesktopUpdates() {
   if (!desktopBrowserHost) return
   const row = $('#settings-update')
@@ -18939,8 +19774,58 @@ function bindDesktopUpdates() {
   renderDesktopUpdate()
 }
 
+function applyDesktopWindowChromeState(value) {
+  const titlebar = $('#desktop-titlebar')
+  if (!titlebar) return
+  const state = value && typeof value === 'object' ? value : {}
+  const maximized = state.maximized === true
+  titlebar.classList.toggle('is-maximized', maximized)
+  if (state.focused === true || state.focused === false) {
+    titlebar.classList.toggle('is-inactive', !state.focused)
+  }
+  const maximize = $('#desktop-window-maximize')
+  if (maximize) {
+    const label = maximized ? '还原窗口' : '最大化窗口'
+    maximize.title = maximized ? '还原' : '最大化'
+    maximize.setAttribute('aria-label', label)
+  }
+}
+
+function bindDesktopWindowChrome() {
+  if (!desktopBrowserHost?.usesCustomWindowChrome) return
+  const titlebar = $('#desktop-titlebar')
+  if (!titlebar) return
+  document.body.classList.add('has-desktop-titlebar')
+  titlebar.hidden = false
+  if (desktopWindowChromeBound) return
+  if (
+    typeof desktopBrowserHost.minimizeWindow !== 'function' ||
+    typeof desktopBrowserHost.toggleMaximizeWindow !== 'function' ||
+    typeof desktopBrowserHost.closeWindow !== 'function'
+  ) return
+  desktopWindowChromeBound = true
+  $('#desktop-window-minimize')?.addEventListener('click', () => {
+    desktopBrowserHost.minimizeWindow()
+  })
+  $('#desktop-window-maximize')?.addEventListener('click', () => {
+    void desktopBrowserHost.toggleMaximizeWindow()
+  })
+  $('#desktop-window-close')?.addEventListener('click', () => {
+    desktopBrowserHost.closeWindow()
+  })
+  titlebar.addEventListener('dblclick', (event) => {
+    if (event.target.closest?.('.desktop-window-controls')) return
+    void desktopBrowserHost.toggleMaximizeWindow()
+  })
+  desktopBrowserHost.onWindowChromeState?.(applyDesktopWindowChromeState)
+  void desktopBrowserHost.getWindowChromeState?.()
+    .then(applyDesktopWindowChromeState)
+    .catch(() => undefined)
+}
+
 function bindDesktopBrowser() {
   if (!desktopBrowserHost) return
+  bindDesktopWindowChrome()
   desktopBrowserHost.onState((view) => applyDesktopBrowserState(view))
   desktopBrowserHost.onClosed((payload) => {
     const pageId = String(payload?.pageId || '')
@@ -18960,6 +19845,13 @@ function bindDesktopBrowser() {
   if (typeof desktopBrowserHost.onCommand === 'function') {
     desktopBrowserHost.onCommand((payload) => handleDesktopBrowserCommand(payload))
   }
+  if (typeof desktopBrowserHost.onNotificationOpen === 'function') {
+    desktopBrowserHost.onNotificationOpen((payload) => {
+      void openNotificationTarget(payload).catch(() => undefined)
+    })
+  }
+  // 深链/通知落点必须等启动流程完成后再确认就绪：否则冷启动时会在
+  // 会话列表和上次浏览位置恢复之前先切一次会话，随后又被启动恢复覆盖。
   const shell = $('#web-frame-shell')
   if (shell && typeof ResizeObserver === 'function') {
     const observer = new ResizeObserver(() => syncDesktopBrowserView())
@@ -21022,17 +21914,16 @@ function bindWorkbenchTabs() {
       const tab = event.target.closest('[data-workbench-kind]')
       if (!tab) return
       const kind = tab.getAttribute('data-workbench-kind')
+      if (kind === 'task') {
+        // 点击任务标签也走 openTaskPane：从摘要/网页/云空间再回任务时，
+        // 同样要把当前面板记进返回栈。
+        openTaskPane()
+        return
+      }
       state.workbenchCollapsed = false
       state.workbenchSplit = false
       if (kind === 'web') {
         activateBrowserTab(tab.getAttribute('data-browser-tab') || '')
-        return
-      }
-      if (kind === 'task') {
-        state.taskPaneOpen = true
-        state.workbenchTab = 'task'
-        syncWorkbenchLayout()
-        window.dispatchEvent(new CustomEvent('eab:task-pane-show', { detail: { sessionId: state.sessionId } }))
         return
       }
       if (kind === 'summary') {
@@ -35903,6 +36794,7 @@ function showSettings() {
   $('#side-user')?.classList.add('is-active')
   state.view = 'settings'
   persistChatLocation()
+  selectSettingsTab(settingsActiveTab)
   renderSettingsProfile()
   renderChatSendModeSetting()
   renderVoiceSettings()
@@ -35934,9 +36826,61 @@ async function logout() {
 }
 
 let settingsBound = false
+let settingsActiveTab = 'account'
+const SETTINGS_TAB_ORDER = ['account', 'chat', 'notifications', 'client', 'diagnostics']
+const SETTINGS_TAB_STORAGE_KEY = 'eab.settings.tab'
+
+function settingsTabAvailable(tab) {
+  const item = document.querySelector(`#settings-nav [data-settings-tab="${tab}"]`)
+  return Boolean(item && !item.hidden)
+}
+
+function selectSettingsTab(tab, options = {}) {
+  const content = $('#settings-content')
+  if (!content) return
+  const next = SETTINGS_TAB_ORDER.includes(tab) && settingsTabAvailable(tab) ? tab : 'account'
+  settingsActiveTab = next
+  for (const item of document.querySelectorAll('#settings-nav [data-settings-tab]')) {
+    const active = item.dataset.settingsTab === next
+    item.classList.toggle('is-active', active)
+    if (active) item.setAttribute('aria-current', 'page')
+    else item.removeAttribute('aria-current')
+  }
+  for (const group of content.children) {
+    const owner = group.dataset.settingsTab
+    if (!owner) continue
+    const desktopOnly = group.hasAttribute('data-desktop-only')
+    group.hidden = owner !== next || (desktopOnly && !desktopBrowserHost)
+  }
+  try { localStorage.setItem(SETTINGS_TAB_STORAGE_KEY, next) } catch { /* 隐私模式忽略 */ }
+  if (options.resetScroll) {
+    const main = $('#settings-stage .settings-main')
+    if (main) main.scrollTop = 0
+  }
+}
+
+/** 设置页用左侧分类导航代替单列长滚动；桌面专属分类在网页端自动隐藏。 */
+function bindSettingsNavigation() {
+  const nav = $('#settings-nav')
+  if (!nav) return
+  document.body.classList.toggle('is-desktop-host', Boolean(desktopBrowserHost))
+  for (const item of nav.querySelectorAll('[data-desktop-only]')) {
+    item.hidden = !desktopBrowserHost
+  }
+  nav.addEventListener('click', (event) => {
+    const item = event.target.closest?.('[data-settings-tab]')
+    if (!item || item.hidden) return
+    selectSettingsTab(item.dataset.settingsTab, { resetScroll: true })
+  })
+  let saved = ''
+  try { saved = localStorage.getItem(SETTINGS_TAB_STORAGE_KEY) || '' } catch { /* 隐私模式忽略 */ }
+  selectSettingsTab(settingsTabAvailable(saved) ? saved : 'account')
+}
+
 function bindSettings() {
   if (settingsBound) return
   settingsBound = true
+  bindSettingsNavigation()
   const sideUser = $('#side-user')
   sideUser?.addEventListener('click', showSettings)
   sideUser?.addEventListener('keydown', (event) => {
@@ -36007,10 +36951,55 @@ function bindSettings() {
   })
   const desktopDownloadEntry = $('#side-bottom')
   if (desktopDownloadEntry) desktopDownloadEntry.hidden = Boolean(desktopBrowserHost)
-  const settingsClientGroup = $('#settings-client-group')
-  if (settingsClientGroup) settingsClientGroup.hidden = !desktopBrowserHost
   if (desktopBrowserHost) {
     void refreshDesktopServerHint()
+    void refreshDesktopPreferences()
+    void refreshComputerControl()
+    desktopBrowserHost?.onComputerControlChanged?.(() => {
+      void refreshComputerControl()
+    })
+    $('#chat-computer-badge')?.addEventListener('click', (event) => {
+      event.preventDefault()
+      void updateComputerControl('off')
+    })
+    $('#settings-stage')?.addEventListener('click', (event) => {
+      const computerButton = event.target.closest?.('[data-computer-mode]')
+      if (computerButton && !computerButton.disabled) {
+        event.preventDefault()
+        void updateComputerControl(computerButton.dataset.computerMode)
+        return
+      }
+      const confirmButton = event.target.closest?.('[data-computer-confirm]')
+      if (confirmButton && !confirmButton.disabled) {
+        event.preventDefault()
+        void updateComputerConfirm(confirmButton.dataset.computerConfirm === 'true')
+        return
+      }
+      const categoryButton = event.target.closest?.('[data-notify-category]')
+      if (categoryButton && !categoryButton.disabled) {
+        event.preventDefault()
+        void toggleDesktopNotificationCategory(categoryButton.dataset.notifyCategory)
+        return
+      }
+      const button = event.target.closest?.('[data-desktop-value]')
+      if (!button || button.disabled) return
+      const segment = button.closest('[data-desktop-pref]')
+      const pref = segment?.dataset.desktopPref
+      if (!pref) return
+      event.preventDefault()
+      if (pref === 'quietHours.enabled') {
+        void updateDesktopQuietHours({ enabled: button.dataset.desktopValue === 'true' })
+        return
+      }
+      void updateDesktopPreference(pref, button.dataset.desktopValue === 'true')
+    })
+    for (const [id, key] of [['settings-quiet-start', 'start'], ['settings-quiet-end', 'end']]) {
+      $(`#${id}`)?.addEventListener('change', (event) => {
+        const value = String(event.target.value || '')
+        if (!/^\d{2}:\d{2}$/.test(value)) return
+        void updateDesktopQuietHours({ [key]: value })
+      })
+    }
     $('#settings-server')?.addEventListener('click', async () => {
       if (typeof desktopBrowserHost.openServerSettings !== 'function') {
         banner('当前桌面客户端不支持修改服务地址，请更新桌面版后重试', 'warn')
@@ -36021,6 +37010,33 @@ function bindSettings() {
         if (result && result.opened === false) banner('桌面窗口暂时不可用，请重启客户端后重试', 'bad')
       } catch (err) {
         banner(err.message || '打开服务连接设置失败', 'bad')
+      }
+    })
+    $('#settings-diagnostics-open')?.addEventListener('click', async () => {
+      if (typeof desktopBrowserHost.openLogsDirectory !== 'function') {
+        banner('当前桌面客户端不支持打开日志目录，请更新桌面版后重试', 'warn')
+        return
+      }
+      try {
+        const result = await desktopBrowserHost.openLogsDirectory()
+        if (result?.ok) banner('已打开 EAB 日志目录', 'ok')
+        else banner(result?.error || '打开日志目录失败', 'bad')
+      } catch {
+        banner('打开日志目录失败', 'bad')
+      }
+    })
+    $('#settings-diagnostics-export')?.addEventListener('click', async () => {
+      if (typeof desktopBrowserHost.exportDiagnostics !== 'function') {
+        banner('当前桌面客户端不支持导出诊断包，请更新桌面版后重试', 'warn')
+        return
+      }
+      try {
+        const result = await desktopBrowserHost.exportDiagnostics()
+        if (result?.canceled) return
+        if (result?.ok) banner(`诊断包已导出：${result.path}`, 'ok')
+        else banner(result?.error || '导出诊断包失败', 'bad')
+      } catch {
+        banner('导出诊断包失败', 'bad')
       }
     })
   }
@@ -36298,16 +37314,16 @@ async function setupLoginSso() {
     $('#login-mode-password')?.addEventListener('click', () => selectLoginMode('password'))
   }
 
+  $('#login-mode-qr').hidden = !(ding || feishu)
   if (!ding && !feishu) {
-    // 没配扫码：直接把账号密码作为唯一入口，不显示模式切换。
-    modeTabs.hidden = true
+    // 没配扫码：账号密码是唯一入口，不显示二维码面板。
+    modeTabs.hidden = false
     tabs.hidden = true
     $('#login-sso-dingtalk').hidden = true
     $('#login-sso-feishu').hidden = true
     empty.hidden = false
-    if (paneQr) paneQr.hidden = true
+    selectLoginMode('password')
     if (panePassword) panePassword.hidden = false
-    loginMode = 'password'
     return
   }
 
@@ -37261,6 +38277,7 @@ async function boot() {
     $('#demo-pill').hidden = !models.models.every((model) => model.provider === 'demo')
     await ensureDesktopInfo()
     await Promise.all([loadSessions(), loadLocalProjects(), loadDesktopDevices()])
+    startDesktopPresencePolling()
     void syncDesktopProjectBindings()
     setupChatEvents()
     await loadActiveRuns()
@@ -37701,6 +38718,7 @@ async function boot() {
     if (!file) return
     if (action.dataset.fileAct === 'open') void openWorkspaceFile(file.id)
     else if (action.dataset.fileAct === 'rename') renameWorkspaceFile(file)
+    else if (action.dataset.fileAct === 'copy') void copyWorkspaceFile(file)
     else if (action.dataset.fileAct === 'edit') editWorkspaceFile(file)
     else if (action.dataset.fileAct === 'delete') deleteWorkspaceFile(file)
     else if (action.dataset.fileAct === 'send-dingtalk') sendWorkspaceFileToDingTalk(file)
@@ -37869,6 +38887,8 @@ async function boot() {
 
   $('#input').focus()
   applyWorkspaceDeepLink()
+  // 此时会话列表、上次浏览位置和工作台标签都已恢复，深链终于可以安全落点。
+  desktopBrowserHost?.notifyTargetReady?.()
   endBoot('正在进入工作台…')
 }
 

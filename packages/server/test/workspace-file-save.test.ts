@@ -6,7 +6,7 @@ import { openDatabase, migrate } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import type { RequestActor } from '../src/session.js'
-import { saveUserWorkspaceFile, readUserWorkspaceFile, editUserWorkspaceFile, listWorkspaceFileVersions, createWorkspaceFileSnapshot, restoreWorkspaceFileVersion } from '../src/routes/workspace.js'
+import { saveUserWorkspaceFile, readUserWorkspaceFile, editUserWorkspaceFile, listWorkspaceFileVersions, createWorkspaceFileSnapshot, restoreWorkspaceFileVersion, copyUserWorkspaceFile } from '../src/routes/workspace.js'
 
 const dirs: string[] = []
 
@@ -103,6 +103,42 @@ describe('渠道文件落个人云空间', () => {
     writeFileSync(join(saved.root, saved.relPath), '新内容', 'utf8')
 
     expect(readUserWorkspaceFile(deps, actor, saved.id).buffer.toString('utf8')).toBe('新内容')
+  })
+
+  it('复制文件到个人空间，自动避开同名并计入配额', async () => {
+    const { db, deps, actor } = testDeps()
+    const saved = saveUserWorkspaceFile(deps, actor, {
+      relPath: '合同.txt',
+      buffer: Buffer.from('contract-body'),
+      mime: 'text/plain',
+    })
+
+    const first = await copyUserWorkspaceFile(deps, actor, saved.id, { parentPath: '归档' })
+    const second = await copyUserWorkspaceFile(deps, actor, saved.id, { parentPath: '归档' })
+    expect(first.relPath).toBe('归档/合同.txt')
+    expect(second.relPath).toBe('归档/合同 (1).txt')
+    expect(readFileSync(join(first.root, first.relPath), 'utf8')).toBe('contract-body')
+    expect(readFileSync(join(second.root, second.relPath), 'utf8')).toBe('contract-body')
+
+    const count = db
+      .prepare("SELECT COUNT(*) AS count FROM workspace_files WHERE company_id = 'c1' AND scope_type = 'user'")
+      .get() as { count: number }
+    expect(Number(count.count)).toBe(3)
+  })
+
+  it('没有权限的成员不能复制他人未共享文件', async () => {
+    const { deps, actor } = testDeps()
+    const saved = saveUserWorkspaceFile(deps, actor, {
+      relPath: '私有.txt',
+      buffer: Buffer.from('private'),
+      mime: 'text/plain',
+    })
+    const outsider = {
+      ...actor,
+      subject: { ...actor.subject, userId: 'u_outsider', deptId: 'd_other', deptPath: '/d_other', deptChain: [] },
+      person: { ...actor.person, id: 'u_outsider', deptId: 'd_other', deptPath: '/d_other' },
+    } as unknown as RequestActor
+    await expect(copyUserWorkspaceFile(deps, outsider, saved.id)).rejects.toThrow(/没有该文件的访问权限/)
   })
 })
 

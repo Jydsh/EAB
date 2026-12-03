@@ -2,7 +2,78 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('eabDesktop', {
   isDesktop: true,
+  // Windows 主窗口使用网页自绘标题栏；macOS 保留原生标题栏。
+  usesCustomWindowChrome: process.platform === 'win32',
+  minimizeWindow: () => ipcRenderer.send('eab:window-minimize'),
+  toggleMaximizeWindow: () => ipcRenderer.invoke('eab:window-toggle-maximize'),
+  closeWindow: () => ipcRenderer.send('eab:window-close'),
+  getWindowChromeState: () => ipcRenderer.invoke('eab:window-chrome-state'),
+  onWindowChromeState: (callback) => {
+    if (typeof callback !== 'function') return () => undefined
+    const handler = (_event, payload) => callback(payload)
+    ipcRenderer.on('eab:window-chrome-state', handler)
+    return () => ipcRenderer.removeListener('eab:window-chrome-state', handler)
+  },
   getServerInfo: () => ipcRenderer.invoke('eab:server-info'),
+  getDesktopPreferences: () => ipcRenderer.invoke('eab:desktop-preferences-get'),
+  getComputerControl: (sessionId) => ipcRenderer.invoke('eab:computer-control-get', String(sessionId || '')),
+  setComputerControl: (payload) =>
+    ipcRenderer.invoke('eab:computer-control-set', {
+      mode: ['off', 'session', 'always'].includes(payload?.mode) ? payload.mode : 'off',
+      sessionId: String(payload?.sessionId || ''),
+      confirmSensitive: typeof payload?.confirmSensitive === 'boolean' ? payload.confirmSensitive : undefined,
+    }),
+  onComputerControlChanged: (callback) => {
+    if (typeof callback !== 'function') return () => undefined
+    const handler = () => callback()
+    ipcRenderer.on('eab:computer-control-changed', handler)
+    return () => ipcRenderer.removeListener('eab:computer-control-changed', handler)
+  },
+  setDesktopPreferences: (patch) => {
+    const categories = {}
+    for (const key of ['done', 'failed', 'approval', 'clarify']) {
+      if (typeof patch?.notificationCategories?.[key] === 'boolean') {
+        categories[key] = patch.notificationCategories[key]
+      }
+    }
+    const quietHours = {}
+    if (typeof patch?.quietHours?.enabled === 'boolean') quietHours.enabled = patch.quietHours.enabled
+    if (typeof patch?.quietHours?.start === 'string') quietHours.start = patch.quietHours.start
+    if (typeof patch?.quietHours?.end === 'string') quietHours.end = patch.quietHours.end
+    return ipcRenderer.invoke('eab:desktop-preferences-set', {
+      launchAtLogin: typeof patch?.launchAtLogin === 'boolean' ? patch.launchAtLogin : undefined,
+      globalShortcut: typeof patch?.globalShortcut === 'boolean' ? patch.globalShortcut : undefined,
+      taskNotifications: typeof patch?.taskNotifications === 'boolean' ? patch.taskNotifications : undefined,
+      notificationSound: typeof patch?.notificationSound === 'boolean' ? patch.notificationSound : undefined,
+      notificationCategories: Object.keys(categories).length ? categories : undefined,
+      quietHours: Object.keys(quietHours).length ? quietHours : undefined,
+    })
+  },
+  notifyTask: (payload) =>
+    ipcRenderer.invoke('eab:desktop-notify', {
+      title: String(payload?.title || ''),
+      body: String(payload?.body || ''),
+      sessionId: String(payload?.sessionId || ''),
+      messageId: String(payload?.messageId || ''),
+      category: ['done', 'failed', 'approval', 'clarify'].includes(payload?.category)
+        ? payload.category
+        : 'done',
+      preview: payload?.preview === true,
+      force: payload?.force === true,
+    }),
+  reportTaskActivity: (count) => ipcRenderer.send('eab:task-activity', Number(count) || 0),
+  reportServiceHealth: (payload) =>
+    ipcRenderer.send('eab:service-health', {
+      status: payload?.status === 'offline' ? 'offline' : 'online',
+      message: String(payload?.message || ''),
+    }),
+  onNotificationOpen: (callback) => {
+    if (typeof callback !== 'function') return () => undefined
+    const handler = (_event, payload) => callback(payload)
+    ipcRenderer.on('eab:desktop-notification-open', handler)
+    return () => ipcRenderer.removeListener('eab:desktop-notification-open', handler)
+  },
+  notifyTargetReady: () => ipcRenderer.send('eab:desktop-target-ready'),
   saveServer: (url) => ipcRenderer.invoke('eab:save-server', String(url || '')),
   testServer: (url) => ipcRenderer.invoke('eab:test-server', String(url || '')),
   getServer: () => ipcRenderer.invoke('eab:get-server'),
@@ -25,6 +96,12 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   openPath: (targetPath) => ipcRenderer.invoke('eab:open-path', String(targetPath || '')),
   revealPath: (targetPath) => ipcRenderer.invoke('eab:reveal-path', String(targetPath || '')),
   open: (url) => ipcRenderer.invoke('eab:open', String(url || '')),
+  openLocalPreview: (projectId, relPath, sessionId) =>
+    ipcRenderer.invoke('eab:open-local-preview', {
+      projectId: String(projectId || ''),
+      relPath: String(relPath || ''),
+      sessionId: String(sessionId || ''),
+    }),
   navigate: (pageId, action, url) => ipcRenderer.invoke('eab:navigate', String(pageId || ''), String(action || ''), url),
   close: (pageId) => ipcRenderer.invoke('eab:close', String(pageId || '')),
   setBounds: (pageId, rect) =>
@@ -53,6 +130,8 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   focusPage: (pageId) => ipcRenderer.send('eab:focus-page', String(pageId || '')),
   hideAll: () => ipcRenderer.send('eab:hide-all'),
   diagnostics: () => ipcRenderer.invoke('eab:diagnostics'),
+  openLogsDirectory: () => ipcRenderer.invoke('eab:diagnostics-open-logs'),
+  exportDiagnostics: () => ipcRenderer.invoke('eab:diagnostics-export'),
   terminalCreate: (options) =>
     ipcRenderer.invoke('eab:terminal-create', {
       cwd: String(options?.cwd || ''),

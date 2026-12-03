@@ -12,9 +12,11 @@
 | 两个都接 | SQLite + Redis 缓存 + PostgreSQL 审计/会话镜像 |
 | 接错地址 / 外部服务没启动 | 默认降级并继续启动；只有 `EAB_BACKENDS_STRICT=1` 才启动失败 |
 
-SQLite 仍是当前唯一主库。**PostgreSQL 当前承接审计镜像和会话镜像，不替换主库**，原因见第 4 节。
+SQLite 仍是默认写主库。**PostgreSQL 当前承接审计镜像与会话镜像；`EAB_CHAT_WRITE=shadow` 下 SQLite 主写并异步追平镜像和正式表，`EAB_CHAT_WRITE=postgres` 已可切换但尚未设为默认**；业务域另由 `EAB_RELATIONAL_STORE` 控制，当前计划域、运行时 Trace、语音配置、工作任务与异步作业队列已迁移到异步仓储，其余域和原因见第 4 节。
 
-> 组合来源按优先级：**环境变量 > 控制台「数据连接」**。没有环境变量时，单公司部署会自动采用启用中的 PostgreSQL / Redis 数据连接；保存、测试或删除连接后热重连，无需重启。多公司部署不自动跨租户选择，仍用环境变量显式指定。运行中切换只换审计/会话镜像与缓存，不迁移 SQLite 主库数据。
+首次部署不必人工创建 125 张业务表：`EAB_PG_AUTO_MIGRATE=1`（默认）会在连接空 schema 时自动执行 125 个迁移并建齐 125 张表；已有 `_migrations` 只补 pending。单机 `all` 角色启动可自动迁移，多实例 `api/worker` 会跳过自动迁移，部署时先用一次性 job 执行 `pnpm db:pg-migrate -- --pg ... --schema eab`，再启动节点；PG 迁移本身仍有 advisory lock 防止并发重放。已有业务表但没有 `_migrations` 的库会被识别为 legacy，只告警、不自动改表，避免在已有列上重复 `ADD COLUMN`。
+
+> 组合来源按优先级：**环境变量 > 控制台「数据连接」**。没有环境变量时，单公司部署会自动采用启用中的 PostgreSQL / Redis 数据连接；保存、测试或删除连接后热重连，无需重启。多公司部署不自动跨租户选择，仍用环境变量显式指定。运行中切换连接只换审计/会话镜像与缓存，不迁移 SQLite 主库数据；`EAB_CHAT_WRITE` 模式变更需重启服务。
 
 
 ## 2. 插件边界
@@ -54,7 +56,22 @@ runtime.ts    按配置装配、失败降级、状态汇总、退出收尾
 | `EAB_POSTGRES_URL` | PostgreSQL 连接串 | 空 | 例如 `postgres://eab:密码@127.0.0.1:5432/eab` |
 | `EAB_AUDIT_READ` | `sqlite` / `postgres` / `auto` | `sqlite` | 审计列表/导出读哪里；`postgres` 失败时自动回退 SQLite，哈希链校验始终读 SQLite |
 | `EAB_CHAT_READ` | `sqlite` / `postgres` / `auto` | `sqlite` | 会话列表读哪里；PG 会话镜像未追平或失败时自动回退 SQLite |
+| `EAB_CHAT_WRITE` | `sqlite` / `shadow` / `postgres` | `sqlite` | `shadow` 为 SQLite 主写、outbox 异步追平 PG 镜像与正式表；`postgres` 为 SQLite 副本 + PG 主写 + 严格失败 |
+| `EAB_RELATIONAL_STORE` | `sqlite` / `postgres` | `sqlite` | 已迁移业务域的异步关系仓储；当前覆盖计划域、运行时 Trace、语音配置、工作任务与异步作业队列，未迁移域仍走 SQLite。`postgres` 但 PG 不可用时启动失败 |
+| `EAB_RELATIONAL_STORE_ALLOW_PARTIAL` | `1` / `0` | `0` | 聊天主库仍为 SQLite 时允许打开关系仓储 PG；正式切换要求 `EAB_CHAT_WRITE=postgres` 与 `EAB_CHAT_READ=postgres`，否则 `postgres` 启动被拒绝 |
+| `EAB_PG_SCHEMA` | PostgreSQL schema 名 | `eab` | 多套 EAB 共用一个库时用独立 schema 隔离；非 public 时连接池自动设置 `search_path`。旧部署仍指向 `public` 时只有 7 张基础镜像表，125 个业务表不会自动迁过去 |
+| `EAB_PG_AUTO_MIGRATE` | `1` / `0` | `1` | 空 schema 首次启动自动执行 125 个 PG 迁移；已有 `_migrations` 只补 pending。多实例 `api/worker` 跳过，需先跑独立迁移 job |
+| `EAB_MULTI_INSTANCE` | `1` / `0` | `0` | `1` 为多实例部署，必须同时指定 `EAB_SERVER_ROLE=api` 或 `worker` |
+| `EAB_SERVER_ROLE` | `all` / `api` / `worker` | `all` | 多实例下 `api/worker` 不跑 PG 自动迁移；单机保持 `all` |
+| `EAB_ADMIN_PASSWORD` | 明文口令 | 空 | 显式设置后不读写 `admin-credentials.txt`；不设时首次启动生成，多节点共用数据目录用 `wx` 独占创建并复用胜者口令 |
 | `EAB_BACKENDS_STRICT` | `1` / `0` | `0` | `1` 时显式要求的外部后端连不上直接启动失败 |
+
+多 API + PostgreSQL 的正式启动顺序：
+
+1. 先在空 schema 跑一次性迁移 job：`pnpm db:pg-migrate -- --pg <url> --schema eab`，确认 `待执行：0`。
+2. 再启动 `api`（可 `--scale api=N`）与单例 `worker`，生产环境建议显式设 `EAB_PG_AUTO_MIGRATE=0`。
+3. 多实例 `api/worker` 即使误设 `EAB_PG_AUTO_MIGRATE=1` 也会跳过自动迁移并打日志，不会让每个节点抢着改表。
+4. 发布新迁移时先停写入或滚动停旧节点，独立 job 回放完成后再启动新版本。
 
 非法枚举值会在启动时报人话错误，而不是猜一个默认值：
 
@@ -195,7 +212,8 @@ EAB 现有服务端有 34 个文件直接使用 `node:sqlite` 的同步 `db.prep
 - PostgreSQL 以 `eab_audit_mirror` 表承接 append-only 审计副本，适合归档、分析、外部审计查询；
 - 审计列表/导出可以通过 `EAB_AUDIT_READ=postgres|auto` 读 PG 镜像，这是第一个跑通的“读写分离仓储切片”；
 - 会话列表可以通过 `EAB_CHAT_READ=postgres|auto` 读 PG 会话镜像，这是第二个跑通的仓储切片；会话写入仍走 SQLite，由 outbox 触发器异步补写 PG；
-- 其余业务表仍全部走 SQLite，按消息、插件、配额逐域迁移，不一次性切主库。
+- 计划域、运行时 Trace、语音配置、工作任务与异步作业队列已改走异步 `RelationalStore`，可由 `EAB_RELATIONAL_STORE=postgres` 切到 PG；工作任务不再同步直连计划表，并与聊天仓储统一落到 `eab_chat_sessions` / `eab_chat_messages`；异步作业在 PG 下共享 `async_jobs`、租约、重试与 dead-letter，worker 默认用共享领导权单活。只有聊天主库仍为 SQLite 时才需要 `EAB_RELATIONAL_STORE_ALLOW_PARTIAL=1` 做单域验证；
+- 其余业务表仍全部走 SQLite，按域迁移，不一次性切主库。
 - 以后全量主库迁移可以复用同一套 `BackendRuntime` 边界。
 
 ### 4.1 审计镜像的写入模型

@@ -1,0 +1,36 @@
+# EAB 日志采集示例：Vector -> Loki
+# EAB 输出 JSONL 到 <dataDir>/logs，分片归档到 <dataDir>/logs/archive。
+# 生产建议只采集 archive，或按 file fingerprint 同时采集当前分片。
+
+sources:
+  eab_logs:
+    type: file
+    include:
+      - /var/lib/eab/logs/*.jsonl
+      - /var/lib/eab/logs/archive/**/*.jsonl
+    # 首次部署要从头补采；之后依赖 Vector 自己的 checkpoint，避免重启重复灌库。
+    ignore_checkpoints: false
+    read_from: beginning
+
+transforms:
+  parse_eab:
+    type: remap
+    inputs: [eab_logs]
+    source: |
+      . = parse_json!(.message)
+      .node = .instance
+      .service = "eab"
+      .level_name = if exists(.levelName) { .levelName } else if .level == 10 { "trace" } else if .level == 20 { "debug" } else if .level == 30 { "info" } else if .level == 40 { "warn" } else if .level == 50 { "error" } else { "fatal" }
+
+sinks:
+  loki:
+    type: loki
+    inputs: [parse_eab]
+    endpoint: http://loki:3100
+    encoding:
+      codec: json
+    labels:
+      service: eab
+      instance: "{{ .instance }}"
+      role: "{{ .role }}"
+      level: "{{ .level_name }}"

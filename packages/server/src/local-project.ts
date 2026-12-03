@@ -19,6 +19,8 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { EabError, EC, ulid } from '@eab/domain'
 import { isWithinRoot, safeJoin } from '@eab/workspace'
 import type { Db } from '@eab/storage'
+import { SqliteChatStore } from './backends/sqlite-chat-store.js'
+import type { ChatTxStore } from './chat-tx-store.js'
 
 export const MAX_LOCAL_PROJECTS = 20
 const MAX_NAME_LENGTH = 60
@@ -386,7 +388,13 @@ export function updateLocalProject(
 }
 
 /** 删除只解除绑定，不删除用户磁盘上的文件；项目内的对话随项目一起逻辑删除。 */
-export function deleteLocalProject(db: Db, companyId: string, userId: string, id: string): void {
+export function deleteLocalProject(
+  db: Db,
+  companyId: string,
+  userId: string,
+  id: string,
+  chatTx?: ChatTxStore,
+): void {
   const project = getLocalProject(db, companyId, userId, id)
   if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
   const now = Date.now()
@@ -394,10 +402,14 @@ export function deleteLocalProject(db: Db, companyId: string, userId: string, id
     `UPDATE user_local_spaces SET deleted_at = ?, updated_at = ?
       WHERE id = ? AND company_id = ? AND user_id = ?`,
   ).run(now, now, id, companyId, userId)
-  db.prepare(
-    `UPDATE chat_sessions SET deleted_at = ?, updated_at = ?
-      WHERE company_id = ? AND user_id = ? AND space_kind = 'local' AND space_id = ? AND deleted_at IS NULL`,
-  ).run(now, now, companyId, userId, id)
+  ;(chatTx ?? new SqliteChatStore(db)).txSoftDeleteSessionsBySpace(
+    companyId,
+    userId,
+    'local',
+    id,
+    now,
+    now,
+  )
 }
 
 export function isSensitiveLocalPath(relPath: string): boolean {

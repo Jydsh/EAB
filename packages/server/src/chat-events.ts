@@ -9,6 +9,12 @@
  * 看到增量」；没配就是纯进程内广播，行为与升级前一致。
  */
 import type { PubSubBackend } from './backends/pubsub.js'
+import {
+  adjustSharedCounter,
+  coordinationShared,
+  readSharedCounter,
+  refreshSharedCounter,
+} from './backends/coordination.js'
 import type { AgentPlanView } from './agent-plan.js'
 import type { ChatSubflowBranch } from './chat-subflows.js'
 export interface ChatLiveMessage {
@@ -260,14 +266,20 @@ const listeners = new Set<ChatEventListener>()
  * 还是同时走钉钉主动推送。多个标签页用计数，关闭一个不会误判离线。
  */
 const onlineCounts = new Map<string, number>()
+const PRESENCE_TTL_SEC = 90
 
 function presenceKey(companyId: string, userId: string): string {
   return `${companyId}\u0000${userId}`
 }
 
+function sharedPresenceKey(companyId: string, userId: string): string {
+  return `presence:${companyId}:${userId}`
+}
+
 export function registerChatPresence(companyId: string, userId: string): () => void {
   const key = presenceKey(companyId, userId)
   onlineCounts.set(key, (onlineCounts.get(key) ?? 0) + 1)
+  void adjustSharedCounter(sharedPresenceKey(companyId, userId), 1, PRESENCE_TTL_SEC)
   let released = false
   return () => {
     if (released) return
@@ -275,11 +287,35 @@ export function registerChatPresence(companyId: string, userId: string): () => v
     const next = (onlineCounts.get(key) ?? 1) - 1
     if (next > 0) onlineCounts.set(key, next)
     else onlineCounts.delete(key)
+    void adjustSharedCounter(sharedPresenceKey(companyId, userId), -1, PRESENCE_TTL_SEC)
   }
+}
+
+/** SSE 心跳时续期共享在线计数，避免长连接被 90 秒 TTL 误判离线。 */
+export function touchChatPresence(companyId: string, userId: string): void {
+  // 本进程已经释放完这条连接时不再续期，避免关闭瞬间的心跳把共享计数写回来。
+  if (!isChatUserOnline(companyId, userId)) return
+  if (!coordinationShared()) return
+  void refreshSharedCounter(sharedPresenceKey(companyId, userId), PRESENCE_TTL_SEC)
 }
 
 export function isChatUserOnline(companyId: string, userId: string): boolean {
   return (onlineCounts.get(presenceKey(companyId, userId)) ?? 0) > 0
+}
+
+/**
+ * 跨实例在线判断：Redis 共享计数优先，读不到再落回本进程计数。
+ * 异步调用方用它；同步路径继续用 isChatUserOnline 保持现有行为。
+ */
+export async function isChatUserOnlineAsync(companyId: string, userId: string): Promise<boolean> {
+  const shared = await readSharedCounter(sharedPresenceKey(companyId, userId))
+  if (shared !== null) return shared > 0
+  return isChatUserOnline(companyId, userId)
+}
+
+/** 测试用：只清进程内计数，不动共享计数。 */
+export function resetChatPresenceForTest(): void {
+  onlineCounts.clear()
 }
 
 /** 跨实例广播通道；没有 Redis 时保持 null，行为与升级前一致。 */

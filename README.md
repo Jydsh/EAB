@@ -4,8 +4,8 @@ EAB 是一套面向**单公司本地部署**的企业智能体基座：一个进
 
 - 员工入口：`http://127.0.0.1:8787/chat`
 - 管理控制台：`http://127.0.0.1:8788/admin`
-- 当前版本：`2026.12.01`
-- 本版发布说明：[`docs/releases/v2026.12.01.md`](docs/releases/v2026.12.01.md)
+- 当前版本：`2026.12.03`
+- 本版发布说明：[`docs/releases/v2026.12.03.md`](docs/releases/v2026.12.03.md)
 
 > 单公司边界：一个实例只服务一家公司。钉钉、飞书、企业微信、模型供应商、知识库、插件都在控制台里配置。
 
@@ -244,6 +244,10 @@ EAB_HOST=0.0.0.0 EAB_PORT=8787 EAB_ADMIN_PORT=8788 EAB_CONSOLE_ALLOW_REMOTE=1 ea
 | `EAB_HOST` | 监听地址 |
 | `EAB_PORT` | 员工对话端口 |
 | `EAB_ADMIN_PORT` | 管理控制台端口 |
+| `EAB_ADMIN_USER` | 控制台超级管理员账号，默认 `admin` |
+| `EAB_ADMIN_PASSWORD` | 控制台管理员口令；显式设置后不读写凭据文件。不设置时首次启动生成到 `admin-credentials.txt`，多节点共用数据目录会独占创建并复用同一口令 |
+| `EAB_MULTI_INSTANCE` | `1` 表示多实例部署；开启后必须同时指定 `EAB_SERVER_ROLE=api` 或 `worker`，不能用 `all` |
+| `EAB_SERVER_ROLE` | 进程角色：`all`（单机默认）/ `api` / `worker`；多实例 `api/worker` 跳过 PG 自动迁移 |
 | `EAB_CONSOLE_ALLOW_REMOTE` | `1` 允许局域网登录控制台 |
 | `EAB_VERSION` | 覆盖健康检查显示的版本号；默认读 `package.json` |
 | `EAB_PUBLIC_DIR` | 可选：覆盖静态页面目录 |
@@ -254,8 +258,13 @@ EAB_HOST=0.0.0.0 EAB_PORT=8787 EAB_ADMIN_PORT=8788 EAB_CONSOLE_ALLOW_REMOTE=1 ea
 | `EAB_REDIS_PREFIX` | Redis key 前缀，默认 `eab:` |
 | `EAB_POSTGRES` | 可选 PostgreSQL：`auto` / `off` / `mirror`，默认 `auto` |
 | `EAB_POSTGRES_URL` | PostgreSQL 连接串；不配则不启用审计/会话镜像 |
+| `EAB_PG_SCHEMA` | PG 目标 schema，默认 `eab`；多套 EAB 共用数据库时用独立 schema 隔离 |
+| `EAB_PG_AUTO_MIGRATE` | 空 schema 首次启动自动执行 PG 迁移，默认 `1`；已有 `_migrations` 只补 pending。多实例 `api/worker` 不会自动迁移，必须先由独立迁移 job 执行 `pnpm db:pg-migrate` |
 | `EAB_AUDIT_READ` | 审计列表/导出数据源：`sqlite` / `postgres` / `auto`，默认 `sqlite`；PG 失败自动回退 |
-| `EAB_CHAT_READ` | 会话列表数据源：`sqlite` / `postgres` / `auto`，默认 `sqlite`；镜像未追平/失败自动回退 |
+| `EAB_CHAT_READ` | 会话列表/详情/消息数据源：`sqlite` / `postgres` / `auto`，默认 `sqlite`；PG 正式表未追平/失败自动回退 |
+| `EAB_CHAT_WRITE` | 会话消息写入：`sqlite` / `shadow` / `postgres`，默认 `sqlite`；`shadow` 为 SQLite 主写 + PG 正式表影子追平，`postgres` 待 P4c 剩余同步写点收口 |
+| `EAB_RELATIONAL_STORE` | 业务域关系仓储：`sqlite` / `postgres`，默认 `sqlite`。`postgres` 只影响已迁移到 `RelationalStore` 的域；当前为计划域（`agent_plans` / `agent_plan_steps`）、运行时 Trace（`runtime_traces` / `runtime_spans`）、语音配置（`user_voice_profiles` / `user_voice_presets`）、工作任务（任务/运行/事件/产物；权限审批仍在 SQLite）与异步作业队列（`async_jobs`），未迁移域仍走 SQLite |
+| `EAB_RELATIONAL_STORE_ALLOW_PARTIAL` | `1` / `0`，默认 `0`。只有聊天主库同为 PG（`EAB_CHAT_WRITE=postgres`、`EAB_CHAT_READ=postgres`）时才允许直接打开关系仓储 PG；聊天仍走 SQLite 时，只有明确做单域验证才设 `1` |
 | `EAB_BACKENDS_STRICT` | `1` 时外部后端连不上直接启动失败，默认 `0` 降级 |
 | `EAB_UPDATE_REPO` | 更新检查仓库，默认 `Jydsh/EAB` |
 | `EAB_GITHUB_TOKEN` | 访问私有 Release 或提高 GitHub API 限额时使用 |
@@ -283,7 +292,7 @@ $env:EAB_POSTGRES_URL = "postgres://eab:密码@127.0.0.1:5432/eab"
 eab start
 ```
 
-数据连接是平台后端的实际读取来源：表中没有启用的 Redis/PG 时，不会因为环境变量里还留着旧连接串就去探测。保存、测试、删除连接后会自动热重连，不需要重启服务。外部服务连不上时默认降级继续启动；只有 `EAB_BACKENDS_STRICT=1` 才启动失败。**PostgreSQL 当前承接审计镜像和会话镜像，不替换 SQLite 主库**；审计列表/导出可通过 `EAB_AUDIT_READ` 切到 PG，会话列表可通过 `EAB_CHAT_READ` 切到 PG，镜像未追平或失败会自动回退 SQLite。首次接入 PG 时会自动把 SQLite 已有审计回填到镜像，不会出现“切过去是 0 条”。哈希链校验始终读 SQLite 权威链。Redis 当前用于钉钉 accessToken 共享缓存。完整矩阵、写入模型和排障见 [`docs/EAB可选后端插件与部署.md`](docs/EAB可选后端插件与部署.md)。
+数据连接是平台后端的实际读取来源：表中没有启用的 Redis/PG 时，不会因为环境变量里还留着旧连接串就去探测。保存、测试、删除连接后会自动热重连，不需要重启服务。外部服务连不上时默认降级继续启动；只有 `EAB_BACKENDS_STRICT=1` 才启动失败。**PostgreSQL 当前承接审计镜像与聊天/审计主表；会话写入支持 `EAB_CHAT_WRITE=shadow`（SQLite 主写，outbox 同时追平镜像与正式表）和 `EAB_CHAT_WRITE=postgres`（正式表主写）**；审计列表/导出可通过 `EAB_AUDIT_READ` 切到 PG，会话列表可通过 `EAB_CHAT_READ` 切到 PG，镜像未追平或失败会自动回退 SQLite。首次接入空 PG 时，`EAB_PG_AUTO_MIGRATE=1` 会自动执行 125 个 PG 迁移，建齐 125 张表并把聊天/审计表名归一化为运行时 `eab_*`；已有 `_migrations` 只补 pending，已有业务表但没有 `_migrations` 时只告警、不自动改表。也可以用 `EAB_PG_SCHEMA` 给每套 EAB 分配独立 schema；已有 legacy `public` 可用 `pnpm db:pg-promote -- --from public --to eab --execute` 一次性迁到空 schema。`pnpm db:pg-snapshot -- --schema eab` 可以把 SQLite 125 张业务表一次性 upsert 到已建好的 PG schema，并逐表校验行数与 checksum；`pnpm db:pg-normalize -- --schema eab` 用于手工回放迁移后对齐聊天表名并把 SQLite `REAL` 对应的 PG 单精度列提升为 `double precision`。`pnpm db:pg-plan-smoke -- --schema eab` 会在目标 schema 写入一份随机公司的临时计划、更新一步、读回并清理；`pnpm db:pg-trace-smoke -- --schema eab` 会写入一条临时 trace 和两个 span，读回统计后清理；`pnpm db:pg-work-task-smoke -- --schema eab` 会建临时公司/员工/会话，创建任务、启动 run、同步计划、改会话标题，并校验任务指针落在 `eab_chat_sessions` 后清理；`pnpm db:pg-job-smoke -- --schema eab` 会提交临时作业、跨实例抢占、回收过期租约、验证失败重试与 dead-letter、完成后回读并清理 `async_jobs`。`pnpm smoke:p6-nodes` 会在临时数据目录启动两个真实 api 进程，验证共享管理员口令、控制台 Cookie 跨节点验签、会话跨节点可读、杀掉一个节点后队列与会话仍保留、重启节点沿用同一口令。四者分别验证计划域、运行时 Trace、工作任务与异步作业在真实 PG 上的事务、表名、列类型、租约、重试和 BIGINT 返回。首次接入 PG 时会自动把 SQLite 已有审计回填到镜像，不会出现“切过去是 0 条”。哈希链校验始终读 SQLite 权威链。切会话主写前，先用 `pnpm chat:pg-backfill-formal -- --company c1` 把 SQLite 全量会话/消息回填到 PG 正式表，再用 `pnpm db:pg-reconcile -- --company c1 --schema eab --allow-pg-extra audit_logs` 确认 `drifted=0`；当前代码的 shadow 会通过 outbox 异步追平正式表，但切换瞬间仍有批次延迟，建议冻结写入后再回填并立即切 `postgres`，不要长时间停在切换中间态。Redis 当前用于钉钉 accessToken 共享缓存。完整矩阵、写入模型和排障见 [`docs/EAB可选后端插件与部署.md`](docs/EAB可选后端插件与部署.md)。业务表异步仓储已覆盖计划域、运行时 Trace、语音配置、工作任务与异步作业队列：`EAB_RELATIONAL_STORE=postgres` 时计划读写、trace/span、语音方案与音色锚点、任务/运行/事件/产物、作业提交/抢占/心跳/完成/重试/dead-letter 全部走 PG；权限审批与用户角色主数据仍在 SQLite，尚未迁完；本机开发保持默认 `sqlite`。工作任务已不再同步直连计划表，且与聊天仓储统一到 `eab_chat_sessions` / `eab_chat_messages`；启动保护要求关系仓储 PG 与聊天主库 PG 同时开启，聊天仍走 SQLite 时只允许用 `EAB_RELATIONAL_STORE_ALLOW_PARTIAL=1` 做单域验证。
 
 ### 可选：上网与内置浏览器
 
@@ -339,8 +348,8 @@ powershell -File .eab-dev\start-searxng.ps1
 
 EAB 的版本来自 GitHub Release：
 
-- Release tag：`v2026.12.01`
-- Release 资产：源码 zip（`EAB-2026.12.01.zip`）、Windows 安装包和 `desktop-release.json`。
+- Release tag：`v2026.12.03`
+- Release 资产：源码 zip（`EAB-2026.12.03.zip`）、Windows 安装包和 `desktop-release.json`。
 
 ### 两种更新方式
 

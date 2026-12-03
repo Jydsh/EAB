@@ -8,6 +8,7 @@ import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { rcedit } from 'rcedit'
+import { signFileIfConfigured } from './code-sign.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const packageRoot = path.resolve(here, '..')
@@ -51,9 +52,11 @@ async function main() {
     'file-version': pkg.version,
     'product-version': pkg.version,
   })
+  // 安装器只签外层 EXE；应用本体 EAB.exe 也要签，避免安装后启动仍提示未知发布者。
+  signFileIfConfigured(electronExe)
 
   // 2. 应用代码（只复制运行所需文件，不带 devDependencies）
-  for (const file of ['main.mjs', 'preload.cjs', 'local-files.mjs', 'setup.html', 'terminal-host.mjs']) {
+  for (const file of ['main.mjs', 'preload.cjs', 'local-files.mjs', 'setup.html', 'terminal-host.mjs', 'computer-control.ps1']) {
     await cp(path.join(packageRoot, file), path.join(appResources, file))
   }
 

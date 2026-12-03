@@ -387,7 +387,7 @@ describe('定时任务编辑、重新启用与物理删除', () => {
     expect(detached.sessionId).toBeNull()
   })
 
-  it('新建对话只在首次执行建会话，后续执行沿用同一个会话', () => {
+  it('新建对话只在首次执行建会话，后续执行沿用同一个会话', async () => {
     const db = testDb()
     const me = writableActor()
     const now = Date.now()
@@ -410,7 +410,7 @@ describe('定时任务编辑、重新启用与物理删除', () => {
     const row = db.prepare('SELECT * FROM user_schedules WHERE id = ?').get(created.id) as unknown as ScheduleRow
     expect(row.session_id).toBeNull()
 
-    const first = bindScheduleSession(db, row, '', () => {
+    const first = await bindScheduleSession(db, row, '', () => {
       throw new Error('网页任务不应创建钉钉会话')
     })
     expect(first).toMatch(/^chat_/)
@@ -418,7 +418,7 @@ describe('定时任务编辑、重新启用与物理删除', () => {
     expect(afterFirst.session_id).toBe(first)
     expect(db.prepare("SELECT COUNT(*) AS count FROM chat_sessions WHERE company_id = 'c1' AND source = 'schedule'").get()).toEqual({ count: 1 })
 
-    const second = bindScheduleSession(db, afterFirst, '', () => {
+    const second = await bindScheduleSession(db, afterFirst, '', () => {
       throw new Error('网页任务不应创建钉钉会话')
     })
     expect(second).toBe(first)

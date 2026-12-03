@@ -36,6 +36,13 @@ import {
   createAttachmentObjectStore,
   type AttachmentObjectStore,
 } from '../object-storage.js'
+import { createS3StoragePool } from '../backends/s3-storage-pool.js'
+import { LocalStoragePool, type StoragePool } from '../backends/storage-pool.js'
+import {
+  WorkspaceStorageCache,
+  workspaceStorageCacheOf,
+} from '../backends/workspace-storage-cache.js'
+import { reconcileWorkspaceStorage } from '../backends/workspace-storage-reconcile.js'
 import { publishChatEvent, type WorkspaceChangeReason } from '../chat-events.js'
 import { sendDingTalkFileToUser } from '../dingtalk-outbound.js'
 import {
@@ -147,6 +154,34 @@ export function attachmentObjectStoreOf(deps: ServerDeps): AttachmentObjectStore
   return store
 }
 
+const workspaceCacheStore = new WeakMap<object, WorkspaceStorageCache | null>()
+
+/**
+ * 工作区对象镜像。
+ * 优先使用运行时已选好的 StoragePool；测试或未初始化运行时按 EAB_S3_* 懒创建。
+ * 纯本地部署返回 null，工作区行为与 P3b 前完全一致。
+ */
+export function workspaceStorageCacheFor(
+  deps: ServerDeps,
+  onError?: (error: unknown, context: string) => void,
+): WorkspaceStorageCache | null {
+  const existing = workspaceCacheStore.get(deps)
+  if (existing !== undefined) return existing
+  const pool = workspaceStoragePoolFor(deps)
+  const cache = workspaceStorageCacheOf(pool, workspaceRootOf(deps), onError)
+  workspaceCacheStore.set(deps, cache)
+  return cache
+}
+
+/** 运行时已装配的 StoragePool；测试或未初始化运行时按环境变量懒创建本地/S3。 */
+export function workspaceStoragePoolFor(deps: ServerDeps): StoragePool {
+  return (
+    deps.backends?.storagePool ??
+    createS3StoragePool(deps.config.objectStorage) ??
+    new LocalStoragePool({ root: () => workspaceRootOf(deps) })
+  )
+}
+
 function rootOf(deps: ServerDeps): string {
   return workspaceRootOf(deps)
 }
@@ -207,6 +242,7 @@ export function renameUserWorkspaceFile(
     if (duplicate || existsSync(to)) throw new EabError(EC.VALIDATION, '同名文件已存在')
     mkdirSync(dirname(to), { recursive: true })
     renameSync(from, to)
+    workspaceStorageCacheFor(deps)?.moveSoon(from, to)
   }
   deps.db
     .prepare('UPDATE workspace_files SET rel_path = ?, name = ?, storage_path = ?, updated_at = ? WHERE id = ?')
@@ -214,6 +250,112 @@ export function renameUserWorkspaceFile(
   const updated = deps.db.prepare('SELECT * FROM workspace_files WHERE id = ?').get(row.id) as unknown as FileRow
   publishWorkspaceFilesChanged(row.company_id, row.owner_user_id, 'renamed', [row.id])
   return { file: publicFile(updated), row: updated, from: row.rel_path, to: next }
+}
+
+/**
+ * 复制一份文件到当前用户个人云空间。
+ * 源文件只读：本人文件或已共享给本人的部门/公司文件都可以复制；
+ * 目标始终是个人空间，走个人/公司配额，并镜像到 StoragePool。
+ */
+export async function copyUserWorkspaceFile(
+  deps: ServerDeps,
+  actor: RequestActor,
+  fileId: string,
+  input: { parentPath?: string } = {},
+): Promise<SavedWorkspaceFile> {
+  requireEnabled(actor)
+  const row = deps.db
+    .prepare('SELECT * FROM workspace_files WHERE id = ? AND company_id = ? AND deleted_at IS NULL')
+    .get(fileId, actor.subject.companyId) as unknown as FileRow | undefined
+  if (!row) throw new EabError(EC.NOT_FOUND, '文件不存在')
+  if (row.owner_user_id !== actor.subject.userId && !isShared(deps, row, actor)) {
+    throw new EabError(EC.FORBIDDEN, '没有该文件的访问权限')
+  }
+
+  const policy = resolveUserWorkspaceQuota(deps.db, actor.subject.companyId, actor.subject.userId)
+  const source = diskPathOf(deps, row)
+  const cache = workspaceStorageCacheFor(deps)
+  await cache?.ensurePath(source)
+  if (!existsSync(source)) throw new EabError(EC.NOT_FOUND, '原文件内容已不在磁盘')
+  // 以磁盘真实大小为准，避免跨节点或历史元数据 size 偏小导致配额少算。
+  const size = statSync(source).size
+  if (size > policy.fileLimitBytes) {
+    throw new EabError(EC.VALIDATION, `文件超过单文件上限（${formatQuotaBytes(policy.fileLimitBytes)}）`)
+  }
+  const userQuota = ensureQuota(deps, actor.subject.companyId, 'user', actor.subject.userId, policy.limitBytes)
+  const companyQuota = ensureQuota(deps, actor.subject.companyId, 'company', actor.subject.companyId, companyQuotaBytes(deps))
+  if (userQuota.used + size > userQuota.limit) {
+    throw new EabError(EC.VALIDATION, `复制后超出个人配额（剩余 ${formatQuotaBytes(userQuota.limit - userQuota.used)}）`)
+  }
+  if (companyQuota.used + size > companyQuota.limit) {
+    throw new EabError(EC.VALIDATION, '复制后超出公司空间配额')
+  }
+
+  const parentPath = input.parentPath ? normalizeRelativePath(input.parentPath) : ''
+  const dir = scopeDir(deps, actor.subject.companyId, 'user', actor.subject.userId)
+  const targetDir = parentPath ? safeJoin(dir, parentPath) : dir
+  const sourceName = basename(row.name || row.rel_path)
+  let finalName = sourceName
+  for (let index = 1; ; index += 1) {
+    const finalRelPath = parentPath ? `${parentPath}/${finalName}` : finalName
+    const duplicate = deps.db
+      .prepare(
+        `SELECT id FROM workspace_files
+          WHERE company_id = ? AND scope_type = 'user' AND scope_id = ? AND rel_path = ? AND deleted_at IS NULL`,
+      )
+      .get(actor.subject.companyId, actor.subject.userId, finalRelPath) as { id: string } | undefined
+    if (!duplicate && !existsSync(safeJoin(dir, finalRelPath))) break
+    const ext = extname(sourceName)
+    const stem = ext ? sourceName.slice(0, -ext.length) : sourceName
+    finalName = `${stem} (${index})${ext}`
+  }
+
+  const finalRelPath = parentPath ? `${parentPath}/${finalName}` : finalName
+  const target = safeJoin(dir, finalRelPath)
+  if (!existsSync(targetDir)) mkdirSync(targetDir, { recursive: true })
+  copyFileSync(source, target)
+  try {
+    await cache?.pushPath(target, row.mime ?? undefined)
+  } catch (error) {
+    if (deps.config.objectStorage?.required) {
+      rmSync(target, { force: true })
+      throw new EabError(EC.UPSTREAM, '工作区对象存储写入失败，本次复制已回滚', { cause: error })
+    }
+    // 非强制模式保留本地副本，后续对账会补推对象。
+  }
+
+  const now = Date.now()
+  const id = ulid()
+  deps.db
+    .prepare(
+      `INSERT INTO workspace_files
+         (id, company_id, scope_type, scope_id, owner_user_id, rel_path, name, size, mime, storage_path, created_at, updated_at)
+       VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      id,
+      actor.subject.companyId,
+      actor.subject.userId,
+      actor.subject.userId,
+      finalRelPath,
+      finalName,
+      size,
+      row.mime ?? null,
+      target,
+      now,
+      now,
+    )
+  addUsage(deps, actor.subject.companyId, 'user', actor.subject.userId, size)
+  addUsage(deps, actor.subject.companyId, 'company', actor.subject.companyId, size)
+  publishWorkspaceFilesChanged(actor.subject.companyId, actor.subject.userId, 'created', [id])
+  return {
+    id,
+    name: finalName,
+    relPath: finalRelPath,
+    size,
+    mime: row.mime ?? null,
+    root: dir,
+  }
 }
 
 /**
@@ -253,6 +395,7 @@ export function deleteUserWorkspaceFile(
     if (existsSync(recycled)) rmSync(recycled, { force: true })
     renameSync(from, recycled)
   }
+  workspaceStorageCacheFor(deps)?.moveSoon(from, recycled)
   deps.db
     .prepare('UPDATE workspace_files SET deleted_at = ?, recycled_path = ? WHERE id = ?')
     .run(Date.now(), recycled, row.id)
@@ -471,6 +614,7 @@ export function createUserWorkspaceFolder(
   const placeholderPath = join(folderDir, '.gitkeep')
   const placeholderRel = `${folderPath}/.gitkeep`
   writeFileSync(placeholderPath, '')
+  workspaceStorageCacheFor(deps)?.pushSoon(placeholderPath, 'text/plain')
   const now = Date.now()
   const id = ulid()
   deps.db
@@ -618,6 +762,9 @@ export function renameUserWorkspaceFolder(
   }
 
   publishWorkspaceFilesChanged(actor.subject.companyId, actor.subject.userId, 'renamed', rows.map((row) => row.id))
+  const workspaceCache = workspaceStorageCacheFor(deps)
+  if (movedTree) workspaceCache?.movePrefixSoon(sourceDir, targetDir)
+  else for (const item of moved) workspaceCache?.moveSoon(item.from, item.to)
   return {
     from,
     to,
@@ -692,6 +839,8 @@ export function deleteUserWorkspaceFolder(
     }
     throw error
   }
+  const workspaceCache = workspaceStorageCacheFor(deps)
+  for (const item of moves) workspaceCache?.moveSoon(item.from, item.to)
 
   for (const row of rows) dropChatAttachmentObject(deps, row)
   publishWorkspaceFilesChanged(actor.subject.companyId, actor.subject.userId, 'deleted', rows.map((row) => row.id))
@@ -701,6 +850,10 @@ export function deleteUserWorkspaceFolder(
     fileCount: rows.filter((row) => row.name !== '.gitkeep').length,
     fileIds: rows.map((row) => row.id),
   }
+}
+
+function companyQuotaBytes(deps: ServerDeps): number {
+  return deps.config.workspaceCompanyQuotaBytes ?? DEFAULT_COMPANY_QUOTA
 }
 
 function ensureQuota(
@@ -806,6 +959,7 @@ function snapshotWorkspaceVersion(
   mkdirSync(dir, { recursive: true })
   const storagePath = join(dir, `${row.updated_at}-${id}${versionExtOf(row.name)}`)
   copyFileSync(sourcePath, storagePath)
+  workspaceStorageCacheFor(deps)?.pushSoon(storagePath)
   const now = Date.now()
   try {
     deps.db
@@ -844,6 +998,7 @@ function snapshotWorkspaceVersion(
   for (const item of expired) {
     deps.db.prepare('DELETE FROM workspace_file_versions WHERE id = ?').run(item.id)
     rmSync(item.storage_path, { force: true })
+    workspaceStorageCacheFor(deps)?.deleteSoon(item.storage_path)
   }
 
   return deps.db
@@ -908,6 +1063,24 @@ export function createWorkspaceFileSnapshot(
     createdBy: actor.subject.userId,
   })
   return { ...versionListRow(version), created: !existed }
+}
+
+/** 版本快照的本地副本缺失时从对象存储回填；只按元数据里的路径回源。 */
+export async function ensureWorkspaceVersionCached(
+  deps: ServerDeps,
+  companyId: string,
+  fileId: string,
+  versionId: string,
+): Promise<void> {
+  const version = deps.db
+    .prepare(
+      `SELECT storage_path FROM workspace_file_versions
+        WHERE id = ? AND company_id = ? AND file_id = ? LIMIT 1`,
+    )
+    .get(versionId, companyId, fileId) as { storage_path?: string } | undefined
+  if (version?.storage_path) {
+    await workspaceStorageCacheFor(deps)?.ensurePath(version.storage_path)
+  }
 }
 
 export function readWorkspaceFileVersion(
@@ -1534,6 +1707,22 @@ export function readUserWorkspaceFile(
   }
 }
 
+/** 异步读：本地缓存缺失时先从对象存储回填，再走同步读取。 */
+export async function readUserWorkspaceFileAsync(
+  deps: ServerDeps,
+  actor: RequestActor,
+  fileId: string,
+): Promise<WorkspaceFileContent> {
+  const row = deps.db
+    .prepare('SELECT * FROM workspace_files WHERE id = ? AND company_id = ? AND deleted_at IS NULL')
+    .get(fileId, actor.subject.companyId) as unknown as FileRow | undefined
+  if (row) {
+    const path = diskPathOf(deps, row)
+    await workspaceStorageCacheFor(deps)?.ensurePath(path)
+  }
+  return readUserWorkspaceFile(deps, actor, fileId)
+}
+
 const OFFICE_TOKEN_TTL_SEC = 12 * 60 * 60
 const OFFICE_PLUGIN_TOKEN_TTL_SEC = 10 * 60
 
@@ -1598,6 +1787,7 @@ export async function readChatAttachmentFile(
     throw new EabError(EC.FORBIDDEN, '只能引用本人云空间里的附件')
   }
   const path = diskPathOf(deps, row)
+  await workspaceStorageCacheFor(deps)?.ensurePath(path)
   let buffer: Buffer | null = null
   if (existsSync(path)) {
     buffer = readFileSync(path)
@@ -1959,6 +2149,47 @@ function officeContentUrl(deps: ServerDeps, row: FileRow, userId: string, mode: 
   return officeInternalUrl(deps, `/api/workspace/office/${encodeURIComponent(row.id)}/content/${token}`)
 }
 
+/**
+ * OnlyOffice 取文件优先走对象存储预签名 URL：文档服务直接读 S3，不再回源到
+ * 某个 API 节点。签名失败或对象不存在时退回原来的短期令牌内容路由。
+ */
+function officePresignedReachable(deps: ServerDeps): boolean {
+  const storage = deps.config.objectStorage
+  if (!storage) return false
+  if (storage.publicEndpoint) return true
+  try {
+    const host = new URL(storage.endpoint).hostname.toLowerCase()
+    // 容器里的 127.0.0.1/localhost 指向容器自身，DocumentServer 取不到宿主 MinIO。
+    return !['localhost', '127.0.0.1', '::1', '0.0.0.0'].includes(host)
+  } catch {
+    return false
+  }
+}
+
+async function officeContentUrlAsync(
+  deps: ServerDeps,
+  row: FileRow,
+  userId: string,
+  mode: OfficeMode,
+  onError?: (error: unknown) => void,
+): Promise<{ url: string; source: 'presigned' | 'api' }> {
+  const cache = workspaceStorageCacheFor(deps)
+  if (cache?.enabled && cache.pool.supportsPresign && officePresignedReachable(deps)) {
+    try {
+      const signed = await cache.presignPath(diskPathOf(deps, row), {
+        method: 'GET',
+        // 与 OnlyOffice 内容令牌同寿命；编辑会话隔几小时重连也能重新取到文件。
+        expiresInSec: OFFICE_TOKEN_TTL_SEC,
+        contentType: row.mime ?? undefined,
+      })
+      if (signed) return { url: signed.url, source: 'presigned' }
+    } catch (error) {
+      onError?.(error)
+    }
+  }
+  return { url: officeContentUrl(deps, row, userId, mode), source: 'api' }
+}
+
 function officeCallbackUrl(deps: ServerDeps, row: FileRow, userId: string, mode: OfficeMode): string {
   // 每次打开编辑器生成新的会话标识；同一编辑器 status=2 后紧跟 status=6 时仍可保存，
   // 但另一个停留在旧版本的编辑器会被版本冲突拦截。
@@ -2039,13 +2270,13 @@ async function downloadOnlyOfficeFile(deps: ServerDeps, rawUrl: string): Promise
  * OnlyOffice 保存回调写回当前文件。
  * 仍走用户配额和公司配额；共享文件只读，不进入这里。
  */
-function saveOfficeFileContent(
+async function saveOfficeFileContent(
   deps: ServerDeps,
   req: FastifyRequest,
   payload: OfficeTokenPayload,
   row: FileRow,
   buffer: Buffer,
-): void {
+): Promise<void> {
   if (row.owner_user_id !== payload.userId) {
     throw new EabError(EC.FORBIDDEN, '只有文件本人可以保存编辑内容')
   }
@@ -2082,7 +2313,7 @@ function saveOfficeFileContent(
   }
   const delta = buffer.length - row.size
   const userQuota = ensureQuota(deps, row.company_id, 'user', row.owner_user_id, policy.limitBytes)
-  const companyQuota = ensureQuota(deps, row.company_id, 'company', row.company_id, DEFAULT_COMPANY_QUOTA)
+  const companyQuota = ensureQuota(deps, row.company_id, 'company', row.company_id, companyQuotaBytes(deps))
   if (delta > 0 && userQuota.used + delta > userQuota.limit) {
     throw new EabError(EC.VALIDATION, `保存后超出个人配额（剩余 ${formatQuotaBytes(userQuota.limit - userQuota.used)}）`)
   }
@@ -2099,6 +2330,7 @@ function saveOfficeFileContent(
     createdBy: row.owner_user_id,
   })
   writeFileSync(path, buffer)
+  await workspaceStorageCacheFor(deps)?.pushPath(path, row.mime ?? undefined)
   const now = Date.now()
   deps.db
     .prepare('UPDATE workspace_files SET size = ?, storage_path = ?, updated_at = ? WHERE id = ?')
@@ -2195,7 +2427,7 @@ export function editUserWorkspaceFile(
   }
   const delta = buffer.length - row.size
   const userQuota = ensureQuota(deps, row.company_id, 'user', row.owner_user_id, policy.limitBytes)
-  const companyQuota = ensureQuota(deps, row.company_id, 'company', row.company_id, DEFAULT_COMPANY_QUOTA)
+  const companyQuota = ensureQuota(deps, row.company_id, 'company', row.company_id, companyQuotaBytes(deps))
   if (delta > 0 && userQuota.used + delta > userQuota.limit) {
     throw new EabError(EC.VALIDATION, `保存后超出个人配额（剩余 ${formatQuotaBytes(userQuota.limit - userQuota.used)}）`)
   }
@@ -2215,6 +2447,7 @@ export function editUserWorkspaceFile(
     createdBy: actor.subject.userId,
   })
   writeFileSync(path, buffer)
+  workspaceStorageCacheFor(deps)?.pushSoon(path, row.mime ?? undefined)
   const now = Date.now()
   deps.db
     .prepare('UPDATE workspace_files SET size = ?, storage_path = ?, updated_at = ? WHERE id = ?')
@@ -2281,7 +2514,7 @@ export function saveUserWorkspaceFile(
   }
 
   const dir = scopeDir(deps, actor.subject.companyId, 'user', actor.subject.userId)
-  const companyQuota = ensureQuota(deps, actor.subject.companyId, 'company', actor.subject.companyId, DEFAULT_COMPANY_QUOTA)
+  const companyQuota = ensureQuota(deps, actor.subject.companyId, 'company', actor.subject.companyId, companyQuotaBytes(deps))
   if (companyQuota.used + buffer.length > companyQuota.limit) {
     throw new EabError(
       EC.VALIDATION,
@@ -2313,6 +2546,7 @@ export function saveUserWorkspaceFile(
   const target = safeJoin(dir, finalRelPath)
   if (!existsSync(dirname(target))) mkdirSync(dirname(target), { recursive: true })
   writeFileSync(target, buffer)
+  workspaceStorageCacheFor(deps)?.pushSoon(target, input.mime ?? undefined)
   const now = Date.now()
   const id = ulid()
   deps.db
@@ -2375,10 +2609,11 @@ export async function exportWorkspaceFileToPdf(
     throw new EabError(EC.FORBIDDEN, '没有该文件的访问权限')
   }
   if (!officeDocumentType(row.name, row.mime)) throw new EabError(EC.VALIDATION, '这个文件不是可导出的 Office 文档')
+  const content = await officeContentUrlAsync(deps, row, actor.subject.userId, 'view')
   const buffer = await convertOfficeDocumentToPdf({
     url: officeRuntime(deps).url,
     secret: officeRuntime(deps).jwtSecret,
-    fileUrl: officeContentUrl(deps, row, actor.subject.userId, 'view'),
+    fileUrl: content.url,
     fileType: officeFileType(row.name),
     title: row.name,
     key: officeDocumentKey(row.id, row.updated_at),
@@ -2387,6 +2622,66 @@ export async function exportWorkspaceFileToPdf(
 }
 
 export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps): void {
+  const workspaceCache = workspaceStorageCacheFor(deps, (error, context) => {
+    app.log.warn({ err: error, context }, 'workspace storage cache background task failed')
+  })
+  if (workspaceCache?.enabled) {
+    // 启动先对账一次，之后每 15 秒补齐另一 API 节点的写入；定时器 unref，不阻塞进程退出。
+    void workspaceCache.syncOnce().catch((error) => {
+      app.log.warn({ err: error }, 'workspace storage initial sync failed')
+    })
+    const timer = setInterval(() => {
+      void workspaceCache.syncOnce().catch((error) => {
+        app.log.warn({ err: error }, 'workspace storage periodic sync failed')
+      })
+    }, 15_000)
+    timer.unref?.()
+    app.addHook('onClose', async () => {
+      clearInterval(timer)
+      await workspaceCache.close()
+    })
+  }
+
+  const reconcileIntervalMs = deps.config.workspaceReconcileIntervalMs ?? 0
+  if (reconcileIntervalMs > 0) {
+    let periodic: NodeJS.Timeout | undefined
+    const run = () => {
+      void reconcileWorkspaceStorage({
+        db: deps.db,
+        pool: workspaceStoragePoolFor(deps),
+        root: workspaceRootOf(deps),
+        companyId: deps.companyId,
+        companyLimitBytes: companyQuotaBytes(deps),
+        sampleLimit: 5,
+      })
+        .then((report) => {
+          app.log.info(
+            {
+              objects: report.objectCount,
+              missing: report.missingObjects,
+              mismatched: report.sizeMismatches,
+              orphan: report.orphanObjects,
+              overLimit: report.company.overLimit,
+            },
+            'workspace storage reconcile completed',
+          )
+        })
+        .catch((error) => {
+          app.log.warn({ err: error }, 'workspace storage reconcile failed')
+        })
+    }
+    const initial = setTimeout(() => {
+      run()
+      periodic = setInterval(run, reconcileIntervalMs)
+      periodic.unref?.()
+    }, Math.min(60_000, reconcileIntervalMs))
+    initial.unref?.()
+    app.addHook('onClose', async () => {
+      clearTimeout(initial)
+      if (periodic) clearInterval(periodic)
+    })
+  }
+
   app.get('/api/workspace/files', async (req) => {
     const actor = resolveActor(deps.db, deps.config, req)
     requireEnabled(actor)
@@ -2421,7 +2716,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
     requireScope(actor.subject, SC.WORKSPACE_READ)
     const policy = resolveUserWorkspaceQuota(deps.db, actor.subject.companyId, actor.subject.userId)
     const user = ensureQuota(deps, actor.subject.companyId, 'user', actor.subject.userId, policy.limitBytes)
-    const company = ensureQuota(deps, actor.subject.companyId, 'company', actor.subject.companyId, DEFAULT_COMPANY_QUOTA)
+    const company = ensureQuota(deps, actor.subject.companyId, 'company', actor.subject.companyId, companyQuotaBytes(deps))
     const capacity = workspaceCapacity(user.limit, user.used)
     return ok({
       user: {
@@ -2476,6 +2771,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
       })
     }
     const path = diskPathOf(deps, row)
+    await workspaceStorageCacheFor(deps)?.ensurePath(path)
     if (!existsSync(path)) throw new EabError(EC.NOT_FOUND, '文件内容已不在磁盘（可能被清理）')
     const etag = `"${row.updated_at}-${row.size}"`
     reply
@@ -2538,6 +2834,9 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
         documentType === 'word' || documentType === 'cell' || documentType === 'slide'
           ? officePluginConfigUrl(req, deps, row, actor.subject.userId, mode)
           : undefined
+      const content = await officeContentUrlAsync(deps, row, actor.subject.userId, mode, (error) => {
+        req.log.warn({ err: error, fileId: row.id }, 'onlyoffice presigned content url failed')
+      })
       const config = buildOfficeEditorConfig({
         fileId: row.id,
         fileName: row.name,
@@ -2546,17 +2845,18 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
         userId: actor.subject.userId,
         userName: actor.person?.name || actor.subject.userId,
         mode,
-        contentUrl: officeContentUrl(deps, row, actor.subject.userId, mode),
+        contentUrl: content.url,
         callbackUrl: officeCallbackUrl(deps, row, actor.subject.userId, mode),
         pluginConfigUrl,
         secret: officeRuntime(deps).jwtSecret,
       })
-      audit(deps, req, 'workspace.file.office_open', row, { mode })
+      audit(deps, req, 'workspace.file.office_open', row, { mode, contentUrlSource: content.source })
       return ok({
         configured: true,
         scriptUrl: officeScriptUrl(officeRuntime(deps).url),
         config,
         mode,
+        contentUrlSource: content.source,
       })
     },
   )
@@ -2767,6 +3067,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
       const row = officeRowOf(deps, payload.companyId, payload.fileId)
       if (!row) throw new EabError(EC.NOT_FOUND, '文件不存在')
       const path = diskPathOf(deps, row)
+      await workspaceStorageCacheFor(deps)?.ensurePath(path)
       if (!existsSync(path)) throw new EabError(EC.NOT_FOUND, '文件内容已不在磁盘（可能被清理）')
       const encoded = encodeURIComponent(row.name)
       reply
@@ -2817,7 +3118,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
       }
       if (!req.body?.url) return reply.send({ error: 1 })
       const buffer = await downloadOnlyOfficeFile(deps, req.body.url)
-      saveOfficeFileContent(deps, req, payload, row, buffer)
+      await saveOfficeFileContent(deps, req, payload, row, buffer)
       return reply.send({ error: 0 })
     } catch (error) {
       req.log.error({ err: error }, 'onlyoffice callback failed')
@@ -2856,7 +3157,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
     if (isChatAttachmentRelPath(relPath)) {
       inspectChatAttachment({ filename: basename(relPath), mime: body.mime, buffer })
     }
-    const companyQuota = ensureQuota(deps, actor.subject.companyId, 'company', actor.subject.companyId, DEFAULT_COMPANY_QUOTA)
+    const companyQuota = ensureQuota(deps, actor.subject.companyId, 'company', actor.subject.companyId, companyQuotaBytes(deps))
     if (companyQuota.used + buffer.length > companyQuota.limit) {
       throw new EabError(EC.VALIDATION, `公司空间不足：已用 ${(companyQuota.used / 1024 / 1024).toFixed(1)} MB / ${(companyQuota.limit / 1024 / 1024).toFixed(0)} MB`)
     }
@@ -2895,6 +3196,27 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
       : null
     const previousBuffer = existing && existsSync(target) ? readFileSync(target) : null
     writeFileSync(target, buffer)
+    const workspaceCache = workspaceStorageCacheFor(deps, (error, context) => {
+      req.log.warn({ err: error, context, fileId: existing?.id }, 'workspace storage mirror failed')
+    })
+    let workspaceObjectStorage: { driver: 's3'; key: string; status: 'stored' | 'failed' } | undefined
+    if (workspaceCache?.enabled) {
+      try {
+        const info = await workspaceCache.pushPath(target, body.mime)
+        if (info) workspaceObjectStorage = { driver: 's3', key: info.key, status: 'stored' }
+      } catch (error) {
+        if (deps.config.objectStorage?.required) {
+          if (previousBuffer) writeFileSync(target, previousBuffer)
+          else rmSync(target, { force: true })
+          throw new EabError(EC.UPSTREAM, '工作区对象存储写入失败，本次上传已回滚', {
+            hint: '请检查 S3/MinIO 地址、桶名和密钥；也可以暂时删除 EAB_S3_ENDPOINT 只用本地磁盘。',
+            cause: error,
+          })
+        }
+        req.log.warn({ err: error, fileId: existing?.id }, 'workspace object storage mirror failed')
+        workspaceObjectStorage = { driver: 's3', key: workspaceCache.keyOfPath(target), status: 'failed' }
+      }
+    }
     const now = Date.now()
     const id = existing?.id ?? ulid()
     let objectStorage: { driver: 's3'; bucket: string; key: string; status: 'stored' | 'failed' } | undefined
@@ -2955,9 +3277,14 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
         }
         : {}),
       ...(objectStorage ? { objectStorage } : {}),
+      ...(workspaceObjectStorage ? { workspaceObjectStorage } : {}),
     })
     publishWorkspaceFilesChanged(actor.subject.companyId, actor.subject.userId, existing ? 'updated' : 'created', [id])
-    return ok({ ...publicFile(row), ...(objectStorage ? { objectStorage } : {}) })
+    return ok({
+      ...publicFile(row),
+      ...(objectStorage ? { objectStorage } : {}),
+      ...(workspaceObjectStorage ? { workspaceObjectStorage } : {}),
+    })
   })
 
   app.get<{ Params: { id: string } }>('/api/workspace/files/:id', async (req) => {
@@ -3006,6 +3333,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
     async (req, reply) => {
       const actor = resolveActor(deps.db, deps.config, req)
       requireScope(actor.subject, SC.WORKSPACE_READ)
+      await ensureWorkspaceVersionCached(deps, actor.subject.companyId, req.params.id, req.params.versionId)
       const { row, version, buffer } = readWorkspaceFileVersion(deps, actor, req.params.id, req.params.versionId)
       appendAudit(deps.db, {
         companyId: actor.subject.companyId,
@@ -3034,6 +3362,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
     async (req) => {
       const actor = resolveActor(deps.db, deps.config, req)
       requireScope(actor.subject, SC.WORKSPACE_WRITE)
+      await ensureWorkspaceVersionCached(deps, actor.subject.companyId, req.params.id, req.params.versionId)
       const result = restoreWorkspaceFileVersion(deps, actor, req.params.id, req.params.versionId)
       appendAudit(deps.db, {
         companyId: actor.subject.companyId,
@@ -3202,6 +3531,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
     if (!row) throw new EabError(EC.NOT_FOUND, '文件不存在')
     if (row.owner_user_id !== actor.subject.userId && !isShared(deps, row, actor)) throw new EabError(EC.FORBIDDEN, '没有该文件的访问权限')
     const path = diskPathOf(deps, row)
+    await workspaceStorageCacheFor(deps)?.ensurePath(path)
     if (!existsSync(path)) throw new EabError(EC.NOT_FOUND, '文件内容已不在磁盘（可能被清理）')
     audit(deps, req, 'workspace.file.download', row, { relPath: row.rel_path })
     const mime = row.mime || 'application/octet-stream'
@@ -3213,7 +3543,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
   app.post<{ Params: { id: string } }>('/api/workspace/files/:id/send-dingtalk', async (req) => {
     const actor = resolveActor(deps.db, deps.config, req)
     requireScope(actor.subject, SC.WORKSPACE_READ)
-    const content = readUserWorkspaceFile(deps, actor, req.params.id)
+    const content = await readUserWorkspaceFileAsync(deps, actor, req.params.id)
     const sent = await sendDingTalkFileToUser(deps, {
       companyId: actor.subject.companyId,
       userId: actor.subject.userId,
@@ -3319,6 +3649,34 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
     audit(deps, req, 'workspace.file.rename', renamed.row, { from: renamed.from, to: renamed.to })
     return ok(renamed.file)
   })
+
+  app.post<{ Params: { id: string }; Body: { parentPath?: string } }>(
+    '/api/workspace/files/:id/copy',
+    async (req) => {
+      const actor = resolveActor(deps.db, deps.config, req)
+      requireEnabled(actor)
+      requireScope(actor.subject, SC.WORKSPACE_WRITE)
+      const copied = await copyUserWorkspaceFile(deps, actor, req.params.id, {
+        parentPath: req.body?.parentPath,
+      })
+      const source = deps.db
+        .prepare('SELECT * FROM workspace_files WHERE id = ? AND company_id = ? AND deleted_at IS NULL')
+        .get(req.params.id, actor.subject.companyId) as unknown as FileRow | undefined
+      audit(deps, req, 'workspace.file.copy', source ?? null, {
+        sourceFileId: req.params.id,
+        targetFileId: copied.id,
+        targetRelPath: copied.relPath,
+        size: copied.size,
+      })
+      return ok({
+        id: copied.id,
+        name: copied.name,
+        relPath: copied.relPath,
+        size: copied.size,
+        mime: copied.mime,
+      })
+    },
+  )
 
   app.delete<{ Params: { id: string } }>('/api/workspace/files/:id', async (req) => {
     const actor = resolveActor(deps.db, deps.config, req)

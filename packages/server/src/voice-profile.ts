@@ -8,10 +8,12 @@
  *   说话人，因此跨请求一致性由 voice-anchor 的参考音频克隆保证，单次合成不再承担该职责；
  * - 网页和钉钉共用同一份配置，不做渠道分叉；
  * - 不采集本人录音，也不做声纹克隆。
+ *
+ * 数据访问统一走 `RelationalStore`，SQLite 与 PostgreSQL 共用同一套 SQL。
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { EC, EabError } from '@eab/domain'
-import type { Db } from '@eab/storage'
+import type { RelationalStore } from './backends/relational-store.js'
 
 export const DEFAULT_VOICE = 'S0'
 export const DEFAULT_VOICE_ID = 'default'
@@ -56,7 +58,7 @@ export interface VoicePresetInput {
 
 interface VoiceProfileRow {
   active_voice_id?: string | null
-  enabled?: number | null
+  enabled?: number | boolean | null
   speech_mode?: string | null
 }
 
@@ -64,8 +66,8 @@ interface VoicePresetRow {
   id: string
   name: string
   instructions: string
-  created_at: number
-  updated_at: number
+  created_at: number | string
+  updated_at: number | string
 }
 
 /** 播报时机只认两个值；库里出现脏数据时回退到边生成边播。 */
@@ -104,84 +106,94 @@ function rowToPreset(row: VoicePresetRow): VoicePreset {
   }
 }
 
-export function listVoicePresets(db: Db, companyId: string, userId: string): VoicePreset[] {
-  const rows = db
-    .prepare(
-      `SELECT id, name, instructions, created_at, updated_at
-         FROM user_voice_presets
-        WHERE company_id = ? AND user_id = ?
-        ORDER BY updated_at DESC, created_at DESC`,
-    )
-    .all(companyId, userId) as unknown as VoicePresetRow[]
+export async function listVoicePresets(
+  store: RelationalStore,
+  companyId: string,
+  userId: string,
+): Promise<VoicePreset[]> {
+  const rows = await store.query<VoicePresetRow>(
+    `SELECT id, name, instructions, created_at, updated_at
+       FROM user_voice_presets
+      WHERE company_id = ? AND user_id = ?
+      ORDER BY updated_at DESC, created_at DESC`,
+    [companyId, userId],
+  )
   return rows.map(rowToPreset)
 }
 
-function getVoicePreset(db: Db, companyId: string, userId: string, id: string): VoicePreset | null {
+async function getVoicePreset(
+  store: RelationalStore,
+  companyId: string,
+  userId: string,
+  id: string,
+): Promise<VoicePreset | null> {
   if (!id || id === DEFAULT_VOICE_ID) return null
-  const row = db
-    .prepare(
-      `SELECT id, name, instructions, created_at, updated_at
-         FROM user_voice_presets
-        WHERE company_id = ? AND user_id = ? AND id = ?
-        LIMIT 1`,
-    )
-    .get(companyId, userId, id) as VoicePresetRow | undefined
-  return row ? rowToPreset(row) : null
+  const rows = await store.query<VoicePresetRow>(
+    `SELECT id, name, instructions, created_at, updated_at
+       FROM user_voice_presets
+      WHERE company_id = ? AND user_id = ? AND id = ?
+      LIMIT 1`,
+    [companyId, userId, id],
+  )
+  return rows[0] ? rowToPreset(rows[0]) : null
 }
 
-function uniqueName(
-  db: Db,
+async function uniqueName(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   requested: string,
   excludeId?: string,
-): string {
+): Promise<string> {
   const base = requested || '我的声音'
   for (let index = 1; index <= 50; index += 1) {
     const suffix = index === 1 ? '' : ` ${index}`
     const candidate = `${base.slice(0, MAX_VOICE_NAME - suffix.length)}${suffix}`
-    const exists = db
-      .prepare(
-        `SELECT 1 FROM user_voice_presets
-          WHERE company_id = ? AND user_id = ? AND lower(name) = lower(?)
-            AND id <> ?
-          LIMIT 1`,
-      )
-      .get(companyId, userId, candidate, excludeId ?? '') as unknown
-    if (!exists) return candidate
+    const exists = await store.query<{ n: number }>(
+      `SELECT 1 AS n FROM user_voice_presets
+        WHERE company_id = ? AND user_id = ? AND lower(name) = lower(?)
+          AND id <> ?
+        LIMIT 1`,
+      [companyId, userId, candidate, excludeId ?? ''],
+    )
+    if (exists.length === 0) return candidate
   }
   return `${base.slice(0, MAX_VOICE_NAME - 5)} ${randomUUID().slice(0, 4)}`
 }
 
 /** 只读当前员工配置；没有记录时返回系统默认，不自动插行。 */
-export function resolveVoiceProfile(db: Db, companyId: string, userId: string): VoiceProfile {
-  const row = db
-    .prepare(
-      `SELECT active_voice_id, enabled, speech_mode
-         FROM user_voice_profiles
-        WHERE company_id = ? AND user_id = ?
-        LIMIT 1`,
-    )
-    .get(companyId, userId) as VoiceProfileRow | undefined
+export async function resolveVoiceProfile(
+  store: RelationalStore,
+  companyId: string,
+  userId: string,
+): Promise<VoiceProfile> {
+  const rows = await store.query<VoiceProfileRow>(
+    `SELECT active_voice_id, enabled, speech_mode
+       FROM user_voice_profiles
+      WHERE company_id = ? AND user_id = ?
+      LIMIT 1`,
+    [companyId, userId],
+  )
+  const row = rows[0]
   const activeVoiceId = String(row?.active_voice_id || DEFAULT_VOICE_ID)
-  const preset = getVoicePreset(db, companyId, userId, activeVoiceId)
+  const preset = await getVoicePreset(store, companyId, userId, activeVoiceId)
   return {
     voice: DEFAULT_VOICE,
     activeVoiceId: preset ? activeVoiceId : DEFAULT_VOICE_ID,
     instructions: preset ? preset.instructions : DEFAULT_VOICE_INSTRUCTIONS,
-    enabled: row?.enabled == null ? DEFAULT_VOICE_ENABLED : Number(row.enabled) !== 0,
+    enabled: row?.enabled == null ? DEFAULT_VOICE_ENABLED : row.enabled === true || Number(row.enabled) !== 0,
     speechMode: normalizeSpeechMode(row?.speech_mode),
     seed: voiceSeedOf(companyId, userId),
   }
 }
 
-function writeProfile(
-  db: Db,
+async function writeProfile(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   input: { activeVoiceId: string; enabled: boolean },
-): void {
-  db.prepare(
+): Promise<void> {
+  await store.execute(
     `INSERT INTO user_voice_profiles (company_id, user_id, voice, instructions, enabled, active_voice_id, updated_at)
      VALUES (?, ?, ?, '', ?, ?, ?)
      ON CONFLICT(company_id, user_id) DO UPDATE SET
@@ -190,13 +202,14 @@ function writeProfile(
        enabled = excluded.enabled,
        active_voice_id = excluded.active_voice_id,
        updated_at = excluded.updated_at`,
-  ).run(
-    companyId,
-    userId,
-    DEFAULT_VOICE,
-    input.enabled ? 1 : 0,
-    input.activeVoiceId,
-    Date.now(),
+    [
+      companyId,
+      userId,
+      DEFAULT_VOICE,
+      input.enabled ? 1 : 0,
+      input.activeVoiceId,
+      Date.now(),
+    ],
   )
 }
 
@@ -204,91 +217,108 @@ function writeProfile(
  * 部分更新个人配置。未传字段沿用当前值。
  * activeVoiceId 只能是系统默认或当前员工已保存的声音方案。
  */
-export function saveVoiceProfile(
-  db: Db,
+export async function saveVoiceProfile(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   patch: VoiceProfilePatch,
-): VoiceProfile {
-  const current = resolveVoiceProfile(db, companyId, userId)
-  const activeVoiceId = patch.activeVoiceId === undefined ? current.activeVoiceId : String(patch.activeVoiceId).trim()
-  if (
-    activeVoiceId !== DEFAULT_VOICE_ID &&
-    !getVoicePreset(db, companyId, userId, activeVoiceId)
-  ) {
-    throw new EabError(EC.VALIDATION, '没有找到这个声音方案', { details: { activeVoiceId } })
-  }
-  const enabled = patch.enabled === undefined ? current.enabled : patch.enabled === true
-  const speechMode =
-    patch.speechMode === undefined ? current.speechMode : normalizeSpeechMode(patch.speechMode)
-  if (patch.speechMode !== undefined && speechMode !== patch.speechMode) {
-    throw new EabError(EC.VALIDATION, 'speechMode 只能是 stream 或 whole', {
-      details: { speechMode: patch.speechMode },
-    })
-  }
-  writeProfile(db, companyId, userId, { activeVoiceId, enabled })
-  if (speechMode !== current.speechMode || patch.speechMode !== undefined) {
-    db.prepare(
-      `UPDATE user_voice_profiles SET speech_mode = ? WHERE company_id = ? AND user_id = ?`,
-    ).run(speechMode, companyId, userId)
-  }
-  return resolveVoiceProfile(db, companyId, userId)
+): Promise<VoiceProfile> {
+  return store.transaction(async (tx) => {
+    const current = await resolveVoiceProfile(tx, companyId, userId)
+    const activeVoiceId = patch.activeVoiceId === undefined ? current.activeVoiceId : String(patch.activeVoiceId).trim()
+    if (
+      activeVoiceId !== DEFAULT_VOICE_ID &&
+      !(await getVoicePreset(tx, companyId, userId, activeVoiceId))
+    ) {
+      throw new EabError(EC.VALIDATION, '没有找到这个声音方案', { details: { activeVoiceId } })
+    }
+    const enabled = patch.enabled === undefined ? current.enabled : patch.enabled === true
+    const speechMode =
+      patch.speechMode === undefined ? current.speechMode : normalizeSpeechMode(patch.speechMode)
+    if (patch.speechMode !== undefined && speechMode !== patch.speechMode) {
+      throw new EabError(EC.VALIDATION, 'speechMode 只能是 stream 或 whole', {
+        details: { speechMode: patch.speechMode },
+      })
+    }
+    await writeProfile(tx, companyId, userId, { activeVoiceId, enabled })
+    if (speechMode !== current.speechMode || patch.speechMode !== undefined) {
+      await tx.execute(
+        `UPDATE user_voice_profiles SET speech_mode = ? WHERE company_id = ? AND user_id = ?`,
+        [speechMode, companyId, userId],
+      )
+    }
+    return resolveVoiceProfile(tx, companyId, userId)
+  })
 }
 
-export function createVoicePreset(
-  db: Db,
+export async function createVoicePreset(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   input: VoicePresetInput,
-): VoiceProfile {
+): Promise<VoiceProfile> {
   const now = Date.now()
-  const name = uniqueName(db, companyId, userId, cleanName(input.name))
   const instructions = requireInstructions(input.instructions)
-  const id = `vp_${randomUUID()}`
-  db.prepare(
-    `INSERT INTO user_voice_presets (id, company_id, user_id, name, instructions, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, companyId, userId, name, instructions, now, now)
-  const current = resolveVoiceProfile(db, companyId, userId)
-  writeProfile(db, companyId, userId, { activeVoiceId: id, enabled: current.enabled })
-  return resolveVoiceProfile(db, companyId, userId)
+  return store.transaction(async (tx) => {
+    const name = await uniqueName(tx, companyId, userId, cleanName(input.name))
+    const id = `vp_${randomUUID()}`
+    await tx.execute(
+      `INSERT INTO user_voice_presets (id, company_id, user_id, name, instructions, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [id, companyId, userId, name, instructions, now, now],
+    )
+    const current = await resolveVoiceProfile(tx, companyId, userId)
+    await writeProfile(tx, companyId, userId, { activeVoiceId: id, enabled: current.enabled })
+    return resolveVoiceProfile(tx, companyId, userId)
+  })
 }
 
-export function updateVoicePreset(
-  db: Db,
+export async function updateVoicePreset(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   id: string,
   input: VoicePresetInput,
-): VoiceProfile {
-  const current = getVoicePreset(db, companyId, userId, id)
-  if (!current) throw new EabError(EC.NOT_FOUND, '没有找到这个声音方案')
-  const now = Date.now()
-  const name =
-    input.name === undefined
-      ? current.name
-      : uniqueName(db, companyId, userId, cleanName(input.name), id)
-  const instructions =
-    input.instructions === undefined ? current.instructions : requireInstructions(input.instructions)
-  db.prepare(
-    `UPDATE user_voice_presets
-        SET name = ?, instructions = ?, updated_at = ?
-      WHERE company_id = ? AND user_id = ? AND id = ?`,
-  ).run(name, instructions, now, companyId, userId, id)
-  return resolveVoiceProfile(db, companyId, userId)
+): Promise<VoiceProfile> {
+  return store.transaction(async (tx) => {
+    const current = await getVoicePreset(tx, companyId, userId, id)
+    if (!current) throw new EabError(EC.NOT_FOUND, '没有找到这个声音方案')
+    const now = Date.now()
+    const name =
+      input.name === undefined
+        ? current.name
+        : await uniqueName(tx, companyId, userId, cleanName(input.name), id)
+    const instructions =
+      input.instructions === undefined ? current.instructions : requireInstructions(input.instructions)
+    await tx.execute(
+      `UPDATE user_voice_presets
+          SET name = ?, instructions = ?, updated_at = ?
+        WHERE company_id = ? AND user_id = ? AND id = ?`,
+      [name, instructions, now, companyId, userId, id],
+    )
+    return resolveVoiceProfile(tx, companyId, userId)
+  })
 }
 
-export function deleteVoicePreset(db: Db, companyId: string, userId: string, id: string): VoiceProfile {
-  const existing = getVoicePreset(db, companyId, userId, id)
-  if (!existing) throw new EabError(EC.NOT_FOUND, '没有找到这个声音方案')
-  const current = resolveVoiceProfile(db, companyId, userId)
-  db.prepare(
-    `DELETE FROM user_voice_presets WHERE company_id = ? AND user_id = ? AND id = ?`,
-  ).run(companyId, userId, id)
-  if (current.activeVoiceId === id) {
-    writeProfile(db, companyId, userId, { activeVoiceId: DEFAULT_VOICE_ID, enabled: current.enabled })
-  }
-  return resolveVoiceProfile(db, companyId, userId)
+export async function deleteVoicePreset(
+  store: RelationalStore,
+  companyId: string,
+  userId: string,
+  id: string,
+): Promise<VoiceProfile> {
+  return store.transaction(async (tx) => {
+    const existing = await getVoicePreset(tx, companyId, userId, id)
+    if (!existing) throw new EabError(EC.NOT_FOUND, '没有找到这个声音方案')
+    const current = await resolveVoiceProfile(tx, companyId, userId)
+    await tx.execute(
+      `DELETE FROM user_voice_presets WHERE company_id = ? AND user_id = ? AND id = ?`,
+      [companyId, userId, id],
+    )
+    if (current.activeVoiceId === id) {
+      await writeProfile(tx, companyId, userId, { activeVoiceId: DEFAULT_VOICE_ID, enabled: current.enabled })
+    }
+    return resolveVoiceProfile(tx, companyId, userId)
+  })
 }
 
 export interface VoiceView {

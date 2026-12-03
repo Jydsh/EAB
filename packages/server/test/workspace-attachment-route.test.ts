@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { openDatabase, migrate } from '@eab/storage'
@@ -97,6 +97,38 @@ function makeApp(options: { required?: boolean; failPut?: boolean } = {}) {
   apps.push(app)
   return { app, db, dir, store }
 }
+
+describe('工作区文件复制入口', () => {
+  it('POST /api/workspace/files/:id/copy 复制到指定目录并自动避开同名', async () => {
+    const { app, dir } = makeApp()
+    await app.ready()
+    const upload = await app.inject({
+      method: 'POST',
+      url: '/api/workspace/files?as=u1',
+      payload: { path: '复制源.txt', text: 'copy-body', mime: 'text/plain' },
+    })
+    expect(upload.statusCode, upload.body).toBe(200)
+    const sourceId = (upload.json() as { data: { id: string } }).data.id
+
+    const first = await app.inject({
+      method: 'POST',
+      url: `/api/workspace/files/${sourceId}/copy?as=u1`,
+      payload: { parentPath: '归档' },
+    })
+    expect(first.statusCode, first.body).toBe(200)
+    const firstBody = first.json() as { data: { id: string; relPath: string; name: string } }
+    expect(firstBody.data.relPath).toBe('归档/复制源.txt')
+
+    const second = await app.inject({
+      method: 'POST',
+      url: `/api/workspace/files/${sourceId}/copy?as=u1`,
+      payload: { parentPath: '归档' },
+    })
+    const secondBody = second.json() as { data: { relPath: string; name: string } }
+    expect(secondBody.data.relPath).toBe('归档/复制源 (1).txt')
+    expect(readFileSync(join(dir, 'workspaces', 'c1', 'user-u1', '归档', '复制源.txt'), 'utf8')).toBe('copy-body')
+  })
+})
 
 describe('对话附件上传入口', () => {
   it('上传成功后本地落盘并镜像到对象存储，响应回显 objectStorage', async () => {

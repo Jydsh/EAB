@@ -25,6 +25,8 @@ export interface CapabilityRoute {
   web: boolean
   /** 无头浏览器打开/点击/截图 */
   browser: boolean
+  /** 操作本机电脑：鼠标、键盘、窗口、应用、桌面截图 */
+  computer: boolean
   /** 形成可复用的团队规则 */
   memoryRule: boolean
   /** 按文字生成图片（独立内容工具，不进入对话主链路） */
@@ -66,6 +68,12 @@ const WEB_TEXT =
  */
 const BROWSER_TEXT =
   /(内置浏览器|浏览器|网页截图|页面截图|页面快照|网页快照|动态网页|需要渲染|渲染后|打开[^。；;]{0,6}(?:页面|网页|链接)|点击[^。；;]{0,6}(?:页面|网页|链接|按钮)|点开[^。；;]{0,6}(?:页面|网页|链接|按钮)|登录后(?:页面|网页)|browser|screenshot|snapshot)/i
+/**
+ * 操作本机电脑：鼠标、键盘、窗口、应用、桌面截图。
+ * “截图”单独出现时同时命中 browser 与 computer，最终谁被调用由模型按上下文决定。
+ */
+const COMPUTER_TEXT =
+  /(电脑接管|操作电脑|控制电脑|接管电脑|本机电脑|桌面操作|操作桌面|鼠标|键盘|点击屏幕|移动鼠标|滚轮|截屏|桌面截图|电脑截图|窗口|启动[^。；;，,]{0,8}(?:应用|程序|软件|窗口|浏览器|记事本|exe)|打开[^。；;，,]{0,8}应用|关闭窗口|最小化|最大化|focus|computer|desktop control)/i
 const MEMORY_RULE_TEXT =
   /(以后|今后|从今以后|统一|始终|一律|都按|记住|规则|标准|规范)|(?:不要|别再)[^。；;]{0,12}(?:再|以后|下次|每次|都|统一|一律)/i
 const CONTENT_TEXT =
@@ -197,6 +205,7 @@ export function routeCapabilities(
     weather: WEATHER_TEXT.test(text),
     web: WEB_TEXT.test(text),
     browser: BROWSER_TEXT.test(text),
+    computer: COMPUTER_TEXT.test(text),
     memoryRule: MEMORY_RULE_TEXT.test(text),
     content: CONTENT_TEXT.test(text),
     video: VIDEO_TEXT.test(text),
@@ -245,6 +254,7 @@ export const CAPABILITY_TOOL_GROUPS = {
   weather: ['weather.now'],
   web: ['web.search', 'web.fetch'],
   browser: ['browser'],
+  computer: ['computer'],
   memoryRule: ['memory.propose'],
   content: ['content.generate_image'],
   video: ['content.analyze_video'],

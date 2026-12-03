@@ -27,6 +27,30 @@ function psQuote(value: string): string {
 }
 
 function hardenWindowsDirectoryAcl(path: string): void {
+  const user = currentWindowsUser()
+  if (!user) throw new Error('无法解析当前 Windows 账号，跳过运行目录权限收紧')
+  // icacls 对「目录所有者」始终可写，非管理员账号也能改自己创建的目录；
+  // Set-Acl 在部分受限令牌下会失败，所以以 icacls 为主，PowerShell 仅作兜底。
+  try {
+    execFileSync(
+      'icacls',
+      [
+        path,
+        '/inheritance:r',
+        '/grant:r',
+        `${user}:(OI)(CI)F`,
+        '/grant:r',
+        `${SYSTEM_SID}:(OI)(CI)F`,
+        '/grant:r',
+        `${ADMINISTRATORS_SID}:(OI)(CI)F`,
+        '/Q',
+      ],
+      { windowsHide: true, stdio: 'ignore' },
+    )
+    return
+  } catch {
+    // 落到 PowerShell Set-Acl，保留原有兜底路径。
+  }
   const script = [
     "$ErrorActionPreference='Stop'",
     `$path = ${psQuote(path)}`,
@@ -88,7 +112,9 @@ export function hardenRuntimePath(path: string): void {
 export function hardenRuntimeDir(path: string): void {
   if (!existsSync(path) || !statSync(path).isDirectory()) return
   const marker = join(path, '.runtime-acl-v1')
-  if (existsSync(marker)) return
+  // Windows 的 DACL 重算成本高，已收紧过才用标记跳过；POSIX 每次启动都重设 0700，
+  // 防止目录被外部进程或部署脚本改回 0755 后长期失效。
+  if (process.platform === 'win32' && existsSync(marker)) return
   hardenRuntimePath(path)
   writeFileSync(marker, `${new Date().toISOString()}\n`, { encoding: 'utf8', mode: 0o600 })
   hardenRuntimePath(marker)

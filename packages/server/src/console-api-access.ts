@@ -157,6 +157,10 @@ export function consoleApiRuleFor(method: string, path: string): ConsoleApiRule 
   if (/^\/api\/console\/workspace-quotas(?:\/|$)/.test(path)) {
     return { pages: P('quota', 'roles', 'org'), actions }
   }
+  if (/^\/api\/console\/workspace-storage(?:\/|$)/.test(path)) return { pages: P('quota'), actions }
+  if (/^\/api\/console\/logs(?:\/|$)/.test(path)) {
+    return { pages: P('system'), section: 'data', actions }
+  }
 
   if (/^\/api\/console\/kb(?:\/|$)/.test(path)) return { pages: P('kb'), actions }
 

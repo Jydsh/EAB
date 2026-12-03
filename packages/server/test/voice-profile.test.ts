@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
+import { SqliteRelationalStore } from '../src/backends/relational-store.js'
 import {
   DEFAULT_VOICE,
   DEFAULT_VOICE_INSTRUCTIONS,
@@ -19,7 +20,7 @@ afterEach(() => {
   for (const db of dbs.splice(0)) db.close()
 })
 
-function testDb(): Db {
+function testStore(): SqliteRelationalStore {
   const db = openDatabase({ path: ':memory:' })
   migrate(db)
   dbs.push(db)
@@ -41,13 +42,13 @@ function testDb(): Db {
        VALUES (?, 'c1', 'd1', '/c1/d1', ?, 'active', 0, 'queue', ?, ?)`,
     ).run(id, name, now, now)
   }
-  return db
+  return new SqliteRelationalStore(db)
 }
 
 describe('voice profile', () => {
-  it('没有个人记录时使用唯一的内置系统默认，并开启语音回复', () => {
-    const db = testDb()
-    const profile = resolveVoiceProfile(db, 'c1', 'u1')
+  it('没有个人记录时使用唯一的内置系统默认，并开启语音回复', async () => {
+    const store = testStore()
+    const profile = await resolveVoiceProfile(store, 'c1', 'u1')
     expect(profile).toMatchObject({ voice: DEFAULT_VOICE, activeVoiceId: 'default', instructions: DEFAULT_VOICE_INSTRUCTIONS, enabled: true })
     expect(voiceProfileView(profile)).toMatchObject({
       enabled: true,
@@ -57,82 +58,84 @@ describe('voice profile', () => {
     })
   })
 
-  it('可保存多段声音方案，并立即使用新保存的一段', () => {
-    const db = testDb()
-    const first = createVoicePreset(db, 'c1', 'u1', {
+  it('可保存多段声音方案，并立即使用新保存的一段', async () => {
+    const store = testStore()
+    const first = await createVoicePreset(store, 'c1', 'u1', {
       name: '稳重技术同事',
       instructions: '低沉、沉稳的男声，语速稍慢',
     })
     expect(first.activeVoiceId).not.toBe('default')
     expect(first.instructions).toBe('低沉、沉稳的男声，语速稍慢')
-    expect(listVoicePresets(db, 'c1', 'u1')).toHaveLength(1)
+    expect(await listVoicePresets(store, 'c1', 'u1')).toHaveLength(1)
 
-    const second = createVoicePreset(db, 'c1', 'u1', {
+    const second = await createVoicePreset(store, 'c1', 'u1', {
       name: '轻快同事',
       instructions: '年轻、轻快的女声，语速自然',
     })
     expect(second.activeVoiceId).not.toBe(first.activeVoiceId)
-    expect(listVoicePresets(db, 'c1', 'u1')).toHaveLength(2)
-    expect(resolveVoiceProfile(db, 'c1', 'u2')).toMatchObject({ activeVoiceId: 'default', instructions: DEFAULT_VOICE_INSTRUCTIONS })
+    expect(await listVoicePresets(store, 'c1', 'u1')).toHaveLength(2)
+    expect(await resolveVoiceProfile(store, 'c1', 'u2')).toMatchObject({ activeVoiceId: 'default', instructions: DEFAULT_VOICE_INSTRUCTIONS })
   })
 
-  it('切换默认、修改描述和删除当前方案都能保持一致', () => {
-    const db = testDb()
-    const created = createVoicePreset(db, 'c1', 'u1', {
+  it('切换默认、修改描述和删除当前方案都能保持一致', async () => {
+    const store = testStore()
+    const created = await createVoicePreset(store, 'c1', 'u1', {
       name: '我的声音',
       instructions: '温和、清晰的声音',
     })
-    const switched = saveVoiceProfile(db, 'c1', 'u1', { activeVoiceId: 'default', enabled: false })
+    const switched = await saveVoiceProfile(store, 'c1', 'u1', { activeVoiceId: 'default', enabled: false })
     expect(switched).toMatchObject({ activeVoiceId: 'default', instructions: DEFAULT_VOICE_INSTRUCTIONS, enabled: false })
 
-    const updated = updateVoicePreset(db, 'c1', 'u1', created.activeVoiceId, {
+    const updated = await updateVoicePreset(store, 'c1', 'u1', created.activeVoiceId, {
       name: '更新后的声音',
       instructions: '更低沉、更慢的声音',
     })
     expect(updated.activeVoiceId).toBe('default')
 
-    saveVoiceProfile(db, 'c1', 'u1', { activeVoiceId: created.activeVoiceId })
-    const removed = deleteVoicePreset(db, 'c1', 'u1', created.activeVoiceId)
+    await saveVoiceProfile(store, 'c1', 'u1', { activeVoiceId: created.activeVoiceId })
+    const removed = await deleteVoicePreset(store, 'c1', 'u1', created.activeVoiceId)
     expect(removed).toMatchObject({ activeVoiceId: 'default', instructions: DEFAULT_VOICE_INSTRUCTIONS })
-    expect(listVoicePresets(db, 'c1', 'u1')).toEqual([])
+    expect(await listVoicePresets(store, 'c1', 'u1')).toEqual([])
   })
 
-  it('拒绝不存在的声音方案、空描述和非法默认值', () => {
-    const db = testDb()
-    expect(() => saveVoiceProfile(db, 'c1', 'u1', { activeVoiceId: 'vp_missing' })).toThrow(/声音方案/)
-    expect(() => createVoicePreset(db, 'c1', 'u1', { name: '空', instructions: '   ' })).toThrow(/声音描述/)
-    expect(() =>
-      updateVoicePreset(db, 'c1', 'u1', 'vp_missing', { instructions: '声音' }),
-    ).toThrow(/声音方案/)
+  it('拒绝不存在的声音方案、空描述和非法默认值', async () => {
+    const store = testStore()
+    await expect(saveVoiceProfile(store, 'c1', 'u1', { activeVoiceId: 'vp_missing' })).rejects.toThrow(/声音方案/)
+    await expect(createVoicePreset(store, 'c1', 'u1', { name: '空', instructions: '   ' })).rejects.toThrow(/声音描述/)
+    await expect(
+      updateVoicePreset(store, 'c1', 'u1', 'vp_missing', { instructions: '声音' }),
+    ).rejects.toThrow(/声音方案/)
   })
 
-  it('描述和名称按上限截断，同名会自动区分', () => {
-    const db = testDb()
-    const first = createVoicePreset(db, 'c1', 'u1', {
+  it('描述和名称按上限截断，同名会自动区分', async () => {
+    const store = testStore()
+    const first = await createVoicePreset(store, 'c1', 'u1', {
       name: '声音'.repeat(30),
       instructions: '声'.repeat(MAX_VOICE_INSTRUCTIONS + 40),
     })
     expect(first.instructions).toHaveLength(MAX_VOICE_INSTRUCTIONS)
-    const preset = listVoicePresets(db, 'c1', 'u1')[0]
+    const preset = (await listVoicePresets(store, 'c1', 'u1'))[0]!
     expect(preset.name).toHaveLength(40)
-    const second = createVoicePreset(db, 'c1', 'u1', {
+    const second = await createVoicePreset(store, 'c1', 'u1', {
       name: preset.name,
       instructions: '另一段声音',
     })
     expect(second.activeVoiceId).not.toBe(first.activeVoiceId)
-    const names = listVoicePresets(db, 'c1', 'u1').map((item) => item.name)
+    const names = (await listVoicePresets(store, 'c1', 'u1')).map((item) => item.name)
     expect(names).toHaveLength(2)
     expect(names).toContain(`${preset.name.slice(0, 38)} 2`)
   })
 
-  it('播报时机可切换并持久化，未知值被拒绝', () => {
-    const db = testDb()
-    expect(resolveVoiceProfile(db, 'c1', 'u1').speechMode).toBe('stream')
-    const saved = saveVoiceProfile(db, 'c1', 'u1', { speechMode: 'whole' })
+  it('播报时机可切换并持久化，未知值被拒绝', async () => {
+    const store = testStore()
+    expect((await resolveVoiceProfile(store, 'c1', 'u1')).speechMode).toBe('stream')
+    const saved = await saveVoiceProfile(store, 'c1', 'u1', { speechMode: 'whole' })
     expect(saved.speechMode).toBe('whole')
-    expect(resolveVoiceProfile(db, 'c1', 'u1').speechMode).toBe('whole')
-    expect(saveVoiceProfile(db, 'c1', 'u1', { speechMode: 'stream' }).speechMode).toBe('stream')
-    expect(() => saveVoiceProfile(db, 'c1', 'u1', { speechMode: 'later' as 'stream' })).toThrow(/speechMode/)
+    expect((await resolveVoiceProfile(store, 'c1', 'u1')).speechMode).toBe('whole')
+    expect((await saveVoiceProfile(store, 'c1', 'u1', { speechMode: 'stream' })).speechMode).toBe('stream')
+    await expect(
+      saveVoiceProfile(store, 'c1', 'u1', { speechMode: 'later' as 'stream' }),
+    ).rejects.toThrow(/speechMode/)
   })
 
   it('员工种子稳定且不同员工不同', () => {

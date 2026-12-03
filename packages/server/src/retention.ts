@@ -13,6 +13,7 @@
  * 清理是可重复执行的幂等操作：按时间阈值删除，重复跑只会删到同样的边界。
  */
 import type { AuditPruneResult, Db } from '@eab/storage'
+import type { ChatTxStore } from './chat-tx-store.js'
 import { runAsLeader } from './backends/coordination.js'
 import { pruneAuditLogs, withTransaction } from '@eab/storage'
 import { runProjectRetention, type ProjectRetentionResult } from './project-retention.js'
@@ -53,6 +54,7 @@ export function runRetention(
   agentDays = 0,
   recordDays = 0,
   workspaceRoot?: string,
+  chatTx?: ChatTxStore,
 ): RetentionResult {
   const logDays = Number.isFinite(days) && days > 0 ? Math.trunc(days) : 0
   const deleted: RetentionStats = {}
@@ -125,7 +127,7 @@ export function runRetention(
   const audit = pruneAuditLogs(db, auditDays)
   if (audit.deleted > 0) deleted['auditLogs'] = audit.deleted
 
-  const project = runProjectRetention(db, recordDays, workspaceRoot)
+  const project = runProjectRetention(db, recordDays, workspaceRoot, chatTx)
   for (const [key, value] of Object.entries(project.deleted)) {
     if (value > 0) deleted[key] = value
   }

@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { signFileIfConfigured } from './code-sign.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const packageRoot = path.resolve(here, '..')
@@ -160,6 +161,7 @@ function main() {
 
   const finalFile = findOutput()
   if (!finalFile) throw new Error('NSIS 编译结束但没有找到 EAB-Setup-*.exe')
+  const signed = signFileIfConfigured(finalFile)
   const size = statSync(finalFile).size
   const sha256 = createHash('sha256').update(readFileSync(finalFile)).digest('hex')
   const manifest = {
@@ -169,8 +171,9 @@ function main() {
     file: path.basename(finalFile),
     size,
     sha256,
+    signed,
     publishedAt: new Date().toISOString(),
-    notes: 'EAB Windows 桌面版安装包；支持内网 HTTP 语音、品牌图标、本地项目工作区（原生目录选择、项目文件面板），以及后台自动下载、就绪状态持久化、EAB 自绘更新确认浮层和单次确认安装的桌面更新。',
+    notes: 'EAB Windows 桌面版安装包；支持内网 HTTP 语音、品牌图标、本地项目工作区与 HTML 标签页预览、电脑接管（多显示器、截图压缩、动作后观察、高危操作确认）、右侧浏览器 Agent 操作（打开、输入、按 Enter、点击搜索按钮、截图，截图自动展开工作台）、真实对话自动带桌面标记（browser / computer / terminal 直接可见，电脑接管可自主执行键盘、截图和窗口操作）、后台自动更新、深链、本地日志与崩溃诊断、分类设置页和持久登录态；代码签名按构建环境可选。',
   }
   writeFileSync(path.join(releaseDir, 'desktop-release.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
   const cacheDir = publishToReleaseCache(finalFile, path.join(releaseDir, 'desktop-release.json'))

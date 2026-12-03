@@ -6,6 +6,7 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import { loadConfig } from '../src/config.js'
 import { SqliteCoordinationCache } from '../src/backends/coordination.js'
 import { claimJob, completeJob, getJob, recoverStaleJobs, submitJob } from '../src/job-queue.js'
+import { relationalStoreFor } from '../src/backends/relational-store.js'
 
 const dirs: string[] = []
 const dbs: Db[] = []
@@ -101,27 +102,29 @@ describe('AGT-17 数据库协调层', () => {
 })
 
 describe('AGT-17 队列持久性', () => {
-  it('进程崩溃后租约过期，另一个实例能接走同一作业并完成', () => {
+  it('进程崩溃后租约过期，另一个实例能接走同一作业并完成', async () => {
     const first = tempDb()
     const second = openDatabase({ path: first.path })
     dbs.push(second)
-    const job = submitJob(first.db, {
+    const firstStore = relationalStoreFor(first.db)
+    const secondStore = relationalStoreFor(second)
+    const job = await submitJob(firstStore, {
       companyId: 'c1',
       kind: 'test.multi-instance',
       title: '重启不丢',
       payload: { hello: 'world' },
     })
 
-    const claimedA = claimJob(second, { workerId: 'worker-a', leaseMs: 30_000 })
+    const claimedA = await claimJob(secondStore, { workerId: 'worker-a', leaseMs: 30_000 })
     expect(claimedA?.id).toBe(job.id)
-    expect(claimJob(first.db, { workerId: 'worker-b', leaseMs: 30_000 })).toBeNull()
+    expect(await claimJob(firstStore, { workerId: 'worker-b', leaseMs: 30_000 })).toBeNull()
 
-    const recovered = recoverStaleJobs(first.db, Date.now() + 31_000)
+    const recovered = await recoverStaleJobs(firstStore, Date.now() + 31_000)
     expect(recovered).toBe(1)
-    const claimedB = claimJob(first.db, { workerId: 'worker-b', leaseMs: 30_000 })
+    const claimedB = await claimJob(firstStore, { workerId: 'worker-b', leaseMs: 30_000 })
     expect(claimedB?.id).toBe(job.id)
     expect(claimedB?.attempts).toBe(2)
-    completeJob(first.db, job.id, 'worker-b', { ok: true })
-    expect(getJob(first.db, 'c1', job.id)?.status).toBe('succeeded')
+    await completeJob(firstStore, job.id, 'worker-b', { ok: true })
+    expect((await getJob(firstStore, 'c1', job.id))?.status).toBe('succeeded')
   })
 })

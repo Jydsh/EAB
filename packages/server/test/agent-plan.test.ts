@@ -8,14 +8,19 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
 import {
+  ensureAgentPlanSnapshot,
+  getAgentPlanById,
   getCurrentAgentPlan,
+  setAgentPlanStatus,
   updateAgentPlanStep,
   writeAgentPlan,
 } from '../src/agent-plan.js'
 import { executeTool, toolSpecsForAgent } from '../src/routes/tools.js'
+import { SqliteRelationalStore } from '../src/backends/relational-store.js'
 
 describe('Agent Plan 对象与版本化', () => {
   let db: Db
+  let store: SqliteRelationalStore
   let root: string
   let deps: ServerDeps
   let actor: any
@@ -23,6 +28,7 @@ describe('Agent Plan 对象与版本化', () => {
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'eab-agent-plan-'))
     db = openDatabase({ path: join(root, 'eab.sqlite') })
+    store = new SqliteRelationalStore(db)
     migrate(db)
     const now = Date.now()
     db.prepare("INSERT INTO companies (id, name, slug, status, created_at) VALUES ('c1', '测试公司', 'test-plan', 'active', ?)").run(now)
@@ -76,8 +82,8 @@ describe('Agent Plan 对象与版本化', () => {
     }
   })
 
-  it('写计划、更新步骤，并按步骤推导整体状态', () => {
-    const created = writeAgentPlan(db, {
+  it('写计划、更新步骤，并按步骤推导整体状态', async () => {
+    const created = await writeAgentPlan(store, {
       companyId: 'c1',
       userId: 'u1',
       sessionId: 's1',
@@ -98,17 +104,17 @@ describe('Agent Plan 对象与版本化', () => {
     ])
     expect(created.versions.map((version) => version.version)).toEqual([1])
 
-    const started = updateAgentPlanStep(db, {
+    const started = await updateAgentPlanStep(store, {
       companyId: 'c1', userId: 'u1', sessionId: 's1', planKey: created.planKey,
       seq: 1, status: 'running', note: '正在读取制度',
     })
     expect(started.steps[0]?.status).toBe('running')
-    const done1 = updateAgentPlanStep(db, {
+    const done1 = await updateAgentPlanStep(store, {
       companyId: 'c1', userId: 'u1', sessionId: 's1', planKey: created.planKey,
       seq: 1, status: 'done', note: '口径已确认',
     })
     expect(done1.status).toBe('running')
-    const failed = updateAgentPlanStep(db, {
+    const failed = await updateAgentPlanStep(store, {
       companyId: 'c1', userId: 'u1', sessionId: 's1', planKey: created.planKey,
       seq: 2, status: 'failed', note: '插件没有返回数据',
     })
@@ -116,13 +122,13 @@ describe('Agent Plan 对象与版本化', () => {
     expect(failed.steps[1]?.note).toBe('插件没有返回数据')
   })
 
-  it('同一 planKey 改写生成新版本，旧版本和旧步骤保留', () => {
-    const first = writeAgentPlan(db, {
+  it('同一 planKey 改写生成新版本，旧版本和旧步骤保留', async () => {
+    const first = await writeAgentPlan(store, {
       companyId: 'c1', userId: 'u1', sessionId: 's1',
       title: '初版计划',
       steps: [{ title: '先查资料', status: 'done' }],
     })
-    const second = writeAgentPlan(db, {
+    const second = await writeAgentPlan(store, {
       companyId: 'c1', userId: 'u1', sessionId: 's1', planKey: first.planKey,
       title: '调整后的计划',
       steps: [
@@ -134,31 +140,31 @@ describe('Agent Plan 对象与版本化', () => {
     expect(second.version).toBe(2)
     expect(second.title).toBe('调整后的计划')
     expect(second.versions.map((version) => version.version)).toEqual([2, 1])
-    const current = getCurrentAgentPlan(db, { companyId: 'c1', userId: 'u1', sessionId: 's1' })
+    const current = await getCurrentAgentPlan(store, { companyId: 'c1', userId: 'u1', sessionId: 's1' })
     expect(current?.id).toBe(second.id)
     const oldSteps = db.prepare('SELECT seq, title FROM agent_plan_steps WHERE plan_id = ? ORDER BY seq')
       .all(first.id) as Array<{ seq: number; title: string }>
     expect(oldSteps).toEqual([{ seq: 1, title: '先查资料' }])
   })
 
-  it('计划最多 7 步，超过直接拒绝；跨会话不能改写计划', () => {
-    expect(() => writeAgentPlan(db, {
+  it('计划最多 7 步，超过直接拒绝；跨会话不能改写计划', async () => {
+    await expect(writeAgentPlan(store, {
       companyId: 'c1', userId: 'u1', sessionId: 's1',
       steps: Array.from({ length: 8 }, (_, index) => ({ title: `第 ${index + 1} 步` })),
-    })).toThrow(/最多 7 步/)
+    })).rejects.toThrow(/最多 7 步/)
 
-    const plan = writeAgentPlan(db, {
+    const plan = await writeAgentPlan(store, {
       companyId: 'c1', userId: 'u1', sessionId: 's1',
       steps: [{ title: '只测归属' }],
     })
-    expect(() => writeAgentPlan(db, {
+    await expect(writeAgentPlan(store, {
       companyId: 'c1', userId: 'u1', sessionId: 's2', planKey: plan.planKey,
       steps: [{ title: '偷改别的会话' }],
-    })).toThrow(/不属于当前会话/)
-    expect(() => updateAgentPlanStep(db, {
+    })).rejects.toThrow(/不属于当前会话/)
+    await expect(updateAgentPlanStep(store, {
       companyId: 'c1', userId: 'u1', sessionId: 's2', planKey: plan.planKey,
       seq: 1, status: 'done',
-    })).toThrow(/不属于当前会话/)
+    })).rejects.toThrow(/不属于当前会话/)
   })
 
   it('plan.write 工具把数组或 JSON 字符串都转成计划，并落到当前会话', async () => {
@@ -210,7 +216,7 @@ describe('Agent Plan 对象与版本化', () => {
   })
 
   it('会话计划接口只返回本人的最新计划，删除会话后 404', async () => {
-    const plan = writeAgentPlan(db, {
+    const plan = await writeAgentPlan(store, {
       companyId: 'c1', userId: 'u1', sessionId: 's1',
       title: '接口取回计划',
       steps: [{ title: '第一步' }],
@@ -229,5 +235,36 @@ describe('Agent Plan 对象与版本化', () => {
     } finally {
       await app.close()
     }
+  })
+
+  it('计划快照只补缺失行，已有真实计划不被覆盖，状态可单独更新', async () => {
+    const real = await writeAgentPlan(store, {
+      companyId: 'c1', userId: 'u1', sessionId: 's1',
+      title: '真实计划',
+      steps: [{ title: '真实第一步' }],
+    })
+    const snapshot = await ensureAgentPlanSnapshot(store, {
+      id: real.id, planKey: real.planKey, companyId: 'c1', userId: 'u1', sessionId: 's1',
+      title: '事件里的旧标题', status: 'running', version: real.version, taskId: 'task-1',
+      steps: [
+        { id: real.steps[0]!.id, seq: 1, title: '被覆盖的步骤', status: 'failed' },
+        { id: 'snap-step-2', seq: 2, title: '事件新增步骤', status: 'pending' },
+      ],
+    })
+    expect(snapshot.title).toBe('真实计划')
+    expect(snapshot.steps[0]?.title).toBe('真实第一步')
+    expect(snapshot.steps.map((step) => step.seq)).toEqual([1, 2])
+    expect(snapshot.taskId).toBe('task-1')
+
+    const again = await ensureAgentPlanSnapshot(store, {
+      id: real.id, planKey: real.planKey, companyId: 'c1', userId: 'u1', sessionId: 's1',
+      title: '再写一次', status: 'failed', version: real.version, taskId: 'task-1',
+      steps: [{ id: 'snap-step-3', seq: 2, title: '重复 seq', status: 'pending' }],
+    })
+    expect(again.steps.map((step) => step.seq)).toEqual([1, 2])
+    expect(again.steps[1]?.title).toBe('事件新增步骤')
+
+    await setAgentPlanStatus(store, real.id, 'failed')
+    expect((await getAgentPlanById(store, real.id))?.status).toBe('failed')
   })
 })

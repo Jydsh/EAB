@@ -7,10 +7,11 @@
  *    正文和明细仍由 `agent_steps` / `tool_operations` 持有。
  * 3. `parent_span_id` 组成树：turn -> model / tool / plugin / agent -> 更深层模型或工具。
  * 4. Trace 写失败不能改变主流程结果；所有入口都吞掉存储异常，只保留正常业务返回。
+ * 5. 读写统一走 `RelationalStore`，SQLite 与 PostgreSQL 共用同一套 SQL；PG 的 BIGINT 字符串在这里归一化。
  */
 import { randomUUID } from 'node:crypto'
-import type { Db } from '@eab/storage'
 import type { RuntimeErrorCategory } from './error-classifier.js'
+import type { RelationalStore } from './backends/relational-store.js'
 
 export type TraceStatus = 'running' | 'ok' | 'error' | 'cancelled'
 export type SpanStatus = 'running' | 'ok' | 'error' | 'cancelled'
@@ -143,22 +144,23 @@ function parseJson(value: string | null): Record<string, unknown> | null {
  * 根回合结束得比后台子 Agent 早，所以不能只在 finishTrace 时统计一次；
  * 每个 span 收口都刷新，子 Agent 后续产生的模型/工具也能计入。
  */
-function refreshTraceCounts(db: Db, traceId: string): void {
+async function refreshTraceCounts(store: RelationalStore, traceId: string): Promise<void> {
   try {
-    db.prepare(`
+    await store.execute(`
       UPDATE runtime_traces
          SET model_calls = (SELECT COUNT(*) FROM runtime_spans WHERE trace_id = ? AND kind = 'model'),
              tool_calls = (SELECT COUNT(*) FROM runtime_spans WHERE trace_id = ? AND kind = 'tool'),
              plugin_calls = (SELECT COUNT(*) FROM runtime_spans WHERE trace_id = ? AND kind = 'plugin'),
              subagents = (SELECT COUNT(*) FROM runtime_spans WHERE trace_id = ? AND kind = 'agent')
        WHERE id = ?
-    `).run(traceId, traceId, traceId, traceId, traceId)
+    `, [traceId, traceId, traceId, traceId, traceId])
   } catch {
     // 旁路观测，不阻断回合收口。
   }
 }
 
-function toTrace(row: TraceDbRow): TraceRow {  return {
+function toTrace(row: TraceDbRow): TraceRow {
+  return {
     id: row.id,
     companyId: row.company_id,
     rootRunId: row.root_run_id,
@@ -166,9 +168,9 @@ function toTrace(row: TraceDbRow): TraceRow {  return {
     userId: row.user_id,
     source: row.source,
     status: row.status as TraceStatus,
-    startedAt: row.started_at,
-    endedAt: row.ended_at,
-    durationMs: row.duration_ms,
+    startedAt: Number(row.started_at),
+    endedAt: row.ended_at === null ? null : Number(row.ended_at),
+    durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
     modelCalls: Number(row.model_calls ?? 0),
     toolCalls: Number(row.tool_calls ?? 0),
     pluginCalls: Number(row.plugin_calls ?? 0),
@@ -189,10 +191,10 @@ function toSpan(row: SpanDbRow): SpanRow {
     kind: row.kind as SpanKind,
     name: row.name,
     status: row.status as SpanStatus,
-    startedAt: row.started_at,
-    endedAt: row.ended_at,
-    durationMs: row.duration_ms,
-    ttftMs: row.ttft_ms,
+    startedAt: Number(row.started_at),
+    endedAt: row.ended_at === null ? null : Number(row.ended_at),
+    durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
+    ttftMs: row.ttft_ms === null ? null : Number(row.ttft_ms),
     errorClass: row.error_class,
     modelId: row.model_id,
     toolId: row.tool_id,
@@ -202,8 +204,8 @@ function toSpan(row: SpanDbRow): SpanRow {
 }
 
 /** 根回合开始时调用；同一 trace 重复调用只保留最初一条。 */
-export function startTrace(
-  db: Db,
+export async function startTrace(
+  store: RelationalStore,
   input: {
     traceId: string
     companyId: string
@@ -214,13 +216,14 @@ export function startTrace(
     startedAt?: number
     attrs?: Record<string, unknown> | null
   },
-): void {
+): Promise<void> {
   try {
-    db.prepare(`
-      INSERT OR IGNORE INTO runtime_traces
+    await store.execute(`
+      INSERT INTO runtime_traces
         (id, company_id, root_run_id, session_id, user_id, source, status, started_at, attrs_json)
       VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)
-    `).run(
+      ON CONFLICT DO NOTHING
+    `, [
       input.traceId,
       input.companyId,
       input.rootRunId,
@@ -229,22 +232,22 @@ export function startTrace(
       input.source ?? 'chat',
       input.startedAt ?? Date.now(),
       safeJson(input.attrs),
-    )
+    ])
   } catch {
     // Trace 是旁路观测，不阻断回合。
   }
 }
 
 /** 开一个 span；trace 不存在时自动建一条最小 trace，避免子 Agent 丢失结构。 */
-export function startSpan(
-  db: Db,
+export async function startSpan(
+  store: RelationalStore,
   input: TraceSpanInput & { companyId?: string; sessionId?: string | null; userId?: string | null },
-): string {
+): Promise<string> {
   const id = randomUUID()
   const startedAt = input.startedAt ?? Date.now()
   try {
     if (input.companyId) {
-      startTrace(db, {
+      await startTrace(store, {
         traceId: input.traceId,
         companyId: input.companyId,
         rootRunId: input.runId ?? input.traceId,
@@ -253,12 +256,12 @@ export function startSpan(
         startedAt,
       })
     }
-    db.prepare(`
+    await store.execute(`
       INSERT INTO runtime_spans
         (id, trace_id, parent_span_id, run_id, kind, name, status, started_at,
          model_id, tool_id, effect_scope, attrs_json)
       VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)
-    `).run(
+    `, [
       id,
       input.traceId,
       input.parentSpanId ?? null,
@@ -270,7 +273,7 @@ export function startSpan(
       input.toolId ?? null,
       input.effectScope ?? null,
       safeJson(input.attrs),
-    )
+    ])
   } catch {
     // 返回 id 让调用方照常走；后面 endSpan 也会安静失败。
   }
@@ -278,8 +281,8 @@ export function startSpan(
 }
 
 /** 收口 span；重复收口只更新一次，duration 以首次结束为准。 */
-export function endSpan(
-  db: Db,
+export async function endSpan(
+  store: RelationalStore,
   spanId: string | null | undefined,
   input: {
     status: SpanStatus
@@ -287,11 +290,11 @@ export function endSpan(
     ttftMs?: number | null
     endedAt?: number
   },
-): void {
+): Promise<void> {
   if (!spanId) return
   const endedAt = input.endedAt ?? Date.now()
   try {
-    db.prepare(`
+    await store.execute(`
       UPDATE runtime_spans
          SET status = ?,
              error_class = ?,
@@ -299,39 +302,41 @@ export function endSpan(
              ended_at = COALESCE(ended_at, ?),
              duration_ms = COALESCE(duration_ms, ? - started_at)
        WHERE id = ?
-    `).run(
+    `, [
       input.status,
       input.errorClass ?? null,
       input.ttftMs ?? null,
       endedAt,
       endedAt,
       spanId,
+    ])
+    const rows = await store.query<{ trace_id: string }>(
+      'SELECT trace_id FROM runtime_spans WHERE id = ?',
+      [spanId],
     )
-    const traceId = db.prepare('SELECT trace_id FROM runtime_spans WHERE id = ?').get(spanId) as
-      | { trace_id: string }
-      | undefined
-    if (traceId) refreshTraceCounts(db, traceId.trace_id)
+    const trace = rows[0]
+    if (trace) await refreshTraceCounts(store, trace.trace_id)
   } catch {
     // 同上：trace 失败不影响主流程。
   }
 }
 
 /** 回合结束时汇总 span 计数和成本；status 由根回合的真实终态决定。 */
-export function finishTrace(
-  db: Db,
+export async function finishTrace(
+  store: RelationalStore,
   traceId: string,
   input: TraceFinishInput,
-): void {
+): Promise<void> {
   const endedAt = Date.now()
   try {
-    const counts = db.prepare(`
+    const counts = await store.query<{ kind: string; n: number }>(`
       SELECT kind, COUNT(*) AS n
         FROM runtime_spans
        WHERE trace_id = ? AND kind IN ('model', 'tool', 'plugin', 'agent')
        GROUP BY kind
-    `).all(traceId) as Array<{ kind: string; n: number }>
+    `, [traceId])
     const countOf = (kind: string): number => Number(counts.find((item) => item.kind === kind)?.n ?? 0)
-    db.prepare(`
+    await store.execute(`
       UPDATE runtime_traces
          SET status = ?,
              ended_at = ?,
@@ -345,7 +350,7 @@ export function finishTrace(
              cost_micros = COALESCE(?, cost_micros),
              error_class = ?
        WHERE id = ?
-    `).run(
+    `, [
       input.status,
       endedAt,
       endedAt,
@@ -358,50 +363,51 @@ export function finishTrace(
       input.costMicros ?? null,
       input.errorClass ?? null,
       traceId,
-    )
-    refreshTraceCounts(db, traceId)
+    ])
+    await refreshTraceCounts(store, traceId)
   } catch {
     // 旁路观测，不阻断回合收口。
   }
 }
 
-export function listTraces(
-  db: Db,
+export async function listTraces(
+  store: RelationalStore,
   companyId: string,
   options: { limit?: number; status?: TraceStatus } = {},
-): TraceRow[] {
+): Promise<TraceRow[]> {
   const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 20)))
   const status = options.status ?? null
   const rows = status
-    ? db.prepare(`
+    ? await store.query<TraceDbRow>(`
         SELECT * FROM runtime_traces
          WHERE company_id = ? AND status = ?
          ORDER BY started_at DESC
          LIMIT ?
-      `).all(companyId, status, limit)
-    : db.prepare(`
+      `, [companyId, status, limit])
+    : await store.query<TraceDbRow>(`
         SELECT * FROM runtime_traces
          WHERE company_id = ?
          ORDER BY started_at DESC
          LIMIT ?
-      `).all(companyId, limit)
-  return (rows as TraceDbRow[]).map(toTrace)
+      `, [companyId, limit])
+  return rows.map(toTrace)
 }
 
-export function getTrace(
-  db: Db,
+export async function getTrace(
+  store: RelationalStore,
   companyId: string,
   traceId: string,
-): { trace: TraceRow; spans: SpanRow[] } | null {
-  const row = db.prepare(`
+): Promise<{ trace: TraceRow; spans: SpanRow[] } | null> {
+  const rows = await store.query<TraceDbRow>(`
     SELECT * FROM runtime_traces WHERE company_id = ? AND id = ?
-  `).get(companyId, traceId) as TraceDbRow | undefined
+  `, [companyId, traceId])
+  const row = rows[0]
   if (!row) return null
-  const spans = db.prepare(`
+  const spans = await store.query<SpanDbRow>(`
     SELECT * FROM runtime_spans
      WHERE trace_id = ?
      ORDER BY started_at ASC, id ASC
-  `).all(traceId) as SpanDbRow[]
+  `, [traceId])
   return { trace: toTrace(row), spans: spans.map(toSpan) }
 }
 
@@ -434,16 +440,21 @@ export interface TraceMetrics {
  * 控制台和 Prometheus 共用的近 N 天统计。
  * SQLite 没有 percentile 函数，这里把 span 耗时取回内存排序；限制条数防止一次扫太多。
  */
-export function traceMetrics(db: Db, companyId: string, days = 7): TraceMetrics {
+export async function traceMetrics(store: RelationalStore, companyId: string, days = 7): Promise<TraceMetrics> {
   const since = Date.now() - Math.max(1, Math.min(30, days)) * 24 * 60 * 60 * 1000
-  const traces = db.prepare(`
+  const traces = await store.query<{ status: string; n: number }>(`
     SELECT status, COUNT(*) AS n
       FROM runtime_traces
      WHERE company_id = ? AND started_at >= ?
      GROUP BY status
-  `).all(companyId, since) as Array<{ status: string; n: number }>
+  `, [companyId, since])
   const countStatus = (status: string): number => Number(traces.find((item) => item.status === status)?.n ?? 0)
-  const spans = db.prepare(`
+  const spans = await store.query<{
+    kind: string
+    duration_ms: number | null
+    ttft_ms: number | null
+    error_class: string | null
+  }>(`
     SELECT kind, duration_ms, ttft_ms, error_class
       FROM runtime_spans
      WHERE trace_id IN (
@@ -451,18 +462,15 @@ export function traceMetrics(db: Db, companyId: string, days = 7): TraceMetrics 
      )
      ORDER BY started_at DESC
      LIMIT 20000
-  `).all(companyId, since) as Array<{
-    kind: string
-    duration_ms: number | null
-    ttft_ms: number | null
-    error_class: string | null
-  }>
+  `, [companyId, since])
   const durationsOf = (kind: string): number[] => spans
-    .filter((span) => span.kind === kind && typeof span.duration_ms === 'number' && span.duration_ms >= 0)
+    .filter((span) => span.kind === kind)
     .map((span) => Number(span.duration_ms))
+    .filter((value) => Number.isFinite(value) && value >= 0)
   const ttftValues = spans
-    .filter((span) => span.kind === 'model' && typeof span.ttft_ms === 'number' && span.ttft_ms >= 0)
+    .filter((span) => span.kind === 'model')
     .map((span) => Number(span.ttft_ms))
+    .filter((value) => Number.isFinite(value) && value >= 0)
   const failuresByClass: Record<string, number> = {}
   for (const span of spans) {
     if (span.error_class) failuresByClass[span.error_class] = (failuresByClass[span.error_class] ?? 0) + 1

@@ -230,6 +230,11 @@ const state = {
   traceId: '',
   traceDetail: null,
   traceRequestSeq: 0,
+  /** 系统 → 运行日志：集中查询筛选 */
+  logSource: 'auto',
+  logLevel: '',
+  logInstance: '',
+  logTrace: '',
   /** 桌面分发：当前平台列表、列表 / 卡片布局 */
   desktopReleaseTab: 'windows-x64',
   desktopReleaseLayout: 'list',
@@ -14571,6 +14576,8 @@ async function loadSys() {
     const a2a = await optional('A2A 任务', '/api/console/a2a')
     const jobs = await optional('后台作业', '/api/console/jobs?limit=30')
     const jobRows = jobs?.jobs ?? []
+    const jobStats = jobs?.stats ?? null
+    const jobLeader = jobs?.leader ?? null
     const jobStatusText = {
       queued: '排队中',
       running: '执行中',
@@ -14644,6 +14651,13 @@ async function loadSys() {
     let workspaceRecycleDays = settings?.workspaceRecycleDays ?? 30
     const kbTestRetentionDays = settings?.kbTestRetentionDays ?? 30
     const logs = settings?.logs ?? {}
+    const logSource = ['auto', 'local', 'loki'].includes(state.logSource) ? state.logSource : 'auto'
+    const logLevel = ['trace', 'debug', 'info', 'warn', 'error', 'fatal'].includes(state.logLevel) ? state.logLevel : ''
+    const logQuery = new URLSearchParams({ source: logSource, limit: '50' })
+    if (logLevel) logQuery.set('level', logLevel)
+    if (state.logInstance.trim()) logQuery.set('instance', state.logInstance.trim())
+    if (state.logTrace.trim()) logQuery.set('trace', state.logTrace.trim())
+    const runtimeLogs = await optional('运行日志', `/api/console/logs?${logQuery.toString()}`)
     const storageRows = settings?.storage?.rows ?? []
     const storagePending = settings?.storage?.pendingMigrations ?? []
     const cleanupText = settings?.lastCleanupAt
@@ -15080,11 +15094,10 @@ async function loadSys() {
         <div class="panel-head">
           <div class="panel-title-line"><h2>后台作业</h2>${hintBadge('作业说明', '控制台触发的慢操作（插件通道刷新、模型批量探测）提交后在这里排队执行；状态存在库里，多实例下任何一台都能回读。没配 Redis 时 worker 按 1.5 秒轮询，配了 Redis 则提交后即时唤醒。')}${hintBadge('租约说明', '执行中的作业带 5 分钟租约，实例崩溃后租约过期会被放回队列重跑；只有还在排队的作业可以取消。')}</div>
           <div class="panel-actions">
-            <span class="pill ${jobRows.some((job) => job.status === 'queued' || job.status === 'running') ? 'warn' : 'ok'}">
-              ${jobRows.some((job) => job.status === 'queued' || job.status === 'running')
-                ? `进行中 ${jobRows.filter((job) => job.status === 'queued' || job.status === 'running').length}`
-                : '当前无作业'}
+            <span class="pill ${(jobStats?.queued ?? 0) + (jobStats?.running ?? 0) > 0 ? 'warn' : 'ok'}">
+              排队 ${jobStats?.queued ?? 0} · 执行 ${jobStats?.running ?? 0}${jobStats?.deadLetter ? ` · 死信 ${jobStats.deadLetter}` : ''}
             </span>
+            <span class="pill">worker ${jobLeader ? esc(jobLeader.instanceId || `${jobLeader.host}:${jobLeader.pid}`) : '待命'}</span>
             <button class="btn sm ghost" type="button" id="jobs-refresh">刷新</button>
           </div>
         </div>
@@ -15105,8 +15118,8 @@ async function loadSys() {
                   return `<tr>
                     <td><div>${esc(job.title)}</div><div class="desc">${esc(job.id.slice(0, 14))} · ${new Date(job.createdAt).toLocaleString('zh-CN')}</div></td>
                     <td class="mono">${esc(job.kind)}</td>
-                    <td><span class="pill ${job.status === 'succeeded' ? 'ok' : 'warn'}">${esc(jobStatusText[job.status] ?? job.status)}</span></td>
-                    <td>${Number(job.progress) || 0}/${Number(job.total) || 0}${job.attempts > 1 ? ` <span class="desc">已重试 ${job.attempts - 1} 次</span>` : ''}</td>
+                    <td><span class="pill ${job.status === 'succeeded' ? 'ok' : job.status === 'failed' ? 'warn' : ''}">${esc(job.deadLetterAt ? '死信' : jobStatusText[job.status] ?? job.status)}</span></td>
+                    <td>${Number(job.progress) || 0}/${Number(job.total) || 0}${job.attempts > 0 ? ` <span class="desc">尝试 ${job.attempts}/${job.maxAttempts ?? 1}</span>` : ''}${job.nextRetryAt ? `<div class="desc">下次重试 ${new Date(job.nextRetryAt).toLocaleTimeString('zh-CN')}</div>` : ''}</td>
                     <td>${duration} 秒</td>
                     <td class="desc" style="max-width:360px;word-break:break-all">${esc(shown) || '—'}</td>
                     <td>${job.status === 'queued' ? `<button class="btn sm ghost" type="button" data-cancel-job="${esc(job.id)}">取消</button>` : ''}</td>
@@ -15246,6 +15259,43 @@ async function loadSys() {
         <div class="inline-note" id="storage-state" style="margin-top:10px">${storagePending.length > 0 ? `待迁移：${storagePending.map((job) => `${esc(job.from)} → ${esc(job.to)}`).join('；')}` : '所有分类当前都按上面的路径生效；保存后立即迁移并切换，不需要重启'}</div>
       </section>
       <section class="panel" data-section-panel="data">
+        <div class="panel-head">
+          <div class="panel-title-line"><h2>运行日志</h2>${hintBadge('集中查询', '按实例、traceId、级别查询。source=auto 时配置了 Loki 先查 Loki，失败自动回退本机 JSONL；最多返回 50 条。')}</div>
+          <span class="pill">${esc(runtimeLogs?.source === 'loki' ? 'Loki' : runtimeLogs?.source === 'local' ? '本机 JSONL' : '未取到')} · ${fmtNum(runtimeLogs?.total ?? 0)} 条</span>
+        </div>
+        <div class="form-grid" style="align-items:end">
+          <label class="field"><span>来源</span>
+            <select id="logs-source">
+              <option value="auto"${logSource === 'auto' ? ' selected' : ''}>自动（Loki 优先）</option>
+              <option value="local"${logSource === 'local' ? ' selected' : ''}>本机 JSONL</option>
+              <option value="loki"${logSource === 'loki' ? ' selected' : ''}>Loki</option>
+            </select>
+          </label>
+          <label class="field"><span>级别</span>
+            <select id="logs-level">
+              <option value=""${logLevel === '' ? ' selected' : ''}>全部</option>
+              <option value="debug"${logLevel === 'debug' ? ' selected' : ''}>debug</option>
+              <option value="info"${logLevel === 'info' ? ' selected' : ''}>info</option>
+              <option value="warn"${logLevel === 'warn' ? ' selected' : ''}>warn</option>
+              <option value="error"${logLevel === 'error' ? ' selected' : ''}>error</option>
+              <option value="fatal"${logLevel === 'fatal' ? ' selected' : ''}>fatal</option>
+            </select>
+          </label>
+          <label class="field"><span>实例</span><input id="logs-instance" value="${esc(state.logInstance)}" placeholder="host:pid" /></label>
+          <label class="field"><span>traceId</span><input id="logs-trace" value="${esc(state.logTrace)}" placeholder="可选" /></label>
+          <label class="field"><span>&nbsp;</span><button class="btn sm primary" type="button" id="logs-refresh">查询</button></label>
+        </div>
+        <pre id="logs-output" class="mono" style="max-height:360px;overflow:auto;background:var(--surface-2);padding:12px;border-radius:8px;font-size:12px;line-height:1.6;white-space:pre-wrap">${esc((runtimeLogs?.lines ?? []).map((line) => {
+          try {
+            const item = JSON.parse(line)
+            return `${item.time || ''} ${String(item.levelName || item.level || '').toUpperCase()} ${item.instance || ''} ${item.traceId ? `trace=${item.traceId} ` : ''}${item.msg || ''}`
+          } catch {
+            return String(line)
+          }
+        }).join('\n'))}</pre>
+        <div class="inline-note" id="logs-state">${runtimeLogs ? `来源 ${esc(runtimeLogs.source)}，共 ${fmtNum(runtimeLogs.total ?? 0)} 条，显示最后 ${(runtimeLogs.lines ?? []).length} 条` : '运行日志读取失败，请检查日志目录或 Loki 配置'}</div>
+      </section>
+<section class="panel" data-section-panel="data">
         <div class="panel-head">
           <div class="panel-title-line"><h2>日志、审计与数据保留</h2>${hintBadge('清理说明', '同步记录、渠道事件、登录失败、插件事件按日志保留天数清理；会话与消息、云空间历史版本、工具/技能/团队/计划/异步任务记录按项目记录天数清理（默认永久，设天数后生效）；知识库召回测试记录按测试记录天数清理，作用于所有知识库；审计按独立天数，只从最老一端连续删除，被删段最后一行会留作链锚点，所以清理本身不会造成断链。数据连接的外部库内容始终只读，EAB 不自动写删；连接产生的同步记录和查询审计分别随日志/审计清理。回收区到期后物理副本与元数据一并删除。后台每 6 小时检查一次。')}</div>
           <span class="pill">日志 ${retentionDays > 0 ? `${retentionDays} 天` : '永久'} · 审计 ${auditRetentionDays > 0 ? `${auditRetentionDays} 天` : '永久'} · Agent 轨迹 ${agentRetentionDays > 0 ? `${agentRetentionDays} 天` : '永久'} · 项目记录 ${recordRetentionDays > 0 ? `${recordRetentionDays} 天` : '永久'} · 测试记录 ${kbTestRetentionDays} 天 · 回收区 ${workspaceRecycleDays > 0 ? `${workspaceRecycleDays} 天` : '永久'}</span>
@@ -19615,7 +19665,7 @@ async function loadDatabases(status = state.databaseStatus || 'all') {
     const bodyRows = hasAnyRows ? `${databaseBlock}${serviceBlock}` : `<tr><td colspan="6">${emptyDbState}</td></tr>`
 
     view.innerHTML = `
-      <section class="panel">
+      <section class="panel db-page-panel">
         <div class="panel-head">
           <div class="panel-title-line">
             <h2>数据连接 <span class="muted">${shown}</span></h2>

@@ -10,6 +10,8 @@ import type { Db } from '@eab/storage'
 import type { TeamFormationDecision } from './agent-team-formation.js'
 import { toolSlowThresholdMs } from './tool-metrics.js'
 import { KeyedMutex } from './concurrency.js'
+import { SqliteChatStore } from './backends/sqlite-chat-store.js'
+import type { ChatTxStore } from './chat-tx-store.js'
 import {
   acquireCoordinationLock,
   clearRunAlive,
@@ -209,7 +211,7 @@ export type RootInterruptPhase =
   | 'unknown_side_effect'
   | 'streaming'
 
-export async function sweepOrphanAgentRuns(db: Db): Promise<number> {
+export async function sweepOrphanAgentRuns(db: Db, chatTx?: ChatTxStore): Promise<number> {
   const rows = db.prepare(
     `SELECT id, parent_run_id, company_id, user_id, session_id, checkpoint_seq
        FROM agent_runs WHERE status = 'running'`,
@@ -243,7 +245,7 @@ export async function sweepOrphanAgentRuns(db: Db): Promise<number> {
       row.id,
     )
     swept += 1
-    if (root && row.session_id) notifyInterruptedTurn(db, row, phase)
+    if (root && row.session_id) notifyInterruptedTurn(db, row, phase, chatTx)
   }
   return swept
 }
@@ -295,6 +297,7 @@ function notifyInterruptedTurn(
     checkpoint_seq: number
   },
   phase: RootInterruptPhase,
+  chatTx?: ChatTxStore,
 ): void {
   if (!row.session_id) return
   try {
@@ -315,19 +318,16 @@ function notifyInterruptedTurn(
             : row.checkpoint_seq > 0
               ? '这一轮在服务重启前中断，检查点已保留。服务会在启动后尝试从检查点继续。'
               : '这一轮在服务重启前中断，没有留下可续跑的检查点，请重新发送一次。'
-    db.prepare(
-      `INSERT INTO chat_messages
-        (id, company_id, session_id, user_id, role, text, meta_json, created_at)
-       VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?)`,
-    ).run(
-      randomUUID(),
-      row.company_id,
-      row.session_id,
-      row.user_id,
+    ;(chatTx ?? new SqliteChatStore(db)).txCreateMessage({
+      id: randomUUID(),
+      companyId: row.company_id,
+      sessionId: row.session_id,
+      userId: row.user_id,
+      role: 'assistant',
       text,
-      JSON.stringify({ kind: 'runtime_interrupted', runId: row.id }),
-      Date.now(),
-    )
+      metaJson: JSON.stringify({ kind: 'runtime_interrupted', runId: row.id }),
+      createdAt: Date.now(),
+    })
   } catch (error) {
     // 提示只是体验补丁；用户/会话约束导致写不进去时，run 状态仍然准确。
     console.warn('[eab] 中断回合提示写入失败：', (error as Error).message)

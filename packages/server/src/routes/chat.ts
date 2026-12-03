@@ -10,8 +10,9 @@ import type { FastifyInstance } from 'fastify'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { EC, EabError, SC, scopeAllows, resolveVisibleCollections, chartCatalogPrompt, chartCatalogSummary, type ChartChannel } from '@eab/domain'
-import { appendAudit, loadKbCollectionAcls, withTransaction, type Db } from '@eab/storage'
+import { appendAudit, loadKbCollectionAcls, type Db } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
+import { SqliteChatStore } from '../backends/sqlite-chat-store.js'
 import { isDesktopOrigin } from '../desktop-bridge.js'
 import {
   listPendingToolApprovalsForSession,
@@ -103,7 +104,7 @@ import {
 import type { EmbedFn } from '../kb-vector.js'
 import { retrieveKbCore, type KbFreshness, type KbHitLayout, type KbRetrievalImage } from '../kb-retrieval.js'
 import { getDocAsset } from '../kb-assets.js'
-import { memoryContextForPrompt, memoryHitsForMeta, memoryQueryForTurn, recentMessageIds, searchChatMemory, shouldAutoRecallChatMemory, shouldRecallPastConversations, type ChatMemoryHit } from '../chat-memory.js'
+import { memoryContextForPrompt, memoryHitsForMeta, memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldAutoRecallChatMemory, shouldRecallPastConversations, type ChatMemoryHit } from '../chat-memory.js'
 import { refreshSessionSummary, sessionSummaryForPrompt } from '../chat-summary.js'
 import { selectRelevantLongTermMemoriesDetailed } from '../context-policy.js'
 import {
@@ -118,6 +119,7 @@ import { agentCardBrief, listAgentCards, resolveAgentTaskPolicy, type AgentTaskP
 import { a2aPeerBrief } from '../a2a-registry.js'
 import { artifactManifest, parseTaskBudget, protocolStatusOf, type AgentArtifactRef, type TaskBudget, type TaskPhase } from '../agent-protocol.js'
 import { getCurrentAgentPlan, type AgentPlanView } from '../agent-plan.js'
+import { relationalStoreFor, type RelationalStore } from '../backends/relational-store.js'
 import {
   appendWorkTaskEvent,
   beginWorkTaskRun,
@@ -174,7 +176,14 @@ import {
   skillCatalogTexts,
   skillPromptText,
 } from '../skills.js'
-import { isChatUserOnline, publishChatEvent, registerChatPresence, subscribeChatEvents } from '../chat-events.js'
+import {
+  isChatUserOnline,
+  isChatUserOnlineAsync,
+  publishChatEvent,
+  registerChatPresence,
+  subscribeChatEvents,
+  touchChatPresence,
+} from '../chat-events.js'
 import { requestCancelChatRun } from '../realtime-control.js'
 import {
   activeChatRuns,
@@ -203,6 +212,11 @@ import {
   type ModelPrice,
 } from '../usage-cost.js'
 import { createChatCapacity, type ChatSlot } from '../chat-capacity.js'
+import { acquireCoordinationLock, coordinationShared, type CoordinationLease } from '../backends/coordination.js'
+import type { ChatStore } from '../chat-store.js'
+import { chatWriteStoreOf } from '../chat-write.js'
+import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
+import { LockTimeoutError } from '../concurrency.js'
 import { SqliteChatReadSource } from '../backends/chat-read.js'
 import type { ActiveSpace } from '../space.js'
 import { getLocalProjectForSession, touchLocalProject } from '../local-project.js'
@@ -227,6 +241,8 @@ interface TurnLock {
   waiters: Array<() => void>
 }
 const activeTurns = new Map<string, TurnLock>()
+/** 共享协作层下的会话租约；local 模式仍走 activeTurns。 */
+const sharedTurnLeases = new Map<string, { token: string; lease: CoordinationLease }>()
 const TURN_STALE_MS = 120_000
 const TURN_WAIT_MS = 120_000
 
@@ -235,6 +251,27 @@ const TURN_WAIT_MS = 120_000
  * 返回本次持有的 token；释放时只认自己的 token，避免超时接管后旧 turn 误释放新锁。
  */
 export async function acquireTurn(sessionId: string): Promise<string> {
+  if (coordinationShared()) {
+    let lease: CoordinationLease
+    try {
+      lease = await acquireCoordinationLock(`chat-turn:${sessionId}`, {
+        ttlMs: TURN_STALE_MS,
+        waitMs: TURN_WAIT_MS,
+      })
+    } catch (error) {
+      if (error instanceof LockTimeoutError) {
+        throw new EabError(EC.CONFLICT, '前一轮回答还在进行，排队等待超时，请稍后再发', {
+          hint: '同一会话同一时刻只处理一条消息',
+        })
+      }
+      throw error
+    }
+    const token = lease.token ?? randomUUID()
+    // 上一个租约若已过期，这里只替换本进程的记录；旧 token 的 release 不会误删新租约。
+    sharedTurnLeases.set(sessionId, { token, lease })
+    return token
+  }
+
   const existing = activeTurns.get(sessionId)
   if (!existing) {
     const token = randomUUID()
@@ -278,6 +315,13 @@ export async function acquireTurn(sessionId: string): Promise<string> {
 }
 
 export function releaseTurn(sessionId: string, token: string): void {
+  const shared = sharedTurnLeases.get(sessionId)
+  if (shared) {
+    if (shared.token !== token) return
+    sharedTurnLeases.delete(sessionId)
+    shared.lease.release()
+    return
+  }
   const entry = activeTurns.get(sessionId)
   if (!entry || entry.token !== token) return
   const next = entry.waiters.shift()
@@ -292,6 +336,11 @@ export function releaseTurn(sessionId: string, token: string): void {
 
 /** 长回合心跳：模型还在生成时不能因为超过 stale 阈值被后来的回合接管。 */
 export function touchTurn(sessionId: string, token: string): void {
+  const shared = sharedTurnLeases.get(sessionId)
+  if (shared) {
+    if (shared.token === token) shared.lease.touch?.()
+    return
+  }
   const entry = activeTurns.get(sessionId)
   if (!entry || entry.token !== token) return
   entry.heldAt = Date.now()
@@ -729,18 +778,66 @@ function sessionEnvironmentOf(row: {
   return row.space_kind === 'local' ? 'local' : 'none'
 }
 
+/** 会话里已有任务归入项目时，这条会话的项目归属就不能再被切开。 */
+async function projectBoundTaskProjectOf(
+  store: RelationalStore,
+  companyId: string,
+  userId: string,
+  session: {
+    readonly id: string
+    readonly space_kind: string | null
+    readonly space_id: string | null
+    readonly project_mode: string | null
+  },
+): Promise<string | null> {
+  const row = await store.query<{ project_id?: string | null }>(
+    `SELECT project_id FROM work_tasks
+      WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL
+        AND project_id IS NOT NULL AND project_id <> ''
+      ORDER BY updated_at DESC LIMIT 1`,
+    [companyId, userId, session.id],
+  ).then((rows) => rows[0])
+  const bound = String(row?.project_id ?? '').trim()
+  if (bound) return bound
+
+  // 历史任务可能创建时没带 project_id，但会话本身仍挂在项目上；只要这条会话
+  // 已有任务且以任务模式待在项目里，就不能把它移出去，否则这些任务会从项目板消失。
+  if (session.project_mode !== 'task' || session.space_kind !== 'local') return null
+  const projectId = String(session.space_id ?? '').trim()
+  if (!projectId) return null
+  const hasTask = await store.query<{ '1': number }>(
+    `SELECT 1 FROM work_tasks
+      WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL
+      LIMIT 1`,
+    [companyId, userId, session.id],
+  )
+  return hasTask.length > 0 ? projectId : null
+}
+
+function assertTaskProjectBinding(
+  boundProjectId: string | null,
+  nextSpaceKind: 'cloud' | 'local' | 'none',
+  nextProjectId: string | null,
+): void {
+  if (!boundProjectId) return
+  if (nextSpaceKind === 'local' && nextProjectId === boundProjectId) return
+  throw new EabError(EC.CONFLICT, '这个任务会话已归入项目，不能切换到其他项目或云空间；请新建对话', {
+    details: { projectId: boundProjectId, nextSpaceKind, nextProjectId },
+  })
+}
+
 /**
  * 本次请求要使用的桌面设备。
  * 桌面端可用请求头声明本机；网页端按用户选择的 deviceId 远程绑定。
  * 两种来源都必须落在这个公司、这个员工、当前在线的设备注册表里。
  */
-function executionDeviceIdForRequest(
+async function executionDeviceIdForRequest(
   deps: ServerDeps,
   actor: RequestActor,
   headers: Record<string, unknown>,
   requestedDeviceId?: string | null,
   required = false,
-): string | null {
+): Promise<string | null> {
   const headerDeviceId = isDesktopOrigin(headers)
     ? String(headers['x-eab-desktop-device'] ?? '').trim()
     : ''
@@ -753,7 +850,7 @@ function executionDeviceIdForRequest(
     }
     return null
   }
-  if (!deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, deviceId)) {
+  if (!(await deps.desktopBridge?.isOnlineAsync(actor.subject.companyId, actor.person.id, deviceId))) {
     if (required) throw new EabError(EC.CONFLICT, '这台电脑当前离线，暂时不能作为执行位置')
     return null
   }
@@ -1542,8 +1639,8 @@ export function sessionTitle(text: string): string {
   return (clean ? clean.slice(0, 24) : '新对话') || '新对话'
 }
 
-function ensureSession(
-  db: Db,
+async function ensureSession(
+  store: ChatStore,
   actor: RequestActor,
   sessionId: string | null | undefined,
   firstText: string,
@@ -1556,24 +1653,21 @@ function ensureSession(
     deviceId?: string | null
     terminalApprovalMode?: 'always' | 'smart' | 'allow'
   },
-): string {
+): Promise<string> {
   if (sessionId) {
-    const row = db
-      .prepare(
-        'SELECT id, title FROM chat_sessions WHERE id = ? AND user_id = ? AND company_id = ? AND deleted_at IS NULL',
-      )
-      .get(sessionId, actor.person.id, actor.subject.companyId) as { id: string; title: string | null } | undefined
-    if (!row) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+    const row = await store.getSession(sessionId, actor.subject.companyId)
+    if (!row || row.deletedAt || row.userId !== actor.person.id) {
+      throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+    }
     // 预创建的空会话（新对话 / 新工作任务）在首条消息落库时自动命名一次；
     // 用户手动改过的标题不再被覆盖。
     const currentTitle = String(row.title || '').trim()
     const firstClean = String(firstText || '').trim()
     if (firstClean && (currentTitle === '新对话' || currentTitle === '新工作任务')) {
-      db.prepare('UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?').run(
-        sessionTitle(firstClean),
-        Date.now(),
-        row.id,
-      )
+      await store.updateSession(row.id, {
+        title: sessionTitle(firstClean),
+        updatedAt: Date.now(),
+      })
     }
     return sessionId
   }
@@ -1591,25 +1685,22 @@ function ensureSession(
     draftSpace?.terminalApprovalMode === 'always' || draftSpace?.terminalApprovalMode === 'allow'
       ? draftSpace.terminalApprovalMode
       : 'smart'
-  db.prepare(
-    `INSERT INTO chat_sessions (id, company_id, user_id, title, space_kind, space_id, project_mode, environment, device_id, terminal_approval_mode, created_at, updated_at, last_message_at, references_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
+  await store.upsertSession({
     id,
-    actor.subject.companyId,
-    actor.person.id,
-    sessionTitle(firstText),
-    draftKind,
-    draftKind === 'local' ? String(draftSpace?.spaceId || '') : null,
-    draftProjectMode,
-    draftEnvironment,
-    draftDeviceId,
-    draftTerminalApprovalMode,
-    now,
-    now,
-    now,
-    JSON.stringify(references),
-  )
+    companyId: actor.subject.companyId,
+    userId: actor.person.id,
+    title: sessionTitle(firstText),
+    spaceKind: draftKind,
+    spaceId: draftKind === 'local' ? String(draftSpace?.spaceId || '') : null,
+    projectMode: draftProjectMode,
+    environment: draftEnvironment,
+    deviceId: draftDeviceId,
+    terminalApprovalMode: draftTerminalApprovalMode,
+    createdAt: now,
+    updatedAt: now,
+    lastMessageAt: now,
+    referencesJson: JSON.stringify(references),
+  })
   return id
 }
 
@@ -1617,56 +1708,61 @@ function ensureSession(
  * 渠道私聊固定会话：同一位员工、同一个钉钉账号始终落在同一个 chat_session。
  * 网页列表与钉钉私聊读的是同一张表，所以两端天然同源；网页删除后这里会重新建。
  */
-export function ensureChannelSession(
-  db: Db,
+export async function ensureChannelSession(
+  deps: ServerDeps,
   actor: RequestActor,
   source: string,
   externalId: string,
   firstText: string,
-): string {
-  const row = db
-    .prepare(
-      `SELECT id FROM chat_sessions
-        WHERE company_id = ? AND user_id = ? AND source = ? AND external_id = ?
-          AND deleted_at IS NULL
-        LIMIT 1`,
-    )
-    .get(actor.subject.companyId, actor.person.id, source, externalId) as { id: string } | undefined
-  if (row) return row.id
+): Promise<string> {
+  const db = deps.db
+  const store = chatWriteStoreOf(deps)
+  const find = (): string | undefined =>
+    (db
+      .prepare(
+        `SELECT id FROM chat_sessions
+          WHERE company_id = ? AND user_id = ? AND source = ? AND external_id = ?
+            AND deleted_at IS NULL
+          LIMIT 1`,
+      )
+      .get(actor.subject.companyId, actor.person.id, source, externalId) as { id: string } | undefined)?.id
+  const existing = find()
+  if (existing) return existing
   const now = Date.now()
   const id = `chat_${randomUUID()}`
-  db.prepare(
-    `INSERT OR IGNORE INTO chat_sessions
-       (id, company_id, user_id, title, created_at, updated_at, last_message_at, source, external_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    id,
-    actor.subject.companyId,
-    actor.person.id,
-    `${source === 'dingtalk' ? '钉钉' : source} · ${sessionTitle(firstText)}`,
-    now,
-    now,
-    now,
-    source,
-    externalId,
-  )
-  const created = db
-    .prepare(
-      `SELECT id FROM chat_sessions
-        WHERE company_id = ? AND user_id = ? AND source = ? AND external_id = ? AND deleted_at IS NULL
-        LIMIT 1`,
-    )
-    .get(actor.subject.companyId, actor.person.id, source, externalId) as { id: string } | undefined
-  return created?.id ?? id
+  try {
+    await store.upsertSession({
+      id,
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      title: `${source === 'dingtalk' ? '钉钉' : source} · ${sessionTitle(firstText)}`,
+      createdAt: now,
+      updatedAt: now,
+      lastMessageAt: now,
+      source,
+      externalId,
+    })
+  } catch (error) {
+    // 并发首条消息时另一条路径可能已插入同一 external_id；重新查一次即可复用。
+    const raced = find()
+    if (raced) return raced
+    throw error
+  }
+  return find() ?? id
 }
 
-export function setChannelOpenConversationId(db: Db, sessionId: string, openConversationId: string): void {
+export async function setChannelOpenConversationId(
+  deps: ServerDeps,
+  sessionId: string,
+  openConversationId: string,
+): Promise<void> {
   const id = openConversationId.trim()
   if (!id) return
-  db.prepare(
-    `UPDATE chat_sessions SET open_conversation_id = ?
-      WHERE id = ? AND (open_conversation_id IS NULL OR open_conversation_id <> ?)`,
-  ).run(id, sessionId, id)
+  const current = (deps.db
+    .prepare('SELECT open_conversation_id FROM chat_sessions WHERE id = ?')
+    .get(sessionId) as { open_conversation_id: string | null } | undefined)?.open_conversation_id
+  if (current === id) return
+  await chatWriteStoreOf(deps).updateSession(sessionId, { openConversationId: id })
 }
 
 export function openConversationIdOf(db: Db, sessionId: string | null | undefined): string | null {
@@ -1836,9 +1932,12 @@ export function readSessionReferences(db: Db, sessionId: string): ChatSessionRef
   return parseSessionReferences(row?.references_json)
 }
 
-export function saveSessionReferences(db: Db, sessionId: string, references: ChatSessionReference[]): void {
-  db.prepare('UPDATE chat_sessions SET references_json = ? WHERE id = ? AND deleted_at IS NULL')
-    .run(JSON.stringify(references), sessionId)
+export async function saveSessionReferences(
+  store: ChatStore,
+  sessionId: string,
+  references: ChatSessionReference[],
+): Promise<void> {
+  await store.updateSession(sessionId, { referencesJson: JSON.stringify(references) })
 }
 
 interface SessionFileRow {
@@ -5809,18 +5908,12 @@ function updateTeamTurnAnchorMessage(opts: {
       ...(Number.isFinite(Number(wallMs)) ? { wallMs: Number(wallMs) } : {}),
     },
   }
-  opts.deps.db.prepare(
-    `UPDATE chat_messages
-        SET text = ?, model_id = ?, model_name = ?, meta_json = ?
-      WHERE id = ? AND session_id = ?`,
-  ).run(
-    opts.text,
-    opts.modelId || null,
-    opts.modelName || null,
-    JSON.stringify(meta),
-    opts.messageId,
-    opts.sessionId,
-  )
+  ;(opts.deps.backends?.chatTxStore ?? new SqliteChatStore(opts.deps.db)).txUpdateMessage(opts.messageId, opts.sessionId, {
+    text: opts.text,
+    modelId: opts.modelId,
+    modelName: opts.modelName,
+    metaJson: JSON.stringify(meta),
+  })
   const createdAt = Number(
     (opts.deps.db.prepare('SELECT created_at FROM chat_messages WHERE id = ? AND session_id = ?')
       .get(opts.messageId, opts.sessionId) as { created_at?: number } | undefined)?.created_at,
@@ -6129,26 +6222,28 @@ function syncTeamProgressMessage(opts: {
     }
     const createdAt = row?.created_at ?? Date.now()
     const modelName = opts.modelName || modelDisplayName(opts.deps.db, opts.actor.subject.companyId, opts.modelId)
+    const store = opts.deps.backends?.chatTxStore ?? new SqliteChatStore(opts.deps.db)
     if (row) {
       // created_at 保持不变，进度卡固定在派发位置，不会每完成一个子 Agent 就跳到底部。
-      opts.deps.db.prepare(
-        'UPDATE chat_messages SET text = ?, model_id = ?, model_name = ?, meta_json = ? WHERE id = ?',
-      ).run(note, opts.modelId, modelName, metaJson, progressId)
+      store.txUpdateMessage(progressId, opts.sessionId, {
+        text: note,
+        modelId: opts.modelId,
+        modelName,
+        metaJson,
+      })
     } else {
-      opts.deps.db.prepare(
-        `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-         VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
-      ).run(
-        progressId,
-        opts.actor.subject.companyId,
-        opts.sessionId,
-        opts.actor.person.id,
-        note,
-        opts.modelId,
+      store.txCreateMessage({
+        id: progressId,
+        companyId: opts.actor.subject.companyId,
+        sessionId: opts.sessionId,
+        userId: opts.actor.person.id,
+        role: 'assistant',
+        text: note,
+        modelId: opts.modelId,
         modelName,
         metaJson,
         createdAt,
-      )
+      })
     }
     if (isChatUserOnline(opts.actor.subject.companyId, opts.actor.person.id)) {
       publishChatEvent({
@@ -6286,7 +6381,7 @@ function writeMessageMetaPatch(
       meta = {}
     }
     Object.assign(meta, patch)
-    deps.db.prepare('UPDATE chat_messages SET meta_json = ? WHERE id = ?').run(JSON.stringify(meta), id)
+    ;(deps.backends?.chatTxStore ?? new SqliteChatStore(deps.db)).txUpdateMessage(id, null, { metaJson: JSON.stringify(meta) })
   } catch {
     // 消息可能已经被删除；分支数据本身仍留在内存，不影响已打开页面。
   }
@@ -6373,7 +6468,9 @@ function linkTeamProgressToParent(
       meta = {}
     }
     meta.parentMessageId = parentMessageId
-    deps.db.prepare('UPDATE chat_messages SET meta_json = ? WHERE id = ?').run(JSON.stringify(meta), progressId)
+    ;(deps.backends?.chatTxStore ?? new SqliteChatStore(deps.db)).txUpdateMessage(progressId, sessionId, {
+      metaJson: JSON.stringify(meta),
+    })
     // 父消息可能在子 Agent 全部结束之后才落库；绑定时把已经收齐的分支带过去。
     if (Array.isArray(meta.subflows)) {
       writeMessageMetaPatch(deps, parentMessageId, { subflows: meta.subflows })
@@ -6408,9 +6505,9 @@ function syncParentTeamProgressMeta(
     const completed = Math.max(0, Number(teamProgress.completed) || 0)
     const failed = Math.max(0, Number(teamProgress.failed) || 0)
     meta.teamPendingCount = Math.max(0, total - completed - failed)
-    deps.db
-      .prepare('UPDATE chat_messages SET meta_json = ? WHERE id = ?')
-      .run(JSON.stringify(meta), parentMessageId)
+    ;(deps.backends?.chatTxStore ?? new SqliteChatStore(deps.db)).txUpdateMessage(parentMessageId, null, {
+      metaJson: JSON.stringify(meta),
+    })
   } catch {
     // 父消息可能已经被删除；进度卡本身仍保留，不影响主流程。
   }
@@ -7199,19 +7296,19 @@ async function recoverWaitingWorkersAfterWakeFailure(opts: {
       : false
     if (updatedInPlace) return
     const messageId = `msg_${randomUUID()}`
-    opts.deps.db.prepare(
-      `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-       VALUES (?, ?, ?, ?, 'assistant', ?, NULL, NULL, ?, ?)`,
-    ).run(
-      messageId,
-      opts.actor.subject.companyId,
-      opts.sessionId,
-      opts.actor.person.id,
-      notice,
-      JSON.stringify(meta),
-      finishedAt,
-    )
-    if (isChatUserOnline(opts.actor.subject.companyId, opts.actor.person.id)) {
+    await chatWriteStoreOf(opts.deps).createMessage({
+      id: messageId,
+      companyId: opts.actor.subject.companyId,
+      sessionId: opts.sessionId,
+      userId: opts.actor.person.id,
+      role: 'assistant',
+      text: notice,
+      modelId: null,
+      modelName: null,
+      metaJson: JSON.stringify(meta),
+      createdAt: finishedAt,
+    })
+    if (await isChatUserOnlineAsync(opts.actor.subject.companyId, opts.actor.person.id)) {
       publishChatEvent({
         type: 'message',
         companyId: opts.actor.subject.companyId,
@@ -7494,7 +7591,7 @@ async function wakeParentForBackground(opts: {
       || Number((wakeAnchorMeta?.timing as Record<string, unknown> | undefined)?.startedAt)
       || 0
     const wakeWaitStartedAt = Number(wakeAnchorMeta?.teamWaitStartedAt) || 0
-    const userOnline = isChatUserOnline(opts.actor.subject.companyId, opts.actor.person.id)
+    const userOnline = await isChatUserOnlineAsync(opts.actor.subject.companyId, opts.actor.person.id)
     const streamOnline = streamFinal && userOnline
     // 思考实时显示不依赖“是否最终轮”：内部分流轮也要让用户看到模型正在读哪些结果。
     const reasoningOnline = Boolean(anchorMessageId) && userOnline
@@ -7970,7 +8067,7 @@ async function wakeParentForBackground(opts: {
     // 后台唤醒轮偶尔把工具调用写成正文；这里再兜一层，用户看到的必须是一段正常汇总。
     const visibleText = sanitizeModelAnswerText(text)
     const finishedAt = Date.now()
-    const online = isChatUserOnline(opts.actor.subject.companyId, opts.actor.person.id)
+    const online = await isChatUserOnlineAsync(opts.actor.subject.companyId, opts.actor.person.id)
     const finalTeamProgress = readTeamProgressForParent(opts.deps, sessionId, opts.parentRunId)
     const finalSubflows = readSubflowsForParent(opts.deps, sessionId, opts.parentRunId)
     const failureReason = allPendingFailed
@@ -8030,20 +8127,18 @@ async function wakeParentForBackground(opts: {
       resumeAnswer: finalText,
     }
     if (!updatedInPlace) {
-      opts.deps.db.prepare(
-        `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-         VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
-      ).run(
-        assistantId,
-        opts.actor.subject.companyId,
+      await chatWriteStoreOf(opts.deps).createMessage({
+        id: assistantId,
+        companyId: opts.actor.subject.companyId,
         sessionId,
-        opts.actor.person.id,
-        finalText,
-        usedModelId,
-        usedModelName,
-        JSON.stringify(meta),
-        finishedAt,
-      )
+        userId: opts.actor.person.id,
+        role: 'assistant',
+        text: finalText,
+        modelId: usedModelId,
+        modelName: usedModelName,
+        metaJson: JSON.stringify(meta),
+        createdAt: finishedAt,
+      })
     }
     bumpUsage(
       opts.deps.db,
@@ -8624,7 +8719,7 @@ export async function runAgentTurn(opts: {
   // R3-2：根回合用 runId 作为 traceId；子 Agent 继承父回合 trace，不另起一条。
   const traceId = opts.traceId ?? runId
   if (depth === 0) {
-    startTrace(deps.db, {
+    await startTrace(relationalStoreFor(deps.db), {
       traceId,
       companyId: actor.subject.companyId,
       rootRunId: runId,
@@ -8634,7 +8729,7 @@ export async function runAgentTurn(opts: {
       attrs: { modelId, depth },
     })
   }
-  const turnTraceSpanId = startSpan(deps.db, {
+  const turnTraceSpanId = await startSpan(relationalStoreFor(deps.db), {
     traceId,
     parentSpanId: opts.traceParentSpanId ?? null,
     runId,
@@ -8720,12 +8815,12 @@ export async function runAgentTurn(opts: {
     }
     sessionRelease?.()
     const traceStatus = runStatus === 'succeeded' ? 'ok' : runStatus === 'cancelled' ? 'cancelled' : 'error'
-    endSpan(deps.db, turnTraceSpanId, {
+    await endSpan(relationalStoreFor(deps.db), turnTraceSpanId, {
       status: traceStatus,
       errorClass: runStatus === 'cancelled' ? 'cancelled' : null,
     })
     if (depth === 0) {
-      finishTrace(deps.db, traceId, {
+      await finishTrace(relationalStoreFor(deps.db), traceId, {
         status: traceStatus,
         inputTokens: promptTokens,
         outputTokens: completionTokens,
@@ -9359,7 +9454,7 @@ export async function runAgentTurn(opts: {
             reason: lastModelError instanceof Error ? lastModelError.message : '模型暂时没有成功回复',
           })
         }
-        const modelTraceSpanId = startSpan(deps.db, {
+        const modelTraceSpanId = await startSpan(relationalStoreFor(deps.db), {
           traceId,
           parentSpanId: turnTraceSpanId,
           runId,
@@ -9443,7 +9538,7 @@ export async function runAgentTurn(opts: {
           }
           result = candidateResult
           acceptedModelPrice = candidatePrice
-          endSpan(deps.db, modelTraceSpanId, {
+          await endSpan(relationalStoreFor(deps.db), modelTraceSpanId, {
             status: 'ok',
             ttftMs: attemptFirstTokenAt ? attemptFirstTokenAt - attemptStartedAt : null,
           })
@@ -9492,7 +9587,7 @@ export async function runAgentTurn(opts: {
           }
           failedModelIds.add(candidateId)
           const errorClass = classifyRuntimeError(error, { kind: 'model' })
-          endSpan(deps.db, modelTraceSpanId, {
+          await endSpan(relationalStoreFor(deps.db), modelTraceSpanId, {
             status: 'error',
             errorClass: errorClass.category,
             ttftMs: attemptFirstTokenAt ? attemptFirstTokenAt - attemptStartedAt : null,
@@ -11446,42 +11541,42 @@ export async function resumeInterruptedChatRuns(deps: ServerDeps, limit = 10): P
     ).run(Date.now(), row.id)
     if (Number(claim.changes) !== 1) continue
 
-    const appendNotice = (text: string, extra: Record<string, unknown> = {}): void => {
+    const appendNotice = async (text: string, extra: Record<string, unknown> = {}): Promise<void> => {
       const messageId = randomUUID()
-      deps.db.prepare(
-        `INSERT INTO chat_messages
-           (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-         VALUES (?, ?, ?, ?, 'assistant', ?, ?, NULL, ?, ?)`,
-      ).run(
-        messageId,
-        row.company_id,
-        row.session_id,
-        row.user_id,
+      const noticeAt = Date.now()
+      await chatWriteStoreOf(deps).createMessage({
+        id: messageId,
+        companyId: row.company_id,
+        sessionId: row.session_id,
+        userId: row.user_id,
+        role: 'assistant',
         text,
-        row.model_id ?? row.session_model_id,
-        JSON.stringify({
+        modelId: row.model_id ?? row.session_model_id,
+        modelName: null,
+        metaJson: JSON.stringify({
           channel: 'web',
           runtimeResumed: true,
           resumedFromRunId: row.id,
           checkpointSeq: row.checkpoint_seq,
           ...extra,
         }),
-        Date.now(),
-      )
-      deps.db.prepare(
-        'UPDATE chat_sessions SET last_message_at = ?, updated_at = ? WHERE id = ?',
-      ).run(Date.now(), Date.now(), row.session_id)
+        createdAt: noticeAt,
+      })
+      await chatWriteStoreOf(deps).updateSession(row.session_id, {
+        updatedAt: noticeAt,
+        lastMessageAt: noticeAt,
+      })
     }
 
     if (row.space_kind === 'local') {
-      appendNotice('这一轮属于桌面项目，服务端不能代替桌面操作。请打开桌面端后继续这个会话。', {
+      await appendNotice('这一轮属于桌面项目，服务端不能代替桌面操作。请打开桌面端后继续这个会话。', {
         resumeStatus: 'skipped_local_space',
       })
       continue
     }
     const modelId = row.model_id ?? row.session_model_id
     if (!modelId) {
-      appendNotice('检查点已保留，但原模型已不可用，无法自动续跑。请在本会话里重新发送一次。', {
+      await appendNotice('检查点已保留，但原模型已不可用，无法自动续跑。请在本会话里重新发送一次。', {
         resumeStatus: 'skipped_model_missing',
       })
       continue
@@ -11491,17 +11586,17 @@ export async function resumeInterruptedChatRuns(deps: ServerDeps, limit = 10): P
       const parsed = JSON.parse(String(row.resume_state_json ?? '{}'))
       state = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {}
     } catch {
-      appendNotice('检查点内容已损坏，无法自动续跑。请重新发送一次。', { resumeStatus: 'skipped_bad_checkpoint' })
+      await appendNotice('检查点内容已损坏，无法自动续跑。请重新发送一次。', { resumeStatus: 'skipped_bad_checkpoint' })
       continue
     }
     let messages = resumeMessagesFromCheckpoint(state)
     if (messages.length <= 1) {
-      appendNotice('检查点里没有可恢复的对话内容，请重新发送一次。', { resumeStatus: 'skipped_empty_checkpoint' })
+      await appendNotice('检查点里没有可恢复的对话内容，请重新发送一次。', { resumeStatus: 'skipped_empty_checkpoint' })
       continue
     }
     const person = findActivePerson(deps.db, row.user_id)
     if (!person) {
-      appendNotice('原发起人当前不是启用状态，自动续跑已跳过。', { resumeStatus: 'skipped_user_inactive' })
+      await appendNotice('原发起人当前不是启用状态，自动续跑已跳过。', { resumeStatus: 'skipped_user_inactive' })
       continue
     }
     const actor = actorFor(deps.db, person)
@@ -11524,12 +11619,12 @@ export async function resumeInterruptedChatRuns(deps: ServerDeps, limit = 10): P
         onToolApprovalPending: () => true,
       })
       if (!result?.text) {
-        appendNotice('已从检查点继续，但这一轮没有生成最终答案。请打开会话查看执行记录。', {
+        await appendNotice('已从检查点继续，但这一轮没有生成最终答案。请打开会话查看执行记录。', {
           resumeStatus: 'empty_answer',
           runId: result?.runId,
         })
       } else {
-        appendNotice(
+        await appendNotice(
           result.partial ? `${result.text}\n\n（本轮未完全结束，可继续追问。）` : result.text,
           {
             resumeStatus: 'continued',
@@ -11547,7 +11642,7 @@ export async function resumeInterruptedChatRuns(deps: ServerDeps, limit = 10): P
       }
       resumed += 1
     } catch (error) {
-      appendNotice(
+      await appendNotice(
         `自动续跑失败：${error instanceof Error ? error.message : '未知错误'}。请打开会话后重新发送。`,
         { resumeStatus: 'failed', error: error instanceof Error ? error.message : String(error) },
       )
@@ -11846,7 +11941,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     }
     const text = speakableReply(req.body?.text, 600)
     if (!text) throw new EabError(EC.VALIDATION, '没有需要合成的文本')
-    const profile = resolveVoiceProfile(deps.db, actor.subject.companyId, actor.person.id)
+    const profile = await resolveVoiceProfile(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id)
     const anchor = await ensureVoiceAnchor(
       deps.db,
       deps.config.dbPath,
@@ -11889,7 +11984,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     // 这样既能边生成边播，又不会每条回答换一个说话人。
     const text = speakableReply(req.body?.text, 4_000)
     if (!text) throw new EabError(EC.VALIDATION, '没有需要合成的文本')
-    const profile = resolveVoiceProfile(deps.db, actor.subject.companyId, actor.person.id)
+    const profile = await resolveVoiceProfile(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id)
     const anchor = await ensureVoiceAnchor(
       deps.db,
       deps.config.dbPath,
@@ -11955,48 +12050,31 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     if (!scopeAllows(actor.subject.scopes, SC.CHAT_USE)) {
       throw new EabError(EC.SCOPE_DENIED, '当前身份没有对话权限（chat:use）')
     }
-    const page = deps.backends?.chatRead
-      ? await deps.backends.chatRead.list({
-          companyId: actor.subject.companyId,
-          userId: actor.person.id,
-          limit: 50,
-        })
-      : await new SqliteChatReadSource(deps.db).list({
-          companyId: actor.subject.companyId,
-          userId: actor.person.id,
-          limit: 50,
-        })
+    const readStore = deps.backends?.chatRead ?? new SqliteChatReadSource(deps.db)
+    const page = await readStore.list({
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      limit: 50,
+    })
     const rows = page.sessions as unknown as SessionRow[]
     // 左侧历史只认会话，任务只是会话上的执行摘要；不要另起一套任务列表。
-    const workTaskSummaries = getWorkTaskSessionSummaries(
-      deps.db,
+    const workTaskSummaries = await getWorkTaskSessionSummaries(
+      relationalStoreFor(deps.db),
       actor.subject.companyId,
       actor.person.id,
       rows.map((row) => row.id),
     )
-    // 左侧对话列表只展示真正发过用户消息的会话：预创建的空会话、
-    // 历史遗留的无消息会话都先隐藏，等首条消息落库后才出现。
-    const visibleIds = new Set<string>()
-    if (rows.length) {
-      const ids = rows.map((row) => row.id)
-      const placeholders = ids.map(() => '?').join(', ')
-      const userSessionRows = deps.db
-        .prepare(
-          `SELECT DISTINCT session_id FROM chat_messages
-             WHERE company_id = ? AND role = 'user' AND session_id IN (${placeholders})`,
-        )
-        .all(actor.subject.companyId, ...ids) as Array<{ session_id: string }>
-      for (const row of userSessionRows) visibleIds.add(String(row.session_id))
-    }
     return ok({
-      sessions: rows.filter((row) => visibleIds.has(row.id)).map((row) => {
+      sessions: await Promise.all(rows.map(async (row) => {
         const kind = row.space_kind === 'none' ? 'none' : row.space_kind === 'local' ? 'local' : 'cloud'
         const project = kind === 'local'
           ? getLocalProjectForSession(deps.db, actor.subject.companyId, actor.person.id, row.space_id)
           : null
-        const projectDeviceOnline = project
-          ? Boolean(project.deviceId && deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, project.deviceId))
-          : null
+        const projectDeviceOnline = project?.deviceId
+          ? await deps.desktopBridge?.isOnlineAsync(actor.subject.companyId, actor.person.id, project.deviceId) === true
+          : project
+            ? false
+            : null
         const environment = sessionEnvironmentOf(row)
         return {
           id: row.id,
@@ -12017,7 +12095,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
           createdAt: new Date(Number(row.created_at)).toISOString(),
           updatedAt: new Date(Number(row.last_message_at ?? row.updated_at)).toISOString(),
         }
-      }),
+      })),
       source: page.source,
       ...(page.fallbackReason ? { fallbackReason: page.fallbackReason } : {}),
     })
@@ -12029,13 +12107,13 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     if (!scopeAllows(actor.subject.scopes, SC.CHAT_USE)) {
       throw new EabError(EC.SCOPE_DENIED, '当前身份没有对话权限（chat:use）')
     }
-    const changed = deps.db
-      .prepare(
-        `UPDATE chat_sessions SET last_read_at = ?
-          WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-      )
-      .run(Date.now(), req.params.id, actor.subject.companyId, actor.person.id)
-    if (Number(changed.changes) === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+    const store = chatWriteStoreOf(deps)
+    const session = await store.getSession(req.params.id, actor.subject.companyId)
+    if (!session || session.userId !== actor.person.id || session.deletedAt) {
+      throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+    }
+    await assertChatPrimaryWritable(deps)
+    await store.updateSession(req.params.id, { lastReadAt: Date.now() })
     publishSessionListEvent(actor.subject.companyId, actor.person.id, req.params.id, 'read')
     return ok({ read: true })
   })
@@ -12051,13 +12129,13 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       const pinned = req.body?.pinned
       if (typeof pinned !== 'boolean') throw new EabError(EC.VALIDATION, 'pinned 必须是布尔值')
       const pinnedAt = pinned ? Date.now() : null
-      const changed = deps.db
-        .prepare(
-          `UPDATE chat_sessions SET pinned_at = ?
-            WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-        )
-        .run(pinnedAt, req.params.id, actor.subject.companyId, actor.person.id)
-      if (Number(changed.changes) === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+      const store = chatWriteStoreOf(deps)
+      const session = await store.getSession(req.params.id, actor.subject.companyId)
+      if (!session || session.userId !== actor.person.id || session.deletedAt) {
+        throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+      }
+      await assertChatPrimaryWritable(deps)
+      await store.updateSession(req.params.id, { pinnedAt })
       publishSessionListEvent(actor.subject.companyId, actor.person.id, req.params.id, 'updated')
       return ok({ pinned, pinnedAt: pinnedAt ? new Date(pinnedAt).toISOString() : null })
     },
@@ -12243,7 +12321,10 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       if (event.companyId !== actor.subject.companyId || event.userId !== actor.person.id) return
       write(`event: chat\ndata: ${JSON.stringify(event)}\n\n`)
     })
-    const heartbeat = setInterval(() => write(': ping\n\n'), 15_000)
+    const heartbeat = setInterval(() => {
+      touchChatPresence(actor.subject.companyId, actor.person.id)
+      write(': ping\n\n')
+    }, 15_000)
     cleanup = () => {
       if (closed) return
       closed = true
@@ -12321,28 +12402,23 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       String(req.body?.title ?? '').trim().slice(0, 60)
       || localProject?.name
       || (projectMode === 'task' ? '新工作任务' : '新对话')
-    deps.db
-      .prepare(
-        `INSERT INTO chat_sessions
-          (id, company_id, user_id, title, space_kind, space_id, project_mode, environment, device_id, terminal_approval_mode, created_at, updated_at, last_message_at, references_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        actor.subject.companyId,
-        actor.person.id,
-        title,
-        spaceKind,
-        localProject?.id ?? null,
-        projectMode,
-        environment,
-        deviceId,
-        terminalApprovalMode,
-        now,
-        now,
-        now,
-        JSON.stringify(references),
-      )
+    await assertChatPrimaryWritable(deps)
+    await chatWriteStoreOf(deps).upsertSession({
+      id,
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      title,
+      spaceKind,
+      spaceId: localProject?.id ?? null,
+      projectMode,
+      environment,
+      deviceId,
+      terminalApprovalMode,
+      createdAt: now,
+      updatedAt: now,
+      lastMessageAt: now,
+      referencesJson: JSON.stringify(references),
+    })
     publishSessionListEvent(actor.subject.companyId, actor.person.id, id, 'created')
     return ok({
       session: {
@@ -12394,7 +12470,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         spaceKind,
         session.id,
       )
-      saveSessionReferences(deps.db, session.id, references)
+      await assertChatPrimaryWritable(deps)
+      await saveSessionReferences(chatWriteStoreOf(deps), session.id, references)
       return ok({ references })
     },
   )
@@ -12404,27 +12481,27 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     Querystring: { limit?: string; before?: string }
   }>('/api/chat/sessions/:id/messages', async (req) => {
     const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
-    const session = deps.db
-      .prepare(
-        'SELECT id, title, source, space_kind, space_id, project_mode, environment, device_id, terminal_approval_mode, model_id, reasoning_effort, references_json FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
-      )
-      .get(req.params.id, actor.subject.companyId, actor.person.id) as
-      | {
-          id: string
-          title: string
-          source: string | null
-          space_kind: string | null
-          space_id: string | null
-          project_mode: string | null
-          environment: string | null
-          device_id: string | null
-          terminal_approval_mode: string | null
-          model_id: string | null
-          reasoning_effort: string | null
-          references_json: string | null
-        }
-      | undefined
-    if (!session) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+    const readStore = deps.backends?.chatRead ?? new SqliteChatReadSource(deps.db)
+    const sessionRecord = (
+      await readStore.getSession(req.params.id, actor.subject.companyId)
+    ).value
+    if (!sessionRecord || sessionRecord.userId !== actor.person.id || sessionRecord.deletedAt) {
+      throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+    }
+    const session = {
+      id: sessionRecord.id,
+      title: sessionRecord.title,
+      source: sessionRecord.source ?? null,
+      space_kind: sessionRecord.spaceKind ?? null,
+      space_id: sessionRecord.spaceId ?? null,
+      project_mode: sessionRecord.projectMode ?? null,
+      environment: sessionRecord.environment ?? null,
+      device_id: sessionRecord.deviceId ?? null,
+      terminal_approval_mode: sessionRecord.terminalApprovalMode ?? null,
+      model_id: sessionRecord.modelId ?? null,
+      reasoning_effort: sessionRecord.reasoningEffort ?? null,
+      references_json: sessionRecord.referencesJson ?? null,
+    }
     const { references_json, ...sessionBase } = session
 
     /**
@@ -12437,32 +12514,32 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
 
     let cursor: { id: string; created_at: number } | undefined
     if (before) {
-      cursor = deps.db
-        .prepare('SELECT id, created_at FROM chat_messages WHERE id = ? AND session_id = ?')
-        .get(before, session.id) as { id: string; created_at: number } | undefined
-      if (!cursor) throw new EabError(EC.VALIDATION, 'before 消息不存在或不属于当前会话')
+      const cursorRecord = (
+        await readStore.getMessage(before, actor.subject.companyId)
+      ).value
+      if (!cursorRecord || cursorRecord.sessionId !== session.id) {
+        throw new EabError(EC.VALIDATION, 'before 消息不存在或不属于当前会话')
+      }
+      cursor = { id: cursorRecord.id, created_at: cursorRecord.createdAt }
     }
 
-    const rows = cursor
-      ? (deps.db
-          .prepare(
-            `SELECT id, role, text, model_id, model_name, meta_json, created_at
-               FROM chat_messages
-              WHERE session_id = ?
-                AND (created_at < ? OR (created_at = ? AND id < ?))
-              ORDER BY created_at DESC, id DESC
-              LIMIT ?`,
-          )
-          .all(session.id, cursor.created_at, cursor.created_at, cursor.id, limit + 1) as unknown as MessageRow[])
-      : (deps.db
-          .prepare(
-            `SELECT id, role, text, model_id, model_name, meta_json, created_at
-               FROM chat_messages
-              WHERE session_id = ?
-              ORDER BY created_at DESC, id DESC
-              LIMIT ?`,
-          )
-          .all(session.id, limit + 1) as unknown as MessageRow[])
+    const messagePage = await readStore.listMessagesPage({
+      companyId: actor.subject.companyId,
+      sessionId: session.id,
+      limit: limit + 1,
+      ...(cursor ? { before: { id: cursor.id, createdAt: cursor.created_at } } : {}),
+    })
+    const rows: MessageRow[] = messagePage.value.map((row) => ({
+      id: row.id,
+      role: row.role,
+      text: row.text,
+      model_id: row.modelId ?? null,
+      model_name: row.modelName ?? null,
+      meta_json: row.metaJson ?? null,
+      created_at: row.createdAt,
+    }))
+    const messagesSource = messagePage.source
+    const messagesFallbackReason = messagePage.fallbackReason
 
     const hasMore = rows.length > limit
     const page = (hasMore ? rows.slice(0, limit) : rows).slice().reverse()
@@ -12502,19 +12579,17 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     }
     // 打开会话（加载最新一页）即视为看过；翻更早历史不改变“已读到最新”的位置。
     if (!before) {
-      deps.db
-        .prepare('UPDATE chat_sessions SET last_read_at = ? WHERE id = ? AND user_id = ?')
-        .run(Date.now(), session.id, actor.person.id)
+      await chatWriteStoreOf(deps).updateSession(session.id, { lastReadAt: Date.now() })
       publishSessionListEvent(actor.subject.companyId, actor.person.id, session.id, 'read')
     }
     const metas: unknown[] = page.map((row) => (row.meta_json ? JSON.parse(row.meta_json) : null))
       .map((meta) => reconcileCompletedTeamProgress(deps, session.id, meta))
-    metas.forEach((meta, index) => {
-      if (!repairMisclassifiedAttachmentMeta(deps, actor, meta)) return
-      deps.db
-        .prepare('UPDATE chat_messages SET meta_json = ? WHERE id = ?')
-        .run(JSON.stringify(meta), page[index].id)
-    })
+    const writeStore = chatWriteStoreOf(deps)
+    for (let index = 0; index < metas.length; index += 1) {
+      const meta = metas[index]
+      if (!repairMisclassifiedAttachmentMeta(deps, actor, meta)) continue
+      await writeStore.updateMessage(page[index].id, session.id, { metaJson: JSON.stringify(meta) })
+    }
     const workspaceFileIds: string[] = []
     for (const meta of metas) {
       if (!meta || typeof meta !== 'object') continue
@@ -12532,11 +12607,14 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const storedSessionReferences = parseSessionReferences(references_json)
     const references = repairMisclassifiedSessionReferences(deps, actor, storedSessionReferences)
     if (references !== storedSessionReferences) {
-      saveSessionReferences(deps.db, session.id, references)
+      await saveSessionReferences(chatWriteStoreOf(deps), session.id, references)
     }
     const localProject = session.space_kind === 'local'
       ? getLocalProjectForSession(deps.db, actor.subject.companyId, actor.person.id, session.space_id)
       : null
+    const projectDeviceOnline = localProject?.deviceId
+      ? await deps.desktopBridge?.isOnlineAsync(actor.subject.companyId, actor.person.id, localProject.deviceId) === true
+      : false
     return ok({
       session: {
         ...sessionBase,
@@ -12552,10 +12630,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
               rootPath: localProject.rootPath,
               mode: localProject.mode,
               deviceId: localProject.deviceId,
-              deviceOnline: Boolean(
-                localProject.deviceId &&
-                deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, localProject.deviceId),
-              ),
+              deviceOnline: projectDeviceOnline,
               instructions: localProject.instructions,
               cloudRefs: localProject.cloudRefs,
             }
@@ -12582,6 +12657,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       hasMore,
       nextBefore: page[0]?.id ?? null,
       pageSize: limit,
+      messagesSource,
+      ...(messagesFallbackReason ? { messagesFallbackReason } : {}),
     })
   })
 
@@ -12761,6 +12838,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       }
 
       const ids = removed.map((row) => row.id)
+      await assertChatPrimaryWritable(deps)
       // SQLite 参数数量有限，按 400 个一批删。评价/举报随消息一起清，避免孤儿行。
       for (let offset = 0; offset < ids.length; offset += 400) {
         const chunk = ids.slice(offset, offset + 400)
@@ -12771,10 +12849,10 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         deps.db
           .prepare(`DELETE FROM chat_message_reports WHERE company_id = ? AND message_id IN (${marks})`)
           .run(actor.subject.companyId, ...chunk)
-        const deleteChunk = deps.db.prepare(
-          `DELETE FROM chat_messages WHERE session_id = ? AND id IN (${chunk.map(() => '?').join(',')})`,
-        )
-        deleteChunk.run(target.session_id, ...chunk)
+        const chunkStore = chatWriteStoreOf(deps)
+        for (const id of chunk) {
+          await chunkStore.deleteMessage(id, target.session_id)
+        }
       }
 
       const last = deps.db
@@ -12786,9 +12864,10 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         )
         .get(target.session_id) as { created_at: number } | undefined
       const now = Date.now()
-      deps.db
-        .prepare('UPDATE chat_sessions SET updated_at = ?, last_message_at = ? WHERE id = ?')
-        .run(now, last?.created_at ?? null, target.session_id)
+      await chatWriteStoreOf(deps).updateSession(target.session_id, {
+        updatedAt: now,
+        lastMessageAt: last?.created_at ?? null,
+      })
 
       appendAudit(deps.db, {
         companyId: actor.subject.companyId,
@@ -12825,7 +12904,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       'SELECT id FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
     ).get(req.params.id, actor.subject.companyId, actor.person.id) as { id: string } | undefined
     if (!session) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
-    const plan = getCurrentAgentPlan(deps.db, {
+    const plan = await getCurrentAgentPlan(relationalStoreFor(deps.db), {
       companyId: actor.subject.companyId,
       userId: actor.person.id,
       sessionId: session.id,
@@ -12839,8 +12918,9 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
       const title = String(req.body?.title ?? '').trim().slice(0, 60)
       if (!title) throw new EabError(EC.VALIDATION, '标题不能为空')
-      const renamed = renameConversationSession(
-        deps.db,
+      await assertChatPrimaryWritable(deps)
+      const renamed = await renameConversationSession(
+        relationalStoreFor(deps.db),
         actor.subject.companyId,
         actor.person.id,
         req.params.id,
@@ -12863,12 +12943,13 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       if (mode !== 'always' && mode !== 'smart' && mode !== 'allow') {
         throw new EabError(EC.VALIDATION, '终端审批方式只能是 always / smart / allow')
       }
-      const result = deps.db
-        .prepare(
-          'UPDATE chat_sessions SET terminal_approval_mode = ?, updated_at = ? WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
-        )
-        .run(mode, Date.now(), req.params.id, actor.subject.companyId, actor.person.id)
-      if (Number(result.changes) === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+      const store = chatWriteStoreOf(deps)
+      const session = await store.getSession(req.params.id, actor.subject.companyId)
+      if (!session || session.userId !== actor.person.id || session.deletedAt) {
+        throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+      }
+      await assertChatPrimaryWritable(deps)
+      await store.updateSession(req.params.id, { terminalApprovalMode: mode, updatedAt: Date.now() })
       return ok({ terminalApprovalMode: mode })
     },
   )
@@ -12924,8 +13005,13 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     if (localProject && !scopeAllows(actor.subject.scopes, SC.LOCAL_SPACE_READ)) {
       throw new EabError(EC.SCOPE_DENIED, '当前身份没有读取本地项目的权限（local-space:read）')
     }
+    assertTaskProjectBinding(
+      await projectBoundTaskProjectOf(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id, session),
+      localProject ? 'local' : 'cloud',
+      localProject?.id ?? null,
+    )
     const deviceId = target === 'local'
-      ? executionDeviceIdForRequest(
+      ? await executionDeviceIdForRequest(
           deps,
           actor,
           req.headers as Record<string, unknown>,
@@ -12937,14 +13023,13 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       throw new EabError(EC.VALIDATION, '这个项目不属于所选电脑，请选择这台电脑上的项目')
     }
 
-    const busyTask = deps.db
-      .prepare(
-        `SELECT id, status FROM work_tasks
-          WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL
-            AND status IN ('planning', 'waiting_plan_confirm', 'running', 'waiting_user', 'waiting_approval')
-          ORDER BY updated_at DESC LIMIT 1`,
-      )
-      .get(actor.subject.companyId, actor.person.id, session.id) as { id: string; status: string } | undefined
+    const busyTask = (await relationalStoreFor(deps.db).query<{ id: string; status: string }>(
+      `SELECT id, status FROM work_tasks
+        WHERE company_id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL
+          AND status IN ('planning', 'waiting_plan_confirm', 'running', 'waiting_user', 'waiting_approval')
+        ORDER BY updated_at DESC LIMIT 1`,
+      [actor.subject.companyId, actor.person.id, session.id],
+    ))[0]
     const projectChanged = String(requestedProjectId ?? '') !== String(session.space_id ?? '')
     if (busyTask && (target !== currentTarget || projectChanged)) {
       throw new EabError(EC.CONFLICT, '任务正在运行，先暂停或停止后再切换执行位置', {
@@ -12958,35 +13043,28 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       : target === 'local' ? 'local' : 'cloud'
     const nextSpaceKind: 'cloud' | 'local' = localProject ? 'local' : 'cloud'
     const nextDeviceId = target === 'local' ? deviceId : localProject?.deviceId ?? null
+    await assertChatPrimaryWritable(deps)
     const now = Date.now()
-    withTransaction(deps.db, () => {
-      deps.db
-        .prepare(
-          `UPDATE chat_sessions
-              SET project_mode = ?, environment = ?, device_id = ?, space_kind = ?, space_id = ?, updated_at = ?
-            WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-        )
-        .run(
-          nextProjectMode,
-          nextEnvironment,
-          nextDeviceId,
-          nextSpaceKind,
-          localProject?.id ?? null,
-          now,
-          session.id,
-          actor.subject.companyId,
-          actor.person.id,
-        )
-      if (nextProjectMode === 'task') {
-        updateActiveWorkTaskRuntime(deps.db, actor.subject.companyId, actor.person.id, session.id, {
-          environment: nextEnvironment === 'local' ? 'local' : 'cloud',
-          deviceId: nextDeviceId,
-          projectId: localProject?.id ?? null,
-        })
-      }
+    await chatWriteStoreOf(deps).updateSession(session.id, {
+      projectMode: nextProjectMode,
+      environment: nextEnvironment,
+      deviceId: nextDeviceId,
+      spaceKind: nextSpaceKind,
+      spaceId: localProject?.id ?? null,
+      updatedAt: now,
     })
+    if (nextProjectMode === 'task') {
+      await updateActiveWorkTaskRuntime(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id, session.id, {
+        environment: nextEnvironment === 'local' ? 'local' : 'cloud',
+        deviceId: nextDeviceId,
+        projectId: localProject?.id ?? null,
+      })
+    }
 
     publishSessionListEvent(actor.subject.companyId, actor.person.id, session.id, 'updated')
+    const movedProjectDeviceOnline = localProject?.deviceId
+      ? await deps.desktopBridge?.isOnlineAsync(actor.subject.companyId, actor.person.id, localProject.deviceId) === true
+      : false
     return ok({
       moved: true,
       session: {
@@ -13004,10 +13082,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
               rootPath: localProject.rootPath,
               mode: localProject.mode,
               deviceId: localProject.deviceId,
-              deviceOnline: Boolean(
-                localProject.deviceId &&
-                deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, localProject.deviceId),
-              ),
+              deviceOnline: movedProjectDeviceOnline,
             }
           : null,
       },
@@ -13033,11 +13108,19 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const spaceKind = raw as 'cloud' | 'none' | 'local'
     const session = deps.db
       .prepare(
-        `SELECT id, title, project_mode, environment, device_id FROM chat_sessions
+        `SELECT id, title, space_kind, space_id, project_mode, environment, device_id FROM chat_sessions
           WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
       )
       .get(req.params.id, actor.subject.companyId, actor.person.id) as
-      | { id: string; title: string; project_mode: string | null; environment: string | null; device_id: string | null }
+      | {
+          id: string
+          title: string
+          space_kind: string | null
+          space_id: string | null
+          project_mode: string | null
+          environment: string | null
+          device_id: string | null
+        }
       | undefined
     if (!session) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
 
@@ -13047,6 +13130,12 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     if (spaceKind === 'local' && !localProject) {
       throw new EabError(EC.NOT_FOUND, '本地项目不存在或已删除')
     }
+    assertTaskProjectBinding(
+      await projectBoundTaskProjectOf(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id, session),
+      spaceKind,
+      localProject?.id ?? null,
+    )
+    await assertChatPrimaryWritable(deps)
     if (localProject) {
       if (!scopeAllows(actor.subject.scopes, SC.LOCAL_SPACE_READ)) {
         throw new EabError(EC.SCOPE_DENIED, '当前身份没有读取本地项目的权限（local-space:read）')
@@ -13065,22 +13154,14 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
           : 'none'
     const nextDeviceId = localProject?.deviceId
       ?? (nextEnvironment === 'local' ? String(session.device_id ?? '').trim() || null : null)
-    deps.db
-      .prepare(
-        `UPDATE chat_sessions SET space_kind = ?, space_id = ?, environment = ?, device_id = ?
-          WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-      )
-      .run(
-        spaceKind,
-        localProject?.id ?? null,
-        nextEnvironment,
-        nextDeviceId,
-        session.id,
-        actor.subject.companyId,
-        actor.person.id,
-      )
+    await chatWriteStoreOf(deps).updateSession(session.id, {
+      spaceKind,
+      spaceId: localProject?.id ?? null,
+      environment: nextEnvironment,
+      deviceId: nextDeviceId,
+    })
     if (session.project_mode === 'task') {
-      updateActiveWorkTaskRuntime(deps.db, actor.subject.companyId, actor.person.id, session.id, {
+      await updateActiveWorkTaskRuntime(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id, session.id, {
         environment: nextEnvironment === 'local' ? 'local' : 'cloud',
         deviceId: nextDeviceId,
         projectId: localProject?.id ?? null,
@@ -13088,6 +13169,9 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     }
 
     publishSessionListEvent(actor.subject.companyId, actor.person.id, session.id, 'updated')
+    const switchedProjectDeviceOnline = localProject?.deviceId
+      ? await deps.desktopBridge?.isOnlineAsync(actor.subject.companyId, actor.person.id, localProject.deviceId) === true
+      : false
     return ok({
       moved: true,
       session: {
@@ -13105,10 +13189,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
               rootPath: localProject.rootPath,
               mode: localProject.mode,
               deviceId: localProject.deviceId,
-              deviceOnline: Boolean(
-                localProject.deviceId &&
-                deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, localProject.deviceId),
-              ),
+              deviceOnline: switchedProjectDeviceOnline,
             }
           : null,
       },
@@ -13130,13 +13211,6 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
           details: { requiredScope: SC.MODEL_USE },
         })
       }
-      const session = deps.db
-        .prepare(
-          'SELECT id FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
-        )
-        .get(req.params.id, actor.subject.companyId, actor.person.id)
-      if (!session) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
-
       const requested = req.body?.modelId === null ? null : String(req.body?.modelId ?? '').trim() || null
       const catalog = await loadModelCatalogCached(
         deps.db,
@@ -13173,21 +13247,17 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         }
       }
 
-      const changed = deps.db
-        .prepare(
-          `UPDATE chat_sessions
-              SET model_id = ?, reasoning_effort = ?, updated_at = ?
-            WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
-        )
-        .run(
-          model?.id ?? null,
-          reasoningEffort,
-          Date.now(),
-          req.params.id,
-          actor.subject.companyId,
-          actor.person.id,
-        )
-      if (Number(changed.changes) === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+      const store = chatWriteStoreOf(deps)
+      const session = await store.getSession(req.params.id, actor.subject.companyId)
+      if (!session || session.userId !== actor.person.id || session.deletedAt) {
+        throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+      }
+      await assertChatPrimaryWritable(deps)
+      await store.updateSession(req.params.id, {
+        modelId: model?.id ?? null,
+        reasoningEffort,
+        updatedAt: Date.now(),
+      })
       return ok({
         modelId: model?.id ?? null,
         modelName: model?.name ?? null,
@@ -13206,17 +13276,18 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     let taskDeleted = false
     let deletedTaskId: string | null = null
     let deletedTaskIds: string[] = []
-    const sessionTasks = listWorkTasksBySession(
-      deps.db,
+    const sessionTasks = await listWorkTasksBySession(
+      relationalStoreFor(deps.db),
       actor.subject.companyId,
       actor.person.id,
       req.params.id,
       { limit: 500 },
     )
     // 删除项目会话时，会话下所有任务都要先停：不能让未选中的任务继续跑。
+    await assertChatPrimaryWritable(deps)
     for (const task of sessionTasks) {
       try {
-        requestWorkTaskCancel(
+        await requestWorkTaskCancel(
           deps.db,
           actor.subject.companyId,
           actor.person.id,
@@ -13228,16 +13299,16 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         console.warn('[eab] 删除任务前停止失败，继续删除会话：', (error as Error).message)
       }
     }
-    deps.db.exec('BEGIN IMMEDIATE')
-    try {
-      const result = deps.db
-        .prepare(
-          'UPDATE chat_sessions SET deleted_at = ?, updated_at = ? WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
-        )
-        .run(now, now, req.params.id, actor.subject.companyId, actor.person.id)
-      if (Number(result.changes) === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
-      const deletedTask = softDeleteWorkTaskForSession(
-        deps.db,
+    const store = relationalStoreFor(deps.db)
+    await store.transaction(async (tx) => {
+      const changed = await tx.execute(
+        `UPDATE chat_sessions SET deleted_at = ?, updated_at = ?
+          WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
+        [now, now, req.params.id, actor.subject.companyId, actor.person.id],
+      )
+      if (changed.changes === 0) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+      const deletedTask = await softDeleteWorkTaskForSession(
+        tx,
         actor.subject.companyId,
         actor.person.id,
         req.params.id,
@@ -13253,29 +13324,26 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
        * 消息评价/举报对 chat_messages 有外键约束，必须随消息一起清，
        * 否则开启 foreign_keys 的库会在删除消息时抛 500。
        */
-      deps.db
-        .prepare(
-          `DELETE FROM chat_message_feedback
-            WHERE company_id = ? AND message_id IN (
-              SELECT id FROM chat_messages WHERE session_id = ?
-            )`,
-        )
-        .run(actor.subject.companyId, req.params.id)
-      deps.db
-        .prepare(
-          `DELETE FROM chat_message_reports
-            WHERE company_id = ? AND message_id IN (
-              SELECT id FROM chat_messages WHERE session_id = ?
-            )`,
-        )
-        .run(actor.subject.companyId, req.params.id)
-      const purged = deps.db.prepare('DELETE FROM chat_messages WHERE session_id = ?').run(req.params.id)
-      purgedCount = Number(purged.changes)
-      deps.db.exec('COMMIT')
-    } catch (error) {
-      deps.db.exec('ROLLBACK')
-      throw error
-    }
+      await tx.execute(
+        `DELETE FROM chat_message_feedback
+          WHERE company_id = ? AND message_id IN (
+            SELECT id FROM chat_messages WHERE session_id = ?
+          )`,
+        [actor.subject.companyId, req.params.id],
+      )
+      await tx.execute(
+        `DELETE FROM chat_message_reports
+          WHERE company_id = ? AND message_id IN (
+            SELECT id FROM chat_messages WHERE session_id = ?
+          )`,
+        [actor.subject.companyId, req.params.id],
+      )
+      const purged = await tx.execute(
+        'DELETE FROM chat_messages WHERE session_id = ?',
+        [req.params.id],
+      )
+      purgedCount = purged.changes
+    })
     appendAudit(deps.db, {
       companyId: actor.subject.companyId,
       actorUserId: actor.person.id,
@@ -13509,7 +13577,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       if (!deviceId) {
         throw new EabError(EC.VALIDATION, '本地电脑任务需要先选择一台在线电脑')
       }
-      if (!deps.desktopBridge?.isOnline(actor.subject.companyId, actor.person.id, deviceId)) {
+      if (!(await deps.desktopBridge?.isOnlineAsync(actor.subject.companyId, actor.person.id, deviceId))) {
         throw new EabError(EC.CONFLICT, '这台电脑当前离线，任务无法继续')
       }
     }
@@ -13703,9 +13771,11 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     let activeWorkTask: WorkTask | null = null
     let activeWorkTaskRunId: string | null = null
     let finishedWorkTask: WorkTask | null = null
+    await assertChatPrimaryWritable(deps)
+    const writeStore = chatWriteStoreOf(deps)
     try {
-    sessionId = ensureSession(
-      deps.db,
+    sessionId = await ensureSession(
+      writeStore,
       actor,
       req.body?.sessionId,
       text || attachments[0]?.name || '新对话',
@@ -13719,7 +13789,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 60)
-      activeWorkTask = ensureWorkTask(deps.db, {
+      activeWorkTask = await ensureWorkTask(relationalStoreFor(deps.db), {
         companyId: actor.subject.companyId,
         userId: actor.person.id,
         sessionId,
@@ -13759,24 +13829,18 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     // 兼容已存在但尚未保存过引用的会话（例如刚通过 POST /sessions 创建后直接发首条消息）；
     // 已有引用时不回写，避免排队的旧消息把用户刚删除的引用恢复。
     if (req.body?.sessionId && rawReferences !== undefined && storedReferences.length === 0 && sessionReferences.length > 0) {
-      saveSessionReferences(deps.db, sessionId, sessionReferences)
+      await saveSessionReferences(writeStore, sessionId, sessionReferences)
     }
-    deps.db
-      .prepare(
-        `UPDATE chat_sessions
-            SET space_kind = ?, space_id = ?, model_id = ?, reasoning_effort = ?, terminal_approval_mode = ?, updated_at = ?, last_message_at = ?
-          WHERE id = ?`,
-      )
-      .run(
-        space.kind,
-        space.kind === 'local' ? space.id : null,
-        autoSelected ? null : model.id,
-        reasoningEffort || null,
-        requestedTerminalApprovalMode,
-        Date.now(),
-        Date.now(),
-        sessionId,
-      )
+    const sessionTouchedAt = Date.now()
+    await writeStore.updateSession(sessionId, {
+      spaceKind: space.kind,
+      spaceId: space.kind === 'local' ? space.id : null,
+      modelId: autoSelected ? null : model.id,
+      reasoningEffort: reasoningEffort || null,
+      terminalApprovalMode: requestedTerminalApprovalMode,
+      updatedAt: sessionTouchedAt,
+      lastMessageAt: sessionTouchedAt,
+    })
     turnToken = await acquireTurn(sessionId)
     // 同一引导流、同一页只允许提交一次。同一会话的并发请求会被 acquireTurn 串行化，
     // 后到的请求在这里能看到先到请求已落库的隐藏 user 行，直接返回已有根消息，
@@ -13989,7 +14053,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const memoryCrossSession = !hasConversationReference && shouldRecallPastConversations(text)
     const memoryHits =
       memoryQuery && !wantsBusinessDataAnswer(text)
-        ? searchChatMemory({
+        ? await searchChatMemoryForDeps(deps, {
             db: deps.db,
             companyId: actor.subject.companyId,
             userId: actor.person.id,
@@ -14073,8 +14137,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       projectDeviceLinked: space.kind === 'local' && Boolean(space.deviceId),
       projectMode: effectiveProjectMode,
       workTaskContext: activeWorkTask
-        ? workTaskPromptBlock(getWorkTaskDetail(
-            deps.db,
+        ? workTaskPromptBlock(await getWorkTaskDetail(
+            relationalStoreFor(deps.db),
             actor.subject.companyId,
             actor.person.id,
             activeWorkTask.id,
@@ -14123,22 +14187,18 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         label: spaceLabel,
       },
     }
-    deps.db
-      .prepare(
-        `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-         VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        userMessageId,
-        actor.subject.companyId,
-        sessionId,
-        actor.person.id,
-        userText,
-        model.id,
-        model.name,
-        JSON.stringify(userMeta),
-        now,
-      )
+    await writeStore.createMessage({
+      id: userMessageId,
+      companyId: actor.subject.companyId,
+      sessionId,
+      userId: actor.person.id,
+      role: 'user',
+      text: userText,
+      modelId: model.id,
+      modelName: model.name,
+      metaJson: JSON.stringify(userMeta),
+      createdAt: now,
+    })
     // 引导答案同时回填根气泡的时序链：答案只在隐藏续跑消息里时，刷新后会丢失“已答复 + 选择”。
     if (clarifyFlowId && clarifyRootMessageId && clarifyStep > 1) {
       recordClarifyAnswer(deps, sessionId, clarifyRootMessageId, clarifyFlowId, clarifyStep - 1, userText, now)
@@ -14191,7 +14251,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       })
     }
     if (activeWorkTask) {
-      const taskRun = beginWorkTaskRun(deps.db, activeWorkTask.id, {
+      const taskRun = await beginWorkTaskRun(relationalStoreFor(deps.db), activeWorkTask.id, {
         chatRunId: streaming ? chatRunId : null,
         chatMessageId: assistantMessageId,
         modelId: model.id,
@@ -14314,13 +14374,15 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         hasConversationReferences: conversationReferences.length > 0,
         // 审批卡除了广播给全局事件流，还要直接写回当前 POST 流：
         // 前台回合进行中时全局流会主动丢弃同一条消息，只靠广播会让卡片永远不出现。
-        onToolApprovalPending: (request) => {
+        onToolApprovalPending: async (request) => {
           if (activeWorkTask) {
             try {
-              deps.db.prepare(
+              const store = relationalStoreFor(deps.db)
+              await store.execute(
                 'UPDATE approvals SET work_task_id = ?, work_task_run_id = ? WHERE id = ?',
-              ).run(activeWorkTask.id, activeWorkTaskRunId, request.approvalId)
-              appendWorkTaskEvent(deps.db, activeWorkTask.id, 'task.approval.pending', {
+                [activeWorkTask.id, activeWorkTaskRunId, request.approvalId],
+              )
+              await appendWorkTaskEvent(store, activeWorkTask.id, 'task.approval.pending', {
                 approvalId: request.approvalId,
                 toolId: request.toolId,
                 toolName: request.toolName,
@@ -14385,32 +14447,38 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
             noteChatRunToolResult(chatRunId, event)
             if (activeWorkTask) {
               const tool = activeTaskTools.get(event.id)
-              try {
-                recordWorkTaskTool(deps.db, activeWorkTask.id, activeWorkTaskRunId, {
-                  toolId: tool?.toolId ?? '',
-                  name: tool?.name ?? '',
-                  status: event.status,
-                  summary: event.summary,
-                })
-              } catch (taskError) {
-                console.warn('[eab] 任务工具事件写入失败：', (taskError as Error).message)
-              }
+              const taskId = activeWorkTask.id
+              void (async () => {
+                try {
+                  await recordWorkTaskTool(relationalStoreFor(deps.db), taskId, activeWorkTaskRunId, {
+                    toolId: tool?.toolId ?? '',
+                    name: tool?.name ?? '',
+                    status: event.status,
+                    summary: event.summary,
+                  })
+                } catch (taskError) {
+                  console.warn('[eab] 任务工具事件写入失败：', (taskError as Error).message)
+                }
+              })()
             }
           } else if (event.type === 'plan') {
             // 计划是主 Agent 的编排状态，只更新右侧计划板，不混入回答正文。
             emitSse('plan', { plan: event.plan })
             if (activeWorkTask) {
-              try {
-                const synced = syncWorkTaskPlan(
-                  deps.db,
-                  activeWorkTask.id,
-                  event.plan,
-                  activeWorkTaskRunId,
-                )
-                activeWorkTask = synced
-              } catch (taskError) {
-                console.warn('[eab] 任务计划同步失败：', (taskError as Error).message)
-              }
+              const taskId = activeWorkTask.id
+              void (async () => {
+                try {
+                  const synced = await syncWorkTaskPlan(
+                    relationalStoreFor(deps.db),
+                    taskId,
+                    event.plan,
+                    activeWorkTaskRunId,
+                  )
+                  activeWorkTask = synced
+                } catch (taskError) {
+                  console.warn('[eab] 任务计划同步失败：', (taskError as Error).message)
+                }
+              })()
             }
           } else if (event.type === 'phase') {
             // 工具结束到下一轮首字之间的等待是真实存在的；显式下发阶段，界面才能即时推进。
@@ -14431,7 +14499,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       if (activeWorkTask) {
         try {
           const stopIntent = takeWorkTaskStopIntent(activeWorkTask.id)
-          const failed = finishWorkTaskRun(deps.db, activeWorkTask.id, {
+          const failed = await finishWorkTaskRun(relationalStoreFor(deps.db), activeWorkTask.id, {
             outcome: stopIntent === 'cancel'
               ? 'cancelled'
               : abortController.signal.aborted
@@ -14499,9 +14567,10 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         // 只有插件模型才把接替模型写回会话：插件模型失败会被健康表长期排除，
         // 写回可避免下一轮再撞一遍。本地/自建模型的一次失败是临时的，
         // 保持用户原来的选择，下一条消息仍优先尝试原模型。
-        deps.db
-          .prepare('UPDATE chat_sessions SET model_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL')
-          .run(model.id, Date.now(), sessionId)
+        await chatWriteStoreOf(deps).updateSession(sessionId, {
+          modelId: model.id,
+          updatedAt: Date.now(),
+        })
       }
     }
 
@@ -14595,7 +14664,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       return name === 'plan_write' || name === 'plan_step' || toolId === 'plan.write' || toolId === 'plan.step'
     })
     const currentPlan = usedPlan
-      ? getCurrentAgentPlan(deps.db, {
+      ? await getCurrentAgentPlan(relationalStoreFor(deps.db), {
           companyId: actor.subject.companyId,
           userId: actor.person.id,
           sessionId,
@@ -14607,7 +14676,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         // 用户意图已经落在 stopIntents 里，收尾时必须优先消费，不能被 agent_done 覆盖成 completed。
         const stopIntent = takeWorkTaskStopIntent(activeWorkTask.id)
         const stoppedByUser = stopIntent === 'pause' || stopIntent === 'cancel'
-        const result = finishWorkTaskRun(deps.db, activeWorkTask.id, {
+        const result = await finishWorkTaskRun(relationalStoreFor(deps.db), activeWorkTask.id, {
           outcome: stopIntent === 'cancel'
             ? 'cancelled'
             : stoppedByUser
@@ -14776,37 +14845,25 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     if (reuseClarifyAssistant) {
       // 同一条 assistant 消息原地更新：时间线里的引导节点从 pending 变成 answered，
       // 正文继续由同一个根气泡承接；不新增 user/assistant 消息行。
-      deps.db
-        .prepare(
-          `UPDATE chat_messages
-              SET text = ?, model_id = ?, model_name = ?, meta_json = ?
-            WHERE id = ? AND session_id = ? AND role = 'assistant'`,
-        )
-        .run(
-          recordedAnswerText,
-          model.id,
-          model.name,
-          JSON.stringify(meta),
-          assistantMessageId,
-          sessionId,
-        )
+      await writeStore.updateMessage(assistantMessageId, sessionId, {
+        text: recordedAnswerText,
+        modelId: model.id,
+        modelName: model.name,
+        metaJson: JSON.stringify(meta),
+      })
     } else {
-      deps.db
-        .prepare(
-          `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-           VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          assistantMessageId,
-          actor.subject.companyId,
-          sessionId,
-          actor.person.id,
-          recordedAnswerText,
-          model.id,
-          model.name,
-          JSON.stringify(meta),
-          assistantCreatedAt,
-        )
+      await writeStore.createMessage({
+        id: assistantMessageId,
+        companyId: actor.subject.companyId,
+        sessionId,
+        userId: actor.person.id,
+        role: 'assistant',
+        text: recordedAnswerText,
+        modelId: model.id,
+        modelName: model.name,
+        metaJson: JSON.stringify(meta),
+        createdAt: assistantCreatedAt,
+      })
     }
     invalidateModelSpeedStats(actor.subject.companyId)
     if (agent?.runId && parentSubflows.length > 0) {
@@ -14817,9 +14874,11 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       linkTeamProgressToParent(deps, sessionId, agent.runId, assistantMessageId)
     }
     if (turnToken) releaseTurn(sessionId, turnToken)
-    deps.db
-      .prepare('UPDATE chat_sessions SET updated_at = ?, last_message_at = ? WHERE id = ?')
-      .run(Date.now(), Date.now(), sessionId)
+    const assistantTouchedAt = Date.now()
+    await writeStore.updateSession(sessionId, {
+      updatedAt: assistantTouchedAt,
+      lastMessageAt: assistantTouchedAt,
+    })
     if (streaming) {
       completeChatRun(chatRunId)
       // 后台回合完成时也广播一次最终消息：当前页面收尾、其它已打开页面刷新列表。

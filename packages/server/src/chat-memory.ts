@@ -6,6 +6,7 @@
  * 索引来自 0069_chat_memory_fts.sql，正文仍以 chat_messages 为准。
  */
 import type { Db } from '@eab/storage'
+import type { PgChatMemoryRow } from './backends/postgres-chat-fts.js'
 
 export interface ChatMemoryHit {
   messageId: string
@@ -36,6 +37,33 @@ export interface ChatMemorySearchOptions {
   limit?: number
   maxChars?: number
   now?: number
+}
+
+/** PG 读面需要的最小记忆仓储能力；由 PostgresChatStore 提供。 */
+export interface ChatMemoryPgStore {
+  searchMemoryRows(options: {
+    companyId: string
+    userId: string
+    sessionId?: string | null
+    crossSession?: boolean
+    terms: readonly string[]
+    limit?: number
+  }): Promise<PgChatMemoryRow[]>
+  memoryNeighbour(
+    sessionId: string,
+    createdAt: number,
+    direction: 'before' | 'after',
+  ): Promise<{ role: string; text: string; createdAt: number } | null>
+}
+
+export interface ChatMemoryReadPlaneDeps {
+  readonly db: Db
+  readonly config: { readonly chatRead: 'sqlite' | 'postgres' | 'auto' }
+  readonly backends?: {
+    readonly chatStore?: ChatMemoryPgStore
+    /** 运行时已解析的读面；auto 落到 sqlite 时记忆也不应单独走 PG。 */
+    readonly chatRead?: { readonly id: 'sqlite' | 'postgres' }
+  }
 }
 
 interface MemoryRow {
@@ -377,6 +405,113 @@ export function searchChatMemory(options: ChatMemorySearchOptions): ChatMemoryHi
     const { row } = item
     const before = neighbour(options.db, row.sessionId, row.createdAt, 'before')
     const after = neighbour(options.db, row.sessionId, row.createdAt, 'after')
+    const lines: string[] = []
+    if (before) lines.push(`${roleLabel(before.role)}：${oneLine(before.text, 220)}`)
+    lines.push(`${roleLabel(row.role)}：${oneLine(row.text, 320)}`)
+    if (after) lines.push(`${roleLabel(after.role)}：${oneLine(after.text, 220)}`)
+    const context = lines.join('\n')
+    if (hits.length > 0 && usedChars + context.length > maxChars) continue
+    const clipped = context.length > maxChars ? `${context.slice(0, maxChars - 1)}…` : context
+    usedChars += clipped.length
+    hits.push({
+      messageId: row.messageId,
+      sessionId: row.sessionId,
+      sessionTitle: row.sessionTitle,
+      role: row.role,
+      createdAt: row.createdAt,
+      excerpt: oneLine(row.text, 220),
+      context: clipped,
+      score: Number(item.score.toFixed(3)),
+    })
+  }
+  return hits
+}
+
+/**
+ * 读面感知的历史检索：`EAB_CHAT_READ=postgres` 且有 PG 正式表时走 pg_trgm，
+ * 其他情况保持 SQLite FTS5。PG 检索失败时回退 SQLite，不能让记忆召回中断主对话。
+ */
+export async function searchChatMemoryForDeps(
+  deps: ChatMemoryReadPlaneDeps,
+  options: ChatMemorySearchOptions,
+): Promise<ChatMemoryHit[]> {
+  const store = deps.backends?.chatStore
+  const resolvedRead = deps.backends?.chatRead?.id
+  const wantsPg = resolvedRead
+    ? resolvedRead === 'postgres'
+    : deps.config.chatRead === 'postgres' || deps.config.chatRead === 'auto'
+  if (!wantsPg || !store) return searchChatMemory(options)
+  try {
+    return await searchChatMemoryPg(store, options)
+  } catch {
+    return searchChatMemory(options)
+  }
+}
+
+function scorePgRow(
+  row: PgChatMemoryRow,
+  terms: readonly string[],
+  sameSession: boolean,
+  now: number,
+): number {
+  const matched = terms.filter((term) => textContains(row.text, term)).length
+  const coverage = terms.length > 0 ? matched / terms.length : 0
+  const ageDays = Math.max(0, (now - row.createdAt) / 86_400_000)
+  const recency = Math.exp(-ageDays / 90)
+  const similarity = Math.max(0, Math.min(1, row.similarity))
+  return coverage * 1.05 + recency * 0.35 + similarity * 0.25 + (sameSession ? 0.25 : 0)
+}
+
+async function searchChatMemoryPg(
+  store: ChatMemoryPgStore,
+  options: ChatMemorySearchOptions,
+): Promise<ChatMemoryHit[]> {
+  const query = String(options.query || '').trim()
+  if (!query) return EMPTY_HITS
+  const terms = extractMemoryTerms(query)
+  if (terms.length === 0) return EMPTY_HITS
+  const now = options.now ?? Date.now()
+  const limit = Math.max(1, Math.min(options.limit ?? 6, 10))
+  const maxChars = Math.max(200, options.maxChars ?? 1800)
+  const exclude = new Set(options.excludeMessageIds ?? [])
+  const crossSession = options.crossSession === true
+  const sessionId = String(options.sessionId ?? '').trim()
+  if (!crossSession && !sessionId) return EMPTY_HITS
+
+  const candidates = await store.searchMemoryRows({
+    companyId: options.companyId,
+    userId: options.userId,
+    sessionId: crossSession ? null : sessionId,
+    crossSession,
+    terms,
+    limit: 80,
+  })
+
+  const scored = candidates
+    .filter((row) => !exclude.has(row.messageId))
+    .map((row) => ({
+      row,
+      score: scorePgRow(row, terms, Boolean(options.sessionId && row.sessionId === options.sessionId), now),
+    }))
+    .filter((item) => item.score > 0.2)
+    .sort((a, b) => b.score - a.score || b.row.createdAt - a.row.createdAt)
+
+  const perSession = new Map<string, number>()
+  const picked: Array<{ row: PgChatMemoryRow; score: number }> = []
+  for (const item of scored) {
+    const count = perSession.get(item.row.sessionId) ?? 0
+    if (count >= 2) continue
+    perSession.set(item.row.sessionId, count + 1)
+    picked.push(item)
+    if (picked.length >= limit) break
+  }
+
+  const hits: ChatMemoryHit[] = []
+  let usedChars = 0
+  for (const item of picked) {
+    const { row } = item
+    const before = await store.memoryNeighbour(row.sessionId, row.createdAt, 'before')
+    const after = await store.memoryNeighbour(row.sessionId, row.createdAt, 'after')
     const lines: string[] = []
     if (before) lines.push(`${roleLabel(before.role)}：${oneLine(before.text, 220)}`)
     lines.push(`${roleLabel(row.role)}：${oneLine(row.text, 320)}`)

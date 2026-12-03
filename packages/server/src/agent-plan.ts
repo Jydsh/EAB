@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { EC, EabError } from '@eab/domain'
-import type { Db } from '@eab/storage'
+import type { RelationalStore } from './backends/relational-store.js'
 
 export const AGENT_PLAN_MAX_STEPS = 7
 
@@ -120,6 +120,38 @@ export interface UpdateAgentPlanStepInput {
   readonly note?: string | null
 }
 
+export interface AgentPlanSnapshotStepInput {
+  readonly id: string
+  readonly seq: number
+  readonly title: string
+  readonly detail?: string | null
+  readonly owner?: string | null
+  readonly status: AgentPlanStepStatus
+  readonly phase?: AgentPlanPhase | null
+  readonly note?: string | null
+  readonly acceptance?: string | null
+  readonly artifactIds?: ReadonlyArray<string>
+  readonly runId?: string | null
+  readonly updatedAt?: number
+}
+
+/** 工作任务事件里的计划快照；只补缺失行，不覆盖 plan.write 已经写入的真实计划。 */
+export interface EnsureAgentPlanSnapshotInput {
+  readonly id: string
+  readonly planKey: string
+  readonly companyId: string
+  readonly userId: string
+  readonly sessionId?: string | null
+  readonly traceId?: string | null
+  readonly title: string
+  readonly status: AgentPlanStatus
+  readonly version: number
+  readonly taskId?: string | null
+  readonly createdAt?: number
+  readonly updatedAt?: number
+  readonly steps: ReadonlyArray<AgentPlanSnapshotStepInput>
+}
+
 function trimText(value: unknown, max: number): string {
   return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 }
@@ -167,23 +199,30 @@ function derivePlanStatus(steps: ReadonlyArray<{ status: AgentPlanStepStatus }>)
   return 'running'
 }
 
-function planFromRow(db: Db, row: PlanRow): AgentPlanView {
-  const stepRows = db.prepare(
-    'SELECT * FROM agent_plan_steps WHERE plan_id = ? ORDER BY seq',
-  ).all(row.id) as unknown as PlanStepRow[]
-  const versionRows = db.prepare(
-    `SELECT id, version, status, created_at, updated_at
-       FROM agent_plans
-      WHERE company_id = ? AND plan_key = ?
-      ORDER BY version DESC
-      LIMIT 10`,
-  ).all(row.company_id, row.plan_key) as unknown as Array<{
-    id: string
-    version: number
-    status: AgentPlanStatus
-    created_at: number
-    updated_at: number
-  }>
+/** PG BIGINT 由 pg 驱动返回字符串，SQLite 返回 number；计划视图统一转回 number。 */
+function num(value: unknown): number {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+async function planFromRow(store: RelationalStore, row: PlanRow): Promise<AgentPlanView> {
+  const [stepRows, versionRows] = await Promise.all([
+    store.query<PlanStepRow>('SELECT * FROM agent_plan_steps WHERE plan_id = ? ORDER BY seq', [row.id]),
+    store.query<{
+      id: string
+      version: number
+      status: AgentPlanStatus
+      created_at: number
+      updated_at: number
+    }>(
+      `SELECT id, version, status, created_at, updated_at
+         FROM agent_plans
+        WHERE company_id = ? AND plan_key = ?
+        ORDER BY version DESC
+        LIMIT 10`,
+      [row.company_id, row.plan_key],
+    ),
+  ])
   return {
     id: row.id,
     planKey: row.plan_key,
@@ -191,10 +230,10 @@ function planFromRow(db: Db, row: PlanRow): AgentPlanView {
     traceId: row.trace_id,
     title: row.title,
     status: row.status,
-    version: row.version,
+    version: num(row.version),
     steps: stepRows.map((step) => ({
       id: step.id,
-      seq: step.seq,
+      seq: num(step.seq),
       title: step.title,
       detail: step.detail,
       owner: step.owner,
@@ -204,43 +243,54 @@ function planFromRow(db: Db, row: PlanRow): AgentPlanView {
       acceptance: step.acceptance || '',
       artifactIds: parseStringArray(step.artifact_ids_json),
       runId: step.run_id,
-      updatedAt: step.updated_at,
+      updatedAt: num(step.updated_at),
     })),
     versions: versionRows.map((version) => ({
       id: version.id,
-      version: version.version,
+      version: num(version.version),
       status: version.status,
-      createdAt: version.created_at,
-      updatedAt: version.updated_at,
+      createdAt: num(version.created_at),
+      updatedAt: num(version.updated_at),
     })),
     taskId: row.task_id ?? null,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
   }
 }
 
-function latestPlan(db: Db, companyId: string, planKey: string): PlanRow | undefined {
-  return db.prepare(
+async function latestPlan(
+  store: RelationalStore,
+  companyId: string,
+  planKey: string,
+): Promise<PlanRow | undefined> {
+  const rows = await store.query<PlanRow>(
     'SELECT * FROM agent_plans WHERE company_id = ? AND plan_key = ? ORDER BY version DESC LIMIT 1',
-  ).get(companyId, planKey) as unknown as PlanRow | undefined
+    [companyId, planKey],
+  )
+  return rows[0]
 }
 
-function latestSessionPlan(
-  db: Db,
+async function latestSessionPlan(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   sessionId: string,
-): PlanRow | undefined {
-  return db.prepare(
+): Promise<PlanRow | undefined> {
+  const rows = await store.query<PlanRow>(
     `SELECT * FROM agent_plans
       WHERE company_id = ? AND user_id = ? AND session_id = ?
       ORDER BY updated_at DESC, version DESC
       LIMIT 1`,
-  ).get(companyId, userId, sessionId) as unknown as PlanRow | undefined
+    [companyId, userId, sessionId],
+  )
+  return rows[0]
 }
 
 /** 写一份计划；同一 planKey 再写一次会生成新版本，旧版本与旧步骤保留。 */
-export function writeAgentPlan(db: Db, input: WriteAgentPlanInput): AgentPlanView {
+export async function writeAgentPlan(
+  store: RelationalStore,
+  input: WriteAgentPlanInput,
+): Promise<AgentPlanView> {
   const sessionId = input.sessionId.trim()
   const companyId = input.companyId.trim()
   const userId = input.userId.trim()
@@ -265,76 +315,78 @@ export function writeAgentPlan(db: Db, input: WriteAgentPlanInput): AgentPlanVie
 
   const providedKey = trimText(input.planKey, 64)
   const planKey = providedKey || `plan_${randomUUID().slice(0, 12)}`
-  const previous = latestPlan(db, companyId, planKey)
-  if (previous && (previous.user_id !== userId || (previous.session_id ?? '') !== sessionId)) {
-    throw new EabError(EC.FORBIDDEN, '这份计划不属于当前会话，不能改写')
-  }
-  const version = previous ? previous.version + 1 : 1
-  const title = trimText(input.title, 120) || previous?.title || '任务计划'
   const now = Date.now()
   const status = derivePlanStatus(steps)
-  const planId = randomUUID()
 
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    db.prepare(
+  return store.transaction(async (tx) => {
+    // 版本号在事务内读取：SQLite 由 BEGIN IMMEDIATE 串行化；PG 由 (company_id, plan_key, version) 唯一约束兜底。
+    const previous = await latestPlan(tx, companyId, planKey)
+    if (previous && (previous.user_id !== userId || (previous.session_id ?? '') !== sessionId)) {
+      throw new EabError(EC.FORBIDDEN, '这份计划不属于当前会话，不能改写')
+    }
+    const version = previous ? num(previous.version) + 1 : 1
+    const title = trimText(input.title, 120) || previous?.title || '任务计划'
+    const planId = randomUUID()
+    await tx.execute(
       `INSERT INTO agent_plans
         (id, plan_key, company_id, user_id, session_id, trace_id, title, status, version, supersedes_id, task_id, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      planId,
-      planKey,
-      companyId,
-      userId,
-      sessionId,
-      input.traceId ?? null,
-      title,
-      status,
-      version,
-      previous?.id ?? null,
-      input.taskId ?? previous?.task_id ?? null,
-      now,
-      now,
-    )
-    const insertStep = db.prepare(
-      `INSERT INTO agent_plan_steps
-        (id, plan_id, seq, title, detail, owner, status, phase, note, acceptance, artifact_ids_json, run_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, '[]', ?, ?)`,
-    )
-    steps.forEach((step, index) => {
-      insertStep.run(
-        randomUUID(),
+      [
         planId,
-        index + 1,
-        step.title,
-        step.detail,
-        step.owner,
-        step.status,
-        step.phase,
-        step.acceptance,
+        planKey,
+        companyId,
+        userId,
+        sessionId,
         input.traceId ?? null,
+        title,
+        status,
+        version,
+        previous?.id ?? null,
+        input.taskId ?? previous?.task_id ?? null,
         now,
+        now,
+      ],
+    )
+    for (const [index, step] of steps.entries()) {
+      await tx.execute(
+        `INSERT INTO agent_plan_steps
+          (id, plan_id, seq, title, detail, owner, status, phase, note, acceptance, artifact_ids_json, run_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, '[]', ?, ?)`,
+        [
+          randomUUID(),
+          planId,
+          index + 1,
+          step.title,
+          step.detail,
+          step.owner,
+          step.status,
+          step.phase,
+          step.acceptance,
+          input.traceId ?? null,
+          now,
+        ],
       )
-    })
-    db.exec('COMMIT')
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
-  }
-  const row = db.prepare('SELECT * FROM agent_plans WHERE id = ?').get(planId) as unknown as PlanRow
-  return planFromRow(db, row)
+    }
+    const rows = await tx.query<PlanRow>('SELECT * FROM agent_plans WHERE id = ?', [planId])
+    const row = rows[0]
+    if (!row) throw new EabError(EC.NOT_FOUND, '计划写入后读取失败')
+    return planFromRow(tx, row)
+  })
 }
 
 /** 更新某一步状态，并重新推导整份计划状态。 */
-export function updateAgentPlanStep(db: Db, input: UpdateAgentPlanStepInput): AgentPlanView {
+export async function updateAgentPlanStep(
+  store: RelationalStore,
+  input: UpdateAgentPlanStepInput,
+): Promise<AgentPlanView> {
   const companyId = input.companyId.trim()
   const userId = input.userId.trim()
   const sessionId = input.sessionId.trim()
   if (!sessionId) throw new EabError(EC.VALIDATION, '更新计划步骤必须绑定对话会话')
   const planKey = trimText(input.planKey, 64)
   const row = planKey
-    ? latestPlan(db, companyId, planKey)
-    : latestSessionPlan(db, companyId, userId, sessionId)
+    ? await latestPlan(store, companyId, planKey)
+    : await latestSessionPlan(store, companyId, userId, sessionId)
   if (!row) throw new EabError(EC.NOT_FOUND, '当前会话还没有任务计划；先调用 plan_write 写计划')
   if (row.user_id !== userId || (row.session_id ?? '') !== sessionId) {
     throw new EabError(EC.FORBIDDEN, '这份计划不属于当前会话，不能更新')
@@ -343,41 +395,136 @@ export function updateAgentPlanStep(db: Db, input: UpdateAgentPlanStepInput): Ag
   if (!Number.isFinite(seq) || seq < 1 || seq > AGENT_PLAN_MAX_STEPS) {
     throw new EabError(EC.VALIDATION, `计划步骤序号必须是 1–${AGENT_PLAN_MAX_STEPS}`)
   }
-  const step = db.prepare('SELECT * FROM agent_plan_steps WHERE plan_id = ? AND seq = ?')
-    .get(row.id, seq) as unknown as PlanStepRow | undefined
-  if (!step) throw new EabError(EC.NOT_FOUND, `计划第 ${seq} 步不存在`)
   if (!['pending', 'running', 'done', 'failed', 'skipped'].includes(input.status)) {
     throw new EabError(EC.VALIDATION, `计划步骤状态不合法: ${String(input.status)}`)
   }
-  const now = Date.now()
-  db.prepare(
-    'UPDATE agent_plan_steps SET status = ?, note = ?, run_id = ?, updated_at = ? WHERE id = ?',
-  ).run(
-    input.status,
-    trimText(input.note, 500),
-    input.traceId ?? step.run_id,
-    now,
-    step.id,
+  const stepRows = await store.query<PlanStepRow>(
+    'SELECT * FROM agent_plan_steps WHERE plan_id = ? AND seq = ?',
+    [row.id, seq],
   )
-  const steps = db.prepare('SELECT status FROM agent_plan_steps WHERE plan_id = ?')
-    .all(row.id) as unknown as Array<{ status: AgentPlanStepStatus }>
-  const status = derivePlanStatus(steps)
-  db.prepare('UPDATE agent_plans SET status = ?, updated_at = ?, trace_id = COALESCE(?, trace_id) WHERE id = ?')
-    .run(status, now, input.traceId ?? null, row.id)
-  const updated = db.prepare('SELECT * FROM agent_plans WHERE id = ?').get(row.id) as unknown as PlanRow
-  return planFromRow(db, updated)
+  const step = stepRows[0]
+  if (!step) throw new EabError(EC.NOT_FOUND, `计划第 ${seq} 步不存在`)
+  const now = Date.now()
+
+  return store.transaction(async (tx) => {
+    await tx.execute(
+      'UPDATE agent_plan_steps SET status = ?, note = ?, run_id = ?, updated_at = ? WHERE id = ?',
+      [input.status, trimText(input.note, 500), input.traceId ?? step.run_id, now, step.id],
+    )
+    const steps = await tx.query<{ status: AgentPlanStepStatus }>(
+      'SELECT status FROM agent_plan_steps WHERE plan_id = ?',
+      [row.id],
+    )
+    const status = derivePlanStatus(steps)
+    await tx.execute(
+      'UPDATE agent_plans SET status = ?, updated_at = ?, trace_id = COALESCE(?, trace_id) WHERE id = ?',
+      [status, now, input.traceId ?? null, row.id],
+    )
+    const updatedRows = await tx.query<PlanRow>('SELECT * FROM agent_plans WHERE id = ?', [row.id])
+    const updated = updatedRows[0]
+    if (!updated) throw new EabError(EC.NOT_FOUND, '计划更新后读取失败')
+    return planFromRow(tx, updated)
+  })
 }
 
 /** 员工端读取当前会话最新计划；没有时返回 null。 */
-export function getCurrentAgentPlan(
-  db: Db,
+export async function getCurrentAgentPlan(
+  store: RelationalStore,
   input: { companyId: string; userId: string; sessionId: string; planKey?: string | null },
-): AgentPlanView | null {
+): Promise<AgentPlanView | null> {
   const planKey = trimText(input.planKey, 64)
   const row = planKey
-    ? latestPlan(db, input.companyId, planKey)
-    : latestSessionPlan(db, input.companyId, input.userId, input.sessionId)
+    ? await latestPlan(store, input.companyId, planKey)
+    : await latestSessionPlan(store, input.companyId, input.userId, input.sessionId)
   if (!row) return null
   if (row.user_id !== input.userId || (row.session_id ?? '') !== input.sessionId) return null
-  return planFromRow(db, row)
+  return planFromRow(store, row)
+}
+
+/** 按计划 id 读取完整视图；工作任务详情和事件快照共用。 */
+export async function getAgentPlanById(
+  store: RelationalStore,
+  planId: string,
+): Promise<AgentPlanView | null> {
+  const rows = await store.query<PlanRow>('SELECT * FROM agent_plans WHERE id = ?', [planId])
+  const row = rows[0]
+  return row ? planFromRow(store, row) : null
+}
+
+/**
+ * 计划快照补写：计划或步骤缺失时插入，已有真实计划不覆盖。
+ * 用于工作任务事件可能先于 plan.write 到达的场景，也用于没有 plan_write 的短任务兜底。
+ */
+export async function ensureAgentPlanSnapshot(
+  store: RelationalStore,
+  input: EnsureAgentPlanSnapshotInput,
+): Promise<AgentPlanView> {
+  const now = input.updatedAt ?? Date.now()
+  return store.transaction(async (tx) => {
+    await tx.execute(
+      `INSERT INTO agent_plans
+        (id, plan_key, company_id, user_id, session_id, trace_id, title, status,
+         version, supersedes_id, task_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+       ON CONFLICT DO NOTHING`,
+      [
+        input.id,
+        input.planKey,
+        input.companyId,
+        input.userId,
+        input.sessionId ?? null,
+        input.traceId ?? null,
+        input.title,
+        input.status,
+        input.version,
+        input.taskId ?? null,
+        input.createdAt ?? now,
+        now,
+      ],
+    )
+    for (const step of input.steps) {
+      await tx.execute(
+        `INSERT INTO agent_plan_steps
+          (id, plan_id, seq, title, detail, owner, status, phase, note,
+           acceptance, artifact_ids_json, run_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO NOTHING`,
+        [
+          step.id,
+          input.id,
+          step.seq,
+          step.title,
+          trimText(step.detail, 300),
+          trimText(step.owner, 40),
+          step.status,
+          allowedPhase(step.phase),
+          trimText(step.note, 500),
+          trimText(step.acceptance, 300),
+          JSON.stringify(step.artifactIds ?? []),
+          step.runId ?? null,
+          step.updatedAt ?? now,
+        ],
+      )
+    }
+    await tx.execute(
+      `UPDATE agent_plans
+          SET task_id = COALESCE(task_id, ?), updated_at = ?
+        WHERE id = ?`,
+      [input.taskId ?? null, now, input.id],
+    )
+    const rows = await tx.query<PlanRow>('SELECT * FROM agent_plans WHERE id = ?', [input.id])
+    const row = rows[0]
+    if (!row) throw new EabError(EC.NOT_FOUND, '计划快照写入后读取失败')
+    return planFromRow(tx, row)
+  })
+}
+
+/** 只改计划状态；任务收尾在计划步骤和验收都确定后调用。 */
+export async function setAgentPlanStatus(
+  store: RelationalStore,
+  planId: string,
+  status: AgentPlanStatus,
+  now = Date.now(),
+): Promise<void> {
+  await store.execute('UPDATE agent_plans SET status = ?, updated_at = ? WHERE id = ?', [status, now, planId])
 }

@@ -4,6 +4,7 @@ import {
   extractMemoryTerms,
   recentMessageIds,
   searchChatMemory,
+  searchChatMemoryForDeps,
   shouldAutoRecallChatMemory,
   shouldRecallPastConversations,
 } from '../src/chat-memory.js'
@@ -243,29 +244,123 @@ describe('对话历史记忆检索', () => {
     expect(hits).toEqual([])
   })
 
-  it('消息更新或删除后，FTS 索引同步变化', () => {
+  it('PG 读面使用 pg_trgm 候选并拼装相邻上下文', async () => {
+    const database = db()
+    const calls: string[] = []
+    const store = {
+      searchMemoryRows: async () => {
+        calls.push('search')
+        return [
+          {
+            messageId: 'p1',
+            sessionId: 's1',
+            sessionTitle: 'PG 历史',
+            role: 'user' as const,
+            text: '项目代号橙子-7319 由何工负责，交付日期十二月十号。',
+            createdAt: 1000,
+            similarity: 0.8,
+          },
+        ]
+      },
+      memoryNeighbour: async (_sessionId: string, _createdAt: number, direction: 'before' | 'after') => {
+        calls.push(direction)
+        return direction === 'after'
+          ? { role: 'assistant', text: '收到，负责人确认后更新排期。', createdAt: 1001 }
+          : null
+      },
+    }
+
+    const hits = await searchChatMemoryForDeps(
+      { db: database, config: { chatRead: 'postgres' }, backends: { chatStore: store } },
+      {
+        db: database,
+        companyId: 'c1',
+        userId: 'u1',
+        sessionId: 's1',
+        query: '橙子-7319 的负责人',
+      },
+    )
+    expect(calls).toEqual(['search', 'before', 'after'])
+    expect(hits).toHaveLength(1)
+    expect(hits[0].messageId).toBe('p1')
+    expect(hits[0].context).toContain('负责人确认后更新排期')
+  })
+
+  it('PG 检索失败时回退 SQLite，不让记忆召回中断主对话', async () => {
     const database = db()
     seedSession(database, 's1')
     seedMessage(database, 'm1', 's1', '项目代号橙子-7319 由何工负责。', 1000)
-    database.prepare('UPDATE chat_messages SET text = ? WHERE id = ?').run('这里不再包含旧项目信息。', 'm1')
+    const store = {
+      searchMemoryRows: async () => {
+        throw new Error('pg down')
+      },
+      memoryNeighbour: async () => null,
+    }
 
-    const updated = searchChatMemory({
-      db: database,
-      companyId: 'c1',
-      userId: 'u1',
-      crossSession: true,
-      query: '橙子-7319 的负责人',
-    })
-    expect(updated).toEqual([])
+    const hits = await searchChatMemoryForDeps(
+      { db: database, config: { chatRead: 'postgres' }, backends: { chatStore: store } },
+      {
+        db: database,
+        companyId: 'c1',
+        userId: 'u1',
+        crossSession: true,
+        query: '橙子-7319 的负责人',
+      },
+    )
+    expect(hits.map((hit) => hit.messageId)).toEqual(['m1'])
+  })
 
-    database.prepare('DELETE FROM chat_messages WHERE id = ?').run('m1')
-    const deleted = searchChatMemory({
-      db: database,
-      companyId: 'c1',
-      userId: 'u1',
-      crossSession: true,
-      query: '旧项目信息',
-    })
-    expect(deleted).toEqual([])
+  it('运行时读面回退 sqlite 时，记忆也不单独走 PG', async () => {
+    const database = db()
+    seedSession(database, 's1')
+    let called = false
+    const store = {
+      searchMemoryRows: async () => {
+        called = true
+        return []
+      },
+      memoryNeighbour: async () => null,
+    }
+    const hits = await searchChatMemoryForDeps(
+      {
+        db: database,
+        config: { chatRead: 'postgres' },
+        backends: { chatStore: store, chatRead: { id: 'sqlite' } },
+      },
+      {
+        db: database,
+        companyId: 'c1',
+        userId: 'u1',
+        sessionId: 's1',
+        query: '橙子-7319 的负责人',
+      },
+    )
+    expect(called).toBe(false)
+    expect(hits).toEqual([])
+  })
+
+  it('非 postgres 读面继续使用 SQLite 检索', async () => {
+    const database = db()
+    seedSession(database, 's1')
+    let called = false
+    const store = {
+      searchMemoryRows: async () => {
+        called = true
+        return []
+      },
+      memoryNeighbour: async () => null,
+    }
+    const hits = await searchChatMemoryForDeps(
+      { db: database, config: { chatRead: 'sqlite' }, backends: { chatStore: store } },
+      {
+        db: database,
+        companyId: 'c1',
+        userId: 'u1',
+        sessionId: 's1',
+        query: '橙子-7319 的负责人',
+      },
+    )
+    expect(called).toBe(false)
+    expect(hits).toEqual([])
   })
 })

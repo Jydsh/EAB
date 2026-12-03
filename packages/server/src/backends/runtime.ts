@@ -9,15 +9,34 @@
  * - 保存/删除数据连接后由 reloadBackends 热切换，不需要重启服务
  * - strict=1：显式要求的外部后端连不上时启动失败，适合生产探针
  */
-import { setAuditMirror } from '@eab/storage'
+import { flushAuditWrites, setAuditMirror, setAuditPrimary } from '@eab/storage'
 import type { Db } from '@eab/storage'
-import type { ServerConfig } from '../config.js'
+import type { RuntimeProfile, ServerConfig } from '../config.js'
+import { workspaceRootFor } from '../workspace-recycle.js'
+import { buildCapabilityStatuses, capabilitySummary, type CapabilityStatus } from './capabilities.js'
 import { createAuditReader, type AuditReadSource } from './audit-read.js'
 import { createChatReader, type ChatReadSource } from './chat-read.js'
 import { HybridCache, MemoryCache, RedisCache, type CacheBackend, type RedisLike } from './cache.js'
 import { RedisPubSub, type PubSubBackend, type PubSubClientLike } from './pubsub.js'
 import { PostgresAuditMirror } from './postgres.js'
+import { PostgresAuditPrimary, type PgPool } from './postgres-audit-primary.js'
+import { bootstrapPgSchema, shouldBootstrapPg } from './pg-bootstrap.js'
+import {
+  PostgresRelationalStore,
+  setRuntimeRelationalStore,
+  type PgTransactionalPool,
+  type RelationalStore,
+} from './relational-store.js'
+import type { ChatStore } from '../chat-store.js'
 import { PostgresChatMirror } from './postgres-chat.js'
+import { PostgresChatStore } from './postgres-chat-store.js'
+import { SqliteChatStore } from './sqlite-chat-store.js'
+import type { ChatTxStore } from '../chat-tx-store.js'
+import { ChatTxOutbox } from '../chat-tx-outbox.js'
+import { ChatIntentFlusher } from '../chat-intent-flusher.js'
+import { DualChatStore, ChatPrimaryHealth } from '../chat-dual-store.js'
+import { LocalStoragePool, type StoragePool } from './storage-pool.js'
+import { createS3StoragePool } from './s3-storage-pool.js'
 import type { BackendStatus } from './types.js'
 import {
   resolveAutoBackends,
@@ -26,17 +45,35 @@ import {
 } from './auto.js'
 
 export interface BackendRuntime {
+  /** 当前运行时形态；local 为默认。 */
+  readonly profile: RuntimeProfile
   readonly cache: CacheBackend
   /** 跨实例实时广播（Redis Pub/Sub）；未接 Redis 时为 undefined */
   readonly pubsub?: PubSubBackend
   readonly postgres?: PostgresAuditMirror
-  /** PostgreSQL 会话镜像；会话读取可选切 PG */
+  /** PostgreSQL 会话镜像；未追平判断与旧镜像兼容读 */
   readonly chatMirror?: PostgresChatMirror
+  /** PostgreSQL 会话/消息正式表；P4b-3 起可作为核心读源 */
+  readonly chatStore?: PostgresChatStore
+  /** P4g-2 已迁移业务域的统一异步仓储；未配置 PG 时为空，域内回退 SQLite */
+  readonly relationalStore?: RelationalStore
+  /** 当前业务写仓储：sqlite/shadow 为 SQLite；postgres 为 SQLite+PG 双写 */
+  readonly chatWriteStore: ChatStore
+  /** 同步事务写点使用的仓储；postgres 模式下是事务内 outbox */
+  readonly chatTxStore: ChatTxStore
+  /** PostgreSQL 追平 worker；仅 chatWrite=postgres 时存在 */
+  readonly chatIntentFlusher?: ChatIntentFlusher
+  /** 请求级主写预检；仅 chatWrite=postgres 时存在，失败抛 EAB_UPSTREAM */
+  readonly chatPrimaryProbe?: () => Promise<void>
   /** 审计只读仓储：默认 SQLite，可切 PG 镜像并自动回退 */
   readonly auditRead: AuditReadSource
-  /** 会话列表只读仓储：默认 SQLite，可切 PG 镜像并自动回退 */
+  /** 会话/消息只读仓储：默认 SQLite，可切 PG 正式表并自动回退 */
   readonly chatRead: ChatReadSource
+  /** 统一存储池；P3a 默认 LocalStoragePool，业务路径尚未全量切换 */
+  readonly storagePool: StoragePool
   statuses(): BackendStatus[]
+  /** 能力矩阵；只读汇总，不触发连接。 */
+  capabilities(): CapabilityStatus[]
   close(): Promise<void>
 }
 
@@ -225,7 +262,15 @@ async function connectPostgres(
   db: Db,
   postgresUrl = config.postgresUrl,
   source?: AutoBackendSource,
-): Promise<{ mirror?: PostgresAuditMirror; chat?: PostgresChatMirror; failure?: BackendStatus }> {
+): Promise<{
+  mirror?: PostgresAuditMirror
+  chat?: PostgresChatMirror
+  chatStore?: PostgresChatStore
+  chatStoreFailure?: BackendStatus
+  relationalStore?: RelationalStore
+  failure?: BackendStatus
+}> {
+  setAuditPrimary(null)
   if (config.postgresBackend === 'off') return {}
   if (!postgresUrl) {
     // 没有数据连接时 PG 就是未启用，不用环境变量里的旧连接串去探测。
@@ -245,14 +290,19 @@ async function connectPostgres(
       mode: 'external',
       state: 'failed',
       detail: `未接入，审计镜像与会话镜像都跳过：${message}${sourceText}`,
-      capabilities: ['audit-mirror', 'audit-read', 'chat-session-mirror', 'chat-session-read'],
+      capabilities: ['audit-mirror', 'audit-read', 'chat-session-mirror', 'chat-session-read', 'chat-message-mirror'],
     },
   })
 
   let pool:
     | {
         query(text: string, values?: readonly unknown[]): Promise<{ rows: unknown[] }>
+        connect(): Promise<{
+          query(text: string, values?: readonly unknown[]): Promise<{ rows: unknown[] }>
+          release(): void
+        }>
         end(): Promise<void>
+        on(event: 'error', listener: (error: unknown) => void): void
       }
     | undefined
   let mirror: PostgresAuditMirror | undefined
@@ -261,7 +311,12 @@ async function connectPostgres(
     const pg = (await import(/* @vite-ignore */ moduleName)) as {
       Pool: new (options: Record<string, unknown>) => {
         query(text: string, values?: readonly unknown[]): Promise<{ rows: unknown[] }>
+        connect(): Promise<{
+          query(text: string, values?: readonly unknown[]): Promise<{ rows: unknown[] }>
+          release(): void
+        }>
         end(): Promise<void>
+        on(event: 'error', listener: (error: unknown) => void): void
       }
     }
     pool = new pg.Pool({
@@ -272,8 +327,29 @@ async function connectPostgres(
       idleTimeoutMillis: 30_000,
       allowExitOnIdle: true,
       application_name: 'eab-postgres-plugin',
+      ...(config.pgSchema === 'public'
+        ? {}
+        : { options: `-c search_path=${config.pgSchema},public` }),
+    })
+    // 连接池的空闲连接断开不能冒泡成进程级未捕获异常；业务写入自己会失败并留 intent。
+    pool.on('error', (error) => {
+      log(`PostgreSQL 空闲连接错误：${safeMessage(error, postgresUrl)}`)
     })
     await withTimeout(pool.query('SELECT 1'), 2500, 'PostgreSQL')
+    const autoMigrate = shouldBootstrapPg({
+      autoMigrate: config.pgAutoMigrate,
+      multiInstance: Boolean(config.multiInstance),
+      serverRole: config.serverRole ?? 'all',
+    })
+    if (config.pgAutoMigrate && !autoMigrate) {
+      log('多实例 api/worker 已跳过 PostgreSQL 自动迁移；请先由独立迁移 job 执行 pnpm db:pg-migrate')
+    }
+    if (autoMigrate) {
+      await bootstrapPgSchema(pool as unknown as PgPool, {
+        schema: config.pgSchema,
+        log: (message) => log(message),
+      })
+    }
     mirror = new PostgresAuditMirror(pool, {
       batchSize: 100,
       flushIntervalMs: 500,
@@ -283,15 +359,54 @@ async function connectPostgres(
     // 先把 SQLite 里已有的审计灌进镜像；否则首次打开 PG 审计页会是空列表。
     const backfilled = await mirror.backfillFromSqlite(db)
     if (backfilled > 0) log(`PostgreSQL 审计镜像已回填 ${backfilled} 条历史记录`)
+    const auditPrimary = new PostgresAuditPrimary(pool as unknown as PgPool)
+    await auditPrimary.init()
+    if (config.auditWrite === 'sqlite') {
+      setAuditPrimary(null)
+    } else {
+      // auditWrite=auto/postgres：PG 在事务里分配 seq/hash，SQLite 只做异步投影。
+      setAuditPrimary({ append: (entry, now) => auditPrimary.appendEntry(entry, now) })
+      log(`PostgreSQL 审计主写已启用${sourceText}`)
+    }
+    // 正式表是 P4b-1 新增能力，建表失败不能反过来打断审计镜像或会话镜像。
+    let chatStore: PostgresChatStore | undefined
+    let chatStoreFailure: BackendStatus | undefined
+    try {
+      chatStore = new PostgresChatStore(pool as unknown as PgPool)
+      await chatStore.init()
+      log(`PostgreSQL 会话/消息正式表已就绪${sourceText}（写模式 EAB_CHAT_WRITE=${config.chatWrite}）`)
+    } catch (error) {
+      chatStore = undefined
+      const message = safeMessage(error, postgresUrl)
+      chatStoreFailure = {
+        id: 'postgres-chat-primary',
+        kind: 'storage',
+        label: 'PostgreSQL 会话消息主表',
+        mode: 'external',
+        state: 'failed',
+        detail: `正式表初始化失败，现有镜像读写不受影响：${message}${sourceText}`,
+        capabilities: [],
+      }
+      log(`PostgreSQL 会话/消息正式表初始化失败（镜像继续）：${message}`)
+    }
+    if (config.chatWrite === 'postgres' && chatStore === undefined) {
+      log('EAB_CHAT_WRITE=postgres 但 PostgreSQL 会话/消息正式表未就绪；启动后由装配层明确失败')
+    }
+    const shadow = config.chatWrite === 'shadow' && chatStore !== undefined
     const chat = new PostgresChatMirror(db, pool, {
       batchSize: 100,
       flushIntervalMs: 250,
+      primary: shadow ? chatStore : undefined,
     })
     await chat.init()
-    log(`PostgreSQL 审计镜像与会话镜像已接入${sourceText}`)
-    return { mirror, chat }
+    if (shadow) log(`PostgreSQL 会话/消息影子双写已启用${sourceText}：SQLite 主写，正式表异步追平`)
+    const relationalStore = new PostgresRelationalStore(pool as unknown as PgTransactionalPool)
+    log(`PostgreSQL 统一关系仓储已就绪${sourceText}（EAB_RELATIONAL_STORE=${config.relationalStore}）`)
+    log(`PostgreSQL 审计镜像、会话镜像与消息镜像已接入${sourceText}`)
+    return { mirror, chat, chatStore, chatStoreFailure, relationalStore }
   } catch (error) {
-    // 审计镜像已启动但会话镜像初始化失败时，先停审计定时器，避免它继续碰已关闭的连接池。
+    // 审计主写和镜像都必须停，避免继续碰已关闭的连接池。
+    setAuditPrimary(null)
     await mirror?.close().catch(() => undefined)
     if (pool) await pool.end().catch(() => undefined)
     const message = safeMessage(error, postgresUrl)
@@ -306,8 +421,17 @@ interface RuntimeState {
   pubsub?: PubSubBackend
   postgres?: PostgresAuditMirror
   chatMirror?: PostgresChatMirror
+  chatStore?: PostgresChatStore
+  chatStoreFailure?: BackendStatus
+  relationalStore?: RelationalStore
+  chatWriteStore: ChatStore
+  chatTxStore: ChatTxStore
+  chatIntentFlusher?: ChatIntentFlusher
+  chatPrimaryProbe?: () => Promise<void>
+  chatPrimaryHealth?: ChatPrimaryHealth
   auditRead: AuditReadSource
   chatRead: ChatReadSource
+  storagePool: StoragePool
   cacheFailure?: BackendStatus
   postgresFailure?: BackendStatus
   redisUrl: string
@@ -363,6 +487,7 @@ function statusesOf(state: RuntimeState): BackendStatus[] {
     state.redisSource
       ? withSource(state.cache.status(), sourceMeta(state.redisSource))
       : state.cache.status(),
+    state.storagePool.status(),
   ]
   if (state.cacheFailure) statuses.push(state.cacheFailure)
   const pubsubStatus = state.pubsub?.status?.()
@@ -384,6 +509,66 @@ function statusesOf(state: RuntimeState): BackendStatus[] {
         ? withSource(state.chatMirror.status(), sourceMeta(state.postgresSource))
         : state.chatMirror.status(),
     )
+  }
+  if (state.chatStore) {
+    const base = state.chatStore.status()
+    const health = state.chatPrimaryHealth?.snapshot()
+    const status =
+      health && !health.healthy
+        ? {
+            ...base,
+            state: 'degraded' as const,
+            detail: `${base.detail}；最近一次主写失败：${health.lastError ?? '未知错误'}`,
+            metrics: {
+              ...(base.metrics ?? {}),
+              healthy: 0,
+              lastFailureAt: health.lastFailureAt ?? 0,
+            },
+          }
+        : health
+          ? {
+              ...base,
+              metrics: {
+                ...(base.metrics ?? {}),
+                healthy: 1,
+                lastSuccessAt: health.lastSuccessAt ?? 0,
+              },
+            }
+          : base
+    statuses.push(state.postgresSource ? withSource(status, sourceMeta(state.postgresSource)) : status)
+  } else if (state.chatStoreFailure) {
+    statuses.push(state.chatStoreFailure)
+  }
+  if (state.chatIntentFlusher) {
+    const metrics = state.chatIntentFlusher.metrics()
+    statuses.push({
+      id: 'chat-outbox',
+      kind: 'storage',
+      label: '会话事务追平队列',
+      mode: 'external',
+      state: metrics.failed > 0 ? 'degraded' : 'ready',
+      detail:
+        metrics.pending > 0
+          ? `待追平 ${metrics.pending} 条，最旧 ${Math.round(metrics.oldestAgeMs / 1000)} 秒`
+          : '事务写点已全部追平',
+      capabilities: ['chat-tx-outbox', 'idempotent-replay'],
+      metrics: {
+        pending: metrics.pending,
+        failed: metrics.failed,
+        oldestAgeMs: metrics.oldestAgeMs,
+      },
+    })
+  }
+  if (state.relationalStore?.provider === 'postgres') {
+    statuses.push({
+      id: 'postgres-relational',
+      kind: 'storage',
+      label: 'PostgreSQL 统一关系仓储',
+      mode: 'external',
+      state: 'ready',
+      detail: 'P4g 业务域异步事务读写；未迁移域仍由 SQLite 提供',
+      capabilities: ['transactional', 'relational-read', 'relational-write', 'cross-engine-placeholders'],
+    })
   }
   if (state.postgresFailure) statuses.push(state.postgresFailure)
   if (!state.postgres && !state.postgresFailure) {
@@ -409,7 +594,62 @@ function statusesOf(state: RuntimeState): BackendStatus[] {
   return statuses
 }
 
+interface ChatWritePlane {
+  readonly chatWriteStore: ChatStore
+  readonly chatTxStore: ChatTxStore
+  readonly chatIntentFlusher?: ChatIntentFlusher
+  readonly chatPrimaryProbe?: () => Promise<void>
+  readonly chatPrimaryHealth?: ChatPrimaryHealth
+}
+
+function chatWritePlaneOf(
+  db: Db,
+  config: ServerConfig,
+  chatStore: PostgresChatStore | undefined,
+): ChatWritePlane {
+  const sqlite = new SqliteChatStore(db)
+  if (config.chatWrite !== 'postgres') {
+    // sqlite / shadow：业务仍写 SQLite；shadow 由既有 PostgresChatMirror 追平。
+    return { chatWriteStore: sqlite, chatTxStore: sqlite }
+  }
+  if (!chatStore) {
+    throw new Error('EAB_CHAT_WRITE=postgres 但 PostgreSQL 会话/消息正式表未就绪')
+  }
+  const health = new ChatPrimaryHealth()
+  const flusher = new ChatIntentFlusher(db, chatStore, {
+    onApplied: () => health.markSuccess(),
+    onError: (error, intent) => {
+      health.markFailure(error)
+      log(`会话 intent 追平失败（${intent.kind}）：${error.message}`)
+    },
+  })
+  const dual = new DualChatStore(db, sqlite, chatStore, {
+    strict: true,
+    probe: () => chatStore.probe(),
+    health,
+    wake: () => {
+      void flusher.flush().catch((error: Error) => {
+        log(`会话追平批次失败：${error.message}`)
+      })
+    },
+    onError: (error, intent) => {
+      log(`会话 PG 双写失败，请求按严格模式失败（${intent.kind}）：${error.message}`)
+    },
+  })
+  flusher.start()
+  log('PostgreSQL 会话主写已启用：SQLite+PG 双写，严格失败语义，事务写点经 outbox 追平')
+  return {
+    chatWriteStore: dual,
+    chatTxStore: new ChatTxOutbox(db, sqlite),
+    chatIntentFlusher: flusher,
+    chatPrimaryProbe: () => dual.assertPrimary(),
+    chatPrimaryHealth: health,
+  }
+}
+
 async function closeState(state: RuntimeState): Promise<void> {
+  await state.chatIntentFlusher?.stop().catch(() => undefined)
+  await state.storagePool.close?.().catch(() => undefined)
   await state.cache.close().catch(() => undefined)
   await state.pubsub?.close?.().catch(() => undefined)
   // 先关闭会话镜像，再由审计镜像关闭共享连接池。
@@ -428,8 +668,27 @@ export async function initBackends(config: ServerConfig, db: Db): Promise<Backen
   const {
     mirror: postgres,
     chat: chatMirror,
+    chatStore,
+    chatStoreFailure,
+    relationalStore,
     failure: postgresFailure,
   } = await connectPostgres(config, db, urls.postgresUrl, urls.postgresSource)
+  if (config.relationalStore === 'postgres' && !relationalStore) {
+    throw new Error(
+      'EAB_RELATIONAL_STORE=postgres 但 PostgreSQL 未接入或不可用；请先配置可用的 PostgreSQL 数据连接',
+    )
+  }
+  const chatOnPostgres = config.chatWrite === 'postgres' && config.chatRead === 'postgres'
+  if (
+    config.relationalStore === 'postgres'
+    && !config.relationalStoreAllowPartial
+    && !chatOnPostgres
+  ) {
+    throw new Error(
+      'EAB_RELATIONAL_STORE=postgres 需要聊天主库同为 PostgreSQL：工作任务会写 chat_sessions.active_task_id 与会话标题，聊天仍走 SQLite 时会造成任务指针与会话标题跨库。请同时设置 EAB_CHAT_WRITE=postgres、EAB_CHAT_READ=postgres；确认只做单域验证时设置 EAB_RELATIONAL_STORE_ALLOW_PARTIAL=1',
+    )
+  }
+  setRuntimeRelationalStore(config.relationalStore === 'postgres' ? relationalStore : undefined)
   if (postgres) {
     setAuditMirror({
       append: (record) => postgres.append(record),
@@ -437,13 +696,29 @@ export async function initBackends(config: ServerConfig, db: Db): Promise<Backen
   } else {
     setAuditMirror(null)
   }
+  const fallbackChatStore = new SqliteChatStore(db)
   const state: RuntimeState = {
     cache,
     pubsub,
     postgres,
     chatMirror,
+    chatStore,
+    chatStoreFailure,
+    relationalStore: config.relationalStore === 'postgres' ? relationalStore : undefined,
+    chatWriteStore: fallbackChatStore,
+    chatTxStore: fallbackChatStore,
     auditRead: createAuditReader(db, config.auditRead, postgres),
-    chatRead: createChatReader(db, config.chatRead, chatMirror),
+    chatRead: createChatReader(
+      db,
+      config.chatRead,
+      chatMirror,
+      config.chatWrite === 'sqlite' || !chatMirror ? undefined : chatStore,
+    ),
+    storagePool:
+      createS3StoragePool(config.objectStorage) ??
+      new LocalStoragePool({
+        root: () => workspaceRootFor(config.dbPath, config.workspacesDir),
+      }),
     cacheFailure,
     postgresFailure,
     redisUrl: urls.redisUrl,
@@ -452,9 +727,23 @@ export async function initBackends(config: ServerConfig, db: Db): Promise<Backen
     postgresSource: urls.postgresSource,
     autoReason: auto.reason,
   }
+  try {
+    const plane = chatWritePlaneOf(db, config, chatStore)
+    state.chatWriteStore = plane.chatWriteStore
+    state.chatTxStore = plane.chatTxStore
+    state.chatIntentFlusher = plane.chatIntentFlusher
+    state.chatPrimaryProbe = plane.chatPrimaryProbe
+    state.chatPrimaryHealth = plane.chatPrimaryHealth
+  } catch (error) {
+    await closeState(state)
+    throw error
+  }
   runtimeState = state
 
   const instance: BackendRuntime = {
+    get profile() {
+      return config.runtimeProfile
+    },
     get cache() {
       return runtimeState?.cache ?? cache
     },
@@ -467,15 +756,44 @@ export async function initBackends(config: ServerConfig, db: Db): Promise<Backen
     get chatMirror() {
       return runtimeState?.chatMirror
     },
+    get chatStore() {
+      return runtimeState?.chatStore
+    },
+    get relationalStore() {
+      return runtimeState?.relationalStore
+    },
+    get chatWriteStore() {
+      return runtimeState?.chatWriteStore ?? state.chatWriteStore
+    },
+    get chatTxStore() {
+      return runtimeState?.chatTxStore ?? state.chatTxStore
+    },
+    get chatIntentFlusher() {
+      return runtimeState?.chatIntentFlusher
+    },
+    get chatPrimaryProbe() {
+      return runtimeState?.chatPrimaryProbe
+    },
     get auditRead() {
       return runtimeState?.auditRead ?? state.auditRead
     },
     get chatRead() {
       return runtimeState?.chatRead ?? state.chatRead
     },
+    get storagePool() {
+      return runtimeState?.storagePool ?? state.storagePool
+    },
     statuses: () => statusesOf(runtimeState ?? state),
+    capabilities: () =>
+      buildCapabilityStatuses(
+        config.runtimeProfile,
+        statusesOf(runtimeState ?? state),
+        config,
+      ),
     close: async () => {
+      await flushAuditWrites()
       setAuditMirror(null)
+      setAuditPrimary(null)
       const current = runtimeState
       runtimeState = undefined
       if (current) await closeState(current)
@@ -488,6 +806,7 @@ export async function initBackends(config: ServerConfig, db: Db): Promise<Backen
       .map((item) => `${item.label}=${item.state}`)
       .join('，')}`,
   )
+  log(`能力矩阵：${capabilitySummary(instance.capabilities())}`)
   return instance
 }
 
@@ -525,21 +844,34 @@ export async function reloadBackends(config: ServerConfig, db: Db): Promise<bool
         cacheFailure = connected.failure
       }
 
-      let { postgres, chatMirror, postgresFailure } = current
+      let { postgres, chatMirror, chatStore, chatStoreFailure, postgresFailure } = current
       if (postgresChanged) {
         const connected = await connectPostgres(config, db, urls.postgresUrl, urls.postgresSource)
         postgres = connected.mirror
         chatMirror = connected.chat
+        chatStore = connected.chatStore
+        chatStoreFailure = connected.chatStoreFailure
         postgresFailure = connected.failure
       }
 
+      const fallbackChatStore = new SqliteChatStore(db)
       const next: RuntimeState = {
         cache,
         pubsub,
         postgres,
         chatMirror,
+        chatStore,
+        chatStoreFailure,
+        chatWriteStore: fallbackChatStore,
+        chatTxStore: fallbackChatStore,
         auditRead: createAuditReader(db, config.auditRead, postgres),
-        chatRead: createChatReader(db, config.chatRead, chatMirror),
+        chatRead: createChatReader(
+          db,
+          config.chatRead,
+          chatMirror,
+          config.chatWrite === 'sqlite' || !chatMirror ? undefined : chatStore,
+        ),
+        storagePool: current.storagePool,
         cacheFailure,
         postgresFailure,
         redisUrl: urls.redisUrl,
@@ -548,6 +880,13 @@ export async function reloadBackends(config: ServerConfig, db: Db): Promise<bool
         postgresSource: urls.postgresSource,
         autoReason: auto.reason,
       }
+      const plane = chatWritePlaneOf(db, config, chatStore)
+      next.chatWriteStore = plane.chatWriteStore
+      next.chatTxStore = plane.chatTxStore
+      next.chatIntentFlusher = plane.chatIntentFlusher
+      next.chatPrimaryProbe = plane.chatPrimaryProbe
+      next.chatPrimaryHealth = plane.chatPrimaryHealth
+      if (postgresChanged) await current.chatIntentFlusher?.stop()
       if (postgresChanged) {
         setAuditMirror(
           postgres
@@ -587,6 +926,7 @@ export async function reloadBackends(config: ServerConfig, db: Db): Promise<bool
 export async function closeBackends(): Promise<void> {
   const current = runtime
   runtime = undefined
+  setRuntimeRelationalStore(undefined)
   if (!current) return
   await current.close().catch((error) => {
     log(`关闭外部后端失败：${error instanceof Error ? error.message : String(error)}`)

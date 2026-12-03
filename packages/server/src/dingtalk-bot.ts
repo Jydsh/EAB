@@ -34,12 +34,13 @@ import {
   type ChannelTurn,
 } from './channel-turns.js'
 import { acquireLeaderHold, claimOnce, hitRate, readLeaderOwner, type LeaderHold, type LeaderOwner } from './backends/coordination.js'
-import { memoryQueryForTurn, recentMessageIds, searchChatMemory, shouldRecallPastConversations } from './chat-memory.js'
+import { memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldRecallPastConversations } from './chat-memory.js'
 import { refreshSessionSummary, sessionSummaryForPrompt } from './chat-summary.js'
 import { extractMemoryShadow } from './memory-extractor.js'
 import { publishChatEvent, type ChatLiveToolEventPayload } from './chat-events.js'
 import { findActivePerson, findPerson, actorFor, type RequestActor } from './session.js'
 import type { ServerDeps } from './deps.js'
+import { chatWriteStoreOf } from './chat-write.js'
 import { resolveSecret } from './secrets.js'
 import { resolveModelForPurpose } from './model-registry.js'
 import { callTranscription, type ChatMessage as LlmMessage, type LlmContent } from './llm.js'
@@ -429,6 +430,7 @@ async function handleInboundFiles(
   payload: DingTalkMessage,
   files: Array<{ downloadCode: string; fileName: string }>,
 ): Promise<DingTalkResult> {
+  const writeStore = chatWriteStoreOf(deps)
   const saved: Array<{ name: string; relPath: string; size: number; mime: string | null; id: string }> = []
   const echoed: Array<{ name: string; size: number }> = []
   const failures: string[] = []
@@ -493,12 +495,18 @@ async function handleInboundFiles(
     externalUserId: externalId,
     attachments,
   }
-  deps.db
-    .prepare(
-      `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-       VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?)`,
-    )
-    .run(userMessageId, actor.subject.companyId, sessionId, actor.person.id, userText, null, '钉钉文件', JSON.stringify(userMeta), now)
+  await writeStore.createMessage({
+    id: userMessageId,
+    companyId: actor.subject.companyId,
+    sessionId,
+    userId: actor.person.id,
+    role: 'user',
+    text: userText,
+    modelId: null,
+    modelName: '钉钉文件',
+    metaJson: JSON.stringify(userMeta),
+    createdAt: now,
+  })
   publishChatEvent({
     type: 'message',
     companyId: actor.subject.companyId,
@@ -541,22 +549,18 @@ async function handleInboundFiles(
     fileQuestion: saved.length > 0,
   }
   const assistantAt = now + 1
-  deps.db
-    .prepare(
-      `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-       VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      assistantMessageId,
-      actor.subject.companyId,
-      sessionId,
-      actor.person.id,
-      assistantText,
-      null,
-      'EAB',
-      JSON.stringify(assistantMeta),
-      assistantAt,
-    )
+  await writeStore.createMessage({
+    id: assistantMessageId,
+    companyId: actor.subject.companyId,
+    sessionId,
+    userId: actor.person.id,
+    role: 'assistant',
+    text: assistantText,
+    modelId: null,
+    modelName: 'EAB',
+    metaJson: JSON.stringify(assistantMeta),
+    createdAt: assistantAt,
+  })
   publishChatEvent({
     type: 'message',
     companyId: actor.subject.companyId,
@@ -570,9 +574,7 @@ async function handleInboundFiles(
       createdAt: new Date(assistantAt).toISOString(),
     },
   })
-  deps.db
-    .prepare('UPDATE chat_sessions SET updated_at = ?, last_message_at = ? WHERE id = ?')
-    .run(assistantAt, assistantAt, sessionId)
+  await writeStore.updateSession(sessionId, { updatedAt: assistantAt, lastMessageAt: assistantAt })
   appendAudit(deps.db, {
     companyId: actor.subject.companyId,
     actorUserId: actor.person.id,
@@ -994,8 +996,8 @@ export async function handleDingTalkMessage(
       ? planChannelModelCommand(rawText, available, null)
       : null
   if (commandPreview) {
-    const commandSessionId = ensureChannelSession(
-      deps.db,
+    const commandSessionId = await ensureChannelSession(
+      deps,
       actor,
       'dingtalk',
       externalId,
@@ -1009,7 +1011,12 @@ export async function handleDingTalkMessage(
       storedModelId && available.some((item) => item.id === storedModelId) ? storedModelId : null
     if (storedModelId && !currentModelId) {
       // 旧模型下线或角色被收回时先清空，命令列表不能把无权模型 ID 展示出来。
-      deps.db.prepare('UPDATE chat_sessions SET model_id = NULL, updated_at = ? WHERE id = ?').run(Date.now(), commandSessionId)
+      await updateConversationModelPreference(deps, {
+        companyId: actor.subject.companyId,
+        userId: actor.person.id,
+        sessionId: commandSessionId,
+        modelId: null,
+      })
     }
     const modelCommand = planChannelModelCommand(rawText, available, currentModelId)
     if (modelCommand) {
@@ -1041,9 +1048,12 @@ export async function handleDingTalkMessage(
         }
       }
       if (modelCommand.modelId !== undefined) {
-        deps.db
-          .prepare('UPDATE chat_sessions SET model_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL')
-          .run(modelCommand.modelId, Date.now(), commandSessionId)
+        await updateConversationModelPreference(deps, {
+          companyId: actor.subject.companyId,
+          userId: actor.person.id,
+          sessionId: commandSessionId,
+          modelId: modelCommand.modelId,
+        })
       }
       return {
         handled: true,
@@ -1160,11 +1170,11 @@ export async function handleDingTalkMessage(
         )
         .get(options.sessionId, actor.subject.companyId, actor.person.id, externalId) as { id: string } | undefined)?.id
     : undefined
-  const sessionId = forcedSessionId ?? ensureChannelSession(deps.db, actor, 'dingtalk', externalId, promptText)
+  const sessionId = forcedSessionId ?? (await ensureChannelSession(deps, actor, 'dingtalk', externalId, promptText))
   // 入站 payload 的 conversationId 就是该员工与机器人单聊的 openConversationId；
   // 后续出站文件要靠它发回机器人会话，而不是应用「工作通知」。
   const openConversationId = String(payload.conversationId || payload.openConversationId || '').trim()
-  if (openConversationId) setChannelOpenConversationId(deps.db, sessionId, openConversationId)
+  if (openConversationId) await setChannelOpenConversationId(deps, sessionId, openConversationId)
   const fileNote = fileAttachments.length > 0 ? '' : pendingFileNote(deps, sessionId)
   // 把这次会话写进 dsh-im 兼容协议，钉卡片插件才能按 sessionId 找到发卡对象
   try {
@@ -1206,7 +1216,12 @@ export async function handleDingTalkMessage(
     const preferredModel = sessionModelId ? available.find((item) => item.id === sessionModelId) : undefined
     if (sessionModelId && !preferredModel) {
       // 会话里保存的模型下线或当前角色无权后再回退自动，避免每轮继续拿旧 ID。
-      deps.db.prepare('UPDATE chat_sessions SET model_id = NULL, updated_at = ? WHERE id = ?').run(Date.now(), sessionId)
+      await updateConversationModelPreference(deps, {
+        companyId: actor.subject.companyId,
+        userId: actor.person.id,
+        sessionId,
+        modelId: null,
+      })
       sessionModelId = null
       modelFallbackNote = '原会话模型已不可用，已切回自动选择。\n\n'
     }
@@ -1453,7 +1468,7 @@ export async function handleDingTalkMessage(
     const skillPrompts = skillCatalogTexts(deps.db, actor)
     const channelHistory = historyOf(deps.db, sessionId, 8, 'dingtalk', options.resume?.userMessageId)
     const memoryCrossSession = shouldRecallPastConversations(promptText)
-    const memoryHits = searchChatMemory({
+    const memoryHits = await searchChatMemoryForDeps(deps, {
       db: deps.db,
       companyId: actor.subject.companyId,
       userId: actor.person.id,
@@ -1521,22 +1536,18 @@ export async function handleDingTalkMessage(
           .get(options.resume.userMessageId, sessionId) as { id: string } | undefined)
       : undefined
     if (!existingUserMessage) {
-      deps.db
-        .prepare(
-          `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-           VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          userMessageId,
-          actor.subject.companyId,
-          sessionId,
-          actor.person.id,
-          displayText,
-          model.id,
-          model.name,
-          JSON.stringify(userMessageMeta),
-          now,
-        )
+      await chatWriteStoreOf(deps).createMessage({
+        id: userMessageId,
+        companyId: actor.subject.companyId,
+        sessionId,
+        userId: actor.person.id,
+        role: 'user',
+        text: displayText,
+        modelId: model.id,
+        modelName: model.name,
+        metaJson: JSON.stringify(userMessageMeta),
+        createdAt: now,
+      })
     }
     if (!existingUserMessage) {
       publishChatEvent({
@@ -1636,8 +1647,8 @@ export async function handleDingTalkMessage(
       models: availableChatModels,
       currentModelId: sessionModelId,
       activeModelId: model.id,
-      onChange: (modelId) => {
-        updateConversationModelPreference(deps.db, {
+      onChange: async (modelId) => {
+        await updateConversationModelPreference(deps, {
           companyId: actor.subject.companyId,
           userId: actor.person.id,
           sessionId,
@@ -1773,9 +1784,12 @@ export async function handleDingTalkMessage(
         if (preferredModel && shouldPersistFailoverModel(agentResult.fallbackFromModelId)) {
           // 只有插件模型失败才把接替模型写回：插件模型会被健康表长期排除；
           // 本地/自建模型的一次失败是临时的，保持用户原来的选择。
-          deps.db
-            .prepare('UPDATE chat_sessions SET model_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL')
-            .run(effectiveModel.id, Date.now(), sessionId)
+          await updateConversationModelPreference(deps, {
+            companyId: actor.subject.companyId,
+            userId: actor.person.id,
+            sessionId,
+            modelId: effectiveModel.id,
+          })
         }
         agentText = agentResult.text.trim()
         toolCallCount = agentResult.toolCalls.length
@@ -1940,37 +1954,25 @@ export async function handleDingTalkMessage(
     }
     if (existingAssistant) {
       // 续跑同一条 AI 消息：只替换正文和元数据，不新插一条，网页端也就只有同一个气泡。
-      deps.db
-        .prepare(
-          `UPDATE chat_messages
-              SET text = ?, model_id = ?, model_name = ?, meta_json = ?
-            WHERE id = ? AND session_id = ? AND role = 'assistant'`,
-        )
-        .run(
-          answerText,
-          effectiveModel.id,
-          effectiveModel.name,
-          JSON.stringify(assistantMeta),
-          assistantMessageId,
-          sessionId,
-        )
+      await chatWriteStoreOf(deps).updateMessage(assistantMessageId, sessionId, {
+        text: answerText,
+        modelId: effectiveModel.id,
+        modelName: effectiveModel.name,
+        metaJson: JSON.stringify(assistantMeta),
+      })
     } else {
-      deps.db
-        .prepare(
-          `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-           VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          assistantMessageId,
-          actor.subject.companyId,
-          sessionId,
-          actor.person.id,
-          answerText,
-          effectiveModel.id,
-          effectiveModel.name,
-          JSON.stringify(assistantMeta),
-          assistantCreatedAt,
-        )
+      await chatWriteStoreOf(deps).createMessage({
+        id: assistantMessageId,
+        companyId: actor.subject.companyId,
+        sessionId,
+        userId: actor.person.id,
+        role: 'assistant',
+        text: answerText,
+        modelId: effectiveModel.id,
+        modelName: effectiveModel.name,
+        metaJson: JSON.stringify(assistantMeta),
+        createdAt: assistantCreatedAt,
+      })
     }
     invalidateModelSpeedStats(actor.subject.companyId)
     publishChatEvent({
@@ -1988,9 +1990,11 @@ export async function handleDingTalkMessage(
         createdAt: new Date(assistantCreatedAt).toISOString(),
       },
     })
-    deps.db
-      .prepare('UPDATE chat_sessions SET updated_at = ?, last_message_at = ? WHERE id = ?')
-      .run(Date.now(), Date.now(), sessionId)
+    const answeredAt = Date.now()
+    await chatWriteStoreOf(deps).updateSession(sessionId, {
+      updatedAt: answeredAt,
+      lastMessageAt: answeredAt,
+    })
     bumpUsage(deps.db, actor.subject.companyId, actor.person.id, promptTokens, completionTokens)
     appendAudit(deps.db, {
       companyId: actor.subject.companyId,
@@ -2982,7 +2986,7 @@ export async function handleDingTalkCardCallback(
     const currentModelId = stored?.model_id ?? null
     const changed = currentModelId !== selectedModel.modelId
     if (changed) {
-      updateConversationModelPreference(deps.db, {
+      await updateConversationModelPreference(deps, {
         companyId: actor.subject.companyId,
         userId: actor.person.id,
         sessionId,
@@ -3036,13 +3040,10 @@ export async function handleDingTalkCardCallback(
           const meta = JSON.parse(row.meta_json || '{}') as Record<string, unknown>
           const clarify = meta.clarify as { question?: unknown } | null | undefined
           if (clarify && String(clarify.question ?? '') === clarifyQuestion) {
-            deps.db
-              .prepare('UPDATE chat_messages SET text = ?, meta_json = ? WHERE id = ?')
-              .run(
-                confirmation,
-                JSON.stringify({ ...meta, clarify: null, interaction: 'model_select' }),
-                assistantMessageId,
-              )
+            await chatWriteStoreOf(deps).updateMessage(assistantMessageId, sessionId, {
+              text: confirmation,
+              metaJson: JSON.stringify({ ...meta, clarify: null, interaction: 'model_select' }),
+            })
           }
         } catch (error) {
           console.warn('[eab] 钉钉模型点选改写历史失败：', (error as Error).message)

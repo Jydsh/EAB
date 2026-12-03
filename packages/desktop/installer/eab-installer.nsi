@@ -25,6 +25,7 @@ ShowUninstDetails nevershow
 !define PRODUCT_WEB_SITE "http://127.0.0.1:8787"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\EAB"
 !define APP_KEY "Software\EAB"
+!define PROTOCOL_KEY "Software\Classes\eab"
 
 Name "${PRODUCT_NAME}"
 OutFile "${OUT_FILE}"
@@ -197,6 +198,12 @@ Section "EAB Desktop" SecMain
   WriteRegStr HKLM "${APP_KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "${APP_KEY}" "Version" "${PRODUCT_VERSION}"
 
+  ; eab://open?session=...&message=... 由 Windows 直接交给桌面客户端。
+  WriteRegStr HKLM "${PROTOCOL_KEY}" "" "URL:EAB Protocol"
+  WriteRegStr HKLM "${PROTOCOL_KEY}" "URL Protocol" ""
+  WriteRegStr HKLM "${PROTOCOL_KEY}\DefaultIcon" "" "$INSTDIR\assets\eab.ico"
+  WriteRegStr HKLM "${PROTOCOL_KEY}\shell\open\command" "" '"$INSTDIR\EAB.exe" "%1"'
+
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT_NAME}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
@@ -222,6 +229,7 @@ Section "Uninstall"
 
   DeleteRegKey HKLM "${UNINSTALL_KEY}"
   DeleteRegKey HKLM "${APP_KEY}"
+  DeleteRegKey HKLM "${PROTOCOL_KEY}"
 
   ${If} $RemoveUserData == "1"
     RMDir /r "$APPDATA\EAB"

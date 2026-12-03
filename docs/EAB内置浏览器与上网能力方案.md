@@ -32,6 +32,8 @@
 真实验收记录：
 
 - `browser`：打开网页 2.7s、截图 63ms、关闭 11ms；截图文件 `浏览器截图-20261122-183052-5932.png`，49.8 KB，1280×800。
+- 桌面右侧浏览器真实操作（2026-12-03）：`browser open` 打开 `https://www.baidu.com`，`type` 向新版首页的多行搜索框（`textarea#chat-textarea`）写入“今天热点”，`click` 点击“百度一下”按钮，页面进入 `https://www.baidu.com/s?...wd=今天热点...`，标题变为“今天热点_百度搜索”；随后 `screenshot` 截到完整结果页。截图见 `.eab-dev/workspaces/c1/user-u-dingtalk-021724185801860353/浏览器截图-20261203144907.png`。该轮同时确认：搜索按钮不在 `form` 内、但文案为“百度一下”时也放行；普通“提交”按钮仍拒绝。
+- 真实对话自主操作（2026-12-03）：在 `/chat` 新会话里发送同一句自然语言需求，Agent 自主连续调用 `browser open → type → click → screenshot`，从百度首页进入“今天热点_百度搜索”，未借助手工 API。第二轮补测截图时，右侧工作台收起导致 `capturePage()` 返回空图；桌面端改为截图前先展开当前标签并等待重绘，真实对话再次返回 `浏览器截图-20261203150238.png`（246,434 字节）。截图与整窗见 `.eab-dev/eab-browser-agent-final-20261203.png`、`.eab-dev/eab-browser-agent-dialog-20261203.png`。
 - `web.fetch`：子 Agent 调用 `web_fetch` 811ms，成功返回 example.com 正文并总结。
 - 控制台管理员会话跨端口真实调用 `web.fetch` 成功，`audit_logs` 写入 `net.web.fetch` / `result=success`；随后访问 `http://127.0.0.1/private` 被拒绝，写入 `result=failure` 并带错误摘要，确认成功、失败两条审计都落库。
 - 控制台“保存并测试”真实成功：选择 SearXNG、地址 `http://127.0.0.1:8080/`，返回 `ok=true`、`configured=true`、3 条结果；面板显示“搜索可用：SearXNG · 299ms · 3 条结果”。截图见 `.eab-dev/web-search-test-passed.png`。
@@ -83,9 +85,9 @@
 | 读网页 | 粘贴链接，总结、提取正文、找联系方式、读公告 | 服务端 fetch + HTML 正文提取 | 做 |
 | 搜索 | “查一下最新政策”“搜一下这家公司” | 搜索 provider 适配 | 做 |
 | 页面浏览 | 打开需要 JS 渲染的页面，读列表、点进详情 | 无头浏览器 + 快照 | 做 |
-| 页面操作 | 搜索框输入、点链接、滚动、截图 | 限制在白名单动作 | 做最小集 |
+| 页面操作 | 搜索框输入、按 Enter 提交搜索、点链接、点普通按钮、滚动、截图 | 限制在白名单动作 | 做最小集 |
 | 用户自己操作浏览器 | 在 EAB 右侧像浏览器一样自由上网 | CDP screencast / 远程浏览器 | 暂不做 |
-| 登录、支付、上传、下载、提交表单 | 代替用户完成网页操作 | 需要账号、审批、凭证托管 | 明确不做 |
+| 登录、支付、上传、下载、非搜索表单提交 | 代替用户完成网页操作 | 需要账号、审批、凭证托管 | 明确不做 |
 
 **不建议把任意网站直接 iframe 进 EAB。** 大量站点有 `X-Frame-Options` 或 `CSP frame-ancestors`，会白屏；同源 Cookie 和 XSS 风险也不可控。真正“内置浏览器”应当是服务端无头浏览器，前端只展示截图和页面状态。
 
@@ -170,11 +172,12 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `action` | string | 是 | `open` / `snapshot` / `click` / `type` / `scroll` / `back` / `screenshot` / `close` |
+| `action` | string | 是 | `open` / `snapshot` / `click` / `type` / `press` / `scroll` / `back` / `screenshot` / `close` |
 | `url` | string | open 时必填 | 只允许公网 http/https |
 | `pageId` | string | 后续动作必填 | `open` 返回的页面句柄 |
-| `ref` | string | click/type 时必填 | 快照里的元素引用，如 `e12` |
+| `ref` | string | click/type/press 时必填 | 快照里的元素引用，如 `e12` |
 | `text` | string | type 时必填 | 输入内容 |
+| `key` | string | press 时必填 | Enter / Tab / Escape / Backspace / Delete / 方向键 / Home / End / PageUp / PageDown |
 | `direction` | string | 否 | `up` / `down`，默认 `down` |
 | `fullPage` | boolean | 否 | 截图是否整页 |
 
@@ -198,9 +201,10 @@
 
 动作限制：
 
-- 只允许点击链接、普通按钮、搜索/文本输入框。
-- 禁止提交表单、上传文件、下载文件、支付、删除、发布、发送消息。
-- 禁止在密码框、支付框、验证码框输入。
+- 只允许点击链接、普通按钮、搜索/文本输入框和搜索按钮。
+- 允许搜索表单提交：输入关键词后按 `Enter`，或点击文案/字段能判定为搜索的按钮。
+- 禁止登录、支付、上传文件、下载文件、删除、发布、发送消息等敏感表单提交。
+- 禁止在密码框、支付框、验证码框输入；表单里出现 password/email/file/tel 等敏感字段时，键盘 Enter 和按钮点击都会被拒绝。
 - 禁止执行页面内任意 JavaScript、`eval`、`file://`、`chrome://`、`javascript:`、`data:` 导航。
 - 每次动作后重新生成快照，元素 ref 只对本次页面状态有效，不能跨快照复用。
 
@@ -505,7 +509,7 @@ EAB_BROWSER_IDLE_MS=300000
 ### P2：`browser`（约 2–3 天）
 
 - 独立 `browser-worker`，JSON 行协议。
-- `open/snapshot/click/type/scroll/back/screenshot/close`。
+- `open/snapshot/click/type/press/scroll/back/screenshot/close`。
 - 会话隔离、动作白名单、私网拦截、截图落云空间。
 - 浏览器不可用时明确降级。
 
@@ -514,7 +518,7 @@ EAB_BROWSER_IDLE_MS=300000
 - 打开需要 JS 渲染的页面，能读到渲染后正文。
 - 点击搜索结果进入详情，快照更新。
 - 截图出现在云空间，前端可预览。
-- `file://`、`javascript:`、内网地址、下载、上传、表单提交被拒绝。
+- `file://`、`javascript:`、内网地址、下载、上传、非搜索表单提交被拒绝；搜索表单可按 Enter 或点搜索按钮提交。
 - Chromium 被杀掉后，服务不崩，下一次调用能重新拉起。
 
 ### P3：前端与审计（约 1 天）
@@ -553,6 +557,6 @@ EAB_BROWSER_IDLE_MS=300000
 - 不抓百度/Bing/Google 结果页冒充搜索 API。
 - 不把任意网站 iframe 进 EAB 当“内置浏览器”。
 - 不让模型执行网页里的 JavaScript。
-- 不自动提交表单、下单、支付、上传、下载、发消息。
+- 不自动提交登录、支付、上传等非搜索表单；搜索表单允许按 Enter 或点搜索按钮。
 - 不把用户 EAB 登录 Cookie 带进外部网站。
 - 不在没有域名策略和审计的情况下开放内网访问。

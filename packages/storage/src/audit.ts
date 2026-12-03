@@ -34,6 +34,9 @@ export interface AuditRecord {
   readonly id: string
   readonly seq: number
   readonly hash: string
+  /** PG 主写端返回；SQLite 投影用它保持链可校验。 */
+  readonly prevHash?: string
+  readonly createdAt?: number
 }
 
 /**
@@ -60,10 +63,31 @@ export interface AuditMirror {
   append(record: AuditMirrorRecord): void
 }
 
+/**
+ * PostgreSQL 审计主写入口（P4a）。
+ *
+ * 存储层只负责串行排队和 SQLite 投影；seq/hash 由主写端在事务内分配。
+ * 返回记录必须带 prevHash，投影才能保持本地链可校验。
+ */
+export interface AuditPrimary {
+  append(entry: AuditEntry, now: number): Promise<AuditRecord>
+}
+
 let auditMirror: AuditMirror | null = null
+let auditPrimary: AuditPrimary | null = null
+let auditPrimaryQueue: Promise<void> = Promise.resolve()
 
 export function setAuditMirror(mirror: AuditMirror | null): void {
   auditMirror = mirror
+}
+
+export function setAuditPrimary(primary: AuditPrimary | null): void {
+  auditPrimary = primary
+}
+
+/** 等待主写队列排空；进程 shutdown 在关库前调用，避免异步审计写丢在关闭之后。 */
+export async function flushAuditWrites(): Promise<void> {
+  await auditPrimaryQueue
 }
 
 interface AuditRow {
@@ -164,7 +188,71 @@ const AUDIT_TRIGGER_SQL = [
    END;`,
 ]
 
+/**
+ * PG 主写模式下，`appendAudit` 立即返回一个占位记录（调用点都忽略返回值），
+ * 真实 seq/hash 由 PG 链分配后再投影到 SQLite。占位记录只用于保持同步签名，
+ * 不能作为审计凭证持久化。
+ */
 export function appendAudit(db: Db, entry: AuditEntry, now: number = Date.now()): AuditRecord {
+  if (!auditPrimary) return appendAuditLocal(db, entry, now)
+
+  const placeholder: AuditRecord = { id: ulid(now), seq: 0, hash: '' }
+  const primary = auditPrimary
+  auditPrimaryQueue = auditPrimaryQueue
+    .then(async () => {
+      const record = await primary.append(entry, now)
+      try {
+        appendAuditProjection(db, entry, record, now)
+      } catch {
+        // PG 已提交；投影失败留给对账任务修复，不能回写 SQLite 造成重复/断链。
+      }
+    })
+    .catch((error) => {
+      try {
+        process.stderr.write(
+          `[eab] PG 审计写入失败，回退 SQLite：${error instanceof Error ? error.message : String(error)}\n`,
+        )
+      } catch {
+        /* stderr 不可写时仍要回退 */
+      }
+      try {
+        appendAuditLocal(db, entry, now)
+      } catch {
+        /* 主路径也失败时只能放弃这条审计，避免阻塞业务 */
+      }
+    })
+  return placeholder
+}
+
+/** 把 PG 主链分配的记录写成 SQLite 投影；不重新计算 hash。 */
+function appendAuditProjection(db: Db, entry: AuditEntry, record: AuditRecord, now: number): void {
+  const detailJson = entry.detail === undefined ? null : canonicalJson(entry.detail)
+  db.prepare(
+    `INSERT INTO audit_logs (
+       id, seq, company_id, actor_user_id, action, resource_type, resource_id, resource_scope,
+       result, detail_json, trace_id, ip, channel, prev_hash, hash, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    record.id,
+    record.seq,
+    entry.companyId,
+    entry.actorUserId ?? null,
+    entry.action,
+    entry.resourceType ?? null,
+    entry.resourceId ?? null,
+    entry.resourceScope ?? null,
+    entry.result,
+    detailJson,
+    entry.traceId ?? null,
+    entry.ip ?? null,
+    entry.channel ?? null,
+    record.prevHash ?? GENESIS_HASH,
+    record.hash,
+    record.createdAt ?? now,
+  )
+}
+
+function appendAuditLocal(db: Db, entry: AuditEntry, now: number = Date.now()): AuditRecord {
   const last = db
     .prepare('SELECT seq, hash FROM audit_logs ORDER BY seq DESC LIMIT 1')
     .get() as { seq: number; hash: string } | undefined

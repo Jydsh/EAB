@@ -15,7 +15,7 @@ import { callImageGeneration } from '../llm.js'
 import { resolveModelForPurpose } from '../model-registry.js'
 import { analyzeVideoBuffer, renderVideoReport, type VideoAnalysisResult } from '../video-analysis.js'
 import {
-  readUserWorkspaceFile,
+  readUserWorkspaceFileAsync,
   saveUserWorkspaceFile,
   type SavedWorkspaceFile,
 } from './workspace.js'
@@ -100,7 +100,7 @@ export async function analyzeVideoToWorkspace(
 ): Promise<VideoAnalysisAsset> {
   const fileId = String(input.fileId ?? '').trim()
   if (!fileId) throw new EabError(EC.VALIDATION, '需要视频文件 ID')
-  const content = readUserWorkspaceFile(deps, actor, fileId)
+  const content = await readUserWorkspaceFileAsync(deps, actor, fileId)
   const mime = videoMimeOf(content.name, content.mime)
   if (!mime) {
     throw new EabError(EC.VALIDATION, '这个文件不是视频，无法做视频理解', {

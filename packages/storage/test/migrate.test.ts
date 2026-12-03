@@ -35,6 +35,33 @@ describe('迁移', () => {
     db.close()
   })
 
+  it('账本读取过期时在写锁内重新核对，不重放已提交迁移', () => {
+    const db = openDatabase({ path: ':memory:' })
+    migrate(db)
+
+    let stale = true
+    const racing = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (stale && sql.includes('SELECT name FROM _migrations')) {
+              stale = false
+              return { all: () => [] }
+            }
+            return target.prepare(sql)
+          }
+        }
+        const value = Reflect.get(target, prop, receiver)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+
+    const result = migrate(racing)
+    expect(result.applied).toEqual([])
+    expect(result.skipped.length).toBeGreaterThan(0)
+    db.close()
+  })
+
   it('迁移版本被记录', () => {
     const db = openDatabase({ path: ':memory:' })
     migrate(db, { now: 1_760_000_000_000 })

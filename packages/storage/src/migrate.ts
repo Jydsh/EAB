@@ -61,10 +61,18 @@ export function migrate(db: Db, options: MigrateOptions = {}): MigrationResult {
       continue
     }
     const sql = readFileSync(join(dir, file), 'utf8')
+    // 读账本在事务外，真正执行前必须在写锁内再查一次：两个进程同时首启时，
+    // 后拿到锁的进程会看到对方刚提交的版本，不能再执行一遍 ALTER。
+    let executed = false
     try {
-      withTransaction(db, () => {
+      executed = withTransaction(db, () => {
+        const already = db
+          .prepare('SELECT 1 AS present FROM _migrations WHERE name = ?')
+          .get(file) as { present?: number } | undefined
+        if (already?.present) return false
         db.exec(sql)
         db.prepare('INSERT INTO _migrations (name, applied_at) VALUES (?, ?)').run(file, now)
+        return true
       })
     } catch (error) {
       throw new EabError(EC.INTERNAL, `迁移执行失败: ${file}`, {
@@ -72,7 +80,13 @@ export function migrate(db: Db, options: MigrateOptions = {}): MigrationResult {
         cause: error,
       })
     }
-    newlyApplied.push(file)
+    if (executed) {
+      applied.add(file)
+      newlyApplied.push(file)
+    } else {
+      applied.add(file)
+      skipped.push(file)
+    }
   }
 
   return { applied: newlyApplied, skipped }

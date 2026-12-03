@@ -363,15 +363,141 @@ describe('可选后端插件', () => {
     const mirror = new PostgresChatMirror(db, pg, { batchSize: 50, flushIntervalMs: 10_000 })
     await mirror.init()
     expect(mirror.pendingCount()).toBe(0)
+    expect(mirror.pendingMessageCount()).toBe(0)
     const upsert = calls.find((call) => call.sql.includes('INSERT INTO eab_chat_sessions_mirror'))
     expect(upsert?.values).toHaveLength(18)
     expect(upsert?.values[6]).toBe(1000)
     expect(upsert?.values[16]).toBe(2000)
     expect(upsert?.values[17]).toBeNull()
-    expect(mirror.status().metrics?.written).toBe(1)
+    const messageUpsert = calls.find((call) => call.sql.includes('INSERT INTO eab_chat_messages_mirror'))
+    expect(messageUpsert?.values).toEqual(['m1', 'c1', 's1', 'u1', 'assistant', '回答', null, null, null, 2000])
+    expect(mirror.status().metrics?.written).toBe(2)
     await mirror.close()
     db.close()
   })
+
+  it('shadow 模式把 outbox 同步进 PG 正式表，失败保留 outbox', async () => {
+    const { migrate, openDatabase } = await import('@eab/storage')
+    const db = openDatabase({ path: ':memory:' })
+    migrate(db)
+    db.exec('PRAGMA foreign_keys = OFF')
+    db.prepare(
+      `INSERT INTO chat_sessions (
+         id, company_id, user_id, title, created_at, updated_at, last_message_at,
+         references_json, project_mode, terminal_approval_mode, active_task_id, environment, device_id
+       ) VALUES ('s1', 'c1', 'u1', '测试会话', 1000, 1000, 2000,
+         '[{"id":"r1"}]', 'task', 'smart', 't1', 'cloud', 'dev1')`,
+    ).run()
+    db.prepare(
+      `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, created_at)
+       VALUES ('m1', 'c1', 's1', 'u1', 'assistant', '回答', 'model-a', 2000)`,
+    ).run()
+
+    let failPrimary = false
+    const sessions: Array<Record<string, unknown>> = []
+    const messages: Array<Record<string, unknown>> = []
+    const deletedSessions: string[][] = []
+    const primary = {
+      upsertSessionsBatch: async (records: Array<Record<string, unknown>>) => {
+        if (failPrimary) throw new Error('primary down')
+        sessions.push(...records)
+      },
+      upsertMessagesBatch: async (records: Array<Record<string, unknown>>) => {
+        if (failPrimary) throw new Error('primary down')
+        messages.push(...records)
+      },
+      deleteSessionsByIds: async (ids: string[]) => {
+        deletedSessions.push(ids)
+      },
+      deleteMessagesByIds: async () => undefined,
+    } as unknown as import('../src/backends/postgres-chat-store.js').PostgresChatStore
+
+    const pg = { query: async () => ({ rows: [] }) }
+    const mirror = new PostgresChatMirror(db, pg, {
+      batchSize: 50,
+      flushIntervalMs: 10_000,
+      primary,
+    })
+    await mirror.init()
+    expect(mirror.pendingCount()).toBe(0)
+    expect(mirror.pendingMessageCount()).toBe(0)
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0]).toMatchObject({
+      id: 's1',
+      referencesJson: '[{"id":"r1"}]',
+      projectMode: 'task',
+      terminalApprovalMode: 'smart',
+      activeTaskId: 't1',
+      environment: 'cloud',
+      deviceId: 'dev1',
+    })
+    expect(messages).toEqual([
+      expect.objectContaining({ id: 'm1', sessionId: 's1', role: 'assistant', modelId: 'model-a' }),
+    ])
+    expect(mirror.status().metrics?.primaryWritten).toBe(2)
+
+    failPrimary = true
+    db.prepare(
+      `INSERT INTO chat_sessions (id, company_id, user_id, title, created_at, updated_at)
+       VALUES ('s2', 'c1', 'u1', '失败会话', 3000, 3000)`,
+    ).run()
+    await expect(mirror.flush()).rejects.toThrow('primary down')
+    expect(mirror.pendingCount()).toBe(1)
+    expect(mirror.status().state).toBe('degraded')
+
+    failPrimary = false
+    await mirror.flush()
+    expect(mirror.pendingCount()).toBe(0)
+    expect(sessions).toHaveLength(2)
+    expect(deletedSessions).toHaveLength(0)
+
+    await mirror.close()
+    db.close()
+  })
+
+
+  it('消息 outbox 增量镜像正文/meta，删除时同步删 PG 行', async () => {
+    const { migrate, openDatabase } = await import('@eab/storage')
+    const db = openDatabase({ path: ':memory:' })
+    migrate(db)
+    db.exec('PRAGMA foreign_keys = OFF')
+    db.prepare(
+      `INSERT INTO chat_sessions (id, company_id, user_id, title, created_at, updated_at, last_message_at)
+       VALUES ('s1', 'c1', 'u1', '测试会话', 1000, 1000, 1000)`,
+    ).run()
+    db.prepare(
+      `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, meta_json, created_at)
+       VALUES ('m1', 'c1', 's1', 'u1', 'user', '原始', '{"attachments":[{"name":"a.txt"}]}', 1000)`,
+    ).run()
+
+    const calls: Array<{ sql: string; values: readonly unknown[] }> = []
+    const pg = {
+      query: async (sql: string, values?: readonly unknown[]) => {
+        calls.push({ sql, values: values ?? [] })
+        return { rows: [] }
+      },
+    }
+    const mirror = new PostgresChatMirror(db, pg, { batchSize: 50, flushIntervalMs: 10_000 })
+    await mirror.init()
+    expect(mirror.pendingMessageCount()).toBe(0)
+    expect(calls.some((call) => call.sql.includes('INSERT INTO eab_chat_messages_mirror'))).toBe(true)
+
+    db.prepare("UPDATE chat_messages SET text = '更新后', meta_json = '{\"summary\":\"摘要\"}' WHERE id = 'm1'").run()
+    expect(mirror.pendingMessageCount()).toBe(1)
+    await mirror.flush()
+    const updateCall = calls.filter((call) => call.sql.includes('INSERT INTO eab_chat_messages_mirror')).at(-1)
+    expect(updateCall?.values).toContain('更新后')
+    expect(updateCall?.values).toContain('{"summary":"摘要"}')
+
+    db.prepare("DELETE FROM chat_messages WHERE id = 'm1'").run()
+    expect(mirror.pendingMessageCount()).toBe(1)
+    await mirror.flush()
+    expect(calls.some((call) => call.sql.includes('DELETE FROM eab_chat_messages_mirror'))).toBe(true)
+    expect(mirror.pendingMessageCount()).toBe(0)
+    await mirror.close()
+    db.close()
+  })
+
 
   it('PG 镜像里残留的已删除/不存在会话不会出现在列表', async () => {
     const { migrate, openDatabase } = await import('@eab/storage')
@@ -379,23 +505,43 @@ describe('可选后端插件', () => {
     migrate(db)
     db.exec('PRAGMA foreign_keys = OFF')
     db.prepare(
-      `INSERT INTO chat_sessions (id, company_id, user_id, title, created_at, updated_at, last_message_at, deleted_at)
-       VALUES ('s_live', 'c1', 'u1', '正常会话', 1000, 1000, 1000, NULL),
-              ('s_deleted', 'c1', 'u1', '已删除会话', 1000, 1000, 1000, 2000)`,
+      `INSERT INTO chat_sessions
+         (id, company_id, user_id, title, created_at, updated_at, last_message_at, deleted_at,
+          space_kind, space_id, project_mode, environment, device_id)
+       VALUES ('s_live', 'c1', 'u1', '正常会话', 1000, 1000, 1000, NULL,
+               'local', 'lp_live', 'task', 'local', 'dev_live'),
+              ('s_deleted', 'c1', 'u1', '已删除会话', 1000, 1000, 1000, 2000,
+               'cloud', NULL, 'chat', 'none', NULL)`,
     ).run()
 
     const pg = {
       query: async () => ({
         rows: [
-          { id: 's_live', title: 'PG 正常会话', source: 'web', created_at: '1000', updated_at: '1000' },
-          { id: 's_deleted', title: 'PG 已删除会话', source: 'web', created_at: '1000', updated_at: '1000' },
-          { id: 's_missing', title: 'PG 幽灵会话', source: 'web', created_at: '1000', updated_at: '1000' },
+          {
+            id: 's_live', title: 'PG 正常会话', source: 'web', created_at: '1000', updated_at: '1000',
+            space_kind: 'cloud', space_id: null,
+          },
+          {
+            id: 's_deleted', title: 'PG 已删除会话', source: 'web', created_at: '1000', updated_at: '1000',
+            space_kind: 'cloud', space_id: null,
+          },
+          {
+            id: 's_missing', title: 'PG 幽灵会话', source: 'web', created_at: '1000', updated_at: '1000',
+            space_kind: 'cloud', space_id: null,
+          },
         ],
       }),
     }
     const mirror = new PostgresChatMirror(db, pg, { flushIntervalMs: 10_000 })
     const rows = await mirror.listSessions({ companyId: 'c1', userId: 'u1', limit: 50 })
     expect(rows.map((row) => row.id)).toEqual(['s_live'])
+    expect(rows[0]).toMatchObject({
+      space_kind: 'local',
+      space_id: 'lp_live',
+      project_mode: 'task',
+      environment: 'local',
+      device_id: 'dev_live',
+    })
     db.close()
   })
 
@@ -406,6 +552,10 @@ describe('可选后端插件', () => {
     db.prepare(
       `INSERT INTO chat_sessions (id, company_id, user_id, title, created_at, updated_at, last_message_at)
        VALUES ('s1', 'c1', 'u1', '测试会话', 1000, 1000, 1000)`,
+    ).run()
+    db.prepare(
+      `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, created_at)
+       VALUES ('m1', 'c1', 's1', 'u1', 'user', '问题', 1000)`,
     ).run()
 
     const pgMirror = {

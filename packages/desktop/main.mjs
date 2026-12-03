@@ -1,5 +1,6 @@
-import { app, BrowserWindow, WebContentsView, ipcMain, session, shell, Menu, clipboard, dialog } from 'electron'
-import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs'
+import { app, BrowserWindow, WebContentsView, ipcMain, session, shell, Menu, clipboard, dialog, Tray, nativeImage, Notification, globalShortcut, screen, powerSaveBlocker, crashReporter, protocol, desktopCapturer } from 'electron'
+import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync, readdirSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import readline from 'node:readline'
 import { finished } from 'node:stream/promises'
@@ -16,13 +17,183 @@ const TERMINAL_PROBE = process.argv.includes('--terminal-probe')
 const APP_ICON = path.join(here, 'assets', 'eab.ico')
 
 // 开发态从源码启动时也复用安装版的用户目录与登录配置，避免出现两套账号/标签数据。
+// 本机项目 HTML 预览使用独立的 eab-preview 协议：右侧标签页能加载项目内
+// 相对 CSS/JS/图片，同时协议处理器只放行已绑定项目目录，不暴露任意 file://。
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'eab-preview',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+  },
+])
+
 app.setName('EAB')
+
+const DESKTOP_LOG_DIR = path.join(app.getPath('userData'), 'logs')
+const DESKTOP_LOG_FILE = path.join(DESKTOP_LOG_DIR, 'main.log')
+const DESKTOP_CRASH_DIR = path.join(app.getPath('userData'), 'CrashDumps')
+const DESKTOP_LOG_MAX_BYTES = 5 * 1024 * 1024
+
+function rotateDesktopLog() {
+  try {
+    if (existsSync(DESKTOP_LOG_FILE) && statSync(DESKTOP_LOG_FILE).size >= DESKTOP_LOG_MAX_BYTES) {
+      renameSync(DESKTOP_LOG_FILE, path.join(DESKTOP_LOG_DIR, 'main.1.log'))
+    }
+  } catch {
+    // 日志轮转失败不能影响应用启动。
+  }
+}
+
+function logValue(value) {
+  if (value instanceof Error) return value.stack || value.message || String(value)
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+function writeDesktopLog(level, values) {
+  try {
+    mkdirSync(DESKTOP_LOG_DIR, { recursive: true })
+    rotateDesktopLog()
+    const text = values.map(logValue).join(' ')
+    appendFileSync(DESKTOP_LOG_FILE, `[${new Date().toISOString()}] [${level}] ${text}\n`, 'utf8')
+  } catch {
+    // 本地日志不可写时继续运行，不把诊断能力变成启动阻断。
+  }
+}
+
+function initDesktopDiagnostics() {
+  const originals = {
+    log: console.log.bind(console),
+    warn: console.warn.bind(console),
+    error: console.error.bind(console),
+  }
+  console.log = (...values) => {
+    originals.log(...values)
+    writeDesktopLog('info', values)
+  }
+  console.warn = (...values) => {
+    originals.warn(...values)
+    writeDesktopLog('warn', values)
+  }
+  console.error = (...values) => {
+    originals.error(...values)
+    writeDesktopLog('error', values)
+  }
+  try {
+    mkdirSync(DESKTOP_LOG_DIR, { recursive: true })
+    mkdirSync(DESKTOP_CRASH_DIR, { recursive: true })
+    app.setPath('crashDumps', DESKTOP_CRASH_DIR)
+    crashReporter.start({
+      productName: 'EAB',
+      companyName: 'EAB',
+      submitURL: 'http://127.0.0.1/',
+      uploadToServer: false,
+      compress: true,
+      extra: {
+        appVersion: app.getVersion(),
+        packaged: String(app.isPackaged),
+      },
+    })
+    console.log('[eab-desktop] diagnostics ready', {
+      logFile: DESKTOP_LOG_FILE,
+      crashDir: DESKTOP_CRASH_DIR,
+    })
+  } catch (error) {
+    console.error('[eab-desktop] diagnostics init failed', error)
+  }
+}
+
+initDesktopDiagnostics()
+
+process.on('uncaughtException', (error) => {
+  console.error('[eab-desktop] uncaught exception', error)
+})
+process.on('unhandledRejection', (reason) => {
+  console.error('[eab-desktop] unhandled rejection', reason)
+})
+app.on('render-process-gone', (_event, _contents, details) => {
+  console.error('[eab-desktop] render process gone', details)
+})
+app.on('child-process-gone', (_event, details) => {
+  console.error('[eab-desktop] child process gone', details)
+})
 
 if (process.platform === 'win32') app.setAppUserModelId('com.eab.desktop')
 
+// 桌面端按豆包式常驻模型运行：关闭主窗口只隐藏到托盘，第二次启动只唤回已有实例。
+// 单实例锁必须在 app ready 之前拿；拿不到锁的进程直接退出。
+const instanceLock = app.requestSingleInstanceLock()
+if (!instanceLock) app.quit()
+else {
+  app.on('second-instance', (_event, argv) => {
+    // 第二次启动可能是普通双击，也可能是 eab:// 深链；深链要落到具体会话。
+    const link = desktopLinkArgs(argv)
+    if (link && handleDesktopDeepLink(link)) return
+    if (app.isReady()) showMainWindow()
+    else void app.whenReady().then(() => showMainWindow())
+  })
+}
+
 let mainWindow = null
+let tray = null
+let isQuitting = false
+let shutdownStarted = false
 let chatUrl = ''
 const browserViews = new Map()
+const START_IN_BACKGROUND = process.argv.includes('--background')
+const WAKE_SHORTCUT = 'CommandOrControl+Alt+E'
+const WAKE_SHORTCUT_LABEL = 'Ctrl+Alt+E'
+let shortcutRegistered = false
+let pendingNotificationOpen = null
+let desktopTargetReady = false
+const activeNotifications = new Set()
+let trayUnreadCount = 0
+let activeTaskCount = 0
+let powerSaveBlockerId = null
+let serviceHealth = { status: 'online', message: '' }
+let trayMenu = null
+
+function desktopLinkArgs(argv = []) {
+  return argv.find((arg) => /^eab:\/\//i.test(String(arg || '').trim())) || ''
+}
+
+function parseDesktopDeepLink(raw) {
+  const text = String(raw || '').trim()
+  if (!/^eab:\/\//i.test(text)) return null
+  try {
+    const parsed = new URL(text)
+    if (parsed.protocol !== 'eab:') return null
+    const sessionId = String(parsed.searchParams.get('session') || parsed.searchParams.get('sessionId') || '').trim().slice(0, 200)
+    const messageId = String(parsed.searchParams.get('message') || parsed.searchParams.get('messageId') || '').trim().slice(0, 200)
+    if (!sessionId && !messageId) return null
+    return { sessionId, messageId }
+  } catch {
+    return null
+  }
+}
+
+function handleDesktopDeepLink(raw) {
+  const target = parseDesktopDeepLink(raw)
+  if (!target) {
+    console.warn('[eab-desktop] ignored deep link', raw)
+    return false
+  }
+  console.log('[eab-desktop] deep link open', target)
+  return openDesktopTarget(target)
+}
+
+// 冷启动参数里可能直接带 eab://，先挂起，窗口加载完成后再切会话。
+const initialDesktopLink = desktopLinkArgs(process.argv)
+if (initialDesktopLink) handleDesktopDeepLink(initialDesktopLink)
+
+app.on('open-url', (event, url) => {
+  // macOS 通过 open-url 投递协议；Windows 走 second-instance 的 argv。
+  event.preventDefault()
+  handleDesktopDeepLink(url)
+})
 
 function configPath() {
   return path.join(app.getPath('userData'), 'desktop-config.json')
@@ -46,6 +217,539 @@ function writeLocalConfig(patch) {
   mkdirSync(path.dirname(file), { recursive: true })
   writeFileSync(file, JSON.stringify(next, null, 2), 'utf8')
   return next
+}
+
+function trayIconPath() {
+  const candidates = [
+    APP_ICON,
+    path.join(here, 'installer', 'assets', 'eab.ico'),
+    path.join(here, 'installer', 'assets', 'eab.png'),
+  ]
+  return candidates.find((file) => existsSync(file)) || ''
+}
+
+function launchAtLoginSupported() {
+  return app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin')
+}
+
+function registerDesktopProtocol() {
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return
+  try {
+    // 安装包写 HKLM 协议注册；这里补用户级注册并处理开发态路径。
+    const ok = app.isPackaged
+      ? app.setAsDefaultProtocolClient('eab')
+      : app.setAsDefaultProtocolClient('eab', process.execPath, [path.resolve(process.argv[1] || here)])
+    console.log('[eab-desktop] protocol registration', { ok, packaged: app.isPackaged })
+  } catch (error) {
+    console.warn('[eab-desktop] register eab protocol failed', error)
+  }
+}
+
+function normalizeClock(value, fallback) {
+  const raw = String(value || '').trim()
+  const match = /^(\d{1,2}):(\d{2})$/.exec(raw)
+  if (!match) return fallback
+  const hour = Number(match[1])
+  const minute = Number(match[2])
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return fallback
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+}
+
+function notificationCategoryConfig(value) {
+  const raw = value && typeof value === 'object' ? value : {}
+  return {
+    done: raw.done !== false,
+    failed: raw.failed !== false,
+    approval: raw.approval !== false,
+    clarify: raw.clarify !== false,
+  }
+}
+
+function quietHoursConfig(value) {
+  const raw = value && typeof value === 'object' ? value : {}
+  return {
+    enabled: raw.enabled === true,
+    start: normalizeClock(raw.start, '22:00'),
+    end: normalizeClock(raw.end, '08:00'),
+  }
+}
+
+function desktopPreferenceConfig() {
+  const stored = readLocalConfig().desktopPrefs
+  const value = stored && typeof stored === 'object' ? stored : {}
+  return {
+    launchAtLogin: value.launchAtLogin === true,
+    globalShortcut: value.globalShortcut !== false,
+    taskNotifications: value.taskNotifications !== false,
+    notificationSound: value.notificationSound !== false,
+    notificationCategories: notificationCategoryConfig(value.notificationCategories),
+    quietHours: quietHoursConfig(value.quietHours),
+  }
+}
+
+function desktopPreferences() {
+  const prefs = desktopPreferenceConfig()
+  return {
+    ...prefs,
+    launchAtLoginSupported: launchAtLoginSupported(),
+    globalShortcutRegistered: shortcutRegistered,
+    shortcut: WAKE_SHORTCUT_LABEL,
+    closeToTray: true,
+  }
+}
+
+function applyLaunchAtLogin(enabled) {
+  if (!launchAtLoginSupported()) return false
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: Boolean(enabled),
+      openAsHidden: Boolean(enabled) && process.platform === 'darwin',
+      path: process.execPath,
+      args: enabled ? ['--background'] : [],
+    })
+    return true
+  } catch (error) {
+    console.warn('[eab-desktop] apply login item failed', error)
+    return false
+  }
+}
+
+function applyGlobalShortcut(enabled) {
+  if (shortcutRegistered) {
+    try {
+      globalShortcut.unregister(WAKE_SHORTCUT)
+    } catch {
+      // 快捷键已失效时忽略。
+    }
+    shortcutRegistered = false
+  }
+  if (!enabled || isQuitting) return false
+  try {
+    shortcutRegistered = globalShortcut.register(WAKE_SHORTCUT, () => {
+      showMainWindow()
+    })
+  } catch (error) {
+    shortcutRegistered = false
+    console.warn('[eab-desktop] register global shortcut failed', error)
+  }
+  if (!shortcutRegistered) {
+    console.warn(`[eab-desktop] global shortcut unavailable: ${WAKE_SHORTCUT_LABEL}`)
+  }
+  return shortcutRegistered
+}
+
+function setDesktopPreferences(patch = {}) {
+  const previous = desktopPreferenceConfig()
+  const next = { ...previous }
+  if (typeof patch.launchAtLogin === 'boolean') next.launchAtLogin = patch.launchAtLogin
+  if (typeof patch.globalShortcut === 'boolean') next.globalShortcut = patch.globalShortcut
+  if (typeof patch.taskNotifications === 'boolean') next.taskNotifications = patch.taskNotifications
+  if (typeof patch.notificationSound === 'boolean') next.notificationSound = patch.notificationSound
+  if (patch.notificationCategories && typeof patch.notificationCategories === 'object') {
+    next.notificationCategories = {
+      ...previous.notificationCategories,
+      ...notificationCategoryConfig({ ...previous.notificationCategories, ...patch.notificationCategories }),
+    }
+  }
+  if (patch.quietHours && typeof patch.quietHours === 'object') {
+    next.quietHours = quietHoursConfig({ ...previous.quietHours, ...patch.quietHours })
+  }
+  writeLocalConfig({ desktopPrefs: next })
+  applyLaunchAtLogin(next.launchAtLogin)
+  applyGlobalShortcut(next.globalShortcut)
+  refreshTrayStatus()
+  return desktopPreferences()
+}
+
+function flushPendingNotificationOpen(force = false) {
+  if (!pendingNotificationOpen || !mainWindow || mainWindow.isDestroyed()) return false
+  if (!desktopTargetReady) return false
+  if (!force && mainWindow.webContents.isLoading()) return false
+  const payload = pendingNotificationOpen
+  pendingNotificationOpen = null
+  try {
+    mainWindow.webContents.send('eab:desktop-notification-open', payload)
+    return true
+  } catch (error) {
+    console.warn('[eab-desktop] deliver notification click failed', error)
+    return false
+  }
+}
+
+function openDesktopTarget(payload) {
+  const sessionId = String(payload?.sessionId || '')
+  const messageId = String(payload?.messageId || '')
+  if (!sessionId && !messageId) return false
+  pendingNotificationOpen = { sessionId, messageId }
+  if (!app.isReady()) return true
+  showMainWindow()
+  flushPendingNotificationOpen()
+  return true
+}
+
+function clockMinutes(value) {
+  const raw = normalizeClock(value, '00:00')
+  const [hour, minute] = raw.split(':').map(Number)
+  return hour * 60 + minute
+}
+
+function quietHoursActive(prefs, now = new Date()) {
+  const quiet = prefs?.quietHours
+  if (!quiet?.enabled) return false
+  const start = clockMinutes(quiet.start)
+  const end = clockMinutes(quiet.end)
+  const current = now.getHours() * 60 + now.getMinutes()
+  if (start === end) return true
+  if (start < end) return current >= start && current < end
+  return current >= start || current < end
+}
+
+function showTaskNotification(payload = {}) {
+  const prefs = desktopPreferenceConfig()
+  if (isQuitting || !prefs.taskNotifications || !Notification.isSupported()) return { shown: false }
+  const category = ['done', 'failed', 'approval', 'clarify'].includes(payload.category)
+    ? payload.category
+    : 'done'
+  if (payload.preview !== true) {
+    if (prefs.notificationCategories[category] === false) return { shown: false, reason: 'category-off' }
+    // 审批不受免打扰限制，避免后台工作卡在等待确认。
+    if (category !== 'approval' && quietHoursActive(prefs)) return { shown: false, reason: 'quiet-hours' }
+  }
+  const focused = Boolean(
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    mainWindow.isVisible() &&
+    mainWindow.isFocused() &&
+    !mainWindow.isMinimized()
+  )
+  // 用户正在看当前界面时不再弹系统通知；其他会话或窗口在后台时才提醒。
+  if (focused && payload.force !== true) return { shown: false }
+  const title = String(payload.title || 'EAB 任务已完成').slice(0, 80)
+  const body = String(payload.body || '回复已生成').replace(/\s+/g, ' ').trim().slice(0, 140)
+  try {
+    const notification = new Notification({
+      title,
+      body,
+      icon: trayIconPath() || undefined,
+      silent: prefs.notificationSound === false,
+    })
+    activeNotifications.add(notification)
+    const release = () => activeNotifications.delete(notification)
+    notification.on('close', release)
+    notification.on('click', () => {
+      release()
+      openDesktopTarget(payload)
+    })
+    notification.show()
+    if (payload.sessionId) {
+      trayUnreadCount += 1
+      refreshTrayStatus()
+    }
+    if (!focused && mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.flashFrame(true)
+      } catch {
+        // 某些窗口管理器不支持闪烁，不影响通知本身。
+      }
+    }
+    return { shown: true }
+  } catch (error) {
+    console.warn('[eab-desktop] show task notification failed', error)
+    return { shown: false }
+  }
+}
+
+let windowStateTimer = null
+
+function restoredWindowState() {
+  const raw = readLocalConfig().windowState
+  const valid = raw &&
+    Number.isFinite(raw.x) && Number.isFinite(raw.y) &&
+    Number.isFinite(raw.width) && Number.isFinite(raw.height) &&
+    raw.width >= 800 && raw.height >= 500
+  if (!valid) {
+    const area = screen.getPrimaryDisplay().workArea
+    return {
+      bounds: {
+        width: Math.min(1440, area.width),
+        height: Math.min(900, area.height),
+      },
+      maximized: false,
+    }
+  }
+  const candidate = {
+    x: Math.round(raw.x),
+    y: Math.round(raw.y),
+    width: Math.round(raw.width),
+    height: Math.round(raw.height),
+  }
+  const area = screen.getDisplayMatching(candidate).workArea
+  const width = Math.max(1100, Math.min(candidate.width, area.width))
+  const height = Math.max(700, Math.min(candidate.height, area.height))
+  const x = Math.min(Math.max(candidate.x, area.x), area.x + Math.max(0, area.width - width))
+  const y = Math.min(Math.max(candidate.y, area.y), area.y + Math.max(0, area.height - height))
+  return {
+    bounds: { x, y, width, height },
+    maximized: raw.maximized === true,
+  }
+}
+
+function persistWindowStateNow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  try {
+    const bounds = mainWindow.getNormalBounds()
+    writeLocalConfig({
+      windowState: {
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.round(bounds.width),
+        height: Math.round(bounds.height),
+        maximized: mainWindow.isMaximized(),
+      },
+    })
+  } catch (error) {
+    console.warn('[eab-desktop] persist window state failed', error)
+  }
+}
+
+function scheduleWindowStatePersist() {
+  if (windowStateTimer) clearTimeout(windowStateTimer)
+  windowStateTimer = setTimeout(() => {
+    windowStateTimer = null
+    persistWindowStateNow()
+  }, 250)
+}
+
+function showMainWindow() {
+  if (isQuitting) return
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    void createWindow().catch((error) => {
+      console.error('[eab-desktop] create window failed', error)
+    })
+    return
+  }
+  try {
+    mainWindow.setSkipTaskbar(false)
+  } catch {
+    // 某些窗口管理器不支持，忽略。
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+  try {
+    mainWindow.flashFrame(false)
+  } catch {
+    // 忽略不支持闪烁的窗口管理器。
+  }
+  if (trayUnreadCount > 0) {
+    trayUnreadCount = 0
+    refreshTrayStatus()
+  }
+}
+
+function windowChromeState() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return { maximized: false, focused: false, fullscreen: false }
+  }
+  return {
+    maximized: mainWindow.isMaximized(),
+    focused: mainWindow.isFocused(),
+    fullscreen: mainWindow.isFullScreen(),
+  }
+}
+
+function sendWindowChromeState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  try {
+    mainWindow.webContents.send('eab:window-chrome-state', windowChromeState())
+  } catch {
+    // 页面尚未就绪或正在销毁时忽略。
+  }
+}
+
+function mainWindowForEvent(event) {
+  if (!mainWindow || mainWindow.isDestroyed()) return null
+  return event?.sender === mainWindow.webContents ? mainWindow : null
+}
+
+function notifyResidentMode() {
+  const message = 'EAB 已收起窗口，后台任务继续运行。点击托盘图标即可恢复。'
+  try {
+    if (tray && process.platform === 'win32' && typeof tray.displayBalloon === 'function') {
+      tray.displayBalloon({ title: 'EAB 仍在后台运行', content: message, iconType: 'info' })
+      return
+    }
+    if (Notification.isSupported()) {
+      new Notification({ title: 'EAB 仍在后台运行', body: message, icon: trayIconPath() || undefined }).show()
+    }
+  } catch {
+    // 系统通知被策略禁用时不打断关闭流程。
+  }
+}
+
+function trayStatusItems() {
+  const items = []
+  if (activeTaskCount > 0) items.push(`${activeTaskCount} 个任务执行中`)
+  if (trayUnreadCount > 0) items.push(`${trayUnreadCount} 条未读提醒`)
+  if (serviceHealth.status !== 'online') items.push('服务连接中断')
+  return items
+}
+
+function refreshTrayStatus() {
+  if (!tray || tray.isDestroyed?.()) return
+  const items = trayStatusItems()
+  tray.setToolTip(items.length ? `EAB · ${items.join(' · ')}` : 'EAB 企业智能体')
+  const template = []
+  if (items.length) {
+    template.push({ label: items.join(' · '), enabled: false })
+    template.push({ type: 'separator' })
+  }
+  template.push({ label: '打开 EAB', click: () => showMainWindow() })
+  template.push({ type: 'separator' })
+  template.push({
+    label: '检查更新',
+    click: () => {
+      showMainWindow()
+      void checkForUpdates({ interactive: true })
+    },
+  })
+  template.push({ type: 'separator' })
+  template.push({
+    label: '退出 EAB',
+    click: () => {
+      isQuitting = true
+      app.quit()
+    },
+  })
+  trayMenu = Menu.buildFromTemplate(template)
+  tray.setContextMenu(trayMenu)
+}
+
+function applyActiveTaskCount(raw) {
+  const count = Math.max(0, Math.min(99, Math.round(Number(raw) || 0)))
+  if (count !== activeTaskCount) activeTaskCount = count
+  if (activeTaskCount > 0) {
+    if (powerSaveBlockerId === null) {
+      try {
+        powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension')
+      } catch (error) {
+        console.warn('[eab-desktop] power save blocker failed', error)
+      }
+    }
+  } else if (powerSaveBlockerId !== null) {
+    try {
+      powerSaveBlocker.stop(powerSaveBlockerId)
+    } catch {
+      // 系统已释放时忽略。
+    }
+    powerSaveBlockerId = null
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      // 2 表示不确定进度：EAB 只知道还有任务在跑，不虚构百分比。
+      mainWindow.setProgressBar(activeTaskCount > 0 ? 2 : -1)
+    } catch {
+      // 忽略不支持任务栏进度的平台。
+    }
+  }
+  refreshTrayStatus()
+}
+
+function releasePowerSaveBlocker() {
+  if (powerSaveBlockerId === null) return
+  try {
+    powerSaveBlocker.stop(powerSaveBlockerId)
+  } catch {
+    // 退出阶段忽略。
+  }
+  powerSaveBlockerId = null
+}
+
+function applyServiceHealth(payload = {}) {
+  serviceHealth = {
+    status: payload.status === 'offline' ? 'offline' : 'online',
+    message: String(payload.message || '').slice(0, 120),
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.setTitle(serviceHealth.status === 'online' ? 'EAB' : 'EAB · 连接中断')
+    } catch {
+      // 忽略窗口已销毁的边缘情况。
+    }
+  }
+  refreshTrayStatus()
+}
+
+function createTray() {
+  if (tray || isQuitting) return
+  const iconPath = trayIconPath()
+  if (!iconPath) return
+  const image = nativeImage.createFromPath(iconPath)
+  if (image.isEmpty()) return
+
+  tray = new Tray(image)
+  tray.setToolTip('EAB 企业智能体')
+  refreshTrayStatus()
+  // 左键单击和双击都恢复窗口；右键由 setContextMenu 交给系统菜单。
+  tray.on('click', () => showMainWindow())
+  tray.on('double-click', () => showMainWindow())
+}
+
+function shutdownDesktop() {
+  if (shutdownStarted) return
+  shutdownStarted = true
+  if (windowStateTimer) {
+    clearTimeout(windowStateTimer)
+    windowStateTimer = null
+  }
+  persistWindowStateNow()
+  releasePowerSaveBlocker()
+  // 桌面端登录态保存在 Chromium 默认持久会话里；退出前主动落盘，
+  // 避免干净退出后下一次启动又回登录页。
+  try {
+    session.defaultSession.flushStorageData()
+    void session.defaultSession.cookies.flushStore().catch(() => {})
+  } catch {
+    // 会话已销毁或系统正在强制关机时忽略。
+  }
+  try {
+    if (browserViews.size > 0) persistBrowserTabsNow()
+  } catch {
+    // 退出阶段落盘失败不应拦住进程退出。
+  }
+  try {
+    destroyAllViews()
+  } catch {
+    // 已销毁时忽略。
+  }
+  try {
+    destroyAllTerminals()
+  } catch {
+    // 已销毁时忽略。
+  }
+  stopDesktopBridge()
+  try {
+    stopTerminalHost()
+  } catch {
+    // 已退出时忽略。
+  }
+  try {
+    if (shortcutRegistered) globalShortcut.unregister(WAKE_SHORTCUT)
+    shortcutRegistered = false
+  } catch {
+    // 退出阶段快捷键注册表已释放时忽略。
+  }
+  pendingNotificationOpen = null
+  if (updateStartupTimer) clearTimeout(updateStartupTimer)
+  if (updateTimer) clearInterval(updateTimer)
+  if (tray) {
+    try {
+      tray.destroy()
+    } catch {
+      // 已销毁时忽略。
+    }
+    tray = null
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -76,6 +780,490 @@ function ensureLocalProjectFs() {
     onChange: (bindings) => writeLocalConfig({ localProjectRoots: bindings }),
   })
   return localProjectFs
+}
+
+function previewContentType(relPath) {
+  const ext = String(relPath || '').toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] || ''
+  const types = {
+    html: 'text/html; charset=utf-8',
+    htm: 'text/html; charset=utf-8',
+    css: 'text/css; charset=utf-8',
+    js: 'text/javascript; charset=utf-8',
+    mjs: 'text/javascript; charset=utf-8',
+    json: 'application/json; charset=utf-8',
+    txt: 'text/plain; charset=utf-8',
+    md: 'text/markdown; charset=utf-8',
+    svg: 'image/svg+xml',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    avif: 'image/avif',
+    ico: 'image/x-icon',
+    bmp: 'image/bmp',
+    woff: 'font/woff',
+    woff2: 'font/woff2',
+    ttf: 'font/ttf',
+    otf: 'font/otf',
+    mp4: 'video/mp4',
+    webm: 'video/webm',
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    ogg: 'audio/ogg',
+    wasm: 'application/wasm',
+    pdf: 'application/pdf',
+  }
+  return types[ext] || 'application/octet-stream'
+}
+
+function registerLocalPreviewProtocol() {
+  // 主窗口和原生网页标签都跑在 persist:eab-web-* 分区里；protocol.handle
+  // 必须注册到同一个 Session，否则 WebContentsView 打开 eab-preview 会得到空白页。
+  const previewSession = webSession()
+  previewSession.protocol.handle('eab-preview', async (request) => {
+    try {
+      const parsed = new URL(request.url)
+      if (String(parsed.hostname || '') !== 'project') {
+        return new Response('无效的项目预览地址', { status: 400 })
+      }
+      const rawParts = String(parsed.pathname || '').split('/').filter(Boolean)
+      const projectId = (() => {
+        try {
+          return decodeURIComponent(rawParts.shift() || '')
+        } catch {
+          return ''
+        }
+      })()
+      if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) {
+        return new Response('无效的项目预览地址', { status: 400 })
+      }
+      const relPath = rawParts.map((part) => {
+        try {
+          return decodeURIComponent(part)
+        } catch {
+          return part
+        }
+      }).join('/')
+      const resolved = ensureLocalProjectFs().resolvePreview(projectId, relPath || '.')
+      if (resolved.size > 64 * 1024 * 1024) {
+        return new Response('项目文件过大，无法预览', { status: 413 })
+      }
+      // net.fetch(file://) 不会带 charset，中文 HTML 会被按 Latin-1 解码成乱码；
+      // 这里直接读取字节并显式声明 MIME 与 UTF-8。
+      const body = await readFile(resolved.filePath)
+      return new Response(body, {
+        status: 200,
+        headers: {
+          'content-type': previewContentType(resolved.relPath),
+          'cache-control': 'no-store',
+        },
+      })
+    } catch (error) {
+      const status = Number(error?.statusCode || error?.status) || 404
+      return new Response(String(error?.message || '项目文件不存在'), {
+        status: status >= 400 && status <= 599 ? status : 404,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      })
+    }
+  })
+}
+
+function localPreviewPageUrl(projectId, relPath) {
+  const id = String(projectId || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(id)) throw new Error('项目标识无效')
+  const clean = String(relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
+  const resolved = ensureLocalProjectFs().resolvePreview(id, clean || '.', { htmlOnly: true })
+  const encoded = resolved.relPath.split('/').map((part) => encodeURIComponent(part)).join('/')
+  return `eab-preview://project/${encodeURIComponent(id)}/${encoded}`
+}
+
+/* -------------------------------------------------------------------------- */
+/* 电脑接管：Agent 通过桌面桥请求鼠标、键盘、窗口和应用操作。                  */
+/* 默认关闭；只在用户明确开启当前对话或始终允许后执行。                         */
+/* -------------------------------------------------------------------------- */
+
+const COMPUTER_SESSION_TTL_MS = 8 * 60 * 60 * 1000
+const COMPUTER_LOG_FILE = path.join(DESKTOP_LOG_DIR, 'computer-control.log')
+
+function computerControlConfig() {
+  const stored = readLocalConfig().computerControl
+  const value = stored && typeof stored === 'object' ? stored : {}
+  const mode = ['off', 'session', 'always'].includes(value.mode) ? value.mode : 'off'
+  const sessions = value.sessions && typeof value.sessions === 'object' ? value.sessions : {}
+  const clean = {}
+  for (const [sessionId, expiresAt] of Object.entries(sessions)) {
+    if (!/^[A-Za-z0-9_-]{1,120}$/.test(sessionId)) continue
+    const expires = Number(expiresAt)
+    if (Number.isFinite(expires) && expires > Date.now()) clean[sessionId] = expires
+  }
+  return { mode, sessions: clean, confirmSensitive: value.confirmSensitive !== false }
+}
+
+function computerControlState(sessionId = '') {
+  const config = computerControlConfig()
+  const target = String(sessionId || '').trim()
+  const expiresAt = target ? Number(config.sessions[target] || 0) : 0
+  return {
+    mode: config.mode,
+    enabled: config.mode === 'always' || (config.mode === 'session' && expiresAt > Date.now()),
+    sessionEnabled: expiresAt > Date.now(),
+    expiresAt: expiresAt || 0,
+    sessionId: target,
+    ttlHours: COMPUTER_SESSION_TTL_MS / 3_600_000,
+    confirmSensitive: config.confirmSensitive !== false,
+  }
+}
+
+function setComputerControl(payload = {}) {
+  const mode = ['off', 'session', 'always'].includes(payload.mode) ? payload.mode : 'off'
+  const sessionId = String(payload.sessionId || '').trim()
+  const previous = computerControlConfig()
+  const next = {
+    mode,
+    sessions: mode === 'session' ? { ...previous.sessions } : {},
+    confirmSensitive: typeof payload.confirmSensitive === 'boolean' ? payload.confirmSensitive : previous.confirmSensitive !== false,
+  }
+  if (mode === 'session') {
+    if (!/^[A-Za-z0-9_-]{1,120}$/.test(sessionId)) {
+      throw new Error('当前对话还没有会话标识，无法开启本次对话接管')
+    }
+    next.sessions[sessionId] = Date.now() + COMPUTER_SESSION_TTL_MS
+  }
+  writeLocalConfig({ computerControl: next })
+  try {
+    mainWindow?.webContents?.send('eab:computer-control-changed')
+  } catch {
+    // 窗口关闭时不广播
+  }
+  return computerControlState(sessionId)
+}
+
+function isComputerControlAllowed(sessionId) {
+  return computerControlState(sessionId).enabled
+}
+
+function logComputerAction(sessionId, args, outcome) {
+  try {
+    mkdirSync(DESKTOP_LOG_DIR, { recursive: true })
+    const entry = {
+      at: new Date().toISOString(),
+      sessionId: String(sessionId || ''),
+      action: String(args?.action || ''),
+      x: args?.x ?? null,
+      y: args?.y ?? null,
+      toX: args?.toX ?? null,
+      toY: args?.toY ?? null,
+      key: args?.key ? String(args.key).slice(0, 80) : null,
+      target: args?.target ? String(args.target).slice(0, 300) : null,
+      window: args?.window ? String(args.window).slice(0, 200) : null,
+      displayId: args?.displayId ?? null,
+      observe: args?.observe === true,
+      textChars: typeof args?.text === 'string' ? args.text.length : null,
+      ok: outcome?.ok === true,
+      error: outcome?.error
+        ? String(outcome.error.message || outcome.error).slice(0, 300)
+        : null,
+    }
+    appendFileSync(COMPUTER_LOG_FILE, `${JSON.stringify(entry)}\n`, 'utf8')
+  } catch {
+    // 审计日志写入失败不影响操作本身
+  }
+}
+
+function runComputerHelper(payload) {
+  return new Promise((resolve, reject) => {
+    const helper = path.join(here, 'computer-control.ps1')
+    if (!existsSync(helper)) {
+      reject(new Error('电脑接管组件缺失，请重新安装 EAB'))
+      return
+    }
+    const shell = process.env.EAB_POWERSHELL || 'pwsh.exe'
+    const child = spawn(shell, [
+      '-NoProfile',
+      '-NonInteractive',
+      '-STA',
+      '-ExecutionPolicy', 'Bypass',
+      '-File', helper,
+    ], { windowsHide: true })
+    let stdout = ''
+    let stderr = ''
+    let finished = false
+    const timer = setTimeout(() => {
+      if (finished) return
+      finished = true
+      try { child.kill() } catch { /* 已退出 */ }
+      reject(new Error('电脑操作超时'))
+    }, 20_000)
+    child.stdout.on('data', (chunk) => { stdout += String(chunk || '') })
+    child.stderr.on('data', (chunk) => { stderr += String(chunk || '') })
+    child.on('error', (error) => {
+      if (finished) return
+      finished = true
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('close', (code) => {
+      if (finished) return
+      finished = true
+      clearTimeout(timer)
+      const text = stdout.trim()
+      if (!text) {
+        reject(new Error(stderr.trim() || `电脑操作组件退出异常（${code}）`))
+        return
+      }
+      try {
+        resolve(JSON.parse(text.split(/\r?\n/).pop()))
+      } catch {
+        reject(new Error(`电脑操作返回格式无效：${text.slice(0, 300)}`))
+      }
+    })
+    child.stdin.end(JSON.stringify(payload))
+  })
+}
+
+// 截屏默认主显示器，也允许按 displayId 指定副屏；maxDimension 控制最长边，
+// 4K/超宽屏会等比缩小，避免 PNG base64 超过服务端请求体上限。
+// 返回的截图坐标可直接用于 click/move/drag，业务层不需要再换算 DPI。
+async function captureDesktopScreenshot(options = {}) {
+  const allDisplays = screen.getAllDisplays()
+  const requestedId = String(options.displayId ?? '').trim()
+  const primary = screen.getPrimaryDisplay()
+  const display = requestedId
+    ? allDisplays.find((item) => String(item.id) === requestedId) || primary
+    : primary
+  const scale = Number(display.scaleFactor) || 1
+  const physicalWidth = Math.max(640, Math.round(display.size.width * scale))
+  const physicalHeight = Math.max(480, Math.round(display.size.height * scale))
+  const maxDimension = Math.min(3840, Math.max(960, Number(options.maxDimension) || 2560))
+  const fit = Math.min(1, maxDimension / physicalWidth, maxDimension / physicalHeight)
+  const width = Math.max(480, Math.round(physicalWidth * fit))
+  const height = Math.max(360, Math.round(physicalHeight * fit))
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width, height },
+    fetchWindowIcons: false,
+  })
+  const displayIndex = allDisplays.findIndex((item) => item.id === display.id)
+  const source = sources.find((item) => String(item.display_id || '') === String(display.id))
+    || sources[displayIndex]
+    || sources[0]
+  if (!source) throw new Error('没有可用的屏幕画面')
+  const image = source.thumbnail
+  const size = image.getSize()
+  return {
+    ok: true,
+    screenshotBase64: image.toPNG().toString('base64'),
+    screenshotMime: 'image/png',
+    screenshotWidth: size.width,
+    screenshotHeight: size.height,
+    physicalWidth,
+    physicalHeight,
+    maxDimension,
+    display: {
+      id: display.id,
+      scaleFactor: scale,
+      width: display.size.width,
+      height: display.size.height,
+    },
+    displays: allDisplays.map((item) => ({
+      id: item.id,
+      primary: item.id === primary.id,
+      scaleFactor: Number(item.scaleFactor) || 1,
+      x: item.bounds.x,
+      y: item.bounds.y,
+      width: item.bounds.width,
+      height: item.bounds.height,
+    })),
+  }
+}
+
+// 截屏返回的是缩放后的图像像素；PowerShell 的 SetCursorPos 在 DPI 虚拟化下按 DIP 工作。
+// 记住最近一次截图的换算比例，把模型给出的截图坐标还原成 DIP 再操作鼠标。
+let lastComputerCapture = null
+
+function rememberComputerCapture(sessionId, capture) {
+  lastComputerCapture = {
+    sessionId,
+    displayId: capture.display?.id,
+    screenshotWidth: capture.screenshotWidth,
+    screenshotHeight: capture.screenshotHeight,
+    displayWidth: capture.display?.width,
+    displayHeight: capture.display?.height,
+    originX: capture.displays?.find((item) => item.id === capture.display?.id)?.x ?? 0,
+    originY: capture.displays?.find((item) => item.id === capture.display?.id)?.y ?? 0,
+  }
+}
+
+function mapComputerPoint(args, xKey, yKey) {
+  const capture = lastComputerCapture
+  if (!capture) return
+  const x = Number(args[xKey])
+  const y = Number(args[yKey])
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return
+  args[xKey] = Math.round(capture.originX + (x * capture.displayWidth) / capture.screenshotWidth)
+  args[yKey] = Math.round(capture.originY + (y * capture.displayHeight) / capture.screenshotHeight)
+}
+
+function computerActionNeedsConfirmation(action, args) {
+  if (action === 'launch') return true
+  return action === 'window' && String(args.state || '') === 'close'
+}
+
+async function confirmComputerAction(action, args) {
+  const isLaunch = action === 'launch'
+  const target = String(args.target || '').slice(0, 300)
+  const windowRef = String(args.window || args.windowId || args.pid || '').slice(0, 120)
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined
+  const options = {
+    type: 'warning',
+    buttons: ['拒绝', '允许'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    title: 'EAB 电脑接管确认',
+    message: isLaunch ? '允许 Agent 启动这个应用吗？' : '允许 Agent 关闭这个窗口吗？',
+    detail: isLaunch
+      ? `${target}${args.arguments ? `\n参数：${String(args.arguments).slice(0, 500)}` : ''}`
+      : `窗口：${windowRef || '当前目标窗口'}`,
+    checkboxLabel: '以后不再确认高危操作（可在设置重新开启）',
+  }
+  const result = parent
+    ? await dialog.showMessageBox(parent, options)
+    : await dialog.showMessageBox(options)
+  if (result.response !== 1) return false
+  if (result.checkboxChecked === true) {
+    const current = computerControlConfig()
+    writeLocalConfig({
+      computerControl: {
+        ...current,
+        confirmSensitive: false,
+      },
+    })
+    try {
+      mainWindow?.webContents.send('eab:computer-control-changed')
+    } catch {
+      // 设置页刷新失败不影响已确认的动作
+    }
+  }
+  return true
+}
+
+async function executeComputerBridgeJob(job) {
+  const args = job?.args && typeof job.args === 'object' ? job.args : {}
+  const action = String(args.action || 'status').trim()
+  const sessionId = String(args.sessionId || '')
+  const state = computerControlState(sessionId)
+  if (action === 'status') {
+    let runtime = {}
+    try {
+      runtime = await runComputerHelper({ ...args, action: 'status', sessionId })
+    } catch {
+      // 授权状态单独可读；运行态读取失败时仍返回开关状态。
+    }
+    const primary = screen.getPrimaryDisplay()
+    const displays = screen.getAllDisplays().map((item) => ({
+      id: item.id,
+      primary: item.id === primary.id,
+      scaleFactor: Number(item.scaleFactor) || 1,
+      x: item.bounds.x,
+      y: item.bounds.y,
+      width: item.bounds.width,
+      height: item.bounds.height,
+    }))
+    return {
+      ok: true,
+      result: {
+        ...state,
+        // enabled 才是实际授权结果：mode=always 时长期有效，sessionEnabled 只是“本次对话单次授权”的标记，
+        // 直接展示两者会让模型误以为没有权限，从而反复向用户确认。
+        authorized: state.enabled === true,
+        authorization: state.mode === 'always'
+          ? '长期授权（始终允许）'
+          : state.enabled
+            ? '本次对话授权'
+            : '未授权',
+        platform: process.platform,
+        deviceName: os.hostname(),
+        cursor: runtime.cursor || null,
+        foreground: runtime.foreground || null,
+        displays,
+      },
+    }
+  }
+  if (!state.enabled) {
+    const outcome = {
+      ok: false,
+      error: {
+        status: 'forbidden',
+        message: '电脑接管未开启',
+        hint: '请在 EAB 设置 → 客户端中开启“本次对话”或“始终允许”，再让 Agent 操作电脑。',
+      },
+    }
+    logComputerAction(sessionId, args, outcome)
+    return outcome
+  }
+  let outcome
+  try {
+    if (action === 'screenshot') {
+      outcome = await captureDesktopScreenshot({ displayId: args.displayId, maxDimension: args.maxDimension })
+      rememberComputerCapture(sessionId, outcome)
+    } else {
+      if (state.confirmSensitive && computerActionNeedsConfirmation(action, args)) {
+        const allowed = await confirmComputerAction(action, args)
+        if (!allowed) {
+          outcome = {
+            ok: false,
+            error: {
+              status: 'denied',
+              message: '用户拒绝了这次高危电脑操作',
+              hint: '高危操作确认可在设置 → 客户端重新开启，或切换为“不确认”。',
+            },
+          }
+          logComputerAction(sessionId, args, outcome)
+          return outcome
+        }
+      }
+      if (action === 'click' || action === 'move') {
+        mapComputerPoint(args, 'x', 'y')
+      } else if (action === 'drag') {
+        mapComputerPoint(args, 'fromX', 'fromY')
+        mapComputerPoint(args, 'toX', 'toY')
+      } else if (action === 'scroll' && args.x !== undefined && args.y !== undefined) {
+        mapComputerPoint(args, 'x', 'y')
+      }
+      outcome = await runComputerHelper({ ...args, sessionId })
+      if (outcome?.ok === true && args.observe === true) {
+        await new Promise((resolve) => setTimeout(resolve, 260))
+        const observation = await captureDesktopScreenshot({ displayId: args.displayId, maxDimension: args.maxDimension })
+        rememberComputerCapture(sessionId, observation)
+        outcome = {
+          ...outcome,
+          observedAt: new Date().toISOString(),
+          screenshotBase64: observation.screenshotBase64,
+          screenshotMime: observation.screenshotMime,
+          screenshotWidth: observation.screenshotWidth,
+          screenshotHeight: observation.screenshotHeight,
+          display: observation.display,
+          displays: observation.displays,
+        }
+      }
+    }
+  } catch (error) {
+    outcome = { ok: false, error: { status: 'internal', message: String(error?.message || error) } }
+  }
+  logComputerAction(sessionId, args, outcome)
+  if (outcome?.ok === false) {
+    const error = outcome.error
+    if (error && typeof error === 'object') return { ok: false, error }
+    return {
+      ok: false,
+      error: { status: 'internal', message: String(error || '电脑操作失败') },
+    }
+  }
+  // 桌面桥的结果协议固定为 { ok, result }；capture/helper 返回的是扁平结果，
+  // 这里必须包一层，否则服务端只能拿到一个空对象。
+  return { ok: true, result: outcome }
 }
 
 function desktopInfo() {
@@ -1003,6 +2191,15 @@ async function runDesktopBridgeLoop() {
           })
         continue
       }
+      if (job.kind === 'computer') {
+        // 截图/输入可能等待用户切换窗口，单独并发执行，避免占住文件与终端任务轮询。
+        void executeComputerBridgeJob(job)
+          .then((result) => postDesktopJobResult(job, result))
+          .catch((error) => {
+            console.warn('[computer-job] result failed', error?.message || error)
+          })
+        continue
+      }
       const result = job.kind === 'browser'
         ? await executeNativeBrowserJob(job)
         : ensureLocalProjectFs().execute(job)
@@ -1254,11 +2451,34 @@ function browserPartition() {
  * 否则用户在 EAB 里登录后只是登录了主窗口，右侧原生标签仍然是无登录状态。
  */
 function webSession() {
-  if (!sharedBrowserSession) sharedBrowserSession = session.fromPartition(browserPartition())
+  if (!sharedBrowserSession) {
+    sharedBrowserSession = session.fromPartition(browserPartition())
+    // 渲染层可能尚未拿到 desktopInfo 就开始发聊天请求；这里在主进程统一补桌面标记，
+    // 保证 browser / computer / terminal 这类本机工具在真实对话里稳定可见。
+    sharedBrowserSession.webRequest.onBeforeSendHeaders((details, callback) => {
+      const headers = details.requestHeaders
+      const base = serverBaseUrl()
+      if (!base) {
+        callback({ requestHeaders: headers })
+        return
+      }
+      try {
+        if (new URL(details.url).origin !== new URL(base).origin) {
+          callback({ requestHeaders: headers })
+          return
+        }
+        headers['x-eab-desktop'] = '1'
+        headers['x-eab-desktop-device'] = desktopInfo().deviceId
+      } catch {
+        // 非标准 URL 不补头，避免影响第三方页面。
+      }
+      callback({ requestHeaders: headers })
+    })
+  }
   return sharedBrowserSession
 }
 
-function validPageUrl(raw) {
+function validPageUrl(raw, options = {}) {
   const text = String(raw || '').trim()
   if (!text) throw new Error('网址不能为空')
   let parsed
@@ -1267,8 +2487,21 @@ function validPageUrl(raw) {
   } catch {
     throw new Error('网址格式不正确')
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+  const isPreview = parsed.protocol === 'eab-preview:' && options.allowPreview === true
+  if (!isPreview && parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('只允许 http/https 网页')
+  }
+  if (isPreview) {
+    const firstPart = String(parsed.pathname || '').split('/').filter(Boolean)[0] || ''
+    let projectId = ''
+    try {
+      projectId = decodeURIComponent(firstPart)
+    } catch {
+      projectId = ''
+    }
+    if (String(parsed.hostname || '') !== 'project' || !/^lp_[A-Za-z0-9]+$/.test(projectId)) {
+      throw new Error('项目预览地址无效')
+    }
   }
   if (parsed.username || parsed.password) throw new Error('网址不能包含账号密码')
   return parsed.href
@@ -1574,13 +2807,16 @@ function sendBrowserEvent(channel, payload) {
 
 function openLinkInNewTab(pageId, rawUrl, disposition) {
   let url = ''
+  const entry = browserViews.get(pageId)
+  const fromPreview = String(entry?.view?.webContents?.getURL?.() || '').startsWith('eab-preview://')
   try {
-    url = validPageUrl(rawUrl)
+    url = validPageUrl(rawUrl, { allowPreview: fromPreview })
   } catch {
     return
   }
   const activate = disposition !== 'background-tab'
   void openNativePage(url, {
+    allowPreview: fromPreview,
     broadcast: true,
     activate,
     openerPageId: pageId,
@@ -1689,14 +2925,16 @@ function wireBrowserView(pageId, view) {
   })
   wc.on('will-navigate', (event, url) => {
     try {
-      validPageUrl(url)
+      const currentUrl = String(wc.getURL() || '')
+      validPageUrl(url, { allowPreview: currentUrl.startsWith('eab-preview://') })
     } catch {
       event.preventDefault()
     }
   })
   wc.on('will-redirect', (event, url) => {
     try {
-      validPageUrl(url)
+      const currentUrl = String(wc.getURL() || '')
+      validPageUrl(url, { allowPreview: currentUrl.startsWith('eab-preview://') })
     } catch {
       event.preventDefault()
     }
@@ -1741,7 +2979,7 @@ function wireBrowserView(pageId, view) {
 }
 
 async function openNativePage(rawUrl, options = {}) {
-  const url = validPageUrl(rawUrl)
+  const url = validPageUrl(rawUrl, { allowPreview: options.allowPreview === true })
   const requestedPageId = String(options.pageId || '')
   const pageId = /^dp_[A-Za-z0-9_-]{4,80}$/.test(requestedPageId)
     ? requestedPageId
@@ -1924,10 +3162,55 @@ async function clickNativeRef(entry, ref) {
     if (!node) return { ok: false, code: 'not_found', message: '页面元素已变化，请重新 snapshot' }
     const tag = String(node.tagName || '').toLowerCase()
     const type = String(node.type || node.getAttribute('type') || '').toLowerCase()
-    const inForm = Boolean(node.closest('form'))
+    const form = node.closest('form')
+    const inForm = Boolean(form)
+    const formFields = form ? Array.from(form.querySelectorAll('input, textarea, [contenteditable="true"]')) : []
+    const sensitive = formFields.some((item) =>
+      ['password', 'email', 'file', 'tel', 'number', 'date'].includes(String(item.type || '').toLowerCase()),
+    )
+    const textInputs = formFields.filter((item) => {
+      const tag = String(item.tagName || '').toLowerCase()
+      if (tag === 'textarea') return true
+      if (tag === 'input') return ['text', 'search'].includes(String(item.type || 'text').toLowerCase())
+      return item.getAttribute('contenteditable') === 'true'
+    })
+    const buttonLabel = [
+      node.innerText,
+      node.getAttribute('value'),
+      node.getAttribute('aria-label'),
+      node.getAttribute('title'),
+      node.getAttribute('name'),
+    ].filter(Boolean).join(' ').toLowerCase()
+    const searchInput = textInputs.length === 1 ? textInputs[0] : null
+    const searchFieldLabel = searchInput
+      ? [
+          searchInput.getAttribute('name'),
+          searchInput.getAttribute('id'),
+          searchInput.getAttribute('placeholder'),
+          searchInput.type,
+        ].filter(Boolean).join(' ').toLowerCase()
+      : ''
+    const standaloneSearch =
+      !inForm &&
+      type === 'submit' &&
+      /(百度一下|搜索|搜一下|search|find|query)/.test(buttonLabel)
+    const searchSubmit =
+      (!sensitive &&
+        Boolean(searchInput) &&
+        /(搜索|百度|查询|搜一下|search|find|query|go)/.test(buttonLabel) &&
+        (/(search|query|keyword|word|key|wd|q|搜索|查询)/.test(searchFieldLabel) ||
+          String(searchInput.tagName || '').toLowerCase() === 'textarea')) ||
+      standaloneSearch
     if (tag === 'select' || tag === 'textarea') return { ok: false, code: 'validation', message: '该元素不支持直接点击' }
-    if (tag === 'button' && (inForm || type === 'submit')) return { ok: false, code: 'validation', message: '不允许提交表单' }
-    if (tag === 'input' && type !== 'button') return { ok: false, code: 'validation', message: '该输入框不支持直接点击，请用 type' }
+    if (tag === 'button' && (inForm || type === 'submit') && !searchSubmit) {
+      return { ok: false, code: 'validation', message: '不允许提交表单：只放行搜索表单' }
+    }
+    if (tag === 'input' && type === 'submit' && !searchSubmit) {
+      return { ok: false, code: 'validation', message: '不允许提交表单：只放行搜索表单' }
+    }
+    if (tag === 'input' && type !== 'button' && type !== 'submit') {
+      return { ok: false, code: 'validation', message: '该输入框不支持直接点击，请用 type' }
+    }
     node.scrollIntoView({ block: 'center' })
     node.focus()
     node.click()
@@ -1952,10 +3235,20 @@ async function typeNativeRef(entry, ref, text) {
     node.scrollIntoView({ block: 'center' })
     node.focus()
     if (typeof node.select === 'function') node.select()
-    return { ok: true }
+    const prototype = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+    const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set
+    if (setter) setter.call(node, ${JSON.stringify(value)})
+    else node.value = ${JSON.stringify(value)}
+    // 多行搜索框（如百度新版首页）在 input 事件里会直接跳搜索结果；
+    // 这里只写值，保留“输入后点搜索按钮”的两步操作，普通输入框仍派发事件驱动 React。
+    if (tag !== 'textarea') {
+      node.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ${JSON.stringify(value)} }))
+      node.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    const expected = ${JSON.stringify(value)}
+    return { ok: node.value === expected, code: node.value === expected ? null : 'validation', message: node.value === expected ? null : '页面未接受输入内容', value: node.value }
   })()`, true)
   if (!check?.ok) throw Object.assign(new Error(String(check?.message || '输入失败')), { code: check?.code || 'validation' })
-  await entry.view.webContents.insertText(value)
 }
 
 async function scrollNativePage(entry, direction) {
@@ -1963,10 +3256,90 @@ async function scrollNativePage(entry, direction) {
   await entry.view.webContents.executeJavaScript(`window.scrollBy(0, ${delta})`, true)
 }
 
+async function pressNativeKey(entry, ref, key) {
+  const allowed = new Set([
+    'Enter',
+    'Tab',
+    'Escape',
+    'Backspace',
+    'Delete',
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+    'Home',
+    'End',
+    'PageUp',
+    'PageDown',
+  ])
+  const value = String(key || '').trim()
+  if (!allowed.has(value)) throw Object.assign(new Error('该按键不在白名单内'), { code: 'validation' })
+  const targetRef = String(ref || '').trim()
+  if (targetRef) {
+    if (!/^e[0-9]{1,4}$/.test(targetRef)) throw Object.assign(new Error('元素引用无效，请重新 snapshot'), { code: 'validation' })
+    const focused = await entry.view.webContents.executeJavaScript(`(() => {
+      const node = document.querySelector('[data-eab-ref="${targetRef}"]')
+      if (!node) return false
+      node.scrollIntoView({ block: 'center' })
+      node.focus()
+      return true
+    })()`, true)
+    if (!focused) throw Object.assign(new Error('页面元素已变化，请重新 snapshot'), { code: 'not_found' })
+  }
+  if (value === 'Enter') {
+    const guard = await entry.view.webContents.executeJavaScript(`(() => {
+      const active = document.activeElement
+      const form = active && active.closest ? active.closest('form') : null
+      if (!form) return { sensitive: false }
+      const inputs = Array.from(form.querySelectorAll('input'))
+      return {
+        sensitive: inputs.some((item) =>
+          ['password', 'email', 'file', 'tel', 'number', 'date'].includes(String(item.type || '').toLowerCase()),
+        ),
+      }
+    })()`, true)
+    if (guard?.sensitive) {
+      throw Object.assign(new Error('不允许提交登录、支付或上传表单'), {
+        code: 'validation',
+        hint: '自动化只放行搜索表单；这类表单需要用户本人确认后手动提交',
+      })
+    }
+  }
+  const wc = entry.view.webContents
+  wc.focus()
+  wc.sendInputEvent({ type: 'keyDown', keyCode: value })
+  wc.sendInputEvent({ type: 'keyUp', keyCode: value })
+  await new Promise((resolve) => setTimeout(resolve, 180))
+  if (wc.isLoading()) await waitForWebContentsLoad(wc, 8_000)
+}
+
+async function captureNativePageImage(entry) {
+  const wc = entry.view.webContents
+  const image = await wc.capturePage()
+  if (!image.isEmpty()) return image
+  // 右侧浏览器面板被收起或窗口不在前台时，capturePage() 会返回空图。
+  // 先让 UI 把该标签所在的工作台展开，再等一帧重新截图。
+  if (!entry.visible) {
+    setActiveBrowserPage(entry.pageId)
+    const payload = browserTabsPayload(entry.sessionId)
+    sendBrowserEvent('eab:browser-activate', { pageId: entry.pageId, tabs: payload.tabs })
+    await new Promise((resolve) => setTimeout(resolve, 900))
+    const retry = await entry.view.webContents.capturePage()
+    if (!retry.isEmpty()) return retry
+  }
+  return image
+}
+
 async function screenshotNativePage(entry) {
-  const image = await entry.view.webContents.capturePage()
+  const image = await captureNativePageImage(entry)
   const buffer = image.toPNG()
   const size = image.getSize()
+  if (!buffer.length || size.width <= 0 || size.height <= 0) {
+    throw Object.assign(new Error('浏览器截图失败：页面当前不可见'), {
+      code: 'upstream',
+      hint: '切换到该浏览器标签后重试，或直接把页面内容返回给用户',
+    })
+  }
   return {
     base64: buffer.toString('base64'),
     mime: 'image/png',
@@ -2042,6 +3415,11 @@ async function executeNativeBrowserJob(job) {
       await typeNativeRef(entry, args.ref, args.text)
       await new Promise((resolve) => setTimeout(resolve, 120))
       return { ok: true, result: await snapshotNativePage(entry.pageId, 'type') }
+    }
+    if (action === 'press') {
+      await pressNativeKey(entry, args.ref, args.key)
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      return { ok: true, result: await snapshotNativePage(entry.pageId, 'press') }
     }
     if (action === 'scroll') {
       await scrollNativePage(entry, args.direction === 'up' ? 'up' : 'down')
@@ -2850,26 +4228,32 @@ async function loadChatPage() {
 }
 
 async function createWindow() {
+  desktopTargetReady = false
   chatUrl = readConfiguredChatUrl()
   if (chatUrl) await applyDesktopSessionCookie()
   // Windows 默认菜单会把 Ctrl+W 注册成“关闭窗口”加速键，导致网页标签的 Ctrl+W 永远收不到。
   // EAB 自己接管浏览器快捷键，所以直接移除默认应用菜单。
   if (process.platform === 'win32') Menu.setApplicationMenu(null)
+  const restored = restoredWindowState()
+  const customWindowChrome = process.platform === 'win32'
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    ...restored.bounds,
     minWidth: 1100,
     minHeight: 700,
     backgroundColor: '#f7f8fa',
     title: 'EAB',
-    icon: existsSync(APP_ICON) ? APP_ICON : undefined,
+    icon: trayIconPath() || undefined,
     show: false,
+    // Windows 使用网页自绘标题栏：保留原生阴影和缩放边框，去掉系统标题栏。
+    ...(customWindowChrome ? { frame: false, thickFrame: true, hasShadow: true } : {}),
     webPreferences: {
       preload: path.join(here, 'preload.cjs'),
       session: webSession(),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // 常驻托盘时窗口隐藏仍要保持会话 SSE 和后台任务状态更新，不做 Chromium 后台节流。
+      backgroundThrottling: false,
     },
   })
   mainWindow.setMenuBarVisibility(false)
@@ -2878,7 +4262,74 @@ async function createWindow() {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
-  mainWindow.once('ready-to-show', () => mainWindow.show())
+  mainWindow.once('ready-to-show', () => {
+    try {
+      mainWindow.setSkipTaskbar(false)
+    } catch {
+      // 忽略不支持的窗口管理器。
+    }
+    if (restored.maximized && !isQuitting) {
+      try {
+        mainWindow.maximize()
+      } catch {
+        // 忽略不支持最大化的窗口管理器。
+      }
+    }
+    // 开机自启带 --background 时只创建托盘和后台页面，不抢用户当前窗口焦点；
+    // 如果托盘创建失败，仍然显示窗口，避免出现不可恢复的幽灵进程。
+    if (!isQuitting && !(START_IN_BACKGROUND && tray && !pendingNotificationOpen)) mainWindow.show()
+    if (serviceHealth.status !== 'online') mainWindow.setTitle('EAB · 连接中断')
+    if (activeTaskCount > 0) mainWindow.setProgressBar(2)
+    flushPendingNotificationOpen()
+    sendWindowChromeState()
+  })
+  // 窗口大小/位置在拖动和缩放后落盘，下次启动恢复；最大化状态单独保存。
+  for (const eventName of ['resize', 'move', 'maximize', 'unmaximize']) {
+    mainWindow.on(eventName, scheduleWindowStatePersist)
+  }
+  // 自绘标题栏需要跟着窗口的最大化、焦点和显示状态刷新。
+  for (const eventName of ['maximize', 'unmaximize', 'minimize', 'restore', 'focus', 'blur', 'show']) {
+    mainWindow.on(eventName, sendWindowChromeState)
+  }
+  mainWindow.on('focus', () => {
+    try {
+      mainWindow.flashFrame(false)
+    } catch {
+      // 忽略不支持闪烁的窗口管理器。
+    }
+    if (trayUnreadCount > 0) {
+      trayUnreadCount = 0
+      refreshTrayStatus()
+    }
+  })
+  // 关闭按钮只收起主窗口，不结束进程；真正的退出走托盘菜单或应用更新。
+  mainWindow.on('close', (event) => {
+    if (isQuitting) return
+    if (!tray) {
+      // 托盘创建失败时不能把窗口藏起来变成不可恢复的幽灵进程，按真实关闭处理；
+      // window-all-closed 会在没有托盘时回退到 app.quit()。
+      return
+    }
+    event.preventDefault()
+    persistWindowStateNow()
+    mainWindow.hide()
+    try {
+      mainWindow.setSkipTaskbar(true)
+    } catch {
+      // 忽略不支持的窗口管理器。
+    }
+    if (!readLocalConfig().closeTipShown) {
+      writeLocalConfig({ closeTipShown: true })
+      notifyResidentMode()
+    }
+  })
+  mainWindow.webContents.on('did-start-loading', () => {
+    desktopTargetReady = false
+  })
+  mainWindow.webContents.on('did-finish-load', () => {
+    flushPendingNotificationOpen()
+    sendWindowChromeState()
+  })
   // 主页面刷新时不要销毁右侧标签页和终端：标签页本体在 Electron 主进程里，
   // 刷新只重建聊天页面。这里先隐藏，等新页面通过 eab:browser-tabs 取回并重新绑定。
   mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
@@ -2904,10 +4355,14 @@ async function createWindow() {
   restartDesktopBridge()
   mainWindow.on('closed', () => {
     // 退出前同步落盘一次，避免最后一个标签页的防抖保存还没执行。
+    // 正常关闭按钮已被拦截为 hide，只有真正退出/异常销毁才会走到这里。
+    persistWindowStateNow()
     if (browserViews.size > 0) persistBrowserTabsNow()
-    destroyAllViews()
-    destroyAllTerminals()
-    stopDesktopBridge()
+    if (!shutdownStarted) {
+      destroyAllViews()
+      destroyAllTerminals()
+      stopDesktopBridge()
+    }
     mainWindow = null
   })
 }
@@ -2918,6 +4373,44 @@ ipcMain.handle('eab:server-info', () => ({
   platform: process.platform,
   arch: process.arch,
 }))
+
+ipcMain.handle('eab:desktop-preferences-get', () => desktopPreferences())
+ipcMain.handle('eab:desktop-preferences-set', (_event, patch) => setDesktopPreferences(patch))
+ipcMain.handle('eab:computer-control-get', (_event, sessionId) => computerControlState(String(sessionId || '')))
+ipcMain.handle('eab:computer-control-set', (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以修改电脑接管权限')
+  }
+  return setComputerControl(payload)
+})
+ipcMain.handle('eab:desktop-notify', (_event, payload) => showTaskNotification(payload))
+ipcMain.on('eab:desktop-target-ready', (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return
+  desktopTargetReady = true
+  flushPendingNotificationOpen(true)
+})
+ipcMain.on('eab:task-activity', (_event, count) => applyActiveTaskCount(count))
+ipcMain.on('eab:service-health', (_event, payload) => applyServiceHealth(payload))
+
+ipcMain.on('eab:window-minimize', (event) => {
+  const win = mainWindowForEvent(event)
+  if (win && !win.isMinimized()) win.minimize()
+})
+ipcMain.handle('eab:window-toggle-maximize', (event) => {
+  const win = mainWindowForEvent(event)
+  if (!win) return windowChromeState()
+  if (win.isMinimized()) win.restore()
+  if (win.isMaximized()) win.unmaximize()
+  else win.maximize()
+  sendWindowChromeState()
+  return windowChromeState()
+})
+ipcMain.on('eab:window-close', (event) => {
+  mainWindowForEvent(event)?.close()
+})
+ipcMain.handle('eab:window-chrome-state', (event) => (
+  mainWindowForEvent(event) ? windowChromeState() : { maximized: false, focused: false, fullscreen: false }
+))
 
 ipcMain.handle('eab:save-server', async (_event, rawUrl) => {
   const url = normalizeChatUrl(rawUrl)
@@ -2949,8 +4442,11 @@ ipcMain.handle('eab:save-server', async (_event, rawUrl) => {
   const nextInsecureOrigin = insecureChatOrigin(url)
   if (nextInsecureOrigin && nextInsecureOrigin !== startupInsecureOrigin) {
     setTimeout(() => {
+      // 切换服务需要真正重启进程；先放行关闭拦截，否则 quit 会被托盘逻辑挡回去。
+      isQuitting = true
+      shutdownDesktop()
       app.relaunch()
-      app.exit(0)
+      app.quit()
     }, 150)
     return { serverUrl: url, restarting: true }
   }
@@ -3121,6 +4617,20 @@ ipcMain.handle('eab:update-download', async () => {
 ipcMain.handle('eab:update-apply', () => applyUpdate(updateState.installedFile))
 
 ipcMain.handle('eab:open', (_event, url) => openNativePage(url))
+ipcMain.handle('eab:open-local-preview', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以打开项目预览')
+  }
+  const projectId = String(payload?.projectId || '').trim()
+  const relPath = String(payload?.relPath || '').trim()
+  const sessionId = String(payload?.sessionId || activeChatSessionId || '')
+  const url = localPreviewPageUrl(projectId, relPath)
+  return openNativePage(url, {
+    allowPreview: true,
+    broadcast: true,
+    sessionId,
+  })
+})
 ipcMain.handle('eab:navigate', (_event, pageId, action, url) => navigateNativePage(String(pageId || ''), action, url))
 ipcMain.handle('eab:close', (_event, pageId) => {
   const entry = browserViews.get(String(pageId || ''))
@@ -3261,7 +4771,115 @@ ipcMain.handle('eab:diagnostics', () => {
   }
 })
 
+function desktopLogTail(maxLines = 400) {
+  const files = [DESKTOP_LOG_FILE, path.join(DESKTOP_LOG_DIR, 'main.1.log')]
+  const lines = []
+  for (const file of files.reverse()) {
+    try {
+      if (!existsSync(file)) continue
+      const content = readFileSync(file, 'utf8')
+      lines.push(...content.split(/\r?\n/).filter(Boolean))
+    } catch {
+      // 单个日志文件读取失败时继续导出其余诊断信息。
+    }
+  }
+  return lines.slice(-maxLines)
+}
+
+function desktopCrashDumps() {
+  try {
+    return readdirSync(DESKTOP_CRASH_DIR)
+      .filter((name) => /\.(dmp|log)$/i.test(name))
+      .map((name) => {
+        const file = path.join(DESKTOP_CRASH_DIR, name)
+        const info = statSync(file)
+        return { name, size: info.size, modifiedAt: info.mtime.toISOString() }
+      })
+      .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt))
+  } catch {
+    return []
+  }
+}
+
+function serverOriginForDiagnostics() {
+  try {
+    return new URL(chatUrl).origin
+  } catch {
+    return ''
+  }
+}
+
+async function openDesktopLogDirectory() {
+  try {
+    mkdirSync(DESKTOP_LOG_DIR, { recursive: true })
+    const error = await shell.openPath(DESKTOP_LOG_DIR)
+    return error ? { ok: false, path: DESKTOP_LOG_DIR, error } : { ok: true, path: DESKTOP_LOG_DIR }
+  } catch (error) {
+    return { ok: false, path: DESKTOP_LOG_DIR, error: String(error?.message || error) }
+  }
+}
+
+async function exportDesktopDiagnostics() {
+  try {
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)
+    const options = {
+      title: '导出 EAB 诊断包',
+      defaultPath: path.join(app.getPath('downloads'), `EAB-diagnostics-${stamp}.json`),
+      filters: [{ name: 'JSON 诊断包', extensions: ['json'] }],
+    }
+    const result = mainWindow && !mainWindow.isDestroyed()
+      ? await dialog.showSaveDialog(mainWindow, options)
+      : await dialog.showSaveDialog(options)
+    if (result.canceled || !result.filePath) return { ok: false, canceled: true }
+    const config = readLocalConfig()
+    const sanitizedConfig = { ...config }
+    delete sanitizedConfig.browserTabs
+    delete sanitizedConfig.localProjectRoots
+    const snapshot = {
+      generatedAt: new Date().toISOString(),
+      app: {
+        name: app.getName(),
+        version: app.getVersion(),
+        packaged: app.isPackaged,
+        platform: process.platform,
+        arch: process.arch,
+        locale: app.getLocale(),
+      },
+      server: {
+        origin: serverOriginForDiagnostics(),
+        health: serviceHealth,
+      },
+      runtime: {
+        activeTaskCount,
+        trayUnreadCount,
+        powerSaveBlocker: Boolean(powerSaveBlockerId),
+        windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+      },
+      preferences: desktopPreferenceConfig(),
+      config: sanitizedConfig,
+      paths: {
+        userData: app.getPath('userData'),
+        logs: DESKTOP_LOG_DIR,
+        crashDumps: DESKTOP_CRASH_DIR,
+      },
+      crashDumps: desktopCrashDumps(),
+      logs: desktopLogTail(),
+    }
+    writeFileSync(result.filePath, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
+    console.log('[eab-desktop] diagnostics exported', { file: result.filePath })
+    return { ok: true, path: result.filePath }
+  } catch (error) {
+    console.warn('[eab-desktop] export diagnostics failed', error)
+    return { ok: false, error: String(error?.message || error) }
+  }
+}
+
+ipcMain.handle('eab:diagnostics-open-logs', () => openDesktopLogDirectory())
+ipcMain.handle('eab:diagnostics-export', () => exportDesktopDiagnostics())
+
 app.whenReady().then(async () => {
+  if (!instanceLock) return
+  registerLocalPreviewProtocol()
   if (TERMINAL_PROBE) {
     const probeFile = path.join(here, '../../.eab-dev/terminal-probe-result.json')
     const writeProbe = (value) => {
@@ -3378,25 +4996,34 @@ app.whenReady().then(async () => {
     app.quit()
     return
   }
+  registerDesktopProtocol()
+  createTray()
+  const startupPrefs = desktopPreferences()
+  applyLaunchAtLogin(startupPrefs.launchAtLogin)
+  applyGlobalShortcut(startupPrefs.globalShortcut)
   createWindow().catch((err) => {
     console.error('[eab-desktop] create window failed', err)
     app.quit()
   })
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow().catch(() => undefined)
-    }
+    showMainWindow()
   })
 })
 
 app.on('before-quit', () => {
-  destroyAllTerminals()
-  stopTerminalHost()
+  isQuitting = true
+  shutdownDesktop()
+})
+
+app.on('session-end', () => {
+  // Windows 注销/关机不能被托盘常驻拦住。
+  isQuitting = true
+  shutdownDesktop()
 })
 
 app.on('window-all-closed', () => {
-  stopDesktopBridge()
-  if (updateStartupTimer) clearTimeout(updateStartupTimer)
-  if (updateTimer) clearInterval(updateTimer)
-  if (process.platform !== 'darwin') app.quit()
+  if (isQuitting) return
+  // 有托盘时窗口全部关闭代表“收起到托盘”，进程继续运行；
+  // 托盘不可用才回退到普通 Electron 的关窗退出行为。
+  if (process.platform !== 'darwin' && !tray) app.quit()
 })

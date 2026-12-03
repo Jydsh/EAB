@@ -12,6 +12,7 @@ import { EC, EabError } from '@eab/domain'
 import type { Db } from '@eab/storage'
 import { callSpeech } from './llm.js'
 import { DEFAULT_VOICE_INSTRUCTIONS, type VoiceProfile } from './voice-profile.js'
+import { relationalStoreFor, type RelationalStore } from './backends/relational-store.js'
 
 export const ANCHOR_TEXT = '你好，我是 EAB 企业智能助手。接下来，我会用这个声音为你播报。'
 /** 系统默认音色的固定描述；与员工配置里的默认说明保持同一份文本。 */
@@ -43,59 +44,64 @@ function decodeAnchor(audio: unknown, text: unknown, modelId: unknown, expectedM
   }
 }
 
-function readAnchor(
-  db: Db,
+async function readAnchor(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   profile: VoiceProfile,
   expectedModel: string,
-): VoiceAnchor | null {
+): Promise<VoiceAnchor | null> {
   if (profile.activeVoiceId !== 'default') {
-    const row = db
-      .prepare(
-        `SELECT anchor_audio, anchor_text, anchor_model_id
-           FROM user_voice_presets
-          WHERE company_id = ? AND user_id = ? AND id = ?
-          LIMIT 1`,
-      )
-      .get(companyId, userId, profile.activeVoiceId) as
-      | { anchor_audio?: string | null; anchor_text?: string | null; anchor_model_id?: string | null }
-      | undefined
+    const rows = await store.query<{
+      anchor_audio?: string | null
+      anchor_text?: string | null
+      anchor_model_id?: string | null
+    }>(
+      `SELECT anchor_audio, anchor_text, anchor_model_id
+         FROM user_voice_presets
+        WHERE company_id = ? AND user_id = ? AND id = ?
+        LIMIT 1`,
+      [companyId, userId, profile.activeVoiceId],
+    )
+    const row = rows[0]
     return decodeAnchor(row?.anchor_audio, row?.anchor_text, row?.anchor_model_id, expectedModel)
   }
-  const row = db
-    .prepare(
-      `SELECT anchor_audio, anchor_text, anchor_model_id
-         FROM user_voice_profiles
-        WHERE company_id = ? AND user_id = ?
-        LIMIT 1`,
-    )
-    .get(companyId, userId) as
-    | { anchor_audio?: string | null; anchor_text?: string | null; anchor_model_id?: string | null }
-    | undefined
+  const rows = await store.query<{
+    anchor_audio?: string | null
+    anchor_text?: string | null
+    anchor_model_id?: string | null
+  }>(
+    `SELECT anchor_audio, anchor_text, anchor_model_id
+       FROM user_voice_profiles
+      WHERE company_id = ? AND user_id = ?
+      LIMIT 1`,
+    [companyId, userId],
+  )
+  const row = rows[0]
   return decodeAnchor(row?.anchor_audio, row?.anchor_text, row?.anchor_model_id, expectedModel)
 }
 
-function saveAnchor(
-  db: Db,
+async function saveAnchor(
+  store: RelationalStore,
   companyId: string,
   userId: string,
   profile: VoiceProfile,
   modelId: string,
   anchor: VoiceAnchor,
-): void {
+): Promise<void> {
   const encoded = Buffer.from(anchor.audio).toString('base64')
   const now = Date.now()
   if (profile.activeVoiceId !== 'default') {
-    db.prepare(
+    await store.execute(
       `UPDATE user_voice_presets
           SET anchor_audio = ?, anchor_text = ?, anchor_model_id = ?, anchor_updated_at = ?, updated_at = ?
         WHERE company_id = ? AND user_id = ? AND id = ?`,
-    ).run(encoded, anchor.text, modelId, now, now, companyId, userId, profile.activeVoiceId)
+      [encoded, anchor.text, modelId, now, now, companyId, userId, profile.activeVoiceId],
+    )
     return
   }
   // 默认音色可能还没有 profile 行；先插一条默认配置，再写锚点。
-  db.prepare(
+  await store.execute(
     `INSERT INTO user_voice_profiles
        (company_id, user_id, voice, instructions, enabled, active_voice_id, updated_at,
         anchor_audio, anchor_text, anchor_model_id, anchor_updated_at)
@@ -105,7 +111,8 @@ function saveAnchor(
        anchor_text = excluded.anchor_text,
        anchor_model_id = excluded.anchor_model_id,
        anchor_updated_at = excluded.anchor_updated_at`,
-  ).run(companyId, userId, now, encoded, anchor.text, modelId, now)
+    [companyId, userId, now, encoded, anchor.text, modelId, now],
+  )
 }
 
 /**
@@ -123,7 +130,8 @@ export async function ensureVoiceAnchor(
   const instructions = String(profile.instructions || '').trim() || DEFAULT_ANCHOR_INSTRUCTION
   const version = `${modelId}|${createHash('sha256').update(instructions).digest('hex').slice(0, 16)}`
   const cacheKey = anchorKey(companyId, userId, profile.activeVoiceId, modelId, instructions)
-  const cached = readAnchor(db, companyId, userId, profile, version)
+  const store = relationalStoreFor(db)
+  const cached = await readAnchor(store, companyId, userId, profile, version)
   if (cached) return cached
   const running = inflight.get(cacheKey)
   if (running) return running
@@ -140,7 +148,7 @@ export async function ensureVoiceAnchor(
       text: ANCHOR_TEXT,
       modelId: version,
     }
-    saveAnchor(db, companyId, userId, profile, version, anchor)
+    await saveAnchor(store, companyId, userId, profile, version, anchor)
     return anchor
   })().finally(() => {
     inflight.delete(cacheKey)

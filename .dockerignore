@@ -5,6 +5,7 @@
 .sessions
 node_modules
 **/node_modules
+packages/desktop
 dist
 coverage
 *.log

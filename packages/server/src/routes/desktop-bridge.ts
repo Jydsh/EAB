@@ -66,7 +66,7 @@ export function registerDesktopBridgeRoutes(app: FastifyInstance, deps: ServerDe
     requireScope(actor.subject, SC.LOCAL_SPACE_READ)
     const deviceId = String((req.headers as Record<string, unknown>)['x-eab-desktop-device'] ?? '')
     if (!deviceId) throw new EabError(EC.VALIDATION, '缺少桌面设备标识')
-    bridge.complete(companyId, userId, deviceId, String(req.params.id ?? ''), {
+    await bridge.complete(companyId, userId, deviceId, String(req.params.id ?? ''), {
       ok: req.body?.ok === true,
       result: req.body?.result,
       error: req.body?.error,
@@ -101,7 +101,7 @@ export function registerDesktopBridgeRoutes(app: FastifyInstance, deps: ServerDe
   app.get('/api/desktop/devices', async (req) => {
     const { actor, companyId, userId } = ownerOf(deps, req)
     requireScope(actor.subject, SC.LOCAL_SPACE_READ)
-    const devices = deps.desktopBridge?.listOnlineDevices(companyId, userId) ?? []
+    const devices = (await deps.desktopBridge?.listOnlineDevices(companyId, userId)) ?? []
     return ok({ devices })
   })
 
@@ -110,6 +110,6 @@ export function registerDesktopBridgeRoutes(app: FastifyInstance, deps: ServerDe
     requireScope(actor.subject, SC.LOCAL_SPACE_READ)
     const deviceId = String(req.query.deviceId ?? '')
     if (!deviceId) return ok({ online: false, device: null })
-    return ok({ online: bridge.isOnline(companyId, userId, deviceId), device: bridge.status(companyId, userId, deviceId) })
+    return ok({ online: await bridge.isOnlineAsync(companyId, userId, deviceId), device: await bridge.statusAsync(companyId, userId, deviceId) })
   })
 }

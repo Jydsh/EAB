@@ -16,6 +16,7 @@ import { acquireCoordinationSlot, coordinationStatus, readCapacityCount } from '
 import { getBackendRuntime } from './backends/runtime.js'
 import { beginToolInflight } from './tool-inflight.js'
 import { endSpan, startSpan } from './runtime-trace.js'
+import { relationalStoreFor } from './backends/relational-store.js'
 import { classifyRuntimeError } from './error-classifier.js'
 import { listActorPluginInstances, pluginInstanceKey, type PluginScope } from './plugin-scope.js'
 import type { PluginToolSandboxSpec } from './plugin-sandbox.js'
@@ -539,7 +540,7 @@ export async function executePluginTool(
   // 默认走常驻子进程；排障时可显式关闭，退回主进程执行（不再有崩溃/死循环隔离）。
   const useSandbox = Boolean(tool.sandbox) && process.env.EAB_PLUGIN_TOOL_SANDBOX !== 'off'
   const traceSpanId = options.db && options.traceId
-    ? startSpan(options.db, {
+    ? await startSpan(relationalStoreFor(options.db), {
         traceId: options.traceId,
         parentSpanId: options.parentSpanId ?? null,
         runId: options.runId ?? null,
@@ -586,7 +587,7 @@ export async function executePluginTool(
       const category = pluginError
         ? classifyRuntimeError(pluginError, { kind: 'tool', effect: 'external' }).category
         : null
-      endSpan(options.db, traceSpanId, {
+      await endSpan(relationalStoreFor(options.db), traceSpanId, {
         status: pluginError ? 'error' : 'ok',
         errorClass: category,
       })

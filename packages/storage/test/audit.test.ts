@@ -1,5 +1,19 @@
-import { describe, expect, it } from 'vitest'
-import { appendAudit, canonicalJson, migrate, openDatabase, pruneAuditLogs, verifyAuditChain } from '@eab/storage'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  appendAudit,
+  canonicalJson,
+  flushAuditWrites,
+  migrate,
+  openDatabase,
+  pruneAuditLogs,
+  setAuditPrimary,
+  verifyAuditChain,
+} from '@eab/storage'
+
+afterEach(async () => {
+  await flushAuditWrites()
+  setAuditPrimary(null)
+})
 
 function freshDb() {
   const db = openDatabase({ path: ':memory:' })
@@ -28,6 +42,29 @@ describe('审计流', () => {
     const verified = verifyAuditChain(db)
     expect(verified.ok).toBe(true)
     expect(verified.checked).toBe(3)
+    db.close()
+  })
+
+  it('PG 主写模式下由主写端分配 seq/hash，再异步投影到 SQLite', async () => {
+    const db = freshDb()
+    const calls: Array<{ action: string; now: number }> = []
+    setAuditPrimary({
+      async append(entry, now) {
+        calls.push({ action: entry.action, now })
+        return { id: `pg-${entry.action}`, seq: 1, hash: 'pg-hash', prevHash: 'EAB-GENESIS', createdAt: now }
+      },
+    })
+    appendAudit(db, { companyId: 'c1', action: 'pg.write', result: 'success' }, 2000)
+    // 投影在队列里，flush 前允许尚未落 SQLite；flush 后必须可读。
+    await flushAuditWrites()
+    expect(calls).toEqual([{ action: 'pg.write', now: 2000 }])
+    const row = db.prepare('SELECT id, seq, hash, prev_hash FROM audit_logs').get() as unknown as {
+      id: string
+      seq: number
+      hash: string
+      prev_hash: string
+    }
+    expect(row).toEqual({ id: 'pg-pg.write', seq: 1, hash: 'pg-hash', prev_hash: 'EAB-GENESIS' })
     db.close()
   })
 

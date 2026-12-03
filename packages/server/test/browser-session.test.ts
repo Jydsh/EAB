@@ -30,6 +30,10 @@ const HTML = `<!doctype html>
     <input type="search" name="q" placeholder="搜索">
     <button id="submit" type="submit">提交</button>
   </form>
+  <form action="/submitted" method="get">
+    <input type="text" name="wd" placeholder="百度搜索词">
+    <button id="baidu" type="submit">百度一下</button>
+  </form>
   <input type="email" name="u" placeholder="账号">
   <input type="password" name="p" placeholder="密码">
   <button id="hot" style="position:fixed;left:10px;top:10px;width:80px;height:40px" onclick="document.getElementById('status').textContent='热点已点击'">热点</button>
@@ -75,7 +79,7 @@ describe('内置浏览器会话', () => {
         )
         return
       }
-      if (req.url === '/submitted') {
+      if (req.url?.startsWith('/submitted')) {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
         res.end('<html><head><title>不应到达</title></head><body>表单已提交</body></html>')
         return
@@ -187,6 +191,34 @@ describe('内置浏览器会话', () => {
     ).rejects.toMatchObject({ code: EC.VALIDATION })
     await executeBrowserAction({ action: 'close', pageId }, options('u2'))
   })
+
+  it('搜索框输入后按 Enter 提交搜索，不每步都要求点按钮', async () => {
+    const opened = await executeBrowserAction({ action: 'open', url: `${baseUrl}/` }, options('u11'))
+    const pageId = opened.pageId!
+    const searchRef = element(opened, '搜索')!.ref
+    await executeBrowserAction(
+      { action: 'type', pageId, ref: searchRef, text: '重庆天气' },
+      options('u11'),
+    )
+    const pressed = await executeBrowserAction(
+      { action: 'press', pageId, ref: searchRef, key: 'Enter' },
+      options('u11'),
+    )
+    expect(pressed.url).toContain('/submitted')
+    expect(pressed.text).toContain('表单已提交')
+    await executeBrowserAction({ action: 'close', pageId }, options('u11'))
+  }, 30_000)
+
+  it('允许点击搜索表单的搜索按钮，普通提交仍拒绝', async () => {
+    const opened = await executeBrowserAction({ action: 'open', url: `${baseUrl}/` }, options('u12'))
+    const pageId = opened.pageId!
+    const clicked = await executeBrowserAction(
+      { action: 'click', pageId, ref: element(opened, '百度一下')!.ref },
+      options('u12'),
+    )
+    expect(clicked.url).toContain('/submitted')
+    await executeBrowserAction({ action: 'close', pageId }, options('u12'))
+  }, 30_000)
 
   it('服务端填入已保存账号密码，不自动提交', async () => {
     const opened = await executeBrowserAction({ action: 'open', url: `${baseUrl}/` }, options('u6'))

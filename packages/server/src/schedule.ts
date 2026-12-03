@@ -27,7 +27,10 @@ import { resolveModelForPurpose } from './model-registry.js'
 import { publishChatEvent, type ChatLiveToolEventPayload } from './chat-events.js'
 import { dingTalkRecipientOf, sendDingTalkRichTextToUser, startDingTalkAICardToUser } from './dingtalk-outbound.js'
 import type { DingTalkAICardStream, DingTalkToolRecord } from './dingtalk-card.js'
-import { memoryQueryForTurn, recentMessageIds, searchChatMemory, shouldRecallPastConversations } from './chat-memory.js'
+import { memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldRecallPastConversations } from './chat-memory.js'
+import type { ChatStore } from './chat-store.js'
+import { SqliteChatStore } from './backends/sqlite-chat-store.js'
+import { chatWriteStoreOf } from './chat-write.js'
 import { refreshSessionSummary, sessionSummaryForPrompt } from './chat-summary.js'
 
 export type ScheduleMode = 'once' | 'daily' | 'weekly' | 'interval'
@@ -983,12 +986,13 @@ export function setSchedulePaused(db: Db, actor: RequestActor, id: string, pause
 }
 
 /** 选中“新建对话”时只在首次执行建会话并回写，后续执行沿用同一个会话。 */
-export function bindScheduleSession(
+export async function bindScheduleSession(
   db: Db,
   row: Pick<ScheduleRow, 'id' | 'company_id' | 'user_id' | 'session_id' | 'channel' | 'title'>,
   externalUserId: string,
-  createDingTalkSession: () => string,
-): string {
+  createDingTalkSession: () => string | Promise<string>,
+  store: ChatStore = new SqliteChatStore(db),
+): Promise<string> {
   let sessionId = row.session_id
   if (sessionId) {
     const exists = db
@@ -1003,15 +1007,21 @@ export function bindScheduleSession(
     }
   }
   if (!sessionId && row.channel === 'dingtalk') {
-    sessionId = createDingTalkSession()
+    sessionId = await createDingTalkSession()
   }
   if (!sessionId) {
     sessionId = `chat_${randomUUID()}`
     const now = Date.now()
-    db.prepare(
-      `INSERT INTO chat_sessions (id, company_id, user_id, title, created_at, updated_at, last_message_at, source)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'schedule')`,
-    ).run(sessionId, row.company_id, row.user_id, `定时任务 · ${row.title}`.slice(0, 40), now, now, now)
+    await store.upsertSession({
+      id: sessionId,
+      companyId: row.company_id,
+      userId: row.user_id,
+      title: `定时任务 · ${row.title}`.slice(0, 40),
+      createdAt: now,
+      updatedAt: now,
+      lastMessageAt: now,
+      source: 'schedule',
+    })
   }
   // 回写会话 id：下次执行继续用同一个会话，网页也能从这条会话看到历史。
   if (row.session_id !== sessionId) {
@@ -1040,8 +1050,12 @@ async function runSchedule(deps: ServerDeps, row: ScheduleRow, runId: string): P
   if (!model) throw new EabError(EC.CONFLICT, '当前身份没有可用模型，定时任务无法执行')
 
   const externalUserId = row.channel === 'dingtalk' ? dingTalkRecipientOf(deps, row.company_id, row.user_id) : ''
-  const sessionId = bindScheduleSession(deps.db, row, externalUserId, () =>
-    chat.ensureChannelSession(deps.db, actor, 'dingtalk', externalUserId, `⏰ ${row.title}`),
+  const sessionId = await bindScheduleSession(
+    deps.db,
+    row,
+    externalUserId,
+    () => chat.ensureChannelSession(deps, actor, 'dingtalk', externalUserId, `⏰ ${row.title}`),
+    chatWriteStoreOf(deps),
   )
 
   // DSH 的 follow-up 语义：到点后不是“假装用户又发了一条”，而是带提醒信封的
@@ -1052,7 +1066,7 @@ async function runSchedule(deps: ServerDeps, row: ScheduleRow, runId: string): P
     `任务：${row.prompt}`
   const history = chat.historyOf(deps.db, sessionId, 8, row.channel === 'dingtalk' ? 'dingtalk' : undefined)
   const memoryCrossSession = shouldRecallPastConversations(row.prompt)
-  const memoryHits = searchChatMemory({
+  const memoryHits = await searchChatMemoryForDeps(deps, {
     db: deps.db,
     companyId: row.company_id,
     userId: row.user_id,
@@ -1087,28 +1101,25 @@ async function runSchedule(deps: ServerDeps, row: ScheduleRow, runId: string): P
 
   const now = Date.now()
   const userMessageId = `msg_${randomUUID()}`
-  deps.db
-    .prepare(
-      `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-       VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      userMessageId,
-      row.company_id,
-      sessionId,
-      row.user_id,
-      reminderText,
-      model.id,
-      model.name,
-      JSON.stringify({
-        channel: row.channel,
-        scheduleId: row.id,
-        scheduled: true,
-        scheduledFor: row.next_run_at,
-        framing: 'schedule_reminder',
-      }),
-      now,
-    )
+  const reminderMeta = {
+    channel: row.channel,
+    scheduleId: row.id,
+    scheduled: true,
+    scheduledFor: row.next_run_at,
+    framing: 'schedule_reminder',
+  }
+  await chatWriteStoreOf(deps).createMessage({
+    id: userMessageId,
+    companyId: row.company_id,
+    sessionId,
+    userId: row.user_id,
+    role: 'user',
+    text: reminderText,
+    modelId: model.id,
+    modelName: model.name,
+    metaJson: JSON.stringify(reminderMeta),
+    createdAt: now,
+  })
   publishChatEvent({
     type: 'message',
     companyId: row.company_id,
@@ -1120,13 +1131,7 @@ async function runSchedule(deps: ServerDeps, row: ScheduleRow, runId: string): P
       text: reminderText,
       modelId: model.id,
       modelName: model.name,
-      meta: {
-        channel: row.channel,
-        scheduleId: row.id,
-        scheduled: true,
-        scheduledFor: row.next_run_at,
-        framing: 'schedule_reminder',
-      },
+      meta: reminderMeta,
       createdAt: new Date(now).toISOString(),
     },
   })
@@ -1324,34 +1329,32 @@ async function runSchedule(deps: ServerDeps, row: ScheduleRow, runId: string): P
     thinkingDone = true
     thinkingMs = finishedAt - thinkingStartedAt
   }
-  deps.db
-    .prepare(
-      `INSERT INTO chat_messages (id, company_id, session_id, user_id, role, text, model_id, model_name, meta_json, created_at)
-       VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      assistantMessageId,
-      row.company_id,
-      sessionId,
-      row.user_id,
-      resultText,
-      model.id,
-      model.name,
-      JSON.stringify({
-        channel: row.channel,
-        scheduleId: row.id,
-        scheduled: true,
-        reasoning: finalReasoning,
-        toolCalls: storedTools,
-        thinkingMs,
-        runId,
-        clarify: agent?.clarify ?? null,
-      }),
-      finishedAt,
-    )
-  deps.db
-    .prepare('UPDATE chat_sessions SET updated_at = ?, last_message_at = ? WHERE id = ?')
-    .run(finishedAt, finishedAt, sessionId)
+  const assistantMeta = {
+    channel: row.channel,
+    scheduleId: row.id,
+    scheduled: true,
+    reasoning: finalReasoning,
+    toolCalls: storedTools,
+    thinkingMs,
+    runId,
+    clarify: agent?.clarify ?? null,
+  }
+  await chatWriteStoreOf(deps).createMessage({
+    id: assistantMessageId,
+    companyId: row.company_id,
+    sessionId,
+    userId: row.user_id,
+    role: 'assistant',
+    text: resultText,
+    modelId: model.id,
+    modelName: model.name,
+    metaJson: JSON.stringify(assistantMeta),
+    createdAt: finishedAt,
+  })
+  await chatWriteStoreOf(deps).updateSession(sessionId, {
+    updatedAt: finishedAt,
+    lastMessageAt: finishedAt,
+  })
   chat.bumpUsage(deps.db, row.company_id, row.user_id, agent?.promptTokens ?? 0, agent?.completionTokens ?? 0)
   void refreshSessionSummary({
     db: deps.db,

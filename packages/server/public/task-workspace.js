@@ -290,39 +290,6 @@
     return `${(value / 1024 / 1024).toFixed(1)} MB`
   }
 
-  function renderSwitcher() {
-    const list = q('#task-pane-switcher')
-    if (!list) return
-    const tasks = Array.isArray(state.tasks) ? state.tasks : []
-    if (state.boardOpen || tasks.length <= 1) {
-      list.hidden = true
-      list.innerHTML = ''
-      return
-    }
-    list.hidden = false
-    const total = Math.max(Number(state.taskTotal) || 0, tasks.length)
-    const ordered = tasks.slice().sort((a, b) => {
-      const active = Number(b.id === state.activeId) - Number(a.id === state.activeId)
-      return active
-    })
-    const visible = ordered
-    list.innerHTML = `<div class="task-switcher-head"><span>本会话任务</span><i>${total}</i><button class="task-switcher-add" type="button" data-task-new title="在这个会话里新建任务" aria-label="新建任务">+</button></div>
-      <div class="task-switcher-list">
-        ${visible.map((task) => {
-          const meta = statusMeta(task.status)
-          const active = task.id === state.activeId
-          const progress = Number(task.stepTotal) > 0
-            ? `${Number(task.stepDone) || 0}/${Number(task.stepTotal)} 步`
-            : '未拆解'
-          return `<button class="task-switcher-item ${active ? 'is-active' : ''}" type="button" data-task-switch="${esc(task.id)}" aria-current="${active ? 'true' : 'false'}">
-            <span class="task-switcher-dot is-${esc(meta.tone)}" aria-hidden="true"></span>
-            <span class="task-switcher-name">${esc(shortText(task.title || '工作任务', 34))}</span>
-            <span class="task-switcher-meta">${esc(progress)}</span>
-          </button>`
-        }).join('')}
-      </div>`
-  }
-
   function mergeTaskSummary(task) {
     if (!task?.id) return
     const index = state.tasks.findIndex((item) => item.id === task.id)
@@ -343,47 +310,6 @@
     if (Number.isNaN(date.getTime())) return ''
     const pad = (value) => String(value).padStart(2, '0')
     return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
-  }
-
-  async function createTask(button) {
-    const sessionId = state.activeSessionId || state.detail?.task?.sessionId
-    if (!sessionId) {
-      notify('任务会话还没准备好，请重新打开任务详情')
-      return
-    }
-    button.disabled = true
-    try {
-      const data = await api('/api/work-tasks', {
-        method: 'POST',
-        body: {
-          sessionId,
-          title: '新工作任务',
-          goal: '',
-          activate: true,
-        },
-      })
-      const task = data?.task
-      if (!task?.id) return
-      const previousTotal = Number(state.taskTotal) || (Array.isArray(state.tasks) ? state.tasks.length : 0)
-      state.tasks = Array.isArray(data.tasks) ? data.tasks : state.tasks
-      state.taskTotal = previousTotal + 1
-      state.taskCounts = { ...(state.taskCounts || {}) }
-      const statusKey = String(task.status || 'draft')
-      state.taskCounts[statusKey] = (Number(state.taskCounts[statusKey]) || 0) + 1
-      state.boardResults = state.tasks.slice()
-      state.boardTotal = state.taskTotal
-      state.boardCounts = { ...state.taskCounts }
-      state.boardHasMore = state.boardTotal > state.boardResults.length
-      state.boardOpen = false
-      await loadDetail(task.id)
-      window.dispatchEvent(new CustomEvent('eab:task-updated', {
-        detail: { taskId: task.id, sessionId },
-      }))
-      q('#input')?.focus()
-    } catch (error) {
-      button.disabled = false
-      notify(error.message)
-    }
   }
 
   function groupCount(group) {
@@ -614,7 +540,6 @@
     const pane = q('#task-pane')
     if (!pane) return
     const task = state.detail?.task
-    renderSwitcher()
     const tabs = q('#task-pane-tabs')
     if (tabs) tabs.hidden = false
     if (!task) {
@@ -978,32 +903,6 @@
       if (!tab) return
       state.tab = tab.dataset.taskTab || 'events'
       renderPane()
-    })
-
-    q('#task-pane-switcher')?.addEventListener('click', (event) => {
-      const boardAll = event.target.closest('[data-task-board]')
-      if (boardAll) {
-        openProjectTasks({
-          projectId: state.context?.projectId,
-          projectName: state.context?.projectName,
-        })
-        return
-      }
-      const newButton = event.target.closest('[data-task-new]')
-      if (newButton) {
-        void createTask(newButton)
-        return
-      }
-      const button = event.target.closest('[data-task-switch]')
-      if (!button || button.classList.contains('is-active')) return
-      const taskId = String(button.dataset.taskSwitch || '')
-      if (!taskId) return
-      void api(`/api/work-tasks/${encodeURIComponent(taskId)}/activate`, { method: 'POST' })
-        .then(() => loadDetail(taskId))
-        .then(() => window.dispatchEvent(new CustomEvent('eab:task-updated', {
-          detail: { taskId, sessionId: state.activeSessionId },
-        })))
-        .catch((error) => notify(error.message))
     })
 
     q('#task-pane-body')?.addEventListener('click', (event) => {

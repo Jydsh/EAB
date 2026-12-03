@@ -527,6 +527,34 @@ export class DesktopLocalProjects {
     return { removed }
   }
 
+  /**
+   * 右侧标签页预览专用：只接受已绑定项目里的真实文件。
+   * 入口页限制为 HTML，资源（CSS/JS/图片）允许同目录任意非敏感文件。
+   */
+  resolvePreview(projectId, rawPath, options = {}) {
+    const id = String(projectId ?? '').trim()
+    const root = this.bindings[id]
+    if (!root) fail('conflict', '这个项目还没有在这台电脑上绑定工作目录，请重新创建项目并选择文件夹')
+    if (!existsSync(root)) fail('not_found', '项目目录不存在或已被移动，请重新创建项目并选择文件夹')
+    const value = String(rawPath ?? '').trim() || '.'
+    if (value.length > MAX_PATH_LENGTH) fail('validation', '路径过长')
+    if (isSensitivePath(value)) fail('forbidden', `敏感文件默认不可访问：${value}`)
+    const { target, root: realRoot } = resolveInRoot(root, value, false)
+    if (!existsSync(target)) fail('not_found', `项目文件不存在：${value}`)
+    const stat = statSync(target)
+    if (stat.isDirectory()) {
+      const index = join(target, 'index.html')
+      if (!existsSync(index)) fail('not_found', '目录下没有 index.html')
+      return { filePath: index, relPath: toRel(realRoot, index), rootRealPath: realRoot, size: statSync(index).size }
+    }
+    if (!stat.isFile()) fail('validation', '只能预览项目内的普通文件')
+    if (options.htmlOnly === true) {
+      const ext = extname(target).toLowerCase()
+      if (ext !== '.html' && ext !== '.htm') fail('validation', '标签页预览只支持 HTML 文件')
+    }
+    return { filePath: target, relPath: toRel(realRoot, target), rootRealPath: realRoot, size: stat.size }
+  }
+
   execute(job) {
     try {
       const projectId = String(job?.projectId ?? '')

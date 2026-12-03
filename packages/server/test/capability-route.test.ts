@@ -146,6 +146,14 @@ describe('本轮能力路由', () => {
     expect(routeCapabilities('分析一下这个视频').content).toBe(false)
   })
 
+  it('电脑接管指令直接下发 computer 工具，普通截图不误判为接管', () => {
+    expect(routeCapabilities('用电脑接管帮我按 Win 键打开开始菜单再截屏').computer).toBe(true)
+    expect(routeCapabilities('用鼠标点一下这个窗口的最小化按钮').computer).toBe(true)
+    expect(routeCapabilities('启动记事本应用').computer).toBe(true)
+    expect(routeCapabilities('帮我总结 https://example.com/a').computer).toBe(false)
+    expect(routeCapabilities('查看今天天气').computer).toBe(false)
+  })
+
   it('业务数据问题里出现组织名称，不会被误判成通讯录查询', () => {
     expect(routeCapabilities('东环线班组最近录入了多少条检查整治记录').org).toBe(false)
   })

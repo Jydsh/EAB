@@ -1,4 +1,5 @@
-import type { Db } from '@eab/storage'
+import type { ServerDeps } from './deps.js'
+import { chatWriteStoreOf } from './chat-write.js'
 import { EC, EabError } from '@eab/domain'
 import {
   planChannelModelCommand,
@@ -200,23 +201,26 @@ export async function executeModelSwitchTool(
  * 单条 UPDATE 即提交点；成功后下一次读取 chat_sessions.model_id 即可看到新值。
  * 会话不存在、已删除或不属于该用户时不写入，并返回 NOT_FOUND。
  */
-export function updateConversationModelPreference(
-  db: Db,
+export async function updateConversationModelPreference(
+  deps: Pick<ServerDeps, 'db' | 'backends'>,
   input: {
     companyId: string
     userId: string
     sessionId: string
     modelId: string | null
   },
-): void {
-  const result = db
+): Promise<void> {
+  const row = deps.db
     .prepare(
-      `UPDATE chat_sessions
-          SET model_id = ?, updated_at = ?
+      `SELECT id FROM chat_sessions
         WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
     )
-    .run(input.modelId, Date.now(), input.sessionId, input.companyId, input.userId)
-  if (Number(result.changes) !== 1) {
+    .get(input.sessionId, input.companyId, input.userId) as { id: string } | undefined
+  if (!row) {
     throw new EabError(EC.NOT_FOUND, '当前会话不存在或已失效，无法切换模型')
   }
+  await chatWriteStoreOf(deps).updateSession(input.sessionId, {
+    modelId: input.modelId,
+    updatedAt: Date.now(),
+  })
 }
