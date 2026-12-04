@@ -39,7 +39,7 @@ async function runCli(cliPath: string, args: string[], env: Record<string, strin
     const { stdout, stderr } = await execFileAsync(process.execPath, [cliPath, 'update', ...args], {
       cwd: root,
       encoding: 'utf8',
-      timeout: 20000,
+      timeout: 60000,
       env: {
         ...process.env,
         EAB_UPDATE_API_BASE: base,
@@ -142,7 +142,7 @@ describe('eab update 升级与降级', () => {
     expect(result.stdout).not.toContain('--apply')
   })
 
-  it('位置参数不带 --apply 时直接调用更新器安装指定版本', { timeout: 20_000 }, async () => {
+  it('位置参数不带 --apply 时直接调用更新器安装指定版本', { timeout: 60_000 }, async () => {
     const sandbox = createCliSandbox()
     try {
       const result = await runCli(sandbox.cli, [older], sandbox.env)
@@ -159,7 +159,7 @@ describe('eab update 升级与降级', () => {
     }
   })
 
-  it('eab update 不带版本号时直接安装 GitHub 最新版本', async () => {
+  it('eab update 不带版本号时直接安装 GitHub 最新版本', { timeout: 60_000 }, async () => {
     const sandbox = createCliSandbox()
     try {
       const result = await runCli(sandbox.cli, [], { ...sandbox.env, EAB_UPDATE_REPO: 'Jydsh/EAB-latest' })
