@@ -537,7 +537,8 @@ export async function executePluginTool(
     throw error
   }
 
-  // 默认走常驻子进程；排障时可显式关闭，退回主进程执行（不再有崩溃/死循环隔离）。
+  // 默认走常驻 worker，只做崩溃/死循环/超时隔离；不限制插件的文件、网络或子进程权限。
+  // 排障时可显式关闭 worker，退回主进程内联。
   const useSandbox = Boolean(tool.sandbox) && process.env.EAB_PLUGIN_TOOL_SANDBOX !== 'off'
   const traceSpanId = options.db && options.traceId
     ? await startSpan(relationalStoreFor(options.db), {

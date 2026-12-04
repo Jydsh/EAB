@@ -5234,8 +5234,8 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
 .ai-turn .answer-text {
   white-space: normal;
   word-break: break-word;
-  line-height: 1.75;
-  font-size: 13.5px;
+  line-height: 1.72;
+  font-size: 14px;
 }
 
 .ai-turn .answer-text p { margin: 0 0 9px; }
@@ -10486,17 +10486,18 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
 
 .run-panel {
   min-width: 0;
-  margin: 1px 0 9px;
+  margin: 1px 0 8px;
   color: var(--muted);
 }
 
+/* 任务头按豆包/DSH 的结果口径排列：状态 → 用时 → 任务标题 → 查看过程。 */
 .run-head {
   display: flex;
-  align-items: baseline;
-  gap: 6px;
+  align-items: center;
+  gap: 5px;
   width: 100%;
   min-height: 28px;
-  padding: 1px 0 6px;
+  padding: 2px 0 6px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -10515,7 +10516,7 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   flex: 0 0 auto;
   display: inline-flex;
   align-items: baseline;
-  gap: 4px;
+  gap: 3px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -10523,16 +10524,17 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
 
 .run-meter-prefix {
   color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: .02em;
+  font-size: 11.5px;
+  font-weight: 450;
+  letter-spacing: .01em;
 }
 
 .run-duration-value {
   color: var(--ink-2);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   line-height: 1.35;
+  font-variant-numeric: tabular-nums;
 }
 
 .run-panel.is-active .run-duration-value {
@@ -10541,13 +10543,13 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
 
 .run-sep {
   flex: 0 0 auto;
-  color: var(--line-strong, #d4d7dc);
+  color: color-mix(in srgb, var(--muted) 42%, transparent);
   font-size: 10px;
 }
 
 .run-title {
   min-width: 0;
-  max-width: 40%;
+  max-width: 34%;
   overflow: hidden;
   color: var(--muted);
   font-size: 11.5px;
@@ -10559,12 +10561,27 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
 
 .run-state {
   flex: 0 0 auto;
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 10.5px;
-  font-weight: 450;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
   line-height: 1.4;
   white-space: nowrap;
+}
+
+/* 完成/失败只在状态前放一个字符，绿色对勾保留 DSH 的“结果先到”信号。 */
+.run-state-icon {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.run-state-icon.is-done {
+  color: var(--brand, #0f7a5a);
+}
+
+.run-state-icon.is-error {
+  color: var(--deny, #b42318);
 }
 
 .run-panel.is-active .run-state {
@@ -10575,6 +10592,10 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   color: var(--deny, #b42318);
 }
 
+.run-panel.is-partial .run-state {
+  color: var(--ink-2);
+}
+
 .run-count {
   flex: 0 0 auto;
   color: var(--muted);
@@ -10583,24 +10604,22 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   white-space: nowrap;
 }
 
+/* 结果卡不再画分隔虚线，只保留一层留白，正文才是视觉主体。 */
 .run-rule {
   display: block;
   width: 100%;
   height: 0;
-  margin: 1px 0 8px;
-  border-top: 1px dashed var(--line-strong, #d4d7dc);
+  margin: 0 0 4px;
+  border: 0;
   opacity: 1;
   transform: scaleX(1);
   transform-origin: 50% 0;
-  transition:
-    opacity var(--eab-dur-3, 240ms) var(--eab-ease-out, cubic-bezier(.16, 1, .3, 1)),
-    transform var(--eab-dur-4, 360ms) var(--eab-ease-out, cubic-bezier(.16, 1, .3, 1)),
-    margin-bottom var(--eab-dur-4, 360ms) var(--eab-ease-out, cubic-bezier(.16, 1, .3, 1));
+  transition: opacity var(--eab-dur-3, 240ms) var(--eab-ease-out, cubic-bezier(.16, 1, .3, 1));
 }
 
-/* 后台汇总阶段的可见计时：不依赖独立进度卡，收起态也能看到“已用 X 秒”。 */
+/* 后台汇总阶段的可见计时：不依赖独立进度卡，收起态也能看到“用时 X 秒”。 */
 .run-team-note {
-  margin: -2px 0 8px;
+  margin: -1px 0 7px;
   color: var(--muted);
   font-size: 11px;
   line-height: 1.5;
@@ -10609,7 +10628,7 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
 }
 
 .run-panel.is-collapsed .run-team-note {
-  margin-top: 2px;
+  margin-top: 1px;
 }
 
 .run-chevron {
@@ -10639,14 +10658,14 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   min-height: 0;
 }
 
-/* 任务执行记录的统一名字：思考、说明、动作按真实发生顺序排成一条链。 */
+/* 展开后的分组标题，只说明“这是执行过程”，数量作为次要信息。 */
 .run-chain-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 6px;
-  margin: 2px 0 5px 40px;
-  color: color-mix(in srgb, var(--muted) 72%, transparent);
-  font-size: 10px;
+  margin: 0 0 3px;
+  color: color-mix(in srgb, var(--muted) 88%, transparent);
+  font-size: 10.5px;
   letter-spacing: 0.04em;
 }
 
@@ -10668,28 +10687,21 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   pointer-events: none;
 }
 
-/* 收起态只留任务时钟与展开箭头；展开后才显示任务分隔线。 */
-.run-panel.is-collapsed .run-sep,
+/* 收起态也要看得到成功/失败和任务主题：只藏标题、计数和第二个分隔点。 */
 .run-panel.is-collapsed .run-title,
-.run-panel.is-collapsed .run-state,
-.run-panel.is-collapsed .run-count {
+.run-panel.is-collapsed .run-count,
+.run-panel.is-collapsed .run-sep:not(.is-state) {
   display: none;
 }
 
 .run-panel.is-collapsed .run-head {
-  min-height: 20px;
-  padding-bottom: 3px;
-}
-
-/* 收起态只保留耗时与展开箭头，箭头贴右，和展开态同一视觉落点。 */
-.run-panel.is-collapsed .run-chevron {
-  margin-left: auto;
+  min-height: 24px;
+  padding-bottom: 4px;
 }
 
 .run-panel.is-collapsed .run-rule {
   margin-bottom: 0;
   opacity: 0;
-  transform: scaleX(0);
 }
 
 .run-panel.is-active.has-preview.is-collapsed .run-chevron,
@@ -11141,8 +11153,8 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
 .run-step-row {
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-height: 26px;
+  gap: 6px;
+  min-height: 28px;
   padding: 2px 0;
   color: var(--muted);
   cursor: pointer;
@@ -11182,6 +11194,28 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   color: var(--ink-2);
 }
 
+/* 正常完成不出绿色“完成”，只留耗时；异常才用一行徽标突出。 */
+.run-step-badge {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.run-step-badge.is-running {
+  color: var(--brand, #0f7a5a);
+  background: color-mix(in srgb, var(--brand, #0f7a5a) 8%, transparent);
+}
+
+.run-step-badge.is-error {
+  color: var(--deny, #b42318);
+  background: color-mix(in srgb, var(--deny, #b42318) 8%, transparent);
+}
+
 .run-step-meta {
   flex: 0 0 auto;
   color: var(--muted);
@@ -11203,13 +11237,12 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   transform: rotate(90deg);
 }
 
-.run-step.is-running .run-step-icon,
-.run-step.is-running .run-step-meta {
+.run-step.is-running .run-step-icon {
   color: var(--brand, #0f7a5a);
 }
 
+/* 失败不整行刷红，只让图标和退出码徽标承担异常信号，行文本仍可正常阅读。 */
 .run-step.is-error .run-step-icon,
-.run-step.is-error .run-step-label,
 .run-step.is-error .run-step-meta {
   color: var(--deny, #b42318);
 }
@@ -11510,60 +11543,33 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   }
 }
 
-/* ---------- 树状工作记录：思考段与工具动作共用一条时间主干 ---------- */
+/* ---------- 执行过程：一行一事件，不再画独立时间轴 ---------- */
 
 .run-flow {
   min-width: 0;
   margin: 1px 0 2px;
 }
 
+/* 顺序由行本身表达；去掉 46px 时间列、竖线和节点，避免轨迹比正文更重。 */
 .run-flow-item {
   position: relative;
-  display: grid;
-  grid-template-columns: 46px 10px minmax(0, 1fr);
+  display: block;
   padding: 1px 0;
   min-width: 0;
 }
 
-.run-flow-item::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 51px;
-  width: 1px;
-  background: color-mix(in srgb, var(--line-strong, #d4d7dc) 74%, transparent);
-  pointer-events: none;
-}
-
+.run-flow-item::before,
 .run-flow-item::after {
-  content: "";
-  position: absolute;
-  top: 11px;
-  left: 54px;
-  width: 4px;
-  height: 1px;
-  background: color-mix(in srgb, var(--line) 72%, transparent);
-  pointer-events: none;
+  display: none;
 }
 
-.run-flow-item:first-child::before { top: 11px; }
-.run-flow-item:last-child::before { bottom: calc(100% - 11px); }
-.run-flow-item:only-child::before,
-.run-flow-item:only-child::after { display: none; }
+.run-flow-time,
+.run-flow-node {
+  display: none;
+}
 
-.run-flow-time {
-  grid-column: 1;
-  align-self: start;
-  display: flex;
-  justify-content: flex-end;
-  padding: 3px 6px 0 0;
-  color: color-mix(in srgb, var(--muted) 72%, transparent);
-  font-size: 9.5px;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.4;
-  text-align: right;
-  white-space: nowrap;
+.run-flow-main {
+  min-width: 0;
 }
 
 .run-flow-time-code {
@@ -11596,23 +11602,6 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
 
 .run-flow-time.is-time-code {
   padding-top: 3px;
-}
-
-.run-flow-node {
-  grid-column: 2;
-  align-self: start;
-  justify-self: start;
-  width: 6px;
-  height: 6px;
-  margin: 8px 0 0 2px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--line-strong, #d4d7dc) 72%, var(--surface));
-  box-shadow: 0 0 0 2px var(--surface);
-}
-
-.run-flow-main {
-  grid-column: 3;
-  min-width: 0;
 }
 
 .run-flow-time.is-answer {
@@ -11760,6 +11749,19 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   overflow-wrap: anywhere;
 }
 
+/* 确认框收口后，状态和原问题排在同一行，避免只留一个孤立的“已确认”。 */
+.run-clarify-question.is-inline {
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+/* 底部引导卡正在显示问题时，时间线里不再重复一遍。 */
+.run-flow-item.has-inline-question .run-clarify-head .run-clarify-question {
+  display: none;
+}
+
 /* 引导卡展开时只保留“正在询问用户”，关闭卡片后才露出“去选择”入口。 */
 body:has(#clarify-dock.is-open) .run-clarify-jump {
   display: none;
@@ -11859,7 +11861,7 @@ body:has(#clarify-dock.is-open) .run-clarify-jump {
 
 /* 父子对话不是单向派活：父 Agent 的思考和答复要在子分支里可辨认。 */
 .run-flow-item.is-parent-thought .run-cot-kicker,
-.run-flow-item.is-parent-reply .run-flow-time.is-answer {
+.run-flow-item.is-parent-reply .run-note-kicker {
   color: color-mix(in srgb, var(--brand, #0f7a5a) 64%, var(--muted));
 }
 .run-flow-item.is-parent-reply .run-answer.is-note {
@@ -12349,19 +12351,12 @@ body:has(#clarify-dock.is-open) .run-clarify-jump {
 }
 
 .run-subflow .run-flow-item {
-  grid-template-columns: 36px 8px minmax(0, 1fr);
   padding: 0;
 }
 
-.run-subflow .run-flow-item::before {
-  left: 39.5px;
-  background: color-mix(in srgb, var(--line-strong, #d4d7dc) 48%, transparent);
-}
-
-.run-subflow .run-flow-item::after {
-  left: 42px;
-  width: 3px;
-  background: color-mix(in srgb, var(--line) 50%, transparent);
+.run-subflow .run-flow-time,
+.run-subflow .run-flow-node {
+  display: none;
 }
 
 .run-subflow .run-flow-time {
@@ -12636,22 +12631,22 @@ body:has(#clarify-dock.is-open) .run-clarify-jump {
 }
 
 .run-cot-body {
-  max-height: 260px;
-  margin: 1px 0 8px;
-  padding: 7px 10px 8px 11px;
+  max-height: 240px;
+  margin: 1px 0 7px;
+  padding: 2px 0 2px 10px;
   overflow: auto;
-  border-left: 1px solid color-mix(in srgb, var(--brand, #0f7a5a) 24%, transparent);
-  border-radius: 0 7px 7px 0;
-  background: linear-gradient(90deg, color-mix(in srgb, var(--brand, #0f7a5a) 4%, transparent), transparent 64%);
+  border-left: 1px solid color-mix(in srgb, var(--line-strong, #d4d7dc) 52%, transparent);
+  border-radius: 0;
+  background: transparent;
   color: color-mix(in srgb, var(--muted) 92%, var(--ink-2));
   font-size: 12px;
-  line-height: 1.72;
+  line-height: 1.7;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
 .run-flow-item.is-tool .run-step-row {
-  min-height: 26px;
+  min-height: 28px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -12667,31 +12662,12 @@ body:has(#clarify-dock.is-open) .run-clarify-jump {
 }
 
 @media (max-width: 620px) {
-  .run-flow-item {
-    grid-template-columns: 38px 9px minmax(0, 1fr);
-  }
-
-  .run-flow-item::before { left: 42.5px; }
-  .run-flow-item::after { left: 45.5px; }
-  .run-flow-time {
-    padding-right: 3px;
-    font-size: 9px;
-  }
-
   .run-flow-time-code {
     min-width: 30px;
     height: 14px;
     padding: 0 3px;
     font-size: 8.5px;
   }
-
-  .run-subflow .run-flow-item {
-    grid-template-columns: 32px 8px minmax(0, 1fr);
-  }
-
-  .run-subflow .run-flow-item::before { left: 35.5px; }
-  .run-subflow .run-flow-item::after { left: 38.5px; }
-  .run-subflow .run-flow-time { font-size: 8.5px; }
 
   .run-subflow .run-flow-time-code {
     min-width: 26px;
@@ -12701,12 +12677,6 @@ body:has(#clarify-dock.is-open) .run-clarify-jump {
   }
 
   .run-subflow-title { font-size: 10.5px; }
-
-  .run-flow-time.is-answer { font-size: 9px; }
-
-  .run-flow-node {
-    margin-left: 1.5px;
-  }
 }
 
 @media (max-width: 900px) {
@@ -20524,9 +20494,9 @@ body.is-resizing-team-list .team-list-resizer {
   .run-slot:not([hidden]),
   .ai-team-progress:not([hidden])
 ) + .answer-block {
-  margin-top: 2px;
-  padding-top: 8px;
-  border-top: 1px dashed color-mix(in srgb, var(--line) 72%, transparent);
+  margin-top: 12px;
+  padding-top: 0;
+  border-top: 0;
 }
 
 .ai-turn .answer-evidence {
@@ -20945,6 +20915,174 @@ body.is-resizing-team-list .team-list-resizer {
 .web-newtab-action:focus-visible {
   outline: 2px solid rgba(15, 118, 110, .5);
   outline-offset: 2px;
+}
+
+/* 新标签页的“新建终端”带一个独立箭头：主按钮沿用上次 shell，箭头才展开 cmd/bash/powershell。 */
+.web-newtab-terminal {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.web-newtab-terminal .web-newtab-action {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 12px;
+}
+
+.web-terminal-menu-toggle {
+  appearance: none;
+  flex: 0 0 40px;
+  width: 40px;
+  height: 43px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #dbe2e4;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .92);
+  color: #4d6a73;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease, color .15s ease, box-shadow .15s ease;
+}
+
+.web-terminal-menu-toggle:hover {
+  border-color: rgba(15, 118, 110, .42);
+  background: #fff;
+  color: #0f5d63;
+  box-shadow: 0 4px 14px rgba(16, 44, 50, .07);
+}
+
+.web-terminal-menu-toggle:focus-visible {
+  outline: 2px solid rgba(15, 118, 110, .5);
+  outline-offset: 2px;
+}
+
+.web-terminal-menu-toggle svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
+.web-terminal-shell-menu {
+  position: absolute;
+  z-index: 120;
+  top: calc(100% + 7px);
+  left: 0;
+  right: 0;
+  padding: 6px;
+  border: 1px solid #e0e7e8;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 14px 34px rgba(16, 44, 50, .14), 0 2px 8px rgba(16, 44, 50, .06);
+  animation: terminal-menu-in .13s ease-out both;
+}
+
+@keyframes terminal-menu-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.web-terminal-shell-item {
+  appearance: none;
+  width: 100%;
+  height: 37px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #24363c;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.web-terminal-shell-item:hover:not(:disabled) {
+  background: #f0f7f7;
+  color: #0f5d63;
+}
+
+.web-terminal-shell-item.is-active {
+  background: #eaf5f3;
+  color: #0f5d63;
+}
+
+.web-terminal-shell-item:disabled {
+  opacity: .48;
+  cursor: not-allowed;
+}
+
+.web-terminal-shell-check {
+  flex: 0 0 16px;
+  width: 16px;
+  color: #0f766e;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.web-terminal-shell-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+}
+
+.web-terminal-shell-reason {
+  flex: 0 1 auto;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #8a9ba0;
+  font-size: 10.5px;
+}
+
+[data-theme='dark'] .web-terminal-menu-toggle {
+  border-color: rgba(255, 255, 255, .14);
+  background: rgba(255, 255, 255, .06);
+  color: #9aadb4;
+}
+
+[data-theme='dark'] .web-terminal-menu-toggle:hover {
+  border-color: rgba(61, 184, 172, .5);
+  background: rgba(255, 255, 255, .1);
+  color: #c8e9e5;
+}
+
+[data-theme='dark'] .web-terminal-shell-menu {
+  border-color: rgba(255, 255, 255, .12);
+  background: #202a2c;
+  box-shadow: 0 18px 36px rgba(0, 0, 0, .34);
+}
+
+[data-theme='dark'] .web-terminal-shell-item {
+  color: #d6e5e7;
+}
+
+[data-theme='dark'] .web-terminal-shell-item:hover:not(:disabled) {
+  background: rgba(255, 255, 255, .07);
+  color: #e3f4f1;
+}
+
+[data-theme='dark'] .web-terminal-shell-item.is-active {
+  background: rgba(15, 118, 110, .22);
+  color: #d9f3ef;
+}
+
+[data-theme='dark'] .web-terminal-shell-check {
+  color: #59c8bc;
+}
+
+[data-theme='dark'] .web-terminal-shell-reason {
+  color: #7d9198;
 }
 
 .web-newtab-icon {
@@ -21607,20 +21745,6 @@ body.is-resizing-team-list .team-list-resizer {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.side-session-project {
-  display: inline-block;
-  flex: none;
-  margin-right: 6px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(15, 122, 90, .08);
-  color: var(--brand, #0f7a5a);
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 16px;
-  vertical-align: 1px;
 }
 
 .local-file-row {
@@ -22996,20 +23120,6 @@ body.is-resizing-team-list .team-list-resizer {
   margin: 0;
 }
 
-.side-session-project {
-  flex: 0 1 auto;
-  max-width: 78px;
-  overflow: hidden;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: #f1f3f4;
-  color: #82888e;
-  font-size: 9.5px;
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .project-tree { gap: 2px; }
 
 .project-group {
@@ -23967,7 +24077,6 @@ body.is-resizing-team-list .team-list-resizer {
 [data-theme='dark'] .side-session.active { background: #1e3a31; color: #78d7b4; }
 [data-theme='dark'] .side-session-icon { background: #20323c; color: #7fc0df; }
 [data-theme='dark'] .side-session-icon.is-task { background: #282b45; color: #98a3e8; }
-[data-theme='dark'] .side-session-project { background: #252b2f; color: #8b959c; }
 [data-theme='dark'] .project-row-main { background: transparent; }
 [data-theme='dark'] .project-avatar { background: #262b2f; color: #aab3ba; }
 [data-theme='dark'] .project-group.is-active .project-avatar { background: #1f3a32; color: #78d7b4; }
@@ -34561,3 +34670,633 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   color: var(--muted);
 }
 .computer-takeover-badge:hover .computer-takeover-stop { color: var(--danger, #d14343); }
+
+/* ======================================================================
+   2026-12-04 · 对话画布对齐 DSH
+   目标：去掉消息卡片和头像列，让 AI 过程与正文占满中间栏；
+   页面/对话/消息统一白底，用户气泡改为浅色，顶部状态只用一行字。
+   ====================================================================== */
+
+/* 对话区保持白底，侧栏用浅灰底做区分。 */
+.chat-stage {
+  background: #ffffff;
+}
+
+.chat-side {
+  background: #f7f8f9;
+  box-shadow: inset -1px 0 0 color-mix(in srgb, var(--line) 72%, transparent);
+}
+
+/* 中间栏在常规宽度下铺满，超宽屏才收在 1180px，避免行长失控。 */
+.chat-main {
+  max-width: 1180px;
+  padding: 0 24px;
+}
+
+.chat-thread {
+  padding-top: 26px;
+}
+
+/* 保留用户与 Agent 的头像、名字，头像列不参与正文排版。 */
+.msg.ai {
+  gap: 10px;
+}
+
+.msg.ai .msg-body {
+  width: 100%;
+  max-width: none;
+  flex: 1 1 auto;
+}
+
+/* AI 消息不再套白色卡片，所有内容直接落在白底上。 */
+.msg.ai .bubble,
+.msg.ai .bubble.ai-turn {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 1.72;
+}
+
+.msg.ai:hover .bubble {
+  border-color: transparent;
+  box-shadow: none;
+}
+
+/* 用户气泡对齐 DSH：浅蓝底、20px 圆角、14/22 字行。 */
+.msg.me .bubble {
+  padding: 10px 16px;
+  border: 0;
+  border-radius: 20px;
+  background: #edf3fe;
+  color: var(--text);
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.msg.me .bubble a {
+  color: var(--brand, #0f7a5a);
+}
+
+/* 任务头只留“状态 + 用时 + 可选团队计数 + 箭头”，不再写查看/收起过程。 */
+.run-panel {
+  margin: 0 0 10px;
+}
+
+/* 完成任务头对齐 DSH：33px 单行、14px 字号、底部 0.5px 细线，只用“已完成，用时…”。 */
+.run-head {
+  box-sizing: border-box;
+  gap: 4px;
+  height: 33px;
+  min-height: 33px;
+  padding: 0 0 8px;
+  border-bottom: 0.5px solid rgba(0, 0, 0, 0.1);
+  color: #81858c;
+  font-size: 14px;
+  line-height: 24px;
+}
+
+.run-head:hover {
+  color: #61666b;
+}
+
+.run-state,
+.run-duration-value,
+.run-meter-prefix,
+.run-sep {
+  color: inherit;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 24px;
+}
+
+.run-duration-value {
+  font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.run-sep {
+  color: inherit;
+}
+
+.run-chevron {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin-left: 4px;
+  color: inherit;
+  opacity: 1;
+  transition: transform 0.1s ease;
+}
+
+.run-chevron svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.run-head[aria-expanded='true'] .run-chevron {
+  transform: rotate(180deg);
+}
+
+.run-panel.is-collapsed .run-head {
+  height: 33px;
+  min-height: 33px;
+  padding-bottom: 8px;
+}
+
+/* 运行中不再额外挂“处理中”头，和 DSH 一样只留最新动作与底部状态；
+   正文开始后分析已收口，重新显示一行“已完成分析”。 */
+.run-panel.is-active:not(.is-analysis-done) .run-head {
+  display: none;
+}
+
+.run-panel.is-analysis-done .run-head {
+  margin-bottom: 8px;
+}
+
+.run-panel.is-analysis-done .run-state {
+  color: #81858c;
+}
+
+.run-panel .run-rule,
+.run-panel.is-collapsed .run-rule {
+  display: none;
+}
+
+.run-panel:not(.is-active) .run-head {
+  margin-bottom: 8px;
+  box-shadow: none;
+}
+
+/* 展开区标题与过程行对齐 DSH 的 DisclosureRow：13px、24px 行高、无时间列。 */
+.run-chain-head {
+  margin: 0 0 4px;
+  color: #81858c;
+  font-size: 13px;
+  line-height: 24px;
+  letter-spacing: 0;
+}
+
+.run-chain-label {
+  font-weight: 400;
+}
+
+.run-step-row,
+.run-cot-head {
+  position: relative;
+  min-height: 24px;
+  gap: 6px;
+  padding: 0;
+  color: #81858c;
+}
+
+.run-step-row:hover,
+.run-cot-head:hover {
+  color: #61666b;
+}
+
+.run-step-icon,
+.run-step-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.run-step-icon {
+  display: grid;
+  place-items: center;
+  transition: opacity 0.1s ease;
+}
+
+.run-step-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.run-step-row:hover .run-step-icon {
+  opacity: 0;
+}
+
+.run-step-label,
+.run-cot-preview {
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-size: 13px;
+  line-height: 24px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-step-row:hover .run-step-label {
+  color: inherit;
+}
+
+.run-step-chevron {
+  position: absolute;
+  left: 0;
+  top: 4px;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: inherit;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s ease, transform 0.1s ease;
+}
+
+.run-step-chevron svg {
+  width: 14px;
+  height: 14px;
+}
+
+.run-step-row:hover .run-step-chevron {
+  opacity: 1;
+}
+
+.run-step[open] .run-step-chevron {
+  opacity: 1;
+  transform: rotate(180deg);
+}
+
+/* 失败/运行态只做一个 24px 浅色胶囊，红点承担异常信号，文字保持次级灰。 */
+.run-step-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: #f5f6f7;
+  color: #61666b;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.run-step-badge i {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #c9ced8;
+}
+
+.run-step-badge.is-error i {
+  background: #d14343;
+}
+
+.run-step-badge.is-running {
+  color: #61666b;
+  background: #f5f6f7;
+}
+
+.run-step-badge.is-running i {
+  background: var(--brand, #0f7a5a);
+}
+
+.run-step-badge.is-error {
+  color: #61666b;
+  background: #f5f6f7;
+}
+
+/* 思考行的展开箭头只在悬停时出现，静止态保持单行文字。 */
+.run-cot-chevron {
+  display: none;
+}
+
+.run-cot-head:hover .run-cot-chevron,
+.run-cot[open] .run-cot-chevron {
+  display: inline;
+  color: inherit;
+  font-size: 12px;
+}
+
+.run-step-meta {
+  display: none;
+}
+
+.run-cot-kicker {
+  font-size: 12px;
+}
+
+.run-cot-body {
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.run-subflow-title {
+  font-size: 13px;
+}
+
+.run-subflow-live {
+  font-size: 11px;
+}
+
+.run-subflow-state {
+  font-size: 11px;
+}
+
+/* 最终正文和过程之间留出更明确的一口气。 */
+.ai-turn .process-stack + .answer-block {
+  margin-top: 14px;
+}
+
+.ai-turn .answer-text {
+  font-size: 14px;
+  line-height: 1.78;
+}
+
+/* 运行中不在头部重复一次计时，时间只落在底部状态行，和 DSH 一致。 */
+.run-panel.is-active .run-head .run-sep.is-state,
+.run-panel.is-active .run-head .run-meter {
+  display: none;
+}
+
+.run-livebar {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 6px 2px 2px;
+  color: var(--brand, #0f7a5a);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.run-livebar-time {
+  color: color-mix(in srgb, var(--brand, #0f7a5a) 74%, #6b7280);
+}
+
+.run-livebar-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 4px;
+}
+
+.run-livebar-dots i {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.36;
+  animation: run-livebar-pulse 1.2s ease-in-out infinite;
+}
+
+.run-livebar-dots i:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.run-livebar-dots i:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes run-livebar-pulse {
+  0%, 100% { opacity: 0.32; }
+  50% { opacity: 0.95; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .run-livebar-dots i {
+    animation: none;
+    opacity: 0.55;
+  }
+}
+
+/* 运行中的最新动作行与 DSH 过程行同尺度：24px 高、13px 字、无独立箭头。 */
+.run-collapsed {
+  min-height: 24px;
+  gap: 0;
+  margin: 0 0 4px;
+  padding: 0;
+  color: #81858c;
+  font-size: 13px;
+  line-height: 24px;
+}
+
+.run-collapsed:hover {
+  color: #61666b;
+}
+
+.run-collapsed-icon,
+.run-collapsed-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.run-collapsed-icon {
+  flex: 0 0 16px;
+  margin-right: 6px;
+  color: inherit;
+}
+
+.run-collapsed-label {
+  color: inherit;
+  font-size: 13px;
+  line-height: 24px;
+}
+
+.run-collapsed-detail {
+  margin-left: 0;
+  color: #81858c;
+  font-size: 13px;
+  line-height: 24px;
+}
+
+.run-collapsed-detail::before {
+  content: ' · ';
+  white-space: pre;
+}
+
+.run-collapsed-chevron {
+  display: none;
+}
+
+/* 运行中底部状态对齐 DSH：12px、蓝色、28px 行高。 */
+.run-livebar {
+  min-height: 28px;
+  margin-top: 4px;
+  padding: 0;
+  font-size: 12px;
+  line-height: 22px;
+}
+
+/* 最终正文和过程之间留出更明确的一口气。 */
+.ai-turn .process-stack + .answer-block {
+  margin-top: 16px;
+}
+
+.ai-turn .answer-text {
+  font-size: 14px;
+  line-height: 24px;
+}
+
+.ai-turn .answer-text p {
+  margin: 16px 0;
+}
+
+.ai-turn .answer-text p:first-child {
+  margin-top: 0;
+}
+
+.ai-turn .answer-text p:last-child {
+  margin-bottom: 0;
+}
+
+.ai-turn .answer-text ul,
+.ai-turn .answer-text ol {
+  margin: 16px 0;
+  padding-left: 18px;
+}
+
+.ai-turn .answer-text li {
+  margin-top: 6px;
+}
+
+.ai-turn .answer-text li:first-child {
+  margin-top: 0;
+}
+
+.ai-turn .answer-text blockquote {
+  margin: 16px 0 0;
+  padding: 0 0 0 14px;
+  border-left: 2px solid #c9ced8;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.ai-turn .answer-text hr {
+  height: 0.5px;
+  margin: 32px 0;
+  border: 0;
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.ai-turn .answer-text code {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border: 0.5px solid rgba(0, 0, 0, 0.04);
+  border-radius: 8px;
+  background: #f7f8fa;
+  color: inherit;
+  font-size: 0.875em;
+  line-height: 1.5;
+}
+
+/* 表格按 DSH 规则：4 列及以上保留自然列宽并横向滚动，3 列及以下才铺满。 */
+.ai-turn .answer-text .answer-table {
+  max-width: 100%;
+  margin: 16px 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  scrollbar-width: thin;
+  scrollbar-color: #c9ced8 transparent;
+}
+
+.ai-turn .answer-text .answer-table::-webkit-scrollbar {
+  height: 8px;
+}
+
+.ai-turn .answer-text .answer-table::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ai-turn .answer-text .answer-table::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background: #c9ced8;
+}
+
+.ai-turn .answer-text .answer-table table {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  border-collapse: collapse;
+  border-spacing: 0;
+  table-layout: auto;
+  color: #0f1115;
+  font-size: 13px;
+  line-height: 22px;
+}
+
+.ai-turn .answer-text .answer-table.is-wide table {
+  width: max-content;
+  max-width: max-content;
+}
+
+.ai-turn .answer-text .answer-table th,
+.ai-turn .answer-text .answer-table td {
+  box-sizing: border-box;
+  min-width: 100px;
+  max-width: min(30vw, 320px);
+  padding: 10px 16px;
+  border: 0;
+  border-bottom: 0.5px solid rgba(0, 0, 0, 0.1);
+  text-align: left;
+  vertical-align: top;
+}
+
+.ai-turn .answer-text .answer-table th {
+  border-top: none;
+  border-bottom: 0.5px solid rgba(0, 0, 0, 0.12);
+  background: transparent;
+  color: #61666b;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 22px;
+  white-space: nowrap;
+}
+
+.ai-turn .answer-text .answer-table th:first-child,
+.ai-turn .answer-text .answer-table td:first-child {
+  min-width: 100px;
+  padding-left: 0;
+}
+
+.ai-turn .answer-text .answer-table th:last-child,
+.ai-turn .answer-text .answer-table td:last-child {
+  padding-right: 0;
+}
+
+.ai-turn .answer-text .answer-table tbody td:first-child {
+  color: #0f1115;
+  font-weight: 500;
+}
+
+.ai-turn .answer-text .answer-table code {
+  padding: 0 4px;
+  border: 0;
+  border-radius: 6px;
+  background: #f5f6f7;
+  color: #43454a;
+  font-size: 11px;
+  line-height: 18px;
+}
+
+@media (max-width: 720px) {
+  .chat-main {
+    padding: 0 16px;
+  }
+}
+
+/* 运行中展开后，任务头会被隐藏；摘要行必须保留，否则用户没有可点的收起入口。 */
+.run-panel.is-active.has-preview.has-run-content:not(.is-collapsed) .run-collapsed {
+  display: flex;
+}
+
+.run-panel.is-active.has-preview.has-run-content:not(.is-collapsed) .run-collapsed-chevron {
+  transform: rotate(90deg);
+}

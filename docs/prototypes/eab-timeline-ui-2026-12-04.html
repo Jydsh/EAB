@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EAB 时序思维链 UI 优化设计</title>
+<style>
+:root{
+  --bg:#f4f5f7;
+  --surface:#ffffff;
+  --ink:#111827;
+  --ink-2:#374151;
+  --muted:#6b7280;
+  --faint:#9ca3af;
+  --line:#e5e7eb;
+  --line-soft:#f0f1f3;
+  --brand:#0f7a5a;
+  --brand-soft:#e8f3ee;
+  --deny:#b42318;
+  --deny-soft:#fdf0ef;
+  --amber:#9a6700;
+  --amber-soft:#fff7e6;
+  --radius:10px;
+  --ease:cubic-bezier(.16,1,.3,1);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:
+    radial-gradient(1000px 500px at 10% -10%, #ffffff 0%, rgba(255,255,255,0) 60%),
+    var(--bg);
+  color:var(--ink);
+  font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+}
+.shell{max-width:1240px;margin:0 auto;padding:48px 28px 72px}
+.masthead{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-bottom:30px}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;color:var(--brand);font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase}
+.eyebrow-dot{width:6px;height:6px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 4px rgba(15,122,90,.08)}
+h1{margin:10px 0 8px;font-size:30px;line-height:1.25;letter-spacing:-.02em}
+.lede{margin:0;max-width:720px;color:var(--muted);font-size:13px;line-height:1.75}
+.meta{flex:0 0 auto;text-align:right;color:var(--faint);font-size:11px;line-height:1.8}
+.meta strong{display:block;color:var(--ink-2);font-size:12px;font-weight:600}
+
+.reference{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:22px}
+.ref-card{
+  position:relative;overflow:hidden;padding:18px 18px 16px;border:1px solid var(--line);border-radius:var(--radius);
+  background:rgba(255,255,255,.86);box-shadow:0 10px 30px rgba(17,24,39,.035)
+}
+.ref-card::after{content:"";position:absolute;inset:auto 0 0 0;height:2px;background:linear-gradient(90deg,var(--brand),transparent 70%);opacity:.35}
+.ref-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+.ref-name{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;letter-spacing:.02em}
+.ref-badge{padding:2px 7px;border:1px solid var(--line);border-radius:999px;color:var(--faint);font-size:9px;letter-spacing:.04em}
+.ref-list{margin:0;padding:0;list-style:none;display:grid;gap:7px}
+.ref-item{display:flex;gap:8px;color:var(--muted);font-size:11.5px;line-height:1.55}
+.ref-index{flex:0 0 16px;color:var(--faint);font-variant-numeric:tabular-nums}
+.ref-item strong{color:var(--ink-2);font-weight:600}
+
+.compare{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}
+.panel{
+  min-width:0;border:1px solid var(--line);border-radius:14px;background:var(--surface);
+  box-shadow:0 18px 50px rgba(17,24,39,.06);overflow:hidden
+}
+.panel-top{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;
+  border-bottom:1px solid var(--line-soft);background:#fbfbfc
+}
+.dots{display:flex;gap:5px}
+.dot{width:7px;height:7px;border-radius:50%;background:#d9dde3}
+.dot:nth-child(1){background:#f2b8b5}.dot:nth-child(2){background:#f6d58e}.dot:nth-child(3){background:#b7d9c6}
+.panel-label{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:10.5px;font-weight:600;letter-spacing:.04em}
+.panel-label .tag{padding:2px 6px;border-radius:4px;background:#f1f2f4;color:var(--faint);font-size:9px;font-weight:500;letter-spacing:.02em}
+.panel-body{padding:26px 24px 24px;background:
+  linear-gradient(180deg,#ffffff 0%,#ffffff 74%,#fcfcfd 100%)}
+
+/* ===== 现状 ===== */
+.legacy .run-head{display:flex;align-items:baseline;gap:6px;min-height:28px;padding:1px 0 6px;color:var(--muted)}
+.legacy .run-time{font-size:12px;color:var(--ink-2);font-weight:500}
+.legacy .run-time small{font-size:11px;color:var(--muted);font-weight:500}
+.legacy .chev{margin-left:auto;color:var(--faint);font-size:10px}
+.legacy .rule{height:1px;margin:1px 0 8px;border-top:1px dashed #d4d7dc}
+.legacy .chain{display:flex;align-items:center;gap:6px;margin:2px 0 6px 36px;color:#aeb5bf;font-size:9.5px;letter-spacing:.04em}
+.legacy .plan{display:flex;flex-wrap:wrap;gap:2px 10px;margin:0 0 10px 36px;color:var(--muted);font-size:10px}
+.legacy .plan span{display:inline-flex;align-items:center;gap:4px}
+.legacy .plan i{width:5px;height:5px;border-radius:50%;background:#cfd4da}
+.legacy .timeline{position:relative;margin-left:0;border-left:0}
+.legacy .tl-row{display:grid;grid-template-columns:36px 9px minmax(0,1fr);gap:0;position:relative;min-height:30px}
+.legacy .tl-time{color:#b3bac4;font-size:9px;font-variant-numeric:tabular-nums;padding-top:3px}
+.legacy .tl-node{position:relative;width:7px;height:7px;margin-top:6px;border-radius:50%;background:#c8ced6;box-shadow:0 0 0 2px #fff}
+.legacy .tl-row::before{content:"";position:absolute;left:37.5px;top:0;bottom:0;width:1px;background:#edf0f3}
+.legacy .tl-row:first-child::before{top:6px}
+.legacy .tl-row:last-child::before{bottom:calc(100% - 8px)}
+.legacy .tl-main{min-width:0;padding:0 0 8px 8px}
+.legacy .think{color:var(--muted);font-size:11px;line-height:1.55}
+.legacy .think strong{display:block;margin-bottom:2px;color:#8a93a0;font-weight:600;font-size:10px;letter-spacing:.02em}
+.legacy .cot-box{margin-top:5px;padding:8px 10px;border-left:1px solid #cfe5da;border-radius:0 7px 7px 0;background:linear-gradient(90deg,rgba(15,122,90,.045),rgba(15,122,90,0) 66%);color:#667085;font-size:10.5px;line-height:1.7}
+.legacy .toolline{display:flex;align-items:center;gap:6px;min-height:26px;color:#7b8494;font-size:11px}
+.legacy .toolline .ico{width:13px;height:13px;display:grid;place-items:center;border:1px solid #d8dde4;border-radius:3px;color:#8b94a1;font-size:8px}
+.legacy .toolline .meta{margin-left:auto;color:#b0b7c1;font-size:9.5px}
+.legacy .err{margin:2px 0 9px 44px;padding:6px 8px;border-left:2px solid var(--deny);border-radius:4px;background:rgba(180,35,24,.055);color:var(--deny);font-size:10.5px;line-height:1.5}
+.legacy .answer{margin-top:18px;padding-top:16px;border-top:1px solid #eff1f4;font-size:13px;line-height:1.72;color:var(--ink-2)}
+.legacy .answer h3{margin:0 0 8px;font-size:17px;color:var(--ink)}
+.legacy .answer ul{margin:0;padding-left:17px;display:grid;gap:6px}
+.legacy .answer code{padding:1px 5px;border-radius:4px;background:#f3f4f6;color:#374151;font-size:11px}
+.legacy-note{margin:14px 2px 0;color:var(--faint);font-size:10px;line-height:1.6}
+
+/* ===== 优化后 ===== */
+.optimized .state-switch{display:flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:8px;background:#f7f8fa}
+.opt-btn{border:0;border-radius:5px;background:transparent;color:var(--muted);font:inherit;font-size:10px;padding:4px 8px;cursor:pointer;transition:background .18s var(--ease),color .18s var(--ease)}
+.opt-btn.is-on{background:#fff;color:var(--ink);box-shadow:0 1px 3px rgba(17,24,39,.08)}
+.opt-frame{min-height:520px;padding:22px 6px 0}
+.task{--task-on:1;max-width:660px}
+.task-head{
+  display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:0 0 10px;border:0;background:transparent;
+  color:var(--muted);font:inherit;text-align:left;cursor:pointer
+}
+.task-check{flex:0 0 16px;width:16px;height:16px;display:grid;place-items:center;border-radius:50%;background:var(--brand-soft);color:var(--brand);font-size:9px;font-weight:700}
+.task-check.live{background:var(--brand);box-shadow:0 0 0 0 rgba(15,122,90,.34);animation:ping 1.8s infinite}
+.task-check.error{background:var(--deny-soft);color:var(--deny)}
+@keyframes ping{0%{box-shadow:0 0 0 0 rgba(15,122,90,.28)}70%{box-shadow:0 0 0 6px rgba(15,122,90,0)}100%{box-shadow:0 0 0 0 rgba(15,122,90,0)}}
+.task-state{color:var(--ink);font-size:13px;font-weight:600;letter-spacing:.01em}
+.task-time{color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.task-dot{color:#d1d5db;font-size:9px}
+.task-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:11px}
+.task-toggle{margin-left:auto;display:inline-flex;align-items:center;gap:5px;color:var(--faint);font-size:10px;white-space:nowrap}
+.task-chev{display:inline-block;color:var(--faint);font-size:10px;transition:transform .22s var(--ease)}
+.task.is-expanded .task-chev{transform:rotate(90deg)}
+.task-body{overflow:hidden;max-height:0;opacity:0;transform:translateY(-3px);transition:max-height .38s var(--ease),opacity .22s var(--ease),transform .3s var(--ease)}
+.task.is-expanded .task-body{max-height:720px;opacity:1;transform:none}
+.task.is-live .task-body{max-height:300px;opacity:1;transform:none}
+.section-label{display:flex;align-items:center;gap:8px;margin:2px 0 8px;color:var(--faint);font-size:10px;letter-spacing:.06em}
+.section-line{flex:1;height:1px;background:var(--line-soft)}
+.event{display:grid;grid-template-columns:46px minmax(0,1fr) auto 12px;align-items:center;gap:7px;min-height:29px;padding:2px 0;border-radius:6px;color:var(--muted);cursor:pointer}
+.event:hover{background:#f8f9fa}
+.event-type{display:flex;align-items:center;gap:5px;color:var(--faint);font-size:10px;white-space:nowrap}
+.event-icon{width:13px;height:13px;display:grid;place-items:center;color:var(--faint)}
+.event-icon svg{width:12px;height:12px;display:block}
+.event-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2);font-size:12px}
+.event-title.think{color:var(--muted);font-size:11.5px}
+.event-meta{display:flex;align-items:center;gap:5px;white-space:nowrap;font-size:9.5px;color:var(--faint);font-variant-numeric:tabular-nums}
+.badge{display:inline-flex;align-items:center;height:16px;padding:0 5px;border-radius:4px;font-size:9px;line-height:16px}
+.badge.error{background:var(--deny-soft);color:var(--deny)}
+.badge.ok{background:#f4f5f7;color:#8a929f}
+.event-chev{color:#c4c9d1;font-size:10px;transition:transform .18s var(--ease)}
+.event-detail{display:none;grid-column:2 / 5;margin:2px 0 7px;padding:7px 10px;border-left:1px solid var(--line);color:var(--muted);font-size:10.5px;line-height:1.65;background:#fbfbfc;border-radius:0 6px 6px 0}
+.event-detail code{display:block;margin:3px 0 0;color:#4b5563;font-family:"Cascadia Mono","SFMono-Regular",Consolas,monospace;font-size:10px;white-space:pre-wrap;overflow-wrap:anywhere}
+.event.is-open{background:#f8f9fa}
+.event.is-open .event-detail{display:block}
+.event.is-open .event-chev{transform:rotate(90deg)}
+.failure{color:var(--deny);font-weight:600}
+.opt-answer{padding-top:14px}
+.opt-answer h3{margin:0 0 9px;font-size:16px;line-height:1.35;letter-spacing:-.01em}
+.opt-answer p{margin:0 0 9px;color:var(--ink-2);font-size:13px;line-height:1.7}
+.opt-answer ul{margin:0;padding-left:17px;display:grid;gap:6px;color:var(--ink-2);font-size:12.5px;line-height:1.65}
+.opt-answer li::marker{color:#c3c8d0}
+.kv{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.kv-label{color:var(--muted);font-size:11.5px}
+.kv-value{padding:1px 6px;border-radius:4px;background:#f3f4f6;color:#374151;font-size:11.5px}
+.live-row{display:flex;align-items:center;gap:8px;margin:6px 0 2px;padding:8px 9px;border:1px solid #e6f0eb;border-radius:7px;background:#fbfdfc;color:var(--brand);font-size:11px}
+.live-row[hidden]{display:none}
+.live-dot{width:6px;height:6px;border-radius:50%;background:var(--brand);animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.35;transform:scale(.82)}50%{opacity:1;transform:scale(1)}}
+.live-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.live-time{margin-left:auto;color:var(--faint);font-size:9.5px;font-variant-numeric:tabular-nums}
+.composer{margin-top:30px;padding:12px 12px 9px;border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 6px 22px rgba(17,24,39,.05)}
+.composer-main{display:flex;align-items:center;gap:8px;min-height:30px;color:var(--faint);font-size:11.5px}
+.composer-main span{flex:1;min-width:0}
+.composer-tools{display:flex;align-items:center;gap:6px;margin-top:9px;color:var(--muted);font-size:10px}
+.chip{padding:3px 7px;border:1px solid var(--line);border-radius:6px;background:#fafbfc;color:var(--muted);font-size:9.5px}
+.send{margin-left:auto;width:24px;height:24px;display:grid;place-items:center;border-radius:50%;background:#d8dde4;color:#fff;font-size:11px}
+.run-stats{display:flex;align-items:center;justify-content:center;gap:14px;margin-top:9px;color:#a0a7b1;font-size:9.5px;font-variant-numeric:tabular-nums}
+.opt-note{display:flex;gap:6px;margin:18px 0 0;padding:9px 10px;border-radius:7px;background:#f7f8fa;color:var(--muted);font-size:10px;line-height:1.65}
+.opt-note strong{color:var(--ink-2);font-weight:600}
+
+.rules{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:22px}
+.rule-card{padding:14px 15px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.82)}
+.rule-kicker{display:block;margin-bottom:5px;color:var(--brand);font-size:9.5px;font-weight:700;letter-spacing:.06em}
+.rule-title{display:block;margin-bottom:4px;color:var(--ink);font-size:12px;font-weight:600}
+.rule-desc{color:var(--muted);font-size:10.5px;line-height:1.6}
+
+@media (max-width: 980px){
+  .shell{padding:32px 18px 52px}
+  .masthead{display:block}
+  .meta{margin-top:14px;text-align:left}
+  .compare{grid-template-columns:1fr}
+  .reference{grid-template-columns:1fr}
+  .rules{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="masthead">
+    <div>
+      <span class="eyebrow"><span class="eyebrow-dot"></span>EAB · UI DESIGN NOTE</span>
+      <h1>任务轨迹，不该像调试日志</h1>
+      <p class="lede">参考豆包与 DSH 的任务执行呈现，重排 EAB 的“时序思维链”：收起时先给结论，展开时一行一个事件，异常才高亮。</p>
+    </div>
+    <div class="meta"><strong>2026.12.04</strong>对话内任务轨迹 · 设计稿<br>未修改应用代码</div>
+  </header>
+
+  <section class="reference" aria-label="参考资料拆解">
+    <article class="ref-card">
+      <div class="ref-head"><span class="ref-name">豆包 <span class="ref-badge">结果优先</span></span><span class="ref-badge">参考 A</span></div>
+      <ul class="ref-list">
+        <li class="ref-item"><span class="ref-index">01</span><span>任务头只留<strong>完成状态与耗时</strong>，过程默认折叠。</span></li>
+        <li class="ref-item"><span class="ref-index">02</span><span>思考只露一句判断，<strong>需要时再展开全文</strong>。</span></li>
+        <li class="ref-item"><span class="ref-index">03</span><span>工具动作保留“做了什么 + 结果”，不铺内部参数。</span></li>
+        <li class="ref-item"><span class="ref-index">04</span><span>正常过程<strong>低对比度</strong>，正文始终是视觉主体。</span></li>
+      </ul>
+    </article>
+    <article class="ref-card">
+      <div class="ref-head"><span class="ref-name">DSH <span class="ref-badge">命令为单位</span></span><span class="ref-badge">参考 B</span></div>
+      <ul class="ref-list">
+        <li class="ref-item"><span class="ref-index">01</span><span>头部是<strong>“已完成，用时 19 秒”</strong>，没有 N 段思考计数。</span></li>
+        <li class="ref-item"><span class="ref-index">02</span><span>思考与命令<strong>交替成行</strong>，每段只占一行。</span></li>
+        <li class="ref-item"><span class="ref-index">03</span><span>失败直接显示<strong>退出码徽标</strong>，不另开错误卡。</span></li>
+        <li class="ref-item"><span class="ref-index">04</span><span>正文紧接轨迹，底部只放轻量运行指标。</span></li>
+      </ul>
+    </article>
+  </section>
+
+  <section class="compare" aria-label="现状与优化对比">
+    <article class="panel legacy">
+      <div class="panel-top">
+        <span class="panel-label"><span class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i></span>现状 · EAB</span>
+        <span class="tag">过程重 / 结果弱</span>
+      </div>
+      <div class="panel-body">
+        <div class="run-head">
+          <span class="run-time"><small>已处理</small> 0:19</span>
+          <span class="chev">⌄</span>
+        </div>
+        <div class="rule"></div>
+        <div class="chain"><span>时序思维链</span></div>
+        <div class="plan"><span><i></i>确认设备范围</span><span><i></i>读取硬件信息</span><span><i></i>整理结果</span></div>
+        <div class="timeline">
+          <div class="tl-row">
+            <span class="tl-time">00:01</span><span class="tl-node"></span>
+            <div class="tl-main">
+              <div class="think"><strong>思考</strong>用户问“当前设备状态”，需要先确认指的是本机还是服务器。</div>
+            </div>
+          </div>
+          <div class="tl-row">
+            <span class="tl-time">00:02</span><span class="tl-node"></span>
+            <div class="tl-main">
+              <div class="toolline"><span class="ico">&gt;</span><span>获取当前系统基本信息</span><span class="meta">2.1s</span></div>
+              <div class="err">退出码 1 · Get-ComputerInfo 在当前环境不可用</div>
+            </div>
+          </div>
+          <div class="tl-row">
+            <span class="tl-time">00:05</span><span class="tl-node"></span>
+            <div class="tl-main">
+              <div class="think"><strong>思考</strong>换一种方式，从环境变量里读取设备标识与系统信息。</div>
+              <div class="cot-box">PowerShell 在受限环境里跑不通 Get-ComputerInfo。先尝试读取环境变量，再判断是否需要换用其他命令。</div>
+            </div>
+          </div>
+          <div class="tl-row">
+            <span class="tl-time">00:07</span><span class="tl-node"></span>
+            <div class="tl-main">
+              <div class="toolline"><span class="ico">&gt;</span><span>尝试获取设备基本信息</span><span class="meta">0.4s</span></div>
+            </div>
+          </div>
+          <div class="tl-row">
+            <span class="tl-time">00:09</span><span class="tl-node"></span>
+            <div class="tl-main">
+              <div class="think"><strong>思考</strong>已经拿到电脑名、系统与处理器信息，开始整理最终答复。</div>
+            </div>
+          </div>
+        </div>
+        <div class="answer">
+          <h3>当前设备状态</h3>
+          <ul>
+            <li>电脑名：<code>DESKTOP-LK59VNR</code></li>
+            <li>操作系统：Windows_NT（Windows 10/11）</li>
+            <li>处理器：16 核 AMD64</li>
+          </ul>
+        </div>
+        <p class="legacy-note">问题：收起态只剩时间；展开后先看到“时序思维链”和计数，用户要读完过程才知道结果。</p>
+      </div>
+    </article>
+
+    <article class="panel optimized">
+      <div class="panel-top">
+        <span class="panel-label"><span class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i></span>优化后 · EAB</span>
+        <span class="state-switch" role="group" aria-label="切换任务状态">
+          <button class="opt-btn is-on" type="button" data-view="expanded">展开</button>
+          <button class="opt-btn" type="button" data-view="collapsed">收起</button>
+          <button class="opt-btn" type="button" data-view="live">运行中</button>
+        </span>
+      </div>
+      <div class="panel-body">
+        <div class="opt-frame">
+          <div class="task is-expanded" id="optTask">
+            <button class="task-head" type="button" id="taskHead" aria-expanded="true">
+              <span class="task-check" id="taskCheck">✓</span>
+              <span class="task-state" id="taskState">已完成</span>
+              <span class="task-time" id="taskTime">用时 19 秒</span>
+              <span class="task-dot">·</span>
+              <span class="task-title" id="taskTitle">当前设备状态</span>
+              <span class="task-toggle"><span id="toggleText">收起过程</span><span class="task-chev" id="taskChev">›</span></span>
+            </button>
+            <div class="task-body" id="taskBody">
+              <div class="section-label"><span>执行过程</span><span class="section-line"></span></div>
+
+              <div class="event" data-event>
+                <span class="event-type"><span class="event-icon"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M8 2.2l1.1 3.2 3.2 1.1-3.2 1.1L8 10.8 6.9 7.6 3.7 6.5l3.2-1.1L8 2.2z"/><path d="M12.6 10.3l.5 1.4 1.4.5-1.4.5-.5 1.4-.5-1.4-1.4-.5 1.4-.5.5-1.4z"/></svg></span><span>思考</span></span>
+                <span class="event-title think">先确认“当前设备”指的是这台电脑，还是部署 EAB 的服务器。</span>
+                <span class="event-meta"></span><span class="event-chev">›</span>
+                <div class="event-detail">用户问“当前设备状态”，先判断执行位置：如果 Agent 在服务端运行，读到的是服务器；如果在桌面端运行，读到的才是本机。当前会话需要明确执行位置。</div>
+              </div>
+
+              <div class="event" data-event>
+                <span class="event-type"><span class="event-icon"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.3" y="3" width="11.4" height="9.2" rx="1.4"/><path d="M4.4 6.1l2 1.9-2 1.9M8 9.9h3.4"/></svg></span><span>运行命令</span></span>
+                <span class="event-title">获取系统基本信息</span>
+                <span class="event-meta"><span class="badge error">退出码 1</span><span>2.1s</span></span><span class="event-chev">›</span>
+                <div class="event-detail"><span class="failure">Get-ComputerInfo 在当前环境不可用。</span><code>Get-ComputerInfo | Select-Object CsName, WindowsVersion, OsArchitecture</code></div>
+              </div>
+
+              <div class="event" data-event>
+                <span class="event-type"><span class="event-icon"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M8 2.2l1.1 3.2 3.2 1.1-3.2 1.1L8 10.8 6.9 7.6 3.7 6.5l3.2-1.1L8 2.2z"/><path d="M12.6 10.3l.5 1.4 1.4.5-1.4.5-.5 1.4-.5-1.4-1.4-.5 1.4-.5.5-1.4z"/></svg></span><span>思考</span></span>
+                <span class="event-title think">PowerShell 受限，改用环境变量读取设备标识。</span>
+                <span class="event-meta"></span><span class="event-chev">›</span>
+                <div class="event-detail">既然系统信息命令不可用，就退一步读取 COMPUTERNAME、OS、PROCESSOR 等环境变量。这些字段足以回答“当前设备状态”。</div>
+              </div>
+
+              <div class="event" data-event>
+                <span class="event-type"><span class="event-icon"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.3" y="3" width="11.4" height="9.2" rx="1.4"/><path d="M4.4 6.1l2 1.9-2 1.9M8 9.9h3.4"/></svg></span><span>运行命令</span></span>
+                <span class="event-title">读取设备环境变量</span>
+                <span class="event-meta"><span class="badge ok">完成</span><span>0.4s</span></span><span class="event-chev">›</span>
+                <div class="event-detail"><code>$env:COMPUTERNAME; $env:OS; $env:PROCESSOR_IDENTIFIER</code>输出：DESKTOP-LK59VNR / Windows_NT / Intel64 Family 6 Model 165</div>
+              </div>
+            </div>
+
+            <div class="opt-answer">
+              <h3>当前设备状态</h3>
+              <p>已从当前执行环境读取到设备信息：</p>
+              <ul>
+                <li><span class="kv"><span class="kv-label">电脑名</span><span class="kv-value">DESKTOP-LK59VNR</span></span></li>
+                <li><span class="kv"><span class="kv-label">操作系统</span><span class="kv-value">Windows_NT（Windows 10/11）</span></span></li>
+                <li><span class="kv"><span class="kv-label">处理器</span><span class="kv-value">16 核 AMD64</span></span></li>
+              </ul>
+            </div>
+            <div class="live-row" id="liveRow" hidden><span class="live-dot"></span><span class="live-label">正在读取设备信息</span><span class="live-time">00:03</span></div>
+          </div>
+
+          <div class="composer" aria-label="输入区示意">
+            <div class="composer-main"><span>发消息或创建任务，/ 调用指令</span></div>
+            <div class="composer-tools"><span class="chip">工作区内修改 ⌄</span><span class="chip">Kilo Nemotron 3.5 Lighting High ⌄</span><span class="send">↑</span></div>
+          </div>
+          <div class="run-stats"><span>23 轮 33 步</span><span>24 tok/s</span><span>505K tok</span><span>缓存命中 30%</span><span>3%</span></div>
+
+          <p class="opt-note"><strong>交互规则</strong><span>点任务头展开/收起；点事件行展开命令输出。收起后仍保留“已完成 · 用时 19 秒 · 当前设备状态”。</span></p>
+        </div>
+      </div>
+    </article>
+  </section>
+
+  <section class="rules" aria-label="设计原则">
+    <article class="rule-card"><span class="rule-kicker">01 · RESULT FIRST</span><span class="rule-title">结果优先</span><span class="rule-desc">先看到“完成了吗、用了多久、结果是什么”，过程只做支撑证据。</span></article>
+    <article class="rule-card"><span class="rule-kicker">02 · ONE EVENT PER ROW</span><span class="rule-title">一行一事件</span><span class="rule-desc">思考、命令、文件、产物各自成行；不再用“N 段思考 / N 个动作”压成计数。</span></article>
+    <article class="rule-card"><span class="rule-kicker">03 · EXCEPTION ONLY</span><span class="rule-title">异常才高亮</span><span class="rule-desc">正常过程用中性灰；失败、退出码异常、等待确认才使用红色或强调色。</span></article>
+  </section>
+</div>
+
+<script>
+(function(){
+  const task = document.getElementById('optTask');
+  const head = document.getElementById('taskHead');
+  const check = document.getElementById('taskCheck');
+  const state = document.getElementById('taskState');
+  const time = document.getElementById('taskTime');
+  const title = document.getElementById('taskTitle');
+  const toggleText = document.getElementById('toggleText');
+  const liveRow = document.getElementById('liveRow');
+  const buttons = Array.from(document.querySelectorAll('.opt-btn'));
+  let view = 'expanded';
+
+  function setView(next){
+    view = next;
+    buttons.forEach(b => b.classList.toggle('is-on', b.dataset.view === next));
+    task.classList.toggle('is-expanded', next === 'expanded');
+    task.classList.toggle('is-live', next === 'live');
+    task.classList.toggle('is-collapsed', next === 'collapsed');
+    const expanded = next !== 'collapsed';
+    head.setAttribute('aria-expanded', String(expanded));
+    toggleText.textContent = expanded ? '收起过程' : '查看过程';
+    liveRow.hidden = next !== 'live';
+
+    if (next === 'live') {
+      check.className = 'task-check live';
+      check.textContent = '';
+      state.textContent = '处理中';
+      time.textContent = '00:03';
+      title.textContent = '正在读取设备信息';
+    } else if (next === 'collapsed') {
+      check.className = 'task-check';
+      check.textContent = '✓';
+      state.textContent = '已完成';
+      time.textContent = '用时 19 秒';
+      title.textContent = '当前设备状态';
+    } else {
+      check.className = 'task-check';
+      check.textContent = '✓';
+      state.textContent = '已完成';
+      time.textContent = '用时 19 秒';
+      title.textContent = '当前设备状态';
+    }
+  }
+
+  head.addEventListener('click', () => {
+    setView(view === 'collapsed' ? 'expanded' : 'collapsed');
+  });
+  buttons.forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
+
+  document.querySelectorAll('[data-event]').forEach(row => {
+    row.addEventListener('click', (event) => {
+      if (event.target.closest('code')) return;
+      row.classList.toggle('is-open');
+    });
+  });
+})();
+</script>
+</body>
+</html>

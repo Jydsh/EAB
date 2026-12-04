@@ -26,8 +26,8 @@
     <script src="/brand.js?v=20261115c" defer></script>
     <link rel="stylesheet" href="/vendor/xterm/xterm.css?v=20261128term1" />
     <link rel="stylesheet" href="/app.css?v=20261125uiP29E" />
-    <link rel="stylesheet" href="/chat.css?v=20261203ui167" />
-    <link rel="stylesheet" href="/theme.css?v=20261201uiP30C" />
+    <link rel="stylesheet" href="/chat.css?v=20261204dsh21" />
+    <link rel="stylesheet" href="/theme.css?v=20261204dark1" />
     <link rel="stylesheet" href="/ui-motion.css?v=20261124motionE" />
     <link rel="stylesheet" href="/ui-overlay.css?v=20261125uiP28A" />
     <link rel="stylesheet" href="/boot-splash.css?v=20261115i" />
@@ -480,12 +480,18 @@
                       </span>
                       <span>打开云空间</span>
                     </button>
-                    <button class="web-newtab-action" id="web-draft-terminal" type="button" data-web-draft-action="terminal" hidden>
-                      <span class="web-newtab-icon" aria-hidden="true">
-                        <svg viewBox="0 0 18 18"><rect x="2.6" y="3.2" width="12.8" height="11.6" rx="3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="m5.6 7.4 2.3 2.2-2.3 2.2M9.6 11.8h3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                      </span>
-                      <span>打开终端</span>
-                    </button>
+                    <div class="web-newtab-terminal" id="web-terminal-draft" hidden>
+                      <button class="web-newtab-action" id="web-draft-terminal" type="button" data-web-draft-action="terminal">
+                        <span class="web-newtab-icon" aria-hidden="true">
+                          <svg viewBox="0 0 18 18"><rect x="2.6" y="3.2" width="12.8" height="11.6" rx="3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="m5.6 7.4 2.3 2.2-2.3 2.2M9.6 11.8h3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                        </span>
+                        <span>新建终端</span>
+                      </button>
+                      <button class="web-terminal-menu-toggle" id="web-draft-terminal-toggle" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="选择终端类型">
+                        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.4 4.6 6 8.2l3.6-3.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                      </button>
+                      <div class="web-terminal-shell-menu" id="web-terminal-shell-menu" role="menu" aria-label="终端类型" hidden></div>
+                    </div>
                   </div>
                   <span class="web-empty-title" hidden>在右侧打开一个网页</span>
                   <p hidden>Agent 打开网页后会自动出现在这里；你也可以输入网址。画面是服务端浏览器投屏，点击画面即可操作。</p>
@@ -1715,7 +1721,7 @@
     <script src="/ui-overlay.js?v=20261125uiP27G" defer></script>
     <script src="/vendor/xterm/xterm.js?v=20261128term1" defer></script>
     <script src="/vendor/xterm/addon-fit.js?v=20261128term1" defer></script>
-    <script src="/chat.js?v=20261204return1" defer></script>
+    <script src="/chat.js?v=20261204dsh23" defer></script>
     <script src="/task-workspace.js?v=20261201ui126" defer></script>
   </body>
 </html>

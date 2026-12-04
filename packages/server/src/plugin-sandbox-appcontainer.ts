@@ -1,9 +1,12 @@
 /**
  * Windows AppContainer 文件/网络强制边界。
  *
- * 只对“清单已声明 capabilities”的插件实例启用；未声明能力的旧插件继续走 Job Object
- * 限额，保持“继承服务权限”的兼容口径。这里不做任何按插件名放行的分支，允许范围
- * 完全来自 PluginSandboxPolicy。
+ * 仅作为显式诊断开关保留，不再按 capabilities 自动启用。插件工具、技能和插件
+ * 功能默认在普通 worker 中执行，继承服务账号的文件、网络和子进程权限；沙箱只
+ * 用于桌面端对本机项目的整理/命令执行（project.exec 的 Docker / bwrap）。
+ *
+ * 这里不做任何按插件名放行的分支，允许范围完全来自 PluginSandboxPolicy；只有
+ * 运维显式设置 EAB_PLUGIN_TOOL_OS_SANDBOX=appcontainer/job 时才进入 OS 边界。
  *
  * 设计取舍：
  * - AppContainer profile 按实例名哈希复用，不按 worker 创建；同一实例的多个 worker
@@ -16,7 +19,7 @@
  */
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -34,22 +37,32 @@ export function pluginSandboxRunnerBundlePath(): string | null {
   return existsSync(RUNNER_BUNDLE) ? RUNNER_BUNDLE : null
 }
 
-/** 只有 runner 已预打包时才启用 AppContainer；否则退回 Job，不假装有文件边界。 */
+/** 只有 runner 已预打包且显式启用时才进入 AppContainer；默认始终普通 worker。 */
 export function pluginSandboxAppContainerAvailable(): boolean {
   if (process.platform !== 'win32') return false
   const mode = String(process.env.EAB_PLUGIN_TOOL_OS_SANDBOX ?? '').toLowerCase()
-  if (mode === 'off' || mode === 'job') return false
+  if (mode !== 'appcontainer') return false
   if (!windowsPowerShellPath()) return false
   return pluginSandboxRunnerBundlePath() !== null
 }
 
+/**
+ * 插件工具默认不进 OS 沙箱。
+ *
+ * capabilities 仍然保留，用于控制台展示和访问审计；它不再决定执行权限。
+ * `EAB_PLUGIN_TOOL_OS_SANDBOX=appcontainer|job` 只作为隔离诊断开关，
+ * 不是常规运行路径，也不能用来阻止 Agent 调用工具/技能/插件。
+ */
 export function pluginSandboxOsModeFor(policy: PluginSandboxPolicy | null): PluginSandboxOsMode {
   if (process.platform !== 'win32') return 'process'
   const mode = String(process.env.EAB_PLUGIN_TOOL_OS_SANDBOX ?? '').toLowerCase()
-  if (mode === 'off') return 'process'
-  if (mode === 'job') return pluginSandboxPolicyForLegacyOs() ? 'windows-job' : 'process'
-  if (policy && pluginSandboxAppContainerAvailable()) return 'windows-appcontainer'
-  return pluginSandboxPolicyForLegacyOs() ? 'windows-job' : 'process'
+  if (mode === 'appcontainer') {
+    return policy && pluginSandboxAppContainerAvailable() ? 'windows-appcontainer' : 'process'
+  }
+  if (mode === 'job') {
+    return pluginSandboxPolicyForLegacyOs() ? 'windows-job' : 'process'
+  }
+  return 'process'
 }
 
 /** 兼容旧调用：没有策略时只在 Windows 有 PowerShell 才进 Job。 */
@@ -117,6 +130,47 @@ function appContainerTempRoot(policy: PluginSandboxPolicy): string {
   return resolve(policy.roots.temp)
 }
 
+const nodeRuntimeCache = new Map<string, { executable: string; root: string }>()
+
+/**
+ * AppContainer 启动的是 `node.exe`，但系统级 Node 通常装在 Program Files，
+ * 普通用户没有该文件的 WRITE_DAC，wrapper 无法给 AppContainer SID 追加 `(RX)`，
+ * `icacls` 会直接“拒绝访问”。把 node.exe 复制到用户可写的 staging 根，再对副本授权。
+ *
+ * 副本按 Node 版本/大小/mtime 命名并复用，避免每次启动都复制 90MB+ 的可执行文件。
+ */
+function appContainerNodeRuntime(spec: PluginToolSandboxSpec): { executable: string; root: string } {
+  const stagingRoot = appContainerStagingRootForDb(spec.dbPath, spec.dataRoot)
+  const source = process.execPath
+  const stat = statSync(source)
+  const hash = createHash('sha256')
+    .update(`${process.version}:${stat.size}:${stat.mtimeMs}`)
+    .digest('hex')
+    .slice(0, 12)
+  const root = join(stagingRoot, '_runtime')
+  const executable = join(root, `node-${hash}.exe`)
+  const cached = nodeRuntimeCache.get(executable)
+  if (cached) return cached
+
+  mkdirSync(root, { recursive: true })
+  if (!existsSync(executable)) {
+    const temp = `${executable}.${process.pid}.${Date.now()}.tmp`
+    try {
+      cpSync(source, temp)
+      renameSync(temp, executable)
+    } catch (error) {
+      rmSync(temp, { force: true })
+      // 另一个 worker 刚好完成复制时 rename 会失败；目标已存在就继续复用。
+      if (!existsSync(executable)) {
+        throw new Error(`插件沙箱无法准备 node.exe 副本：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+  const result = { executable, root }
+  nodeRuntimeCache.set(executable, result)
+  return result
+}
+
 /**
  * 生成 AppContainer 启动参数。调用方在 createWorker 里只负责把 env 传给 wrapper；
  * ACL 授权、profile 创建、Job 限额和管道转发都在 wrapper 内完成。
@@ -138,8 +192,9 @@ export function windowsAppContainerRun(
     : [spec.dbPath, `${spec.dbPath}-wal`, `${spec.dbPath}-shm`]
       .filter((path) => path && path !== ':memory:')
       .filter((path) => existsSync(path))
-  const readFiles = [runner, process.execPath, ...databaseFiles]
-  const readRoots = uniquePaths([...policy.readRoots, ...readFiles])
+  const nodeRuntime = appContainerNodeRuntime(spec)
+  const readFiles = [runner, nodeRuntime.executable, ...databaseFiles]
+  const readRoots = uniquePaths([...policy.readRoots, nodeRuntime.root, ...readFiles])
   const writeRoots = uniquePaths([...policy.writeRoots, temp, ...databaseFiles])
   const profileName = profileNameFor(spec.instanceKey)
   return {
@@ -147,6 +202,7 @@ export function windowsAppContainerRun(
     profileName,
     env: {
       EAB_APPCONTAINER: '1',
+      EAB_JOB_CHILD_EXE: nodeRuntime.executable,
       EAB_APPCONTAINER_PROFILE: profileName,
       EAB_APPCONTAINER_NETWORK: pluginNetworkInternetAllowed(policy.network) ? '1' : '0',
       EAB_APPCONTAINER_PRIVATE_NETWORK: pluginNetworkPrivateAllowed(policy.network) ? '1' : '0',

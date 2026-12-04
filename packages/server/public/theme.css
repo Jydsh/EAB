@@ -1326,3 +1326,159 @@
   border-color: transparent;
   backdrop-filter: none;
 }
+
+/* ---------------- 深色：对话画布对齐 DSH 之后的收口 ---------------- */
+/* 这一层覆盖 chat.css 末尾的浅色画布规则和通用 -panel 卡片规则，
+   避免深色下出现白底画布、深色矩形消息块和看不见的正文。 */
+
+[data-theme='dark'] .chat-stage {
+  background: transparent;
+}
+
+[data-theme='dark'] .chat-thread,
+[data-theme='dark'] .chat-main {
+  background: transparent;
+}
+
+/* AI 轮次直接落在画布上，不套深色矩形卡片。 */
+[data-theme='dark'] .msg.ai .bubble,
+[data-theme='dark'] .msg.ai .bubble.ai-turn {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: var(--text);
+}
+
+[data-theme='dark'] .msg.ai:hover .bubble {
+  border: 0;
+  box-shadow: none;
+}
+
+/* 用户气泡用低饱和深蓝，和浅色 #edf3fe 对应。 */
+[data-theme='dark'] .msg.me .bubble {
+  background: #1b2a3d;
+  border: 1px solid #2b3f55;
+  color: var(--text);
+  box-shadow: none;
+}
+
+[data-theme='dark'] .msg.me .bubble a {
+  color: var(--brand);
+}
+
+/* 任务面板本身不带底色；只保留一行状态和过程内容。 */
+[data-theme='dark'] .run-panel {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+[data-theme='dark'] .run-head {
+  border-bottom-color: rgba(255, 255, 255, 0.12);
+  color: #98a2ae;
+}
+
+[data-theme='dark'] .run-head:hover {
+  color: #c9d2dd;
+}
+
+[data-theme='dark'] .run-panel.is-analysis-done .run-state,
+[data-theme='dark'] .run-chain-head,
+[data-theme='dark'] .run-step-row,
+[data-theme='dark'] .run-cot-head,
+[data-theme='dark'] .run-collapsed,
+[data-theme='dark'] .run-collapsed-detail {
+  color: #98a2ae;
+}
+
+[data-theme='dark'] .run-step-row:hover,
+[data-theme='dark'] .run-cot-head:hover,
+[data-theme='dark'] .run-collapsed:hover {
+  color: #c9d2dd;
+}
+
+/* 工具状态胶囊在深色下改成低对比深灰，不再出现白底胶囊。 */
+[data-theme='dark'] .run-step-badge,
+[data-theme='dark'] .run-step-badge.is-running,
+[data-theme='dark'] .run-step-badge.is-error {
+  background: #1b2530;
+  color: #c5ced8;
+}
+
+[data-theme='dark'] .run-step-badge i {
+  background: #556273;
+}
+
+[data-theme='dark'] .run-step-badge.is-error i {
+  background: #f87171;
+}
+
+[data-theme='dark'] .run-step-badge.is-running i {
+  background: var(--brand);
+}
+
+/* 确认节点：问题、选择和答案都保持在深色画布上可读。 */
+[data-theme='dark'] .run-clarify-question,
+[data-theme='dark'] .run-clarify-step {
+  color: var(--text);
+}
+
+[data-theme='dark'] .run-flow-item.is-clarify.is-answered .run-clarify-step {
+  color: #98a2ae;
+}
+
+[data-theme='dark'] .run-clarify-answer {
+  border-left-color: color-mix(in srgb, var(--brand) 38%, transparent);
+  background: rgba(79, 217, 189, 0.06);
+}
+
+[data-theme='dark'] .run-clarify-answer-label,
+[data-theme='dark'] .run-clarify-substep,
+[data-theme='dark'] .run-clarify-intro {
+  color: var(--muted);
+}
+
+/* 正文里的表格、行内代码、引用线跟随深色令牌。 */
+[data-theme='dark'] .ai-turn .answer-text .answer-table table {
+  color: var(--text);
+}
+
+[data-theme='dark'] .ai-turn .answer-text .answer-table th,
+[data-theme='dark'] .ai-turn .answer-text .answer-table td {
+  border-bottom-color: rgba(255, 255, 255, 0.1);
+}
+
+[data-theme='dark'] .ai-turn .answer-text .answer-table th {
+  border-bottom-color: rgba(255, 255, 255, 0.14);
+  color: #aeb9c7;
+}
+
+[data-theme='dark'] .ai-turn .answer-text .answer-table tbody td:first-child {
+  color: var(--text);
+}
+
+[data-theme='dark'] .ai-turn .answer-text .answer-table code {
+  background: #1a2430;
+  color: #c7d2df;
+}
+
+[data-theme='dark'] .ai-turn .answer-text code {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: #1a2430;
+}
+
+[data-theme='dark'] .ai-turn .answer-text blockquote {
+  border-left-color: #3a4a5d;
+}
+
+[data-theme='dark'] .ai-turn .answer-text hr {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+[data-theme='dark'] .ai-turn .answer-text .answer-table {
+  scrollbar-color: #46566a transparent;
+}
+
+[data-theme='dark'] .ai-turn .answer-text .answer-table::-webkit-scrollbar-thumb {
+  background: #46566a;
+}

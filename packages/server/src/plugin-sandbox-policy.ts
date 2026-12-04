@@ -1,9 +1,10 @@
 /**
- * 插件能力声明到真实路径的映射，以及 R3-6a 的只观测预检结果。
+ * 插件能力声明到真实路径的映射，以及访问口径观测。
  *
- * 这一层刻意只计算“本应允许/本应拒绝”，不执行拦截。真正的文件/网络强制边界要在
- * R3-6b 用 OS 级机制落地；当前先用同一份路径口径跑 dry-run，确认不会误伤
- * `dsh-cy-api` 这类确实需要出站的插件。
+ * 默认执行路径不做 OS 强制边界：插件工具继承服务账号的文件、网络和子进程权限。
+ * 这一层只计算“按声明本应允许/本应拒绝”，用于控制台展示和审计，不拦截调用。
+ * Windows AppContainer / Job 只保留为显式诊断开关，项目命令的 Docker/bwrap 才是
+ * 真正的桌面端本机项目沙箱。
  */
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'

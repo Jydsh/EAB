@@ -504,6 +504,7 @@
           <button class="ghost" id="server-return" type="button" hidden>返回对话</button>
         </div>
         <button class="force-save" id="server-force" type="button" hidden>仍然保存并尝试进入</button>
+        <button class="force-save" id="server-trust" type="button" hidden>信任此内网证书并重试</button>
       </form>
 
       <div class="card-foot">
@@ -539,6 +540,7 @@
       submitLabel: document.getElementById('server-submit-label'),
       returnButton: document.getElementById('server-return'),
       force: document.getElementById('server-force'),
+      trust: document.getElementById('server-trust'),
       status: document.getElementById('status-pill'),
       statusLabel: document.getElementById('status-label'),
       kicker: document.getElementById('state-kicker'),
@@ -567,6 +569,7 @@
       probe: null,
       busy: false,
       forceAllowed: false,
+      trustAllowed: false,
     }
 
     function normalizeInputValue(value) {
@@ -623,6 +626,7 @@
       nodes.body.dataset.mode = state.mode
       nodes.returnButton.hidden = !(bridge && state.returnable && state.mode !== MODE_FIRST)
       nodes.force.hidden = true
+      nodes.trust.hidden = true
       nodes.currentStrip.hidden = !state.initialTarget
       nodes.currentUrl.textContent = state.initialTarget
 
@@ -635,7 +639,15 @@
         nodes.submitLabel.textContent = '保存并重新连接'
         setStatus('neutral', state.initialTarget ? '等待检测' : '未配置')
       } else if (state.mode === MODE_ERROR) {
-        if (state.reason === 'wrong-entry') {
+        if (state.reason === 'certificate') {
+          nodes.kicker.textContent = '证书未受信任'
+          nodes.title.textContent = 'HTTPS 证书未受信任'
+          nodes.sub.textContent = '这个地址可以连通，但当前电脑没有信任它的证书链。浏览器可能允许了例外，Electron 默认不会。'
+          nodes.hint.textContent = '可以安装管理员提供的内网根证书；如果只是开发/内网环境，也可以只信任这个站点的当前证书。'
+          nodes.tip.textContent = '信任只对当前域名和当前证书指纹生效；证书更换后需要重新确认。'
+          nodes.submitLabel.textContent = '重试连接'
+          setStatus('warn', '证书未受信任')
+        } else if (state.reason === 'wrong-entry') {
           nodes.kicker.textContent = '入口不对'
           nodes.title.textContent = '这个地址不是员工工作台'
           nodes.sub.textContent = '服务本身有响应，但当前端口提供的是另一套入口。员工工作台和管理控制台通常使用不同端口。'
@@ -750,7 +762,9 @@
       clearError()
       hideProbe()
       state.forceAllowed = false
+      state.trustAllowed = false
       nodes.force.hidden = true
+      nodes.trust.hidden = true
       setBusy(true, '正在检测连接…')
       setStatus('testing', '正在检测')
       let result = null
@@ -772,18 +786,36 @@
       }
       setStatus('warn', '连接失败')
       const wrongEntry = result && result.code === 'WRONG_ENTRY'
+      const certError = result && result.code === 'CERTIFICATE'
       if (wrongEntry) {
         setStatus('warn', '入口不对')
         nodes.submitLabel.textContent = '换成员工端地址'
+      } else if (certError) {
+        setStatus('warn', '证书未受信任')
+        nodes.submitLabel.textContent = '重试连接'
       } else {
         nodes.submitLabel.textContent = '重试连接'
       }
+      const certDetail = result && result.certificate
+        ? [
+            result.error,
+            `证书：${result.certificate.subjectName || '-'}`,
+            `签发者：${result.certificate.issuerName || '-'}`,
+            `SHA-256：${String(result.certificate.fingerprint || '').replace(/^sha256\//, '').slice(0, 16)}…`,
+          ].join(' · ')
+        : ''
       showError(
-        wrongEntry ? '这个地址不是员工工作台' : (result && result.reachable ? '服务可达，但健康检查异常' : '没有连接到这个地址'),
-        result && result.error ? result.error : '请检查服务是否启动、端口是否正确，以及当前网络是否可达。',
+        wrongEntry
+          ? '这个地址不是员工工作台'
+          : certError
+            ? 'HTTPS 证书未受信任'
+            : (result && result.reachable ? '服务可达，但健康检查异常' : '没有连接到这个地址'),
+        certError ? certDetail : (result && result.error ? result.error : '请检查服务是否启动、端口是否正确，以及当前网络是否可达。'),
       )
-      state.forceAllowed = !wrongEntry
-      nodes.force.hidden = wrongEntry
+      state.trustAllowed = Boolean(certError)
+      nodes.trust.hidden = !certError
+      state.forceAllowed = !wrongEntry && !certError
+      nodes.force.hidden = wrongEntry || certError
       return result
     }
 
@@ -801,12 +833,46 @@
       await saveAddress()
     })
 
+    nodes.trust.addEventListener('click', async () => {
+      if (state.busy || !state.trustAllowed) return
+      nodes.trust.hidden = true
+      state.trustAllowed = false
+      const url = currentInput()
+      if (!url) {
+        showError('请填写 EAB 服务地址', '地址不能为空。')
+        nodes.input.focus()
+        return
+      }
+      setBusy(true, '正在信任证书…')
+      try {
+        const trusted = await bridge.trustServer(url)
+        if (trusted && trusted.restarting) {
+          setBusy(true, '证书已信任，正在重启…')
+          setStatus('connected', '证书已信任')
+          nodes.trust.hidden = true
+          return
+        }
+        setBusy(false)
+        const result = await testAddress()
+        if (result && result.ok) await saveAddress()
+      } catch (error) {
+        setBusy(false)
+        resetPrimaryLabel()
+        setStatus('warn', '证书未受信任')
+        showError('信任证书失败', error && error.message ? error.message : '请先点“重试连接”，拿到证书信息后再试。')
+        state.trustAllowed = true
+        nodes.trust.hidden = false
+      }
+    })
+
     nodes.input.addEventListener('input', () => {
       if (state.busy) return
       clearError()
       hideProbe()
       state.forceAllowed = false
+      state.trustAllowed = false
       nodes.force.hidden = true
+      nodes.trust.hidden = true
       resetPrimaryLabel()
       setStatus('neutral', currentInput() ? '等待检测' : '未配置')
     })
@@ -855,6 +921,9 @@
         if (state.reason === 'wrong-entry') {
           setStatus('warn', '入口不对')
           showError('服务能连上，但入口不对', queryMessage)
+        } else if (state.reason === 'certificate') {
+          setStatus('warn', '证书未受信任')
+          showError('HTTPS 证书未受信任', queryMessage)
         } else if (state.reason === 'auth-error') {
           setStatus('warn', '访问被拒绝')
           showError('服务拒绝了这次访问', queryMessage)
@@ -865,6 +934,10 @@
           setStatus('warn', '连接失败')
           showError('没有连接到这个地址', queryMessage)
         }
+      }
+      if (state.mode === MODE_ERROR && state.reason === 'certificate' && bridge && currentInput()) {
+        // 启动加载失败时只拿到了“证书不可信”的结论；这里再探一次，拿到证书信息并显示信任入口。
+        await testAddress()
       }
       nodes.platform.textContent = bridge ? 'Windows' : 'Web preview'
       nodes.input.focus()

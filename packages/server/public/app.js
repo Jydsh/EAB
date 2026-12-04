@@ -24032,7 +24032,7 @@ function pluginNetworkLabel(mode) {
 function pluginCapabilityChips(plugin) {
   const capabilities = plugin.capabilities
   if (!capabilities || capabilities.declared !== true) {
-    return '<span class="muted" title="清单没有声明 capabilities；当前仍继承服务进程的文件、网络和子进程权限，下一步 strict 沙箱会默认拒绝">未声明 · 当前继承服务权限</span>'
+    return '<span class="muted" title="清单没有声明 capabilities；插件工具继承服务账号的文件、网络和子进程权限。OS 沙箱只用于桌面端本机项目命令，不用于阻止 Agent 调用插件">未声明 · 当前继承服务权限</span>'
   }
   const chips = [`<span class="chip">网络 · ${pluginNetworkLabel(capabilities.network)}</span>`]
   const read = (capabilities.fileRead || []).map((scope) => PLUGIN_FILE_SCOPE_LABEL[scope] || scope)
@@ -24059,7 +24059,7 @@ function pluginPolicyPreviewChips(plugin, host) {
   const writeText = scopes(policy.writeScopes) || '禁止'
   const rootText = (list) => (list || []).join('\n')
   const chips = [
-    `<span class="chip accent" title="${forced ? 'AppContainer 令牌 + ACL：读/写/网络在操作系统层拒绝，不是只记录' : '当前只记录本应拒绝的访问，不改变执行结果'}">${forced ? '已强制' : '只观测不拦截'}</span>`,
+    `<span class="chip accent" title="${forced ? 'AppContainer 令牌 + ACL：读/写/网络在操作系统层拒绝，仅用于显式诊断' : '当前只记录能力声明与实际访问的差异；插件工具继承服务权限，不拦截'}">${forced ? '诊断强制' : '仅记录 · 不拦截'}</span>`,
     `<span class="chip" title="${esc(rootText(policy.readRoots))}">读根 · ${esc(readText)}</span>`,
     `<span class="chip" title="${esc(rootText(policy.writeRoots))}">写根 · ${esc(writeText)}</span>`,
     `<span class="chip">网络 · ${pluginNetworkLabel(policy.network)}</span>`,
@@ -24077,9 +24077,9 @@ function pluginPolicyPreviewChips(plugin, host) {
   }
   chips.push(`<span class="chip">调用 ${observation.calls}</span>`)
   chips.push(`<span class="chip">检查 ${observation.checks}</span>`)
-  chips.push(`<span class="chip${observation.wouldDeny > 0 ? ' danger' : ''}" title="${esc(observation.truncated ? '只保留最近 12 条本应拒绝事件' : '')}">本应拒绝 ${observation.wouldDeny}</span>`)
+  chips.push(`<span class="chip${observation.wouldDeny > 0 ? ' warn' : ''}" title="${esc(observation.truncated ? '只保留最近 12 条声明外访问记录；仅审计，不拦截' : '仅审计，不拦截')}">声明外访问 ${observation.wouldDeny}</span>`)
   for (const item of (observation.events || []).slice(0, 2)) {
-    chips.push(`<span class="chip danger" title="${esc(item.target)}">${esc(accessLabel[item.access] || item.access)} · ${esc(shortTarget(item.target))}</span>`)
+    chips.push(`<span class="chip" title="${esc(item.target)}">${esc(accessLabel[item.access] || item.access)} · ${esc(shortTarget(item.target))}</span>`)
   }
   return chips.join('')
 }
@@ -24098,13 +24098,15 @@ function pluginOsBoundaryChips(host) {
   }
   if (host.osSandbox === 'windows-job') {
     return [
-      `<span class="chip" title="Windows Job Object 只管内存、CPU 时间和进程数，不是文件/网络沙箱">Windows Job</span>`,
+      `<span class="chip" title="Windows Job Object 只管内存、CPU 时间和进程数，不是文件/网络沙箱；仅用于显式诊断">Windows Job（诊断）</span>`,
       `<span class="chip">${host.sandboxMemoryMb ?? 0} MB</span>`,
       `<span class="chip">CPU ${host.sandboxCpuSeconds ?? 0}s</span>`,
       `<span class="chip">${host.sandboxProcessLimit ?? 0} 进程</span>`,
     ].join('')
   }
-  return ''
+  return [
+    `<span class="chip" title="插件工具在独立 worker 中执行，只隔离崩溃、死循环和超时；文件、网络、子进程继承服务账号权限。OS 沙箱只用于桌面端本机项目命令">权限 · 继承服务账号</span>`,
+  ].join('')
 }
 
 function pluginOverviewBody(data, plugin, host) {
@@ -24128,7 +24130,8 @@ function pluginOverviewBody(data, plugin, host) {
       <div><span>client 入口</span><strong class="mono">${esc(dsh?.clientEntry || '—')}</strong></div>
       <div><span>bundle patch</span><strong class="mono">${esc(dsh?.bundlePatch || '—')}</strong></div>
       <div><span>host 运行</span><strong>${host ? (host.error ? `异常：${esc(host.error)}` : `已运行 · ${host.routes.length} 条通道`) : '未加载'}</strong></div>
-      <div><span>工具执行</span><strong title="${host ? (host.toolExecution === 'process' ? '工具 execute 在独立子进程运行，同一实例空闲时复用 worker；崩溃或超时不会拖垮主服务' : host.toolExecution === 'inline' ? '已通过 EAB_PLUGIN_TOOL_SANDBOX=off 退回主进程' : '插件没有 host 入口') : ''}">${host ? (host.toolExecution === 'process' ? '子进程隔离' : host.toolExecution === 'inline' ? '主进程内联' : '无 host 入口') : '未加载'}</strong></div>
+      <div><span>工具执行</span><strong title="${host ? (host.toolExecution === 'process' ? '工具 execute 在独立 worker 运行，只隔离崩溃、死循环和超时；文件、网络、子进程继承服务账号权限，不做 OS 沙箱' : host.toolExecution === 'inline' ? '已通过 EAB_PLUGIN_TOOL_SANDBOX=off 退回主进程' : '插件没有 host 入口') : ''}">${host ? (host.toolExecution === 'process' ? '独立 worker' : host.toolExecution === 'inline' ? '主进程内联' : '无 host 入口') : '未加载'}</strong></div>
+      ${host?.toolExecution === 'process' ? `<div><span>执行边界</span><strong title="插件工具、技能和插件功能继承服务账号的文件、网络与子进程权限；OS 沙箱只用于桌面端本机项目整理/命令执行，不用于阻止 Agent 调用">继承服务权限 · 仅项目命令走 OS 沙箱</strong></div>` : ''}
       ${host?.toolExecution === 'process' ? `<div><span>worker 池</span><strong title="${host.sandboxCapacity?.mode === 'fixed' ? '固定容量' : '自动容量'}：${host.sandboxCapacity?.vcpu ?? 0} vCPU / ${Math.round(((host.sandboxCapacity?.totalMemoryMb ?? 0) / 1024) * 10) / 10}GB → 全局 ${host.sandboxCapacity?.maxWorkers ?? 0} 个、单实例 ${host.sandboxCapacity?.maxInstanceWorkers ?? 0} 个；超出上限的调用会先排队，不继续起新进程">${host.sandboxWorkers?.idle ?? 0} 空闲 · ${host.sandboxWorkers?.busy ?? 0} 执行 · ${host.sandboxWorkers?.queued ?? 0} 排队</strong></div>` : ''}`
     : `<div><span>清单格式</span><strong>EAB plugin.json</strong></div>
       <div><span>声明权限</span><strong class="caps-inline">${plugin.scopes.length ? plugin.scopes.map((scope) => `<span class="chip" title="${esc(scope)}">${esc(scope)}</span>`).join('') : '<span class="muted">未声明</span>'}</strong></div>`

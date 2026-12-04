@@ -222,6 +222,59 @@ function writeLocalConfig(patch) {
   return next
 }
 
+/**
+ * 内网 HTTPS 证书信任只做“按站点 + 按证书指纹”的固定信任。
+ * 不关闭全局证书校验，也不信任任意主机；证书轮换后会自动重新回到待确认状态。
+ */
+function normalizeTrustedHttpsHosts(value) {
+  const output = {}
+  if (!value || typeof value !== 'object') return output
+  for (const [rawHost, entry] of Object.entries(value)) {
+    const host = String(rawHost || '').trim().toLowerCase()
+    if (!/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(host)) continue
+    const fingerprint = String(entry?.fingerprint || '').trim()
+    if (!/^sha256\/[A-Za-z0-9+/=]+$/.test(fingerprint)) continue
+    output[host] = {
+      fingerprint,
+      subjectName: String(entry?.subjectName || '').slice(0, 300),
+      issuerName: String(entry?.issuerName || '').slice(0, 300),
+      trustedAt: String(entry?.trustedAt || '').slice(0, 80),
+    }
+  }
+  return output
+}
+
+let trustedHttpsHosts = normalizeTrustedHttpsHosts(readLocalConfig().trustedHttpsHosts)
+const lastCertificateRequests = new Map()
+
+function publicCertificateInfo(info) {
+  if (!info) return null
+  return {
+    hostname: info.hostname,
+    fingerprint: info.fingerprint,
+    subjectName: info.subjectName,
+    issuerName: info.issuerName,
+    validStart: info.validStart,
+    validExpiry: info.validExpiry,
+  }
+}
+
+function certificateRequestInfo(request) {
+  const certificate = request?.certificate
+  if (!certificate) return null
+  const hostname = String(request.hostname || '').trim().toLowerCase()
+  if (!hostname) return null
+  return {
+    hostname,
+    fingerprint: String(certificate.fingerprint || ''),
+    subjectName: String(certificate.subjectName || '').slice(0, 300),
+    issuerName: String(certificate.issuerName || '').slice(0, 300),
+    validStart: Number(certificate.validStart) || 0,
+    validExpiry: Number(certificate.validExpiry) || 0,
+  }
+}
+
+
 function trayIconPath() {
   const candidates = [
     APP_ICON,
@@ -1540,7 +1593,10 @@ let terminalSeq = 0
 const TERMINAL_RETAIN_LIMIT = 4
 const TERMINAL_HISTORY_LIMIT = 256 * 1024
 const TERMINAL_OUTPUT_LIMIT = 64 * 1024
+const TERMINAL_SHELL_DEFAULT = 'powershell'
 const TERMINAL_PROMPT_PATTERN = /(?:^|\n)PS ([^\r\n]*?)> ?$/
+/** cmd.exe / Git Bash 使用带 EAB 前缀的固定提示符，避免和命令输出里的 > 混淆。 */
+const TERMINAL_EAB_PROMPT_PATTERN = /(?:^|\n)EAB:([^\r\n>]*?)> ?$/
 
 function trimTerminalText(text, limit) {
   const value = String(text || '')
@@ -1632,45 +1688,124 @@ function isRealPowerShellPath(candidate) {
   return existsSync(value)
 }
 
-function terminalShellSpec() {
+function normalizeTerminalShellId(value) {
+  const raw = String(value || '').trim().toLowerCase()
+  if (raw === 'cmd' || raw === 'cmd.exe' || raw.includes('command')) return 'cmd'
+  if (raw === 'bash' || raw === 'sh' || raw.includes('git bash')) return 'bash'
+  return 'powershell'
+}
+
+function windowsBashPath() {
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files'
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows'
+  const candidates = [
+    // Git Bash 的 cwd、管道和 ANSI 行为最接近用户在 DSH 里看到的 bash；
+    // 有 Git Bash 时优先于 System32\\bash.exe（后者只是 WSL 启动器）。
+    path.join(programFiles, 'Git', 'bin', 'bash.exe'),
+    path.join(programFiles, 'Git', 'usr', 'bin', 'bash.exe'),
+    path.join(systemRoot, 'System32', 'bash.exe'),
+    findExecutableOnPath('bash.exe'),
+  ]
+  return candidates.find((candidate) => isRealPowerShellPath(candidate)) || ''
+}
+
+function terminalPowerShellSpec() {
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files'
+  const localAppData = process.env.LOCALAPPDATA || ''
+  const pwshCandidates = [
+    path.join(programFiles, 'PowerShell', '7', 'pwsh.exe'),
+    path.join(programFiles, 'PowerShell', '7-preview', 'pwsh.exe'),
+    localAppData ? path.join(localAppData, 'Microsoft', 'WindowsApps', 'pwsh.exe') : '',
+  ]
+  const pathPwsh = findExecutableOnPath('pwsh.exe')
+  const pwsh = pwshCandidates.find((candidate) => isRealPowerShellPath(candidate)) ||
+    (isRealPowerShellPath(pathPwsh) ? pathPwsh : '')
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const fallback = existsSync(powershell) ? powershell : findExecutableOnPath('powershell.exe')
+  const usePwsh = Boolean(pwsh)
+  if (!usePwsh && !fallback) return { ok: false, error: '没有找到 PowerShell 7 或 Windows PowerShell 5.1' }
+  const init = [
+    '[Console]::InputEncoding=[System.Text.Encoding]::UTF8',
+    '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8',
+    '$OutputEncoding=[System.Text.Encoding]::UTF8',
+    "$ProgressPreference='SilentlyContinue'",
+    'if (Get-Variable PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering="Ansi" }',
+    '$__eabBasePrompt = $function:prompt',
+    // 统一用稳定提示符，主进程靠输出末尾的 “PS <目录>> ” 判断命令结束；
+    // 不覆盖成用户自定义 prompt，否则没法可靠识别命令是否跑完。
+    'function global:prompt { "PS $($PWD.Path)> " }',
+  ].join('; ')
+  return {
+    ok: true,
+    id: 'powershell',
+    label: 'powershell',
+    title: usePwsh ? 'PowerShell 7' : 'Windows PowerShell',
+    file: usePwsh ? pwsh : fallback,
+    args: ['-NoLogo', '-NoExit', '-Command', init],
+  }
+}
+
+/** 返回给前端做菜单的三种 shell；不可用的置灰，不在选择后静默换壳。 */
+function terminalShellOptions() {
+  if (process.platform !== 'win32') {
+    const shell = String(process.env.SHELL || '/bin/sh')
+    return [{ id: 'bash', label: path.basename(shell) || 'bash', title: path.basename(shell) || 'bash', available: true, reason: '' }]
+  }
+  const powershell = terminalPowerShellSpec()
+  const cmdPath = String(process.env.ComSpec || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe'))
+  const cmdAvailable = existsSync(cmdPath)
+  const bashPath = windowsBashPath()
+  return [
+    { id: 'cmd', label: 'cmd.exe', title: 'cmd.exe', available: cmdAvailable, reason: cmdAvailable ? '' : '没有找到 cmd.exe' },
+    { id: 'bash', label: 'bash', title: 'bash', available: Boolean(bashPath), reason: bashPath ? '' : '未安装 Git Bash 或 WSL bash' },
+    {
+      id: 'powershell',
+      label: 'powershell',
+      title: powershell.ok ? powershell.title : 'powershell',
+      available: Boolean(powershell.ok),
+      reason: powershell.ok ? '' : powershell.error,
+    },
+  ]
+}
+
+function terminalShellSpec(shellId = TERMINAL_SHELL_DEFAULT) {
+  const id = normalizeTerminalShellId(shellId)
   if (process.platform === 'win32') {
-    const programFiles = process.env.ProgramFiles || 'C:\\Program Files'
-    const localAppData = process.env.LOCALAPPDATA || ''
-    const pwshCandidates = [
-      path.join(programFiles, 'PowerShell', '7', 'pwsh.exe'),
-      path.join(programFiles, 'PowerShell', '7-preview', 'pwsh.exe'),
-      localAppData ? path.join(localAppData, 'Microsoft', 'WindowsApps', 'pwsh.exe') : '',
-    ]
-    const pathPwsh = findExecutableOnPath('pwsh.exe')
-    const pwsh = pwshCandidates.find((candidate) => isRealPowerShellPath(candidate)) ||
-      (isRealPowerShellPath(pathPwsh) ? pathPwsh : '')
-    const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    const fallback = existsSync(powershell) ? powershell : findExecutableOnPath('powershell.exe')
-    const usePwsh = Boolean(pwsh)
-    if (!usePwsh && !fallback) return { ok: false, error: '没有找到 PowerShell 7 或 Windows PowerShell 5.1' }
-    const init = [
-      '[Console]::InputEncoding=[System.Text.Encoding]::UTF8',
-      '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8',
-      '$OutputEncoding=[System.Text.Encoding]::UTF8',
-      "$ProgressPreference='SilentlyContinue'",
-      'if (Get-Variable PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering="Ansi" }',
-      '$__eabBasePrompt = $function:prompt',
-      // 统一用稳定提示符，主进程靠输出末尾的 “PS <目录>> ” 判断命令结束；
-      // 不覆盖成用户自定义 prompt，否则没法可靠识别命令是否跑完。
-      'function global:prompt { "PS $($PWD.Path)> " }',
-    ].join('; ')
-    return {
-      ok: true,
-      file: usePwsh ? pwsh : fallback,
-      args: ['-NoLogo', '-NoExit', '-Command', init],
-      label: usePwsh ? 'PowerShell 7' : 'Windows PowerShell',
+    if (id === 'cmd') {
+      const file = String(process.env.ComSpec || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe'))
+      if (!existsSync(file)) return { ok: false, error: '没有找到 cmd.exe' }
+      return {
+        ok: true,
+        id,
+        label: 'cmd.exe',
+        title: 'cmd.exe',
+        file,
+        // /D 跳过 AutoRun，固定中文代码页和提示符；主进程按 EAB:<cwd>> 判断命令结束。
+        args: ['/D', '/K', 'chcp 65001>nul & prompt EAB:$P$G'],
+      }
     }
+    if (id === 'bash') {
+      const file = windowsBashPath()
+      if (!file) return { ok: false, error: '未安装 Git Bash 或 WSL bash' }
+      return {
+        ok: true,
+        id,
+        label: 'bash',
+        title: 'bash',
+        file,
+        args: ['--noprofile', '--norc', '-i'],
+        env: { PS1: 'EAB:\\w> ' },
+      }
+    }
+    return terminalPowerShellSpec()
   }
   return {
     ok: true,
+    id: 'bash',
+    label: path.basename(process.env.SHELL || 'sh'),
+    title: path.basename(process.env.SHELL || 'sh'),
     file: process.env.SHELL || '/bin/sh',
     args: ['-i'],
-    label: path.basename(process.env.SHELL || 'sh'),
   }
 }
 
@@ -1727,8 +1862,21 @@ function finishTerminalRun(session, exitCode, cwd, extra = {}) {
   run.resolve(result)
 }
 
+function terminalPromptCwd(session, raw) {
+  const value = String(raw || '').trim()
+  if (!value) return ''
+  if (session?.shellId !== 'bash') return value
+  // Git Bash 的 \w 是 /c/Users/...，WSL 是 /mnt/c/Users/...；转回 Windows 路径，
+  // 否则下一次新建终端时 resolveTerminalCwd/existsSync 会把它当成不存在的目录。
+  const wsl = /^\/mnt\/([a-zA-Z])(?:\/(.*))?$/.exec(value)
+  if (wsl) return `${wsl[1].toUpperCase()}:\\${String(wsl[2] || '').replace(/\//g, '\\')}`
+  const gitBash = /^\/([a-zA-Z])(?:\/(.*))?$/.exec(value)
+  if (gitBash) return `${gitBash[1].toUpperCase()}:\\${String(gitBash[2] || '').replace(/\//g, '\\')}`
+  return value
+}
+
 function handleTerminalPrompt(session, match) {
-  const cwd = String(match?.[1] || '').trim()
+  const cwd = terminalPromptCwd(session, match?.[1])
   if (cwd) session.cwd = cwd
   session.lastPromptAt = Date.now()
   touchTerminalSession(session)
@@ -1738,6 +1886,7 @@ function handleTerminalPrompt(session, match) {
     conversationId: session.conversationId || '',
     cwd: session.cwd || '',
     shell: session.shell || '',
+    shellId: session.shellId || '',
     pid: session.pid || 0,
     running: Boolean(session.activeRun),
   })
@@ -1749,8 +1898,11 @@ function scanTerminalPrompts(session, text) {
   if (!text || !session.activeRun) return
   // WinPTY 下 OSC/ESC 会被过滤，只发普通文本；看“命令输出之后又出现提示符”就算结束。
   const tail = stripTerminalAnsi(String(session.activeRun.raw || '').slice(-400)).trimEnd()
-  TERMINAL_PROMPT_PATTERN.lastIndex = 0
-  const match = TERMINAL_PROMPT_PATTERN.exec(tail)
+  const pattern = session.shellId === 'cmd' || session.shellId === 'bash'
+    ? TERMINAL_EAB_PROMPT_PATTERN
+    : TERMINAL_PROMPT_PATTERN
+  pattern.lastIndex = 0
+  const match = pattern.exec(tail)
   if (!match) return
   if (process.env.EAB_TERMINAL_DEBUG === '1') {
     try {
@@ -1935,6 +2087,7 @@ function terminalSessionView(session) {
     ok: true,
     id: session.id,
     shell: session.shell,
+    shellId: session.shellId || normalizeTerminalShellId(session.shellId),
     cwd: session.cwd,
     pid: session.pid,
     backend: session.backend,
@@ -1950,6 +2103,7 @@ function terminalSessionView(session) {
 async function createTerminalSession(options = {}) {
   const conversationId = String(options.conversationId || '').trim()
   const resumeId = String(options.resumeId || '').trim()
+  const requestedShellId = options.shellId ? normalizeTerminalShellId(options.shellId) : ''
   const resumed = resumeId ? terminalSessions.get(resumeId) : null
   if (resumed && !resumed.closed && !resumed.exited) {
     if (conversationId) {
@@ -1960,12 +2114,19 @@ async function createTerminalSession(options = {}) {
     return terminalSessionView(resumed)
   }
   const existingForConversation = terminalSessionForConversation(conversationId)
-  if (existingForConversation) {
+  if (existingForConversation && (!requestedShellId || existingForConversation.shellId === requestedShellId)) {
     touchTerminalSession(existingForConversation)
     return terminalSessionView(existingForConversation)
   }
+  if (existingForConversation) {
+    // 用户在同一个对话里切换 shell：只有空闲时才重启，正在跑命令时拒绝，避免把 Agent 的进程杀掉。
+    if (existingForConversation.activeRun) {
+      return { ok: false, error: '终端正在执行命令，请等命令结束后再切换 shell' }
+    }
+    closeTerminalSession(existingForConversation.id)
+  }
   terminalProbeStage('create-start', { cwd: options.cwd, cols: options.cols, rows: options.rows })
-  const shell = terminalShellSpec()
+  const shell = terminalShellSpec(requestedShellId || TERMINAL_SHELL_DEFAULT)
   terminalProbeStage('shell-resolved', { shell })
   if (!shell.ok) return { ok: false, error: shell.error }
   const cwd = resolveTerminalCwd(options.cwd)
@@ -1978,6 +2139,7 @@ async function createTerminalSession(options = {}) {
       id,
       file: shell.file,
       args: shell.args,
+      env: shell.env || {},
       cwd,
       cols: size.cols,
       rows: size.rows,
@@ -1991,6 +2153,7 @@ async function createTerminalSession(options = {}) {
     id,
     pid: Number(result.pid) || 0,
     shell: shell.label,
+    shellId: shell.id,
     cwd: String(result.cwd || cwd),
     backend: String(result.backend || ''),
     cols: Number(result.cols) || size.cols,
@@ -2076,6 +2239,7 @@ function terminalResultSnapshot(session, extra = {}) {
     id: String(session?.id || ''),
     conversationId: String(session?.conversationId || ''),
     shell: String(session?.shell || ''),
+    shellId: String(session?.shellId || ''),
     cwd: String(session?.cwd || ''),
     running: Boolean(run),
     busy: Boolean(run),
@@ -2154,7 +2318,8 @@ async function runTerminalCommand(options = {}) {
   // 用户可能已在提示符里敲了半行（还没回车）：先按等量退格清掉，再发命令。
   // 不用 Ctrl+U，WinPTY 下它会被当成可打印字符拼进命令（实测变成“^Uecho”）。
   const pendingInput = String(session.pendingInput || '')
-  const clearPending = pendingInput ? '\x7f'.repeat(Math.min(pendingInput.length, 500)) : ''
+  const backspace = session.shellId === 'cmd' ? '\b' : '\x7f'
+  const clearPending = pendingInput ? backspace.repeat(Math.min(pendingInput.length, 500)) : ''
   session.pendingInput = ''
   if (!writeTerminalInput(session.id, `${clearPending}${command}\r`)) {
     session.activeRun = null
@@ -2548,8 +2713,10 @@ async function probeDesktopServer(rawUrl) {
     return { ok: false, reachable: false, url: '', error: error.message, code: 'INVALID_URL' }
   }
   let healthUrl
+  let probeHost = ''
   try {
     const parsed = new URL(normalized)
+    probeHost = parsed.hostname.toLowerCase()
     const basePath = parsed.pathname.replace(/\/chat(?:\.html)?$/i, '')
     healthUrl = new URL(`${basePath || ''}/api/health`, parsed.origin)
   } catch {
@@ -2560,7 +2727,7 @@ async function probeDesktopServer(rawUrl) {
   const timer = setTimeout(() => controller.abort(), 4500)
   timer.unref?.()
   try {
-    const response = await fetch(healthUrl, {
+    const response = await webSession().fetch(healthUrl, {
       method: 'GET',
       headers: { accept: 'application/json' },
       signal: controller.signal,
@@ -2621,16 +2788,63 @@ async function probeDesktopServer(rawUrl) {
     }
   } catch (error) {
     const code = String(error?.cause?.code || error?.code || '')
+    const failureText = [
+      error?.message,
+      error?.code,
+      error?.cause?.message,
+      error?.cause?.code,
+    ].filter(Boolean).join(' ')
+    const certificateFailure = /ERR_CERT|CERT_|certificate|CERT_AUTHORITY/i.test(failureText)
+    const certificate = certificateFailure ? publicCertificateInfo(lastCertificateRequests.get(probeHost)) : null
     return {
       ok: false,
       reachable: false,
       url: normalized,
       latencyMs: Date.now() - startedAt,
-      error: describeConnectionFailure(error),
-      code,
+      error: certificateFailure
+        ? 'HTTPS 证书未受信任。当前电脑没有信任这个站点的证书链；可以安装内网根证书，或仅信任此站点的当前证书。'
+        : describeConnectionFailure(error),
+      code: certificateFailure ? 'CERTIFICATE' : code,
+      certificate,
     }
   } finally {
     clearTimeout(timer)
+  }
+}
+
+/**
+ * 用户确认后，只固定信任该 host 当前这张证书。
+ * 证书轮换、换域名或指纹变化都会重新失败，必须再次确认。
+ */
+async function trustServerCertificate(rawUrl) {
+  const normalized = normalizeChatUrl(rawUrl)
+  const parsed = new URL(normalized)
+  if (parsed.protocol !== 'https:') throw new Error('只有 HTTPS 地址需要信任证书')
+  const host = parsed.hostname.toLowerCase()
+  const certificate = lastCertificateRequests.get(host)
+  if (!certificate?.fingerprint) {
+    throw new Error('没有拿到这个站点的证书信息，请先点“重试连接”再信任')
+  }
+  trustedHttpsHosts[host] = {
+    fingerprint: certificate.fingerprint,
+    subjectName: certificate.subjectName,
+    issuerName: certificate.issuerName,
+    trustedAt: new Date().toISOString(),
+  }
+  writeLocalConfig({ trustedHttpsHosts, serverUrl: normalized })
+  // Chromium 会把上一次证书校验失败的结果缓存到当前网络会话里；清缓存不足以让它重新校验。
+  // 信任后重启一次客户端，让新进程按已保存的证书指纹重新建立连接。
+  setTimeout(() => {
+    app.relaunch()
+    app.exit(0)
+  }, 500)
+  return {
+    ok: true,
+    restarting: true,
+    host,
+    fingerprint: certificate.fingerprint,
+    subjectName: certificate.subjectName,
+    issuerName: certificate.issuerName,
   }
 }
 
@@ -2688,10 +2902,29 @@ function saveConfiguredChatUrl(url) {
 }
 
 let sharedBrowserSession = null
+let certificateTrustConfigured = false
+
+function configureCertificateTrust(targetSession) {
+  if (!targetSession || certificateTrustConfigured) return
+  certificateTrustConfigured = true
+  targetSession.setCertificateVerifyProc((request, callback) => {
+    const cert = certificateRequestInfo(request)
+    if (cert) lastCertificateRequests.set(cert.hostname, cert)
+    const trusted = cert?.hostname ? trustedHttpsHosts[cert.hostname] : null
+    if (trusted && cert.fingerprint && cert.fingerprint === trusted.fingerprint) {
+      callback(0)
+      return
+    }
+    // -3 表示交回 Chromium 按系统信任链判断，不在这里放宽任何其他证书。
+    callback(-3)
+  })
+}
+
 function browserPartition() {
   const owner = String(process.env.EAB_DESKTOP_OWNER || 'default').replace(/[^a-zA-Z0-9_-]/g, '_')
   return `persist:eab-web-${owner}`
 }
+
 
 /**
  * 主窗口和所有原生网页标签必须共用同一个持久会话。
@@ -2700,6 +2933,7 @@ function browserPartition() {
 function webSession() {
   if (!sharedBrowserSession) {
     sharedBrowserSession = session.fromPartition(browserPartition())
+    configureCertificateTrust(sharedBrowserSession)
     // 渲染层可能尚未拿到 desktopInfo 就开始发聊天请求；这里在主进程统一补桌面标记，
     // 保证 browser / computer / terminal 这类本机工具在真实对话里稳定可见。
     sharedBrowserSession.webRequest.onBeforeSendHeaders((details, callback) => {
@@ -4449,10 +4683,16 @@ async function loadChatPage() {
     await mainWindow.loadURL(chatUrl)
   } catch (err) {
     const message = describeConnectionFailure(err)
+    const certificateFailure = /ERR_CERT|CERT_|certificate|CERT_AUTHORITY/i.test(
+      [err?.message, err?.code, err?.cause?.message, err?.cause?.code].filter(Boolean).join(' '),
+    )
     await loadSetupPage({
       state: 'error',
       target: chatUrl,
-      message,
+      reason: certificateFailure ? 'certificate' : '',
+      message: certificateFailure
+        ? '当前电脑没有信任这个 HTTPS 站点的证书链。可以安装内网根证书，或仅信任此站点的当前证书后重试。'
+        : message,
       returnable: false,
     })
     return
@@ -4722,6 +4962,13 @@ ipcMain.handle('eab:return-to-chat', async () => {
 
 ipcMain.handle('eab:test-server', async (_event, rawUrl) => probeDesktopServer(rawUrl))
 
+ipcMain.handle('eab:trust-server', (event, rawUrl) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 连接设置页可以信任内网证书')
+  }
+  return trustServerCertificate(rawUrl)
+})
+
 ipcMain.handle('eab:get-server', () => ({ serverUrl: chatUrl, returnable: Boolean(chatUrl) }))
 
 /**
@@ -4729,6 +4976,12 @@ ipcMain.handle('eab:get-server', () => ({ serverUrl: chatUrl, returnable: Boolea
  * 返回真实绝对路径给网页；服务端只接受已存在且可写的目录。
  */
 ipcMain.handle('eab:desktop-info', () => desktopInfo())
+
+ipcMain.handle('eab:terminal-shells', () => ({
+  ok: true,
+  defaultShellId: TERMINAL_SHELL_DEFAULT,
+  shells: terminalShellOptions(),
+}))
 
 ipcMain.handle('eab:terminal-create', async (_event, options) => {
   terminalProbeStage('ipc-create')
@@ -4738,6 +4991,7 @@ ipcMain.handle('eab:terminal-create', async (_event, options) => {
     rows: options?.rows,
     conversationId: options?.conversationId,
     resumeId: options?.resumeId,
+    shellId: options?.shellId,
   })
   terminalProbeStage('ipc-create-return', { ok: result?.ok, id: result?.id, error: result?.error })
   return result
@@ -4763,8 +5017,9 @@ ipcMain.handle('eab:terminal-restart', async (_event, id) => {
   const previous = terminalSessions.get(String(id || ''))
   const cwd = previous?.cwd || ''
   const conversationId = previous?.conversationId || ''
+  const shellId = previous?.shellId || TERMINAL_SHELL_DEFAULT
   closeTerminalSession(id)
-  return createTerminalSession({ cwd, conversationId })
+  return createTerminalSession({ cwd, conversationId, shellId })
 })
 
 ipcMain.handle('eab:terminal-copy', (_event, text) => {

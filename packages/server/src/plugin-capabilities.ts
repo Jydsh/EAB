@@ -2,8 +2,8 @@
  * 插件能力声明。
  *
  * 这一层只做三件事：归一化清单里的 capabilities、给出安全的拒绝默认值、把非法声明变成
- * 可读的清单错误。它不限制执行，也不改变现有插件的运行路径；真正的文件/网络/子进程
- * 边界由后续的 worker 沙箱消费这些声明。
+ * 可读的清单错误。它不限制执行，也不改变现有插件的运行路径；声明只用于控制台展示和
+ * 访问审计。真正的文件/网络/子进程沙箱只用于桌面端本机项目命令，不用于插件工具。
  */
 export const PLUGIN_FILE_SCOPES = ['plugin', 'data', 'temp'] as const
 export type PluginFileScope = (typeof PLUGIN_FILE_SCOPES)[number]

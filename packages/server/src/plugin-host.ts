@@ -87,11 +87,11 @@ export interface PluginHostStatus {
   readonly state: 'pending' | 'active' | 'failed' | 'disposed'
   readonly pendingServices: readonly string[]
   readonly hostEntry: string | null
-  /** 清单声明的运行能力；沙箱启用后将按此收紧文件/网络/子进程边界。 */
+  /** 清单声明的运行能力；用于展示与访问审计，不决定执行权限。 */
   readonly capabilities: PluginRecord['capabilities']
-  /** R3-6a 只观测预检：能力声明映射后的真实允许根；未声明时为 null。 */
+  /** R3-6a 能力口径：声明映射后的真实根；未声明时为 null。默认只记录，不拦截。 */
   readonly policy: PluginSandboxPolicy | null
-  /** 已经发生的工具调用中，按策略本应拒绝的统计；尚未运行为 null。 */
+  /** 已经发生的工具调用中，按声明口径“本应拒绝”的统计；尚未运行为 null。 */
   readonly policyObservation: PluginSandboxPolicyObservation | null
   readonly startedAt: number | null
   readonly error: string | null
@@ -103,13 +103,13 @@ export interface PluginHostStatus {
   readonly logs: readonly string[]
   readonly llmProviders: number
   readonly llmModels: number
-  /** 插件工具执行方式：子进程隔离 / 主进程内联 / 没有 host 入口 */
+  /** 插件工具执行方式：独立 worker（仅崩溃/超时隔离）/ 主进程内联 / 没有 host 入口 */
   readonly toolExecution: 'process' | 'inline' | 'none'
   /** 该实例当前的常驻 worker 数；inline / none 时恒为 0 */
   readonly sandboxWorkers: { readonly idle: number; readonly busy: number; readonly total: number; readonly queued: number }
-  /** worker 的 OS 限额：AppContainer 文件/网络边界、Windows Job Object，或不隔离 */
+  /** 显式诊断开关下的 OS 边界；默认 none，插件继承服务账号权限 */
   readonly osSandbox: 'windows-appcontainer' | 'windows-job' | 'none'
-  /** 强制文件边界覆盖的根；未声明能力时 inherited 表示继承服务账号权限 */
+  /** 进程文件边界；默认 inherited 表示继承服务账号权限，不代表文件被限制 */
   readonly fileBoundary: 'plugin-data-temp' | 'inherited' | 'none'
   /** Windows Job Object 的进程树内存上限；非 windows-job 时为 0 */
   readonly sandboxMemoryMb: number

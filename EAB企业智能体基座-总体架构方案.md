@@ -341,7 +341,7 @@ EAB = 1 个主控进程（eabd）+ N 个执行进程（eab-worker）+ 1 套 Web 
 
 **worker 生命周期**：懒启动 → 预热 → 空闲 5 分钟回收 → 崩溃重启（连续 3 次失败进入 `broken` 状态并告警，不再自动重试，等人工介入）。每个 worker 有 CPU/内存/单次调用超时/每分钟调用数四项配额。
 
-> **当前实现（2026-11-29）**：仍然没有独立的 `eab-worker` 包，长任务与后台恢复由主控进程内的 `job-queue.ts`、`agent-runtime.ts` 和运行租约承担。但插件工具的 `execute()` 已经进入常驻子进程 worker（`plugin-sandbox-runner.ts`），带崩溃/超时隔离、热重载代际、worker 池和 Windows Job Object 的进程树内存/CPU/进程数限额；插件路由、模型 adapter 和页面仍在主进程。上面“独立 worker 包 + 每插件一进程”的完整形态仍是设计目标，不能把当前实现说成完整的文件/网络沙箱。
+> **当前实现（2026-12-04）**：仍然没有独立的 `eab-worker` 包，长任务与后台恢复由主控进程内的 `job-queue.ts`、`agent-runtime.ts` 和运行租约承担。插件工具的 `execute()` 进入常驻子进程 worker（`plugin-sandbox-runner.ts`），只做崩溃、死循环、超时和并发回收；**默认不再进入 Windows AppContainer / Job Object，也不按 capabilities 拦截文件、网络或子进程**。插件路由、模型 adapter 和页面仍在主进程。真正的文件/网络 OS 沙箱只用于 `project.exec` 的桌面端本机项目命令。上面“独立 worker 包 + 每插件一进程”的完整形态仍是设计目标，不能把当前 worker 说成完整插件沙箱。
 
 ### 3.3 一次对话的端到端路径（12 步，每个模块的落点）
 
@@ -2114,7 +2114,7 @@ Checkpoint 每一步都写，不只轮末；只存游标和引用，大结果落
 
 1. §11.1 写了 `assembling / streaming / tool_pending / awaiting_approval` 的 Turn 状态机；代码里主要能看到 `agent_runs` 的 `running/suspended/succeeded/failed/cancelled`，加上 SSE 阶段。目标状态机还没有独立的 turn 状态表。
 2. `chat-runs.ts` 的运行快照是内存态。页面刷新、重连能补，进程重启后不能恢复；历史消息在库里，但“正在跑的那一回合”会丢。
-3. 插件“进程外隔离”已经覆盖工具 `execute()`（常驻 worker + Windows Job Object），但只做到进程、内存、CPU 和进程数边界；插件路由、模型 adapter、页面仍与主进程同生共死，文件/网络边界仍未完成，不能对外宣称完整插件沙箱。
+3. 插件工具的 `execute()` 已进入常驻 worker，只覆盖崩溃、死循环、超时和并发回收；**默认不做 AppContainer / Job 的文件、网络、子进程限制**。插件路由、模型 adapter、页面仍与主进程同生共死。真正用于文件/网络隔离的 OS 沙箱只在桌面端本机项目命令（`project.exec`）中启用，不能把插件 worker 对外说成完整插件沙箱。
 
 **落地顺序（单人 + AI 可执行）**：
 
@@ -2169,7 +2169,7 @@ R2 剩余边界：多实例模式仍不做启动续跑（需要跨实例协调�
 1. 成本配额（R3-1 已完成）：父回合 Token/金额、公司日额度、按模型单价估算；调用前拦截，调用后写 `usage_records`。
 2. Trace（R3-2 已完成，含控制台可视化）：`traceId` 串起 turn → model call → tool → plugin → 子 Agent，补 span 树、TTFT、p50/p95、失败分类和熔断打开次数；现有 Prometheus 指标保留。
 3. 队列优先级（R3-3 已完成）：交互回合优先于后台任务；排队中可取消；队列位置可见。
-4. 插件进程隔离 v1（工具常驻子进程 + Windows Job Object 内存限额）已落地；`project.exec` 的 Docker/bwrap 严格模式已有代码，但 Windows 当前默认 local，未做真实容器验收。两者都未完成前，控制台不能把“子进程隔离”说成完整的文件/网络 OS 沙箱。
+4. 插件工具 worker 已落地，但只做运行隔离：崩溃、死循环、超时和并发回收；默认不进入 Windows AppContainer / Job，也不按 capabilities 限制文件、网络或子进程。`project.exec` 才是桌面端本机项目命令的 OS 沙箱入口（Docker/bwrap 严格模式已有代码，Windows 当前默认 local，尚未做真实容器验收）。控制台不能把“独立 worker”说成完整插件沙箱。
 
 验收：超预算在模型调用前拦截；一条 trace 能串起父回合、模型调用、工具、插件和子 Agent；交互回合排队优先于后台任务，排队中可取消；插件工具在常驻子进程执行，工具崩溃或超时只终止子进程，热重载会回收旧 worker。
 
@@ -2239,9 +2239,9 @@ R3-3 边界：Redis 共享名额层是各实例轮询抢名额，跨实例无法
 | OS 限额（Windows Job Object） | Windows 下默认由 PowerShell 包装器创建 Job Object，把 node worker 放进 Job 后再转发 stdin/stdout/stderr。Job 设置 `PROCESS_MEMORY | JOB_MEMORY | JOB_TIME | ACTIVE_PROCESS | KILL_ON_JOB_CLOSE`（0x100\|0x200\|0x4\|0x8\|0x2000=8972）：单个 worker 及其子进程树总内存默认上限 768MB，超限时 Node 分配失败或被系统终止；整棵子树的用户态 CPU 时间默认上限 300 秒，超时后 Job 终止全部进程；活动进程数默认上限 16（含 worker 自己），插件再 fork 会被 Job 拒绝；包装器进程退出、服务被杀或正常关机时 Job 句柄关闭，整棵 worker 子树一起回收。包装器用 8KB 分块读取 stdin 并逐块 Flush，不能依赖 `Stream.CopyTo` 的缓冲，否则 `tsx` 常驻 runner 会收不到首条协议行；`Marshal.SizeOf` 传对象而不是嵌套类型名，避开 Windows PowerShell 5.1 的 C# 编译器对嵌套类型 `typeof` 的兼容问题 |
 | 自适应容量 | 新增 `plugin-sandbox-capacity.ts`：优先读 cgroup v2 `cpu.max` / `memory.max` 和 v1 `cpu.cfs_quota_us` / `memory.limit_in_bytes`，读不到再用 `os.availableParallelism()` 与 `os.totalmem()`；容器里不会被宿主机大核数误导。默认 `EAB_PLUGIN_TOOL_CAPACITY=auto`：单 worker 内存按总内存分档 512 / 768 / 1024 / 1536MB；先留 `max(1GB, 总内存 25%)` 给主服务，再与 `floor(vCPU/2)` 取小得到全局 worker 上限（1–32）；单实例上限为 `clamp(floor(全局/4), 1, 4)`；Job CPU 上限为 `clamp(vCPU×60, 300, 3600)` 秒，活动进程数为 `clamp(vCPU, 8, 64)`。本机 16 vCPU / 23.7GB 算出 8 个全局、2 个单实例、768MB、960 秒、16 进程；64 vCPU / 256GB 算出 32 个全局、4 个单实例、1536MB、3600 秒、64 进程。启动日志打印一行容量摘要，单项环境变量仍可覆盖自动值；`EAB_PLUGIN_TOOL_CAPACITY=fixed` 退回旧固定值 |
 | 状态 | `PluginHostStatus` 增加 `toolExecution: process / inline / none`、`sandboxWorkers`（含 `idle / busy / total / queued`）、`osSandbox: windows-job / none`、`sandboxMemoryMb`、`sandboxCpuSeconds`、`sandboxProcessLimit` 与 `sandboxCapacity`（`mode / vcpu / totalMemoryMb / maxWorkers / maxInstanceWorkers`）；控制台插件详情显示“工具执行：子进程隔离”，下一行显示该实例 worker 池的空闲/执行/排队数，再一行显示“OS 限额：Windows Job · 自动内存 · 自动 CPU 秒数 · 自动进程数”，tooltip 说明整个 worker 进程树受 Job 约束、超内存/CPU 会终止、进程数超限不能再 fork、并发超过单实例/全局上限会先排队、主服务退出时子树一起回收，并标出“自动容量 N vCPU / NGB”与全局/单实例 worker 上限，同时明确不是文件/网络沙箱；个人插件 `/api/my/plugins` 的 host 也返回同一组字段；Prometheus 增加 `eab_plugin_sandbox_workers{state="idle|busy|queued"}` |
-| 配置 | `EAB_PLUGIN_TOOL_SANDBOX=off` 退回主进程内联；`EAB_PLUGIN_TOOL_CAPACITY=auto` 默认按机器自动算，设为 `fixed` 退回旧固定值；`EAB_PLUGIN_TOOL_WORKER_IDLE_MS` 控制空闲回收时间，默认 30000 毫秒，设为 0 等价于每次调用后回收；`EAB_PLUGIN_TOOL_WORKER_MAX` 覆盖全局 worker 上限；`EAB_PLUGIN_TOOL_WORKER_INSTANCE_MAX` 覆盖单实例 worker 上限；`EAB_PLUGIN_TOOL_OS_SANDBOX=off` 关闭 Windows Job，退回普通子进程；`EAB_PLUGIN_TOOL_WORKER_MEMORY_MB` 覆盖 Job 内存上限；`EAB_PLUGIN_TOOL_WORKER_CPU_SECONDS` 覆盖 CPU 上限；`EAB_PLUGIN_TOOL_WORKER_PROCESS_LIMIT` 覆盖活动进程数上限；单项覆盖优先于自动值，未设置时按自动容量 |
+| 配置 | `EAB_PLUGIN_TOOL_SANDBOX=off` 退回主进程内联；`EAB_PLUGIN_TOOL_CAPACITY=auto` 默认按机器自动算，设为 `fixed` 退回旧固定值；`EAB_PLUGIN_TOOL_WORKER_IDLE_MS` 控制空闲回收时间，默认 30000 毫秒，设为 0 等价于每次调用后回收；`EAB_PLUGIN_TOOL_WORKER_MAX` 覆盖全局 worker 上限；`EAB_PLUGIN_TOOL_WORKER_INSTANCE_MAX` 覆盖单实例 worker 上限；`EAB_PLUGIN_TOOL_OS_SANDBOX` 默认不启用，普通 worker 不做 OS 文件/网络/子进程限制；只有显式设为 `appcontainer` 或 `job` 才进入诊断边界；`EAB_PLUGIN_TOOL_WORKER_MEMORY_MB` 覆盖 Job 内存上限；`EAB_PLUGIN_TOOL_WORKER_CPU_SECONDS` 覆盖 CPU 上限；`EAB_PLUGIN_TOOL_WORKER_PROCESS_LIMIT` 覆盖活动进程数上限；单项覆盖优先于自动值，未设置时按自动容量 |
 | 验证 | `pnpm typecheck` 通过；全量 `pnpm test` 277 文件 1744 条通过（569.31s），首次全量出现一次与本次改动无关的 `chat-events-bridge` 偶发失败，单独复跑 7/7 通过后全量复跑通过；`plugin-sandbox` 12 条通过：host 注册工具带子进程坐标、独立 PID 返回且子进程看不到主进程的 `EAB_TEST_SECRET`、错误回传、死循环 4 秒被父进程终止、Windows Job 128MB 上限下 400MB 分配被拒、Job 1 秒 CPU 上限终止死循环子进程、Job 4 进程上限下 8 次 fork 出现失败、Job 包装器被强杀后子进程树 PID 消失、连续两次调用同一 worker PID 且模块级计数递增（并按实例统计空闲/执行 worker）、单实例上限 1 时 3 个并发只有 1 个执行且 2 个排队、释放后按序复用同一 PID、热重载不打断执行中的调用并让旧 worker 退休、`EAB_PLUGIN_TOOL_SANDBOX=off` 退回主进程；`plugin-sandbox-capacity` 6 条通过：本机 16 vCPU/24GB 得 8/2/768MB/960s/16、服务器 64 vCPU/256GB 得 32/4/1536MB/3600s/64、4 vCPU/4GB 得 2/1/512MB、2 vCPU/2GB 仍保留 1 个 worker、单项环境变量覆盖且单实例不超过全局、`fixed` 模式退回旧固定值；`plugin-hot-reload` 2 条通过；本机真实启动日志为“自动容量：16 vCPU / 23.7GB → worker 8（实例 2）· 768MB · CPU 960s · 进程 16”；真实插件工具 `cy_api_dsh_list` 返回 200 / 911ms，host 返回 `sandboxCapacity={mode:auto,vcpu:16,totalMemoryMb:24219,maxWorkers:8,maxInstanceWorkers:2}`、`sandboxWorkers={idle:1,busy:0,total:1,queued:0}`、`osSandbox=windows-job`、`sandboxMemoryMb=768`、`sandboxCpuSeconds=960`、`sandboxProcessLimit=16`；`/metrics` 输出 `eab_plugin_sandbox_workers{state="queued"} 0`；控制台插件详情显示“worker 池 0 空闲 · 0 执行 · 0 排队 / OS 限额 Windows Job · 768 MB · CPU 960s · 16 进程” |
-| 降级 | 内存库、库文件不存在、没有 host 入口或 `EAB_PLUGIN_TOOL_SANDBOX=off` 时退回主进程内联，并把控制台状态显示为“主进程内联”；非 Windows、找不到 `powershell.exe` 或 `EAB_PLUGIN_TOOL_OS_SANDBOX=off` 时退回普通子进程，`osSandbox` 显示 `none`；子进程启动失败不会假装隔离成功 |
+| 降级 | 内存库、库文件不存在、没有 host 入口或 `EAB_PLUGIN_TOOL_SANDBOX=off` 时退回主进程内联，并把控制台状态显示为“主进程内联”；默认走普通 worker，`osSandbox` 显示 `none`；只有显式设置 `EAB_PLUGIN_TOOL_OS_SANDBOX=appcontainer/job` 才进入 OS 诊断边界；子进程启动失败不会假装隔离成功 |
 
 R3-4 边界：这是进程隔离 + Windows 的内存/CPU/进程数/生命周期限额，不是完整的 OS 文件/网络沙箱；子进程仍继承当前服务账号的磁盘和网络权限，真正的 Docker/bwrap 隔离仍属 `project.exec`。worker 并发上限和排队只在单进程内生效，队列不持久化、不跨实例共享；服务重启后排队调用直接取消，多实例部署时每个实例各自按本机/本 Pod 的 cgroup 配额计算 worker 上限。Job Object 只在 Windows 生效：它限制整个 worker 进程树的内存、用户态 CPU 时间和活动进程数，并保证父进程退出时回收子树，但不限制磁盘写入、网络出站、文件读取范围，也不阻止插件读自己的 DSH_HOME 之外的现有权限文件；Linux 侧仍需 `unshare`/容器方案。CPU 上限是 Job 内所有进程的用户态时间总和，不按单次调用重置；活动进程数上限会把超出的 `spawn` 直接拒绝（Node 可能抛 `spawn UNKNOWN`，业务代码要按错误处理）。Job 包装器依赖 Windows PowerShell 5.1 与 .NET C# `Add-Type`，便携包/安装包必须确认目标机带 `powershell.exe`；包装器多一层 PowerShell 进程，首次调用冷启动比纯 node 子进程慢（本机真实插件工具 877ms）。子进程只继承 PATH、临时目录、代理、证书等运行环境，不再继承主进程的 `EAB_GITHUB_TOKEN` 等密钥变量；插件需要的业务配置从自己的 DSH_HOME 读取。常驻 worker 保留插件模块级状态，但跨 worker、跨进程不共享；主进程路由写入的状态也不会自动带入 worker。插件热重载不保证正在执行的旧代码立刻停止：进行中的调用会拿到旧代码的结果，之后旧 worker 才退出。插件路由、模型 adapter、页面仍与主进程同生共死，插件 host 崩溃仍会影响服务。
 
@@ -2316,6 +2316,25 @@ R3-6a 的结论是“先看见，再收紧”：已声明插件在真实工具�
 | 边界 | staging 是整包复制，大插件首次启动有复制成本：`dsh-context` 16,435 文件 / 244.8MB 纯复制 9.1 秒（旧 `cpSync` 口径 22.7 秒），整包首次约 20.2 秒（含 profile 创建和 ACL），按 `instanceKey + 清单指纹` 缓存，更新后重建；staging 根跟随服务数据库目录而不是 `%TEMP%`，同一台机器上的多个服务/测试进程不会互相清扫；数据库代理个人 scope 已把聊天会话/消息/摘要和 `plugin_user_installs` 收到当前用户，`users` 去掉联系方式、登录账号、证件和密码列，但同公司同事的姓名/部门/职务仍可见，这是渠道身份 JOIN 所需；公司 scope 仍保留公司级全量读，`plugin_states / plugin_events / plugin_company_installs` 没有用户列，仍按公司暴露；未声明 `database` 的旧插件继续使用完整 13 张读面；白名单是宿主代码固定表，插件新增表需要改宿主并重新评估；只读 CTE 已支持（单个别名、嵌套别名和同名别名），CTE 里的写由 `EXPLAIN` 拒绝，schema 限定名、注释、多语句和 FROM 逗号连接仍被拒绝，SQL 关系解析仍是视图名之外的第二道检查，不是 SQLite authorizer；写只允许 `companies.settings_json`，且要求清单声明和 company id 双重校验；响应目录在 `dataRoot/.eab-db-rpc`，未声明 data 读的插件会失败；AppContainer profile 和目录 ACE 已加卸载/停用延迟清扫：后者会删 staging、删 profile，并从 `data / temp` 根撤掉该 SID ACE；启动全量清扫只覆盖 `staging/<profile>` 有目录的 profile，且新进程没有实例到 dataRoot 的映射，因此只能删 profile/staging，不保证回收启动前遗留的 data/temp ACE；外部手工创建或目录已被手工删除的 profile 不在覆盖范围；staging 仍是整包复制，大插件首次启动约 20 秒，更新版本或首次安装仍有成本；`outbound` / `any` 在 Public profile 下可出站，`private` 单独依赖 Windows 把当前网络识别为专用/域网络，Public 下会被拒绝，需要 `any` 或改网络 profile；`childProcess:false` 依赖 Job 活动进程上限，插件若在 host 启动阶段就 spawn 可能被误杀，需真实插件逐个验收；Linux `unshare` 白名单尚未实现 |
 
 R3-6b 的结论是“声明即强制，未声明不假装”：Windows 上已声明 host 插件现在具备真实的文件读写边界、网络开关（`none / outbound / private / any`），以及按公司/用户/清单三重裁剪的数据库读面；数据库不再以 ACL 例外直接交给 worker，也不再允许任意 SELECT。实例卸载/停用和服务启动会清扫不再活跃的 staging 与 AppContainer profile，staging 根跟随服务数据库目录，staging 复制改用 Windows 原生多线程 `robocopy`，`dsh-context` 纯复制从 22.7 秒降到 9.1 秒，整包首次约 20.2 秒。验证覆盖了个人会话行过滤、公司范围保留、用户 PII 列裁剪、清单读表进一步收窄、secrets/schema/CTE 写/其他写拒绝、只读 CTE 单个别名与嵌套别名、AppContainer 局域网 `any` 探针、清扫后真实 DSH 工具调用和服务级 HTTP 调用。剩余风险集中在公司 scope 仍保留全量读、同公司姓名/部门/职务仍可见、`plugin_states / plugin_events` 没有用户列、staging 首次仍需约 20 秒、启动全量清扫不保证回收没有实例映射的遗留 data/temp ACE、`private` 单档对网络 profile 的依赖和 Linux 侧；下一步应补 Linux `unshare`、做完整 host worker 压测，并评估是否把公司级读表也按资源行继续收窄。
+
+**R3-6c 沙箱职责收口（2026-12-04）**：
+
+R3-6b 的 AppContainer 是按 capabilities 自动启用的强制边界，实际运行中会在普通 Windows 账号上卡在 `icacls /grant *<AppContainer SID>:(RX)`，导致插件工具子进程 `code=1`。这不是 Agent 参数或业务接口的问题，而是执行边界放错了位置。R3-6c 明确收口：
+
+| 执行对象 | 默认边界 | 目的 |
+|---|---|---|
+| Agent 工具、技能、插件 `execute()` | 普通 worker，继承服务账号的文件、网络和子进程权限 | 让 Agent 正常执行；只保留崩溃、死循环、超时、并发回收和热重载代际 |
+| 插件 host 路由、模型 adapter、插件页面 | 主进程 | 保持现有宿主能力，不额外套权限沙箱 |
+| 桌面端本机项目整理、`project.exec` 命令 | `local`，或显式 `strict` 的 Docker / bwrap | 只在这里做文件/网络隔离，防止项目命令越界 |
+
+具体口径：
+
+- `capabilities` 继续保留，用于控制台展示和访问审计；它不再决定执行权限，也不会把插件工具推进 AppContainer / Job。
+- `pluginSandboxOsModeFor()` 默认返回 `process`。只有运维显式设置 `EAB_PLUGIN_TOOL_OS_SANDBOX=appcontainer` 或 `job` 时才进入诊断边界，常规路径不启用。
+- 控制台把“子进程隔离”改为“独立 worker”，并明确显示“继承服务权限 · 仅项目命令走 OS 沙箱”；能力预检显示“仅记录 · 不拦截”。
+- 项目命令的 `projectSandboxLaunch()` 不变：`local` 不做 OS 隔离，`strict` 必须找到 Docker/bwrap 后端，否则拒绝执行，不会降级成本地命令。
+
+验证要求：插件定向测试覆盖“声明 capabilities 仍返回 process”；真实调用 `cy_api_dsh_list` 不再出现 `icacls failed`，插件工具返回 200；项目命令定向测试继续通过，证明沙箱只留在桌面端项目路径。
 
 ### 11.9 用量与配额
 

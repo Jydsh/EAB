@@ -76,6 +76,7 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   notifyTargetReady: () => ipcRenderer.send('eab:desktop-target-ready'),
   saveServer: (url) => ipcRenderer.invoke('eab:save-server', String(url || '')),
   testServer: (url) => ipcRenderer.invoke('eab:test-server', String(url || '')),
+  trustServer: (url) => ipcRenderer.invoke('eab:trust-server', String(url || '')),
   getServer: () => ipcRenderer.invoke('eab:get-server'),
   returnToChat: () => ipcRenderer.invoke('eab:return-to-chat'),
   getDesktopInfo: () => ipcRenderer.invoke('eab:desktop-info'),
@@ -133,6 +134,7 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   diagnostics: () => ipcRenderer.invoke('eab:diagnostics'),
   openLogsDirectory: () => ipcRenderer.invoke('eab:diagnostics-open-logs'),
   exportDiagnostics: () => ipcRenderer.invoke('eab:diagnostics-export'),
+  terminalShells: () => ipcRenderer.invoke('eab:terminal-shells'),
   terminalCreate: (options) =>
     ipcRenderer.invoke('eab:terminal-create', {
       cwd: String(options?.cwd || ''),
@@ -140,6 +142,7 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       rows: Number(options?.rows) || 30,
       conversationId: String(options?.conversationId || ''),
       resumeId: String(options?.resumeId || ''),
+      shellId: String(options?.shellId || ''),
     }),
   terminalAdopt: (id, conversationId) =>
     ipcRenderer.invoke('eab:terminal-adopt', String(id || ''), String(conversationId || '')),

@@ -64,6 +64,7 @@ describe('chat stream release', () => {
 
   it('动作结束等待正文时，任务卡显示动态等待态和已等待秒数', () => {
     const source = readFileSync(new URL('../public/chat.js', import.meta.url), 'utf8')
+    const styles = readFileSync(new URL('../public/chat.css', import.meta.url), 'utf8')
     const preview = source.slice(
       source.indexOf('function runCollapsedPreview('),
       source.indexOf('function runCollapsedPreviewHtml('),
@@ -72,8 +73,8 @@ describe('chat stream release', () => {
     expect(preview).toContain("kind: 'answer-wait'")
     expect(source).toContain('data-run-wait-since')
     expect(source).toContain('currentPreview.dataset.runWaitSince = nextPreview.dataset.runWaitSince')
-    expect(source).toContain('.run-collapsed[data-run-preview-kind="answer-wait"]')
-    expect(source).toContain('data-run-live-answer')
+    expect(styles).toContain('.run-collapsed[data-run-preview-kind="answer-wait"]')
+    expect(source).toContain('data-run-collapsed-detail')
     expect(source).toContain("detail.textContent = `已等待 ${formatRunDuration(waited)}`")
   })
 

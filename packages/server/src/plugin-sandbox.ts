@@ -12,9 +12,10 @@
  * 边界：
  * - 常驻 worker 只复用同一个插件实例的 host；插件模块级状态在同一 worker 内保留，
  *   但跨 worker / 跨进程不共享。
- * - 这不是 OS 级文件/网络沙箱。子进程仍用当前服务账号的权限；Windows 上额外用
- *   Job Object 限制整个 worker 进程树的内存，并在父进程退出时连子树一起回收。
- *   真正的 Docker / bwrap 文件与网络隔离留给 project.exec。
+ * - 这是运行隔离，不是权限沙箱：默认不走 Windows AppContainer / Job Object，
+ *   插件工具继承当前服务账号的文件、网络和子进程权限，只保留崩溃、死循环、
+ *   超时和并发回收。真正的文件/网络 OS 沙箱只用于 `project.exec` 的桌面端
+ *   本机项目命令。
  * - 插件工具的路由、模型 adapter、页面仍由主进程 host 提供；本通道只隔离工具调用。
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -339,7 +340,7 @@ function createWorker(spec: PluginToolSandboxSpec): WorkerHandle {
     })
   }
   if (!appContainer && (!existsSync(RUNNER_PATH) || !existsSync(TSX_CLI_PATH))) {
-    throw new EabError(EC.UPSTREAM, '插件工具子进程 runner 不存在，无法启动隔离执行', {
+    throw new EabError(EC.UPSTREAM, '插件工具 worker runner 不存在，无法启动独立执行', {
       details: { pluginId: spec.instanceKey, sandbox: true, code: 'EAB_PLUGIN_SANDBOX_RUNNER' },
     })
   }
@@ -383,7 +384,7 @@ function createWorker(spec: PluginToolSandboxSpec): WorkerHandle {
         env: pluginWorkerEnv({
           ...baseEnv,
           ...appRun!.env,
-          EAB_JOB_CHILD_EXE: process.execPath,
+          EAB_JOB_CHILD_EXE: appRun!.env.EAB_JOB_CHILD_EXE || process.execPath,
           EAB_JOB_CHILD_ARGS: childArgs.join('\u001f'),
           EAB_JOB_MEMORY_MB: String(pluginSandboxMemoryMb()),
           EAB_JOB_CPU_SECONDS: String(pluginSandboxCpuSeconds()),

@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
-import { startPluginToolInSandbox, runPluginToolInSandbox, pluginSandboxPoolStats, pluginSandboxWorkerStats, invalidatePluginSandboxWorkers, shutdownPluginSandboxWorkers } from '../src/plugin-sandbox.js'
-import { pluginSandboxPolicyObservation } from '../src/plugin-sandbox-policy.js'
+import { startPluginToolInSandbox, runPluginToolInSandbox, pluginSandboxPoolStats, pluginSandboxWorkerStats, invalidatePluginSandboxWorkers, shutdownPluginSandboxWorkers, pluginSandboxOsMode } from '../src/plugin-sandbox.js'
+import { pluginSandboxPolicyForRecord, pluginSandboxPolicyObservation } from '../src/plugin-sandbox-policy.js'
 import { windowsJobWrapperPath, windowsPowerShellPath } from '../src/plugin-sandbox-job.js'
 import { clearPluginContributions, executePluginTool, pluginToolRegistration } from '../src/plugin-tools.js'
 import { makeContext, type HostInstance } from '../src/plugin-host.js'
@@ -91,6 +91,29 @@ function sandboxDb(root: string): string {
 }
 
 describe('插件工具子进程隔离', () => {
+  it('声明 capabilities 不会把插件工具推入 OS 沙箱', () => {
+    const fixture = fixturePlugin('export function apply() {}', {
+      declared: true,
+      network: 'any',
+      fileRead: ['data'],
+      fileWrite: ['data'],
+      childProcess: true,
+      database: { declared: false, read: [], write: [] },
+    })
+    mkdirSync(join(fixture.root, 'dsh-home'), { recursive: true })
+    const policy = pluginSandboxPolicyForRecord(fixture.record, join(fixture.root, 'dsh-home'))
+    expect(policy?.declared).toBe(true)
+    // 能力声明只用于展示和审计；默认执行仍是普通 worker，不进 AppContainer / Job。
+    const previousOsSandbox = process.env.EAB_PLUGIN_TOOL_OS_SANDBOX
+    delete process.env.EAB_PLUGIN_TOOL_OS_SANDBOX
+    try {
+      expect(pluginSandboxOsMode(policy)).toBe('process')
+    } finally {
+      if (previousOsSandbox === undefined) delete process.env.EAB_PLUGIN_TOOL_OS_SANDBOX
+      else process.env.EAB_PLUGIN_TOOL_OS_SANDBOX = previousOsSandbox
+    }
+  })
+
   it('host 注册工具时带上子进程坐标，调用会进入子进程', { timeout: 20_000 }, async () => {
     const fixture = fixturePlugin(`
       export function apply(ctx) {
@@ -363,7 +386,10 @@ describe('插件工具子进程隔离', () => {
       hostEntry: 'index.js',
     }
     const previous = process.env.EAB_PLUGIN_TOOL_WORKER_MEMORY_MB
+    const previousOsSandbox = process.env.EAB_PLUGIN_TOOL_OS_SANDBOX
     process.env.EAB_PLUGIN_TOOL_WORKER_MEMORY_MB = '128'
+    // 资源限额只在显式诊断模式下验证；默认插件工具是普通 worker，不做 Job 限制。
+    process.env.EAB_PLUGIN_TOOL_OS_SANDBOX = 'job'
     try {
       await expect(
         executePluginTool(
@@ -386,6 +412,8 @@ describe('插件工具子进程隔离', () => {
     } finally {
       if (previous === undefined) delete process.env.EAB_PLUGIN_TOOL_WORKER_MEMORY_MB
       else process.env.EAB_PLUGIN_TOOL_WORKER_MEMORY_MB = previous
+      if (previousOsSandbox === undefined) delete process.env.EAB_PLUGIN_TOOL_OS_SANDBOX
+      else process.env.EAB_PLUGIN_TOOL_OS_SANDBOX = previousOsSandbox
     }
   })
 
