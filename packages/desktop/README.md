@@ -100,6 +100,7 @@ pnpm desktop:installer
 - 多显示器与截图压缩：`status` 返回全部显示器，`screenshot` 可传 `displayId` 指定副屏；`maxDimension` 控制最长边（默认 2560，范围 960–3840），4K/超宽屏按比例缩小，模型仍按截图像素给坐标，桌面端换算 DIP；
 - 动作后观察：任意动作可带 `observe:true`，动作成功后延迟 260ms 自动截屏，结果直接附带 `screenshot` 文件；
 - 高危操作确认：默认开启，`launch` 和 `window state=close` 执行前弹 Electron 原生确认框，默认拒绝；勾选「以后不再确认」后写入 `confirmSensitive:false`；设置页可切换「每次确认 / 不确认」，界面通过 `eab:computer-control-changed` 同步；
+- 管理后台独立窗口：工作台点「更多 → 管理后台」不再替换当前窗口，主进程通过 `eab:open-console` 打开独立 `BrowserWindow`（`EAB 管理后台`、原生标题栏、默认 1360×900、最小 1024×720、单例复用、关闭后回焦工作台）；复用同一 `webSession()` 的 SSO Cookie，但**不加载工作台 preload**，后台页面拿不到 `eabDesktop`、电脑接管、终端或文件 IPC；只允许当前服务主机的 `/admin` 地址和后台同源导航，外链交系统浏览器；后台「返回对话」命中工作台 `/chat` 时拦截导航并关闭后台窗口，回到原工作台而不是在后台窗口加载网页版对话；加载失败显示「重试 / 关闭」原生提示；窗口位置尺寸独立保存在 `desktop-config.json` 的 `consoleWindow`；Web 端仍保持当前标签跳转；
 - 桌面登录态：桌面端使用 Electron 默认持久会话保存员工 Cookie，登录一次后只要登录态未过期，安装覆盖、重启、重新打开都直接进入工作台；关闭时调用 `flushStorageData()` 与 `cookies.flushStore()` 落盘，卸载时默认保留 `%APPDATA%\EAB`；
 - 深链：安装器注册 `eab://`，支持 `eab://open?session=<id>&message=<id>`；单实例、`open-url` 和启动参数都走同一解析；渲染层完成会话/标签恢复后发 `desktop-target-ready`，主进程再投递，冷启动不会被恢复流程覆盖；
 - 崩溃与日志：本地 `crashReporter`（不上传）、`%APPDATA%\EAB\logs\main.log` 5MB 轮转、`%APPDATA%\EAB\CrashDumps`；设置页可打开日志目录、导出脱敏诊断 JSON（版本、连接、运行态、偏好、日志尾部、崩溃列表）；
@@ -124,6 +125,7 @@ pnpm desktop:installer
 - 桌面首次启动仍需登录；登录成功后由 Electron 默认持久会话保存 Cookie，后续启动、覆盖安装和进程重启都复用该登录态，不再提供桌面免登录码。
 - 本机 HTML 预览只覆盖静态 HTML 与同项目相对资源，不内置开发服务器、热更新或 `npm run dev`；需要框架开发服务器时，先在项目终端启动，再用普通 `http://localhost` 标签页打开。
 - 电脑接管当前只实现 Windows；UAC 安全桌面、以管理员权限运行的窗口不会被普通权限的 helper 操作，需要用户先手动处理提权。删除文件、改系统设置、安装软件、支付、账号登录等敏感动作暂无逐次二次确认，授权边界依赖本机开关。
+- 管理后台窗口使用 Windows 原生标题栏，不套用工作台的品牌自绘标题栏；标题固定为 `EAB 管理后台`，窗口会在任务栏单独出现。原生标题栏的 Snap Layouts 行为随 Windows 版本，当前不做自定义 hover 热区。
 - 安装包未做代码签名；更新安装阶段会触发一次 UAC；崩溃报告只落本地，不上传。
 - Windows 自绘标题栏尚未接入原生 Snap Layout 悬停热区，最大化按钮悬停不会弹出贴边布局选择；拖拽贴边、缩放、双击和系统阴影已可用。当前测试机为 Windows 10 1909，Snap Layouts 是 Windows 11 能力，无法在本机验证；Windows 11 需要原生窗口过程 hook 或改用系统标题栏覆盖层。
 - 暂无 macOS / Linux 构建；当前只发布 Windows x64 安装包。macOS 继续使用系统原生标题栏。

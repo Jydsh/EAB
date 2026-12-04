@@ -2720,11 +2720,28 @@ function endBoot(text) {
 let consoleEntryTarget = '/admin'
 let consoleEntryBusy = false
 
+/** 记录进入后台前的工作台地址，后台“返回对话”按原协议、域名和端口回来。 */
+function chatReturnHref() {
+  try {
+    const current = new URL(location.href)
+    if (current.pathname !== '/chat' && !current.pathname.startsWith('/chat/')) return ''
+    // 只带回工作台路径和 company，不把其它查询参数带进后台地址。
+    const target = new URL(current.pathname, current.origin)
+    const company = new URLSearchParams(location.search).get('company')
+    if (company) target.searchParams.set('company', company)
+    return target.toString()
+  } catch {
+    return ''
+  }
+}
+
 function consoleEntryHref(href) {
   const target = new URL(href || '/admin', location.href)
   const company = new URLSearchParams(location.search).get('company')
   if (company) target.searchParams.set('company', company)
   target.searchParams.set('from', 'chat')
+  const returnTo = chatReturnHref()
+  if (returnTo) target.searchParams.set('returnTo', returnTo)
   return target.toString()
 }
 
@@ -2743,7 +2760,14 @@ async function openConsoleEntry() {
       method: 'POST',
       headers: { 'x-eab-console-entry': '1' },
     })
-    location.href = consoleEntryHref(session?.href || consoleEntryTarget)
+    const href = consoleEntryHref(session?.href || consoleEntryTarget)
+    // 桌面端保留工作台窗口，管理后台在独立原生窗口打开；网页端仍当前标签跳转。
+    if (typeof window.eabDesktop?.openConsole === 'function') {
+      const opened = await window.eabDesktop.openConsole(href)
+      if (opened?.ok === false) throw new Error(opened?.error || '打开管理后台窗口失败')
+      return
+    }
+    location.href = href
   } catch (err) {
     banner(err?.message || '进入管理后台失败，请稍后重试', 'bad')
     if (err?.status === 403) void refreshConsoleEntry()

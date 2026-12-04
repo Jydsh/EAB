@@ -28,6 +28,7 @@ import {
 } from '../console-auth.js'
 import { effectiveNetwork } from '../network-settings.js'
 import { createConsoleMemberSession, readConsoleMemberSession } from '../console-member-session.js'
+import { requestIsSecure } from '../security-headers.js'
 import {
   canConfigureMemberConsoleAccess,
   consoleActionParentPages,
@@ -215,6 +216,20 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
    * 对话页和后台分端口部署，入口必须使用后台端口；只换相对 /admin 会落到对话端口。
    */
   function consoleEntryHref(req: FastifyRequest): string {
+    // 同源 /admin 反代时，公网入口由部署配置决定，不能再按当前请求 host + 内部端口拼。
+    if (deps.config.adminPublicUrl) return deps.config.adminPublicUrl
+    // 没配显式入口时，只要反代声明了 HTTPS 和公网 Host，就按同源 /admin 推导。
+    const forwardedHost = String(req.headers['x-forwarded-host'] ?? '').split(',')[0]?.trim()
+    if (
+      forwardedHost &&
+      requestIsSecure(req.headers as Record<string, unknown>, req.protocol)
+    ) {
+      try {
+        return `${new URL(`https://${forwardedHost}`).origin}/admin`
+      } catch {
+        /* 非法 Host 头退回下面的内部端口推导 */
+      }
+    }
     const host = String(req.headers.host ?? '127.0.0.1').split(':')[0]
     return `${req.protocol}://${host}:${deps.config.adminPort}/admin`
   }
@@ -238,7 +253,10 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
           })
         }
         const session = createSession(account, req.ip ?? '')
-        reply.header('set-cookie', [clearMemberSessionCookie(), sessionCookie(session, req.protocol === 'https')])
+        reply.header('set-cookie', [
+          clearMemberSessionCookie(),
+          sessionCookie(session, requestIsSecure(req.headers as Record<string, unknown>, req.protocol)),
+        ])
         return ok({ kind: 'platform', user: session.user, redirect: '/admin' })
       }
 

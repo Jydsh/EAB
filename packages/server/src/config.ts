@@ -51,6 +51,11 @@ export interface ServerConfig {
   readonly port: number
   /** 管理控制台端口（默认 8788）；必须与员工端口不同 */
   readonly adminPort: number
+  /**
+   * 管理后台对外入口；配了反向代理的同源 /admin 时填完整地址，
+   * 例如 https://jy.eab/admin。未配置时仍按 host + adminPort 推导。
+   */
+  readonly adminPublicUrl?: string
   readonly dbPath: string
   /** 运行时形态；默认 local，保持单机零运维。 */
   readonly runtimeProfile: RuntimeProfile
@@ -396,6 +401,19 @@ function normalizeBaseUrl(raw: string | undefined, name: string): string {
   return `${url.origin}${url.pathname}`.replace(/\/+$/, '')
 }
 
+/** 管理后台对外入口只接受站点根或 /admin，避免把任意路径带进登录跳转。 */
+function normalizeAdminPublicUrl(raw: string | undefined): string {
+  const base = normalizeBaseUrl(raw, 'EAB_ADMIN_PUBLIC_URL')
+  if (!base) return ''
+  const url = new URL(base)
+  if (url.pathname !== '/' && url.pathname !== '/admin') {
+    throw new EabError(EC.VALIDATION, 'EAB_ADMIN_PUBLIC_URL 只能填站点根或 /admin', {
+      hint: '例如 https://jy.eab 或 https://jy.eab/admin',
+    })
+  }
+  return `${url.origin}/admin`
+}
+
 function readObjectStorageConfig(env: NodeJS.ProcessEnv): ObjectStorageConfig | undefined {
   const endpoint = normalizeBaseUrl(env.EAB_S3_ENDPOINT, 'EAB_S3_ENDPOINT')
   if (!endpoint) return undefined
@@ -449,6 +467,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       hint: '例如员工 8787、管理 8788',
     })
   }
+  const adminPublicUrl = normalizeAdminPublicUrl(env.EAB_ADMIN_PUBLIC_URL)
 
   const host = (env.EAB_HOST ?? settings.host ?? '127.0.0.1').trim()
   if (!host || /\s/.test(host)) {
@@ -511,6 +530,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     host,
     port,
     adminPort,
+    ...(adminPublicUrl ? { adminPublicUrl } : {}),
     dbPath: env.EAB_DB ?? DEFAULT_DB_PATH,
     runtimeProfile,
     serverRole: roleRaw,

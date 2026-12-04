@@ -26887,8 +26887,32 @@ async function logoutConsole() {
   location.replace('/admin')
 }
 
+function chatReturnTarget(raw) {
+  if (!raw) return null
+  try {
+    const target = new URL(raw)
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return null
+    if (target.pathname !== '/chat' && !target.pathname.startsWith('/chat/')) return null
+    // 只允许回到当前后台域名，或进入后台前对话页的域名，避免 returnTo 变成站外跳转。
+    const allowedHosts = new Set([location.hostname])
+    try {
+      const ref = new URL(document.referrer)
+      if (ref.pathname === '/chat' || ref.pathname.startsWith('/chat/')) allowedHosts.add(ref.hostname)
+    } catch {
+      /* 没有 referrer 时只信任当前后台域名 */
+    }
+    if (!allowedHosts.has(target.hostname)) return null
+    // 后台已经是 HTTPS 时不允许把用户降级回 HTTP。
+    if (location.protocol === 'https:' && target.protocol !== 'https:') return null
+    return target
+  } catch {
+    return null
+  }
+}
+
 function cameFromChatPage() {
-  if (new URLSearchParams(location.search).get('from') === 'chat') return true
+  const params = new URLSearchParams(location.search)
+  if (params.get('from') === 'chat' || chatReturnTarget(params.get('returnTo'))) return true
   try {
     const ref = new URL(document.referrer)
     return ref.pathname === '/chat' || ref.pathname.startsWith('/chat/')
@@ -26898,13 +26922,26 @@ function cameFromChatPage() {
 }
 
 function chatPageUrl() {
+  const company = state.company || urlCompany
+  const params = new URLSearchParams(location.search)
+  // 优先回到进入后台前记录的原始工作台地址，保留 https 和域名端口。
+  const explicit = chatReturnTarget(params.get('returnTo'))
+  if (explicit) {
+    if (!explicit.searchParams.get('company') && company) explicit.searchParams.set('company', company)
+    return explicit.toString()
+  }
+  // 旧入口没带 returnTo 时，用进入后台前的对话页 referrer 兜底。
+  const fromReferrer = chatReturnTarget(document.referrer)
+  if (fromReferrer) {
+    if (!fromReferrer.searchParams.get('company') && company) fromReferrer.searchParams.set('company', company)
+    return fromReferrer.toString()
+  }
   const target = new URL('/chat', location.href)
   const chatPort = Number(state.chatPort)
   if (Number.isInteger(chatPort) && chatPort > 0) {
     const currentPort = Number(target.port || (target.protocol === 'https:' ? 443 : 80))
     if (chatPort !== currentPort) target.port = String(chatPort)
   }
-  const company = state.company || urlCompany
   if (company) target.searchParams.set('company', company)
   return target.toString()
 }

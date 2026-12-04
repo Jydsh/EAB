@@ -36,6 +36,7 @@ services:
       EAB_HOST: 0.0.0.0
       EAB_PORT: "8787"
       EAB_ADMIN_PORT: "8788"
+      EAB_ADMIN_PUBLIC_URL: ${EAB_ADMIN_PUBLIC_URL:-}
       EAB_COMPANY_ID: ${EAB_COMPANY_ID:-c1}
       EAB_MULTI_INSTANCE: "1"
       EAB_SERVER_ROLE: api
@@ -83,6 +84,7 @@ services:
       EAB_HOST: 0.0.0.0
       EAB_PORT: "8787"
       EAB_ADMIN_PORT: "8788"
+      EAB_ADMIN_PUBLIC_URL: ${EAB_ADMIN_PUBLIC_URL:-}
       EAB_COMPANY_ID: ${EAB_COMPANY_ID:-c1}
       EAB_MULTI_INSTANCE: "1"
       EAB_SERVER_ROLE: worker

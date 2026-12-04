@@ -27,7 +27,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-function makeApp() {
+function makeApp(overrides: Partial<ServerConfig> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'eab-console-member-'))
   dirs.push(dir)
   const db = openDatabase({ path: ':memory:' })
@@ -62,6 +62,7 @@ function makeApp() {
     agentWorkerIdleMs: 60_000,
     agentMaxWorkers: 10,
     agentMaxWorkersFromEnv: true,
+    ...overrides,
   } as ServerConfig
   const deps = { db, config, companyId: 'c1', migrations: [], consoleToken: 'test-console-token' } as ServerDeps
   const app = buildApp(deps, 'console')
@@ -135,6 +136,71 @@ describe('console member access', () => {
     expect(body.kind).toBe('member')
     expect(body.id).toBe('u1')
     expect(body.allowedPages).toEqual(['overview'])
+  })
+
+  it('uses the configured public admin URL for the chat entry', async () => {
+    const { app, db } = makeApp({ adminPublicUrl: 'https://jy.eab/admin' })
+    saveConsolePagePermissions(db, 'c1', 'u1', [{ page: 'overview', canView: true }], 'test')
+    const employee = createEmployeeSession(db, 'u1', {
+      headers: { 'user-agent': 'test' },
+      ip: '127.0.0.1',
+    } as never)
+    const entry = await app.inject({
+      method: 'GET',
+      url: '/api/me/console-entry',
+      headers: { cookie: `eab_session=${employee.cookie}` },
+    })
+    expect(entry.statusCode).toBe(200)
+    expect(JSON.parse(entry.body).data.href).toBe('https://jy.eab/admin')
+  })
+
+  it('defaults the chat entry to same-origin /admin behind an HTTPS proxy', async () => {
+    const { app, db } = makeApp()
+    saveConsolePagePermissions(db, 'c1', 'u1', [{ page: 'overview', canView: true }], 'test')
+    const employee = createEmployeeSession(db, 'u1', {
+      headers: { 'user-agent': 'test' },
+      ip: '127.0.0.1',
+    } as never)
+    const entry = await app.inject({
+      method: 'GET',
+      url: '/api/me/console-entry',
+      headers: {
+        cookie: `eab_session=${employee.cookie}`,
+        'x-forwarded-proto': 'https',
+        'x-forwarded-host': 'jy.eab',
+        'x-forwarded-port': '443',
+      },
+    })
+    expect(entry.statusCode).toBe(200)
+    expect(JSON.parse(entry.body).data.href).toBe('https://jy.eab/admin')
+  })
+
+  it('marks the console session cookie Secure behind an HTTPS reverse proxy', async () => {
+    const { app, db } = makeApp()
+    saveConsolePagePermissions(db, 'c1', 'u1', [{ page: 'overview', canView: true }], 'test')
+    const employee = createEmployeeSession(db, 'u1', {
+      headers: { 'user-agent': 'test' },
+      ip: '127.0.0.1',
+    } as never)
+    const sso = await app.inject({
+      method: 'POST',
+      url: '/api/me/console-entry/session',
+      headers: {
+        cookie: `eab_session=${employee.cookie}`,
+        'x-eab-console-entry': '1',
+        'x-forwarded-proto': 'https',
+        'x-forwarded-host': 'jy.eab',
+      },
+    })
+    expect(sso.statusCode).toBe(200)
+    const setCookie = Array.isArray(sso.headers['set-cookie'])
+      ? sso.headers['set-cookie'].map(String)
+      : [String(sso.headers['set-cookie'] ?? '')]
+    expect(
+      setCookie.some(
+        (item) => item.startsWith('eab_console_member_sid=') && item.includes('; Secure'),
+      ),
+    ).toBe(true)
   })
 
   it('hides and rejects the chat console entry when the member has no page permission', async () => {

@@ -6978,6 +6978,16 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 - 实测：同一会话继续“打开百度然后在百度搜索框中搜索今日新闻”，Agent 用 `computer` 打开开始菜单、输入 `edge`、截图并继续启动浏览器，说明连续多步桌面接管可用。
 - 回归：`capability-route.test.ts` 新增电脑接管路由用例；`pnpm typecheck` 通过。
 
+#### 23.3.7.71 桌面端管理后台独立窗口（2026-12-04）
+
+- 原问题：工作台「更多 → 管理后台」由 `chat.js` 直接 `location.href` 跳到 8788，主窗口是无边框自绘标题栏，跳转后失去拖拽、最小化、最大化和关闭，也没有返回工作台路径。
+- 入口：`chat.js openConsoleEntry()` 完成 `/api/me/console-entry/session` 后，桌面端优先调用 `window.eabDesktop.openConsole(href)`；Web 端仍当前标签跳转。`chat.html` 的 `chat.js` 资源版本更新为 `20261204return1`。
+- 主进程：新增 `createConsoleWindow()` 与 `eab:open-console` IPC，只接受工作台 `webContents`；独立 `BrowserWindow` 使用原生 `frame:true`、标题 `EAB 管理后台`、默认 1360×900、最小 1024×720、单例复用；关闭后回焦工作台，退出时统一销毁。
+- 会话与隔离：后台窗口复用 `webSession()` 的 SSO Cookie，但不加载工作台 `preload.cjs`，因此没有 `eabDesktop`，拿不到电脑接管、终端、文件 IPC；`contextIsolation`、`sandbox` 开启，`nodeIntegration` 关闭。
+- 导航边界：只允许当前服务主机的 `/admin` 路径与后台同源导航；外链交系统浏览器；`file://`、`javascript:`、`data:` 等被 `will-navigate` / `will-redirect` 拦截；`window.open` 一律 deny。后台「返回对话」指向工作台同源 `/chat` 时，不加载网页版对话，而是关闭后台窗口并回焦原工作台。
+- 恢复：`did-fail-load` 主框架失败弹「重试 / 关闭」原生对话框；提示框不以失败窗口为模态父窗口，避免 Windows 把已拒绝的导航 Promise 抛给 `showMessageBox` 并自动确认；点击「重试」再次失败会重新提示，点击「关闭」关闭后台窗口并保留工作台。窗口几何独立写入 `desktop-config.json` 的 `consoleWindow`，恢复时按当前显示器工作区夹紧。
+- 实测：源码与打包版点击入口后同时存在 `EAB 工作台` 与 `EAB 管理后台`，工作台 URL 不变；原生标题为 `EAB 管理后台`；后台窗口 `window.eabDesktop === undefined`；关闭后台只剩工作台；重复点击窗口数保持 2；账号菜单「返回对话」点击后回到原工作台、没有打开网页版对话；跳转 `file:///C:/Windows/win.ini` 被拦截；`consoleWindow` 状态已落盘；8799 不可达时「重试 / 关闭」两个分支均按预期执行。
+- 待验收：https 外链系统浏览器、纯 Web 端当前标签跳转、安装包覆盖安装。
 
 
 

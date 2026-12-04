@@ -17,6 +17,7 @@ import { resolveActor, CONSOLE_OPERATOR_ID, consoleActor, findActivePerson, acto
 import { getDocAsset, listDocAssetSummaries } from '../kb-assets.js'
 import { effectiveNetwork } from '../network-settings.js'
 import { readSecurePayload } from '../secure-login.js'
+import { requestIsSecure } from '../security-headers.js'
 import { resolveSecret, secretConfigured, storeSecret } from '../secrets.js'
 import {
   DEFAULT_COMPANY_QUOTA,
@@ -471,7 +472,10 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
 
       clearLoginFailures(guardKey)
       const session = createSession(byPassword ? username : 'service-token', req.ip ?? '')
-      reply.header('set-cookie', [clearMemberSessionCookie(), sessionCookie(session, req.protocol === 'https')])
+      reply.header('set-cookie', [
+        clearMemberSessionCookie(),
+        sessionCookie(session, requestIsSecure(req.headers as Record<string, unknown>, req.protocol)),
+      ])
       return ok({ user: session.user, expiresAt: new Date(session.expiresAt).toISOString() })
     },
   )
@@ -580,7 +584,10 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       setAdminPassword(next)
       const revoked = revokeOtherSessions(req)
       // 签名密钥已随新密码更换，旧 Cookie 全部失效；当前设备换发一张新证书继续在线。
-      reply.header('set-cookie', sessionCookie(createSession(username, req.ip ?? ''), req.protocol === 'https'))
+      reply.header('set-cookie', sessionCookie(
+        createSession(username, req.ip ?? ''),
+        requestIsSecure(req.headers as Record<string, unknown>, req.protocol),
+      ))
       appendAudit(deps.db, {
         companyId: deps.companyId,
         actorUserId: 'console-operator',

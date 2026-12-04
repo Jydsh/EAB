@@ -96,6 +96,7 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   openPath: (targetPath) => ipcRenderer.invoke('eab:open-path', String(targetPath || '')),
   revealPath: (targetPath) => ipcRenderer.invoke('eab:reveal-path', String(targetPath || '')),
   open: (url) => ipcRenderer.invoke('eab:open', String(url || '')),
+  openConsole: (href) => ipcRenderer.invoke('eab:open-console', String(href || '')),
   openLocalPreview: (projectId, relPath, sessionId) =>
     ipcRenderer.invoke('eab:open-local-preview', {
       projectId: String(projectId || ''),

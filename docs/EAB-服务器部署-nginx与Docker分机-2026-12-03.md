@@ -68,9 +68,10 @@ EAB_COMPANY_ID=c1
 EAB_PUBLIC_BIND=127.0.0.1
 EAB_PUBLIC_PORT=8787
 EAB_PUBLIC_ADMIN_PORT=8788
+EAB_ADMIN_PUBLIC_URL=https://jy.eab/admin
 ```
 
-`EAB_PUBLIC_BIND=127.0.0.1` 时，只有本机原生 nginx 能访问 8787/8788，局域网其他机器只能走 nginx 的 443。需要从测试电脑直连 8787 调试时，临时改成 `0.0.0.0` 或 `192.168.1.4`，并加防火墙限制。
+`EAB_ADMIN_PUBLIC_URL` 是管理后台对外入口。它和对话页同源时，后台 Cookie 不会跨主机；不配时服务端仍按 `host + 管理端口` 推导，容易回到 `http://...:8788/admin`。
 
 如果切 PostgreSQL，**直接复用服务器现有的 `postgres` 库和 `eab` schema**。实测 `eab` schema 已有 125 条迁移、356 个会话、195 条消息，和旧实例数据一致；新建空库会丢历史。先备份：
 

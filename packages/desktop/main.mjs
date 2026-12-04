@@ -138,6 +138,9 @@ else {
 }
 
 let mainWindow = null
+let consoleWindow = null
+let consoleWindowStateTimer = null
+let consoleFailureDialogOpen = false
 let tray = null
 let isQuitting = false
 let shutdownStarted = false
@@ -570,6 +573,250 @@ function sendWindowChromeState() {
 function mainWindowForEvent(event) {
   if (!mainWindow || mainWindow.isDestroyed()) return null
   return event?.sender === mainWindow.webContents ? mainWindow : null
+}
+
+function normalizeConsoleEntryUrl(raw) {
+  const text = String(raw || '').trim()
+  if (!text) throw new Error('管理后台地址为空')
+  const target = new URL(text)
+  if (!['http:', 'https:'].includes(target.protocol)) throw new Error('管理后台地址协议不受支持')
+  const chat = new URL(chatUrl)
+  if (target.hostname !== chat.hostname) throw new Error('管理后台地址不属于当前服务')
+  if (!/^\/admin(?:\/|$)/.test(target.pathname)) throw new Error('管理后台地址路径无效')
+  return target
+}
+
+function restoredConsoleWindowState() {
+  const raw = readLocalConfig().consoleWindow
+  const area = screen.getPrimaryDisplay().workArea
+  const defaultWidth = Math.min(1360, area.width)
+  const defaultHeight = Math.min(900, area.height)
+  const valid = raw &&
+    Number.isFinite(raw.x) && Number.isFinite(raw.y) &&
+    Number.isFinite(raw.width) && Number.isFinite(raw.height) &&
+    raw.width >= 1024 && raw.height >= 720
+  if (!valid) {
+    return {
+      bounds: {
+        x: area.x + Math.max(0, Math.round((area.width - defaultWidth) / 2)),
+        y: area.y + Math.max(0, Math.round((area.height - defaultHeight) / 2)),
+        width: defaultWidth,
+        height: defaultHeight,
+      },
+      maximized: false,
+    }
+  }
+  const candidate = {
+    x: Math.round(raw.x),
+    y: Math.round(raw.y),
+    width: Math.round(raw.width),
+    height: Math.round(raw.height),
+  }
+  const matched = screen.getDisplayMatching(candidate).workArea
+  const width = Math.min(Math.max(1024, candidate.width), matched.width)
+  const height = Math.min(Math.max(720, candidate.height), matched.height)
+  const x = Math.min(Math.max(candidate.x, matched.x), matched.x + Math.max(0, matched.width - width))
+  const y = Math.min(Math.max(candidate.y, matched.y), matched.y + Math.max(0, matched.height - height))
+  return {
+    bounds: { x, y, width, height },
+    maximized: raw.maximized === true,
+  }
+}
+
+function persistConsoleWindowStateNow() {
+  if (!consoleWindow || consoleWindow.isDestroyed()) return
+  try {
+    const bounds = consoleWindow.getNormalBounds()
+    writeLocalConfig({
+      consoleWindow: {
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.round(bounds.width),
+        height: Math.round(bounds.height),
+        maximized: consoleWindow.isMaximized(),
+      },
+    })
+  } catch (error) {
+    console.warn('[eab-desktop] persist console window state failed', error)
+  }
+}
+
+function scheduleConsoleWindowStatePersist() {
+  if (consoleWindowStateTimer) clearTimeout(consoleWindowStateTimer)
+  consoleWindowStateTimer = setTimeout(() => {
+    consoleWindowStateTimer = null
+    persistConsoleWindowStateNow()
+  }, 250)
+}
+
+function focusConsoleWindow() {
+  if (!consoleWindow || consoleWindow.isDestroyed()) return
+  if (consoleWindow.isMinimized()) consoleWindow.restore()
+  consoleWindow.show()
+  consoleWindow.focus()
+}
+
+async function promptConsoleLoadFailure(win, target, detail) {
+  if (!win || win.isDestroyed() || isQuitting) return
+  if (consoleFailureDialogOpen) return
+  consoleFailureDialogOpen = true
+  try {
+    if (!win.isVisible()) win.show()
+    win.focus()
+    // 不把失败窗口设为模态父窗口：该窗口的导航 Promise 已拒绝，
+    // Windows 下会把这个拒绝抛进 showMessageBox，导致提示框被自动确认。
+    const result = await dialog.showMessageBox({
+      type: 'error',
+      title: 'EAB 管理后台',
+      message: '管理后台连接失败',
+      detail: `${detail || '无法连接到管理后台服务。'}\n\n工作台仍可正常使用。`,
+      buttons: ['重试', '关闭'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    })
+    // 先释放对话框互斥，重试再次失败时 did-fail-load 才能继续提示，
+    // 而不是被旧对话框的 finally 吞掉。
+    consoleFailureDialogOpen = false
+    if (result.response === 0 && !win.isDestroyed() && !isQuitting) {
+      await win.loadURL(target)
+      return
+    }
+    if (!win.isDestroyed()) win.close()
+  } catch (error) {
+    console.error('[eab-desktop] console load failure dialog failed', error)
+  } finally {
+    consoleFailureDialogOpen = false
+  }
+}
+
+function isWorkbenchChatUrl(rawUrl) {
+  if (!chatUrl) return false
+  try {
+    const target = new URL(rawUrl)
+    const chat = new URL(chatUrl)
+    return (
+      target.origin === chat.origin &&
+      (target.pathname === '/chat' || target.pathname.startsWith('/chat/'))
+    )
+  } catch {
+    return false
+  }
+}
+
+function returnToWorkbenchFromConsole() {
+  if (!consoleWindow || consoleWindow.isDestroyed()) {
+    showMainWindow()
+    return
+  }
+  // 关闭后台窗口后由 closed 回调回焦工作台，避免后台窗口里再加载一份网页版对话。
+  consoleWindow.close()
+}
+
+function guardConsoleNavigation(win, event, rawUrl) {
+  let next = null
+  try {
+    next = new URL(rawUrl)
+  } catch {
+    event.preventDefault()
+    return
+  }
+  if (isWorkbenchChatUrl(next.href)) {
+    event.preventDefault()
+    returnToWorkbenchFromConsole()
+    return
+  }
+  if (next.origin === win.__eabConsoleOrigin) return
+  event.preventDefault()
+  if (/^https?:\/\//i.test(next.href)) void shell.openExternal(next.href)
+}
+
+function createConsoleWindow(rawUrl) {
+  const target = normalizeConsoleEntryUrl(rawUrl)
+  const href = target.toString()
+  if (consoleWindow && !consoleWindow.isDestroyed()) {
+    if (consoleWindow.webContents.getURL() !== href) {
+      void consoleWindow.loadURL(href).catch((error) => {
+        console.warn('[eab-desktop] reload console window failed', error)
+      })
+    }
+    focusConsoleWindow()
+    return { ok: true, reused: true }
+  }
+
+  const restored = restoredConsoleWindowState()
+  const win = new BrowserWindow({
+    ...restored.bounds,
+    minWidth: 1024,
+    minHeight: 720,
+    backgroundColor: '#f7f8fa',
+    title: 'EAB 管理后台',
+    icon: trayIconPath() || undefined,
+    show: false,
+    frame: true,
+    autoHideMenuBar: true,
+    webPreferences: {
+      // 管理后台与工作台共用 Cookie 会话，但不加载工作台 preload，
+      // 因此拿不到电脑接管、终端、文件等本机 IPC。
+      session: webSession(),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  })
+  consoleWindow = win
+  win.__eabConsoleOrigin = target.origin
+  win.__eabConsoleEntryUrl = href
+  win.setMenuBarVisibility(false)
+  // 管理后台页面自带 document.title，原生标题栏必须保持“EAB 管理后台”，
+  // 否则窗口标题会跟随页面变成“EAB 管理控制台”。
+  win.on('page-title-updated', (event) => {
+    event.preventDefault()
+    win.setTitle('EAB 管理后台')
+  })
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (isWorkbenchChatUrl(url)) {
+      returnToWorkbenchFromConsole()
+      return { action: 'deny' }
+    }
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+    return { action: 'deny' }
+  })
+  win.webContents.on('will-navigate', (event, url) => guardConsoleNavigation(win, event, url))
+  win.webContents.on('will-redirect', (event, url) => guardConsoleNavigation(win, event, url))
+  win.webContents.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
+    if (!isMainFrame || code === -3) return
+    const detail = `${description || '加载失败'}（${code}）${failedUrl ? `\n${failedUrl}` : ''}`
+    void promptConsoleLoadFailure(win, win.__eabConsoleEntryUrl, detail)
+  })
+  win.once('ready-to-show', () => {
+    if (isQuitting || win.isDestroyed()) return
+    // 加载失败时提示框已由 promptConsoleLoadFailure 弹出，避免 ready-to-show
+    // 再次抢焦点或把模态框顶掉。
+    if (consoleFailureDialogOpen) return
+    if (restored.maximized) {
+      try {
+        win.maximize()
+      } catch {
+        // 忽略不支持最大化的窗口管理器。
+      }
+    }
+    win.show()
+    win.focus()
+  })
+  for (const eventName of ['resize', 'move', 'maximize', 'unmaximize']) {
+    win.on(eventName, scheduleConsoleWindowStatePersist)
+  }
+  win.on('closed', () => {
+    persistConsoleWindowStateNow()
+    if (consoleWindow === win) consoleWindow = null
+    if (!isQuitting && mainWindow && !mainWindow.isDestroyed()) showMainWindow()
+  })
+  void win.loadURL(href).catch((error) => {
+    console.warn('[eab-desktop] load console window failed', error)
+  })
+  return { ok: true, reused: false }
 }
 
 function notifyResidentMode() {
@@ -4617,6 +4864,17 @@ ipcMain.handle('eab:update-download', async () => {
 ipcMain.handle('eab:update-apply', () => applyUpdate(updateState.installedFile))
 
 ipcMain.handle('eab:open', (_event, url) => openNativePage(url))
+ipcMain.handle('eab:open-console', (event, url) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以打开管理后台')
+  }
+  try {
+    return createConsoleWindow(url)
+  } catch (error) {
+    console.warn('[eab-desktop] open console rejected', error)
+    return { ok: false, error: error?.message || '管理后台地址无效' }
+  }
+})
 ipcMain.handle('eab:open-local-preview', async (event, payload) => {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
     throw new Error('只有 EAB 工作台可以打开项目预览')
@@ -5012,6 +5270,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true
+  if (consoleWindow && !consoleWindow.isDestroyed()) consoleWindow.destroy()
   shutdownDesktop()
 })
 

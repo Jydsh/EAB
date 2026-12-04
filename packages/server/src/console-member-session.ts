@@ -13,6 +13,7 @@ import {
   memberSessionValueFromRequest,
   type ConsoleMemberToken,
 } from './console-auth.js'
+import { requestIsSecure } from './security-headers.js'
 
 export interface ConsoleMemberSession {
   readonly id: string
@@ -41,7 +42,12 @@ export function createConsoleMemberSession(
   companyId: string,
   req: FastifyRequest,
 ): { session: ConsoleMemberSession; cookie: string } {
-  const token = createMemberSessionToken(userId, companyId, req.ip ?? '', req.protocol === 'https')
+  const token = createMemberSessionToken(
+    userId,
+    companyId,
+    req.ip ?? '',
+    requestIsSecure(req.headers as Record<string, unknown>, req.protocol),
+  )
   const now = Date.now()
   db.prepare(
     `INSERT INTO console_member_sessions

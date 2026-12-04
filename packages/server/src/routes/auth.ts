@@ -35,6 +35,7 @@ import {
   normalizeNationalId,
 } from '../national-id.js'
 import { readSecurePayload, secureLoginPublicKey } from '../secure-login.js'
+import { requestIsSecure } from '../security-headers.js'
 
 const MAX_FAILS = 5
 const LOCK_MS = 10 * 60 * 1000
@@ -61,7 +62,7 @@ function failKey(req: FastifyRequest, account: string): string {
 }
 
 function cookieHeader(req: FastifyRequest, value: string, maxAge: number): string {
-  const secure = req.protocol === 'https' ? '; Secure' : ''
+  const secure = requestIsSecure(req.headers as Record<string, unknown>, req.protocol) ? '; Secure' : ''
   return `${SESSION_COOKIE}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`
 }
 
@@ -142,6 +143,8 @@ function chatCallbackBase(req: FastifyRequest, deps: ServerDeps): string {
 
 /** 管理端扫码如果走了浏览器重定向回调（不是内嵌 SDK 回调），要把用户送回管理端口。 */
 function adminBaseUrl(req: FastifyRequest, deps: ServerDeps): string {
+  // 同源 /admin 反代时，后台回调必须回到配置的公网站点根。
+  if (deps.config.adminPublicUrl) return new URL(deps.config.adminPublicUrl).origin
   const base = new URL(publicBaseUrl(req, deps))
   const network = effectiveNetwork(deps.config)
   if (base.port && network.adminPort) base.port = String(network.adminPort)

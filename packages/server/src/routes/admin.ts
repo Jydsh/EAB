@@ -66,16 +66,22 @@ function audit(
   })
 }
 
-/** 欢迎语里的网页工作台地址：用当前控制台请求的 host，把端口换成员工端端口。 */
+/** 欢迎语里的网页工作台地址：优先用反向代理声明的公网协议和 Host。 */
 function publicChatUrl(req: FastifyRequest, deps: ServerDeps): string {
   const forwardedHost = String(req.headers['x-forwarded-host'] ?? '').split(',')[0]?.trim()
-  const rawHost = forwardedHost || String(req.headers.host ?? '').trim()
-  const hostname = rawHost.startsWith('[')
-    ? rawHost.slice(0, rawHost.indexOf(']') + 1)
-    : rawHost.split(':')[0]
-  const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim() || 'http'
-  const host = hostname && hostname !== '0.0.0.0' ? hostname : '127.0.0.1'
-  return `${proto === 'https' ? 'https' : 'http'}://${host}:${deps.config.port}/chat`
+  const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim()
+  const forwardedPort = String(req.headers['x-forwarded-port'] ?? '').split(',')[0]?.trim()
+  if (forwardedHost) {
+    const proto = forwardedProto === 'https' ? 'https' : 'http'
+    const defaultPort = proto === 'https' ? '443' : '80'
+    const hostHasPort = forwardedHost.startsWith('[')
+      ? forwardedHost.includes(']:')
+      : forwardedHost.includes(':')
+    const port = !hostHasPort && forwardedPort && forwardedPort !== defaultPort ? `:${forwardedPort}` : ''
+    return `${proto}://${forwardedHost}${port}/chat`
+  }
+  const host = String(req.headers.host ?? `127.0.0.1:${deps.config.port}`).trim()
+  return `${req.protocol}://${host}/chat`
 }
 
 /** 备份目录：优先用控制台配置的独立路径，没配则跟随数据库同级 backups。 */
