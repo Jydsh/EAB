@@ -233,7 +233,7 @@ string，且收起时不渲染 children；把预览放在面板外又会变成�
 | 思考结束 | `PUT /v1.0/card/ai/instances/update` | `INPUTTING` | 重发 `thinkingHeader`，切 `已思考 X.Xs` 并移除 shimmer |
 | 工具状态变化 | `PUT /v1.0/card/ai/instances/update` | `INPUTTING` | 重发 `toolHeader`，在 `工具调用中` / `工具` 间切换 |
 | 澄清卡更新 / 收口 | `PUT /v1.0/card/ai/instances/update` | `CONFIRMING` | 写澄清题组并停住，等待用户点击同卡续用 |
-| 用户点开面板 | `PUT /v1.0/card/ai/instances/update` | `FINISH` | 只更新 `/ui/thinkingExpanded` 或 `/ui/toolsExpanded` |
+| 用户点开面板 | `PUT /v1.0/card/ai/instances/update` | 活跃态 `INPUTTING`，已收口 `FINISH` | 只更新 `/ui/thinkingExpanded` 或 `/ui/toolsExpanded` |
 | 完成 | `PUT /v1.0/card/ai/instances/update` | `FINISH` | 更新正文 + 重发头部组件 |
 | 失败 | `PUT /v1.0/card/ai/instances/update` | `FAILED` / `ERROR`（代码按候选尝试） | 显示失败正文 |
 
@@ -262,6 +262,62 @@ string，且收起时不渲染 children；把预览放在面板外又会变成�
 流式刷新只在头部流光/澄清结构真的变化时重发对应组件；纯 token 更新只写数据路径，
 避免把正在播放的 shimmer 打断。UI 字段逐项更新，不整份下发 `/ui`，避免把用户
 刚展开的面板重新收起。
+
+## 卡片相位与「中断后同卡续写」
+
+### 相位决定 `flowStatus`
+
+2026-12-05 真机实验（7 组自检卡 A–I）得到的结论，直接决定了两处写法：
+
+| 场景 | 结果 |
+|---|---|
+| 建卡后静默 15s / 60s / 130s 再 `resume()` | 都能成功，约 1.5s 返回 200 |
+| 进程退出 18s 后另一个进程 `resume()` | 成功，续用不依赖原进程 |
+| 正常 `finish()`（FINISH）后再 `resume()` | 失败，全部 400 `param.invalid` |
+| 活跃态点开面板发 `FINISH` 后再 `resume()` | 失败，全部 400 |
+| 活跃态点开面板改发 `INPUTTING` | 200，且之后仍能继续写 |
+| 已 FINISH 的卡用 `FINISH` 改正文 | 200，正文可被覆盖一次 |
+| 已 FINISH 的卡用 `INPUTTING` | 400，拉不回活跃态 |
+
+所以：**活跃态的卡做任何“顺手发一帧”的动作都必须用 `INPUTTING`**。面板切换若用
+`FINISH`，等于把整张卡收口，后续所有流式更新都会 400，用户看到的就是一张永久
+停在“处理中”的卡。`DingTalkAICardStream` 用进程内相位表（创建/续用成功登记、
+收口/失败移除）判断当前该发哪个枚举。
+
+### 没有「撤回卡片」的开放接口
+
+按 `outTrackId` 试过 `DELETE/POST /v1.0/card/instances`、`/v1.0/card/ai/instances`
+（含 `/delete`），钉钉一律返回 `404 InvalidAction.NotFound`；A2UI 协议里的
+`deleteSurface` 只会移除画布内容，消息气泡本身还在。所以**旧卡不能真正撤回**，
+只能用已收口卡接受的 `FINISH` 更新把正文改写成说明——这就是 `overwriteAnswer`，
+也是“收回断掉的消息”的可行替代。
+
+### 恢复流程
+
+`recoverInterruptedDingTalkTurns` 在服务启动 4s 后**只跑一次**，顺序是：
+
+1. `claimChannelTurn` 抢回合（`attempts < 3`）；进程内再用 `recoveringTurnIds`
+   兜一层——恢复要跑几十秒，任何一次重扫撞上来都会让两个 stream 同时写
+   同一张卡、并多插一条用户消息；
+2. **强释放会话锁** `lock:chat-turn:<sessionId>`：上一个进程是被杀掉的，
+   它的租约会挡到 120s TTL 过期，不强删用户就先对着空白卡干等两分钟；
+3. **先接管原卡**：`resume()` 发一帧「服务重启，正在继续上一轮回答…」，
+   之后每 20s 一次心跳 `pingActive` 刷新（正文一个字都不动，不显示秒数），
+   防止卡在恢复期间被推进终态；
+4. 把接管好的 stream 通过 `options.resume.card` 交给同一轮 `runTurn`，
+   并把中断前保存的正文快照经 `options.resume.priorAnswer` 一起交回去，
+   由 `mergeResumeAnswer` 决定是接着写还是整体替换；整段回答都写回这张卡，
+   不再新建机器人消息；
+5. 接管失败（旧卡已是终态）时 `overwriteAnswer` 把旧卡改写成
+   「这一轮回复被服务重启打断，下面用一条新消息接着回答」，再新建一张卡兜底，
+   新卡第一屏就写明「接着上一轮回答」；
+6. 正常退出（SIGINT/SIGTERM）时对仍在活跃的卡发一帧 `INPUTTING`
+   「服务正在重启，稍后在本卡继续回答…」，重启后仍在同一张卡续写。
+
+恢复统计日志形如
+`中断回合恢复完成：继续 1（同卡 1 / 新卡 0） / 收口 0 / 失败 0`，
+`同卡` 为复用原卡数，`新卡` 为旧卡救不回、走了兜底新卡的数量。
+
 
 ## 流式视觉的落点
 

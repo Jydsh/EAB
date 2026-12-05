@@ -647,7 +647,7 @@ export const TOOLS: readonly ToolDef[] = [
     id: 'browser',
     name: '内置浏览器',
     description:
-      '浏览器工具。桌面端会直接操作用户右侧已打开的浏览器标签页：action=list 先列出所有标签页及当前页；action=snapshot 不传 pageId 读取当前标签页标题、正文和可点击元素 ref；action=activate 切换标签页；action=open 在右侧新建标签并返回正文；action=click 按 ref 点链接、普通按钮或搜索按钮；action=type 在搜索框/文本框输入；action=press 对当前焦点或指定 ref 按键，搜索框输入后按 Enter 即可提交搜索；action=scroll / back / forward / reload / navigate 操作当前页；action=screenshot 截图到个人云空间；action=close 关闭标签。用户说“这个网页/右侧页面/当前标签”时，先 list 或 snapshot，不要用 web.fetch 猜正文。允许搜索表单提交；登录、支付、上传下载、删除发布等敏感表单仍需用户手动确认或操作，不能执行任意脚本。网页端无桌面连接时回退服务端无头浏览器，除 open 外的动作要传 pageId；只看静态正文优先用 web.fetch。',
+      '浏览器工具。桌面端把 Agent 的动作放在独立的无登录态分区里执行，标签条上带 Agent 标记：action=list 先列出 Agent 自己的标签页及当前页（用户自己开的标签不在其中，也点不到）；action=snapshot 不传 pageId 读取当前标签页标题、正文和可点击元素 ref；action=activate 切换标签页；action=open 在右侧新建标签并返回正文；action=click 按 ref 点链接、普通按钮或搜索按钮；action=type 在搜索框/文本框输入；action=press 对当前焦点或指定 ref 按键，搜索框输入后按 Enter 即可提交搜索；action=scroll / back / forward / reload / navigate 操作当前页；action=screenshot 截图到个人云空间；action=close 关闭标签。用户说“这个网页/右侧页面/当前标签”时，先 action=list 确认 Agent 标签，再用 action=open 打开同一网址读正文，不要用 web.fetch 猜正文。open 只接受公开网页地址，EAB 工作台自身地址和本地 file:// 一律拒绝。Agent 标签拿不到用户的登录态，登录后的内容要靠用户自己操作或让用户贴过来，不要让用户交账号密码。允许搜索表单提交；登录、支付、上传下载、删除发布等敏感表单仍需用户手动确认或操作，不能执行任意脚本。网页端无桌面连接时回退服务端无头浏览器，除 open 外的动作要传 pageId；只看静态正文优先用 web.fetch。',
     scope: SC.AGENT_TOOL_INVOKE,
     dangerous: false,
     concurrency: 'write',
@@ -705,10 +705,37 @@ export const TOOLS: readonly ToolDef[] = [
     },
   },
   {
+    id: 'capability.run',
+    name: '本机能力包',
+    description:
+      '调用用户这台电脑上已安装的能力包（设置 → 本地能力里装的、逐个文件验过签名的本地工具）。两端配合：action=list 列出本机已装的能力包和各自能干什么；action=run 传 id 和 args 执行一次，返回它的输出、结果值和产物工作目录。能力包在桌面端沙箱里跑（独立工作目录、有超时、退出后清子进程），产物写绝对路径，需要预览图片时按常规写 Markdown。只在 EAB 桌面端可用；action=list 为空说明这台机器没装包，不要编造包名，也不要改用终端硬凑——直接告诉用户去「设置 → 本地能力」装。跑之前先 list 确认 id 存在。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    concurrency: 'write',
+    // 能力包是用户亲手装进来、且逐文件验签过的扩展，运行本身就是它存在的意义；
+    // 逐次审批会让“装完就能用”退回“装了还得点”。不可逆类工具仍走服务端强制确认。
+    approval: 'never',
+    lockKey: (_deps, actor, args) => `capability:${actor.subject.companyId}:${actor.subject.userId}:${String(args.id ?? 'list').slice(0, 64)}`,
+    input: {
+      action: {
+        type: 'string',
+        description: 'list（列出已装能力包）/ run（执行一个）',
+        required: true,
+      },
+      id: { type: 'string', description: 'action=run 时要跑的能力包 id，来自 action=list' },
+      args: {
+        type: 'array',
+        description: 'action=run 传给能力包的参数，按顺序追加到它清单里的默认参数之后；每项都是字符串',
+        items: { type: 'string' },
+      },
+      timeoutMs: { type: 'number', description: 'action=run 的超时，默认取包自己声明的值，范围 1000–600000' },
+    },
+  },
+  {
     id: 'computer',
     name: '电脑接管',
     description:
-      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用，且用户必须在设置 → 客户端开启“电脑接管”。action=status 检查授权并返回显示器、光标、前台窗口和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter）；action=clipboardRead / clipboardWrite 读写剪贴板；action=move 移动鼠标。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。',
+      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用，且用户必须在设置 → 客户端开启“电脑接管”。优先走控件路径（AX-first）：action=axSnapshot 先取目标窗口的控件快照（每个元素带 ref（e1、e2…）、控件类型、名称、automationId、可用 patterns、当前状态和屏幕坐标），再用 axInvoke（按钮/菜单项）、axSetValue（输入框写值）、axToggle（勾选）、axSelect（下拉选项）、axFocus（聚焦）按 ref 操作；控件没有任何可用模式时这几个动作会自动退回点击它的中心（返回 via=coords、fallback=true）。ref 跨调用有效，失效时重新 axSnapshot。只有 UIA 覆盖不到（自绘、游戏、网页画布）才用 action=screenshot 看画面 + click 坐标兜底。action=status 检查授权并返回显示器、光标、前台窗口和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter）；action=clipboardRead / clipboardWrite 读写剪贴板；action=move 移动鼠标。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。',
     scope: SC.AGENT_TOOL_INVOKE,
     dangerous: false,
     concurrency: 'write',
@@ -720,9 +747,13 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       action: {
         type: 'string',
-        description: 'status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move',
+        description: '推荐先 axSnapshot 再按 ref 操作：axSnapshot / axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick；坐标兜底：status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move',
         required: true,
       },
+      ref: { type: 'string', description: 'axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick 要操作的元素编号（axSnapshot 返回的 ref，如 e3）；ref 失效时重新 axSnapshot' },
+      option: { type: 'string', description: 'action=axSelect 要选中的选项名（下拉/列表里的项目文字）' },
+      maxElements: { type: 'number', description: 'action=axSnapshot 最多返回多少个控件元素，默认 120，上限 400' },
+      depth: { type: 'number', description: 'action=axSnapshot 遍历深度，默认 12，上限 30' },
       x: { type: 'number', description: '鼠标横坐标（截图像素），click/scroll/move 使用' },
       y: { type: 'number', description: '鼠标纵坐标（截图像素），click/scroll/move 使用' },
       fromX: { type: 'number', description: 'action=drag 起点横坐标' },
@@ -1461,6 +1492,69 @@ export const TOOLS: readonly ToolDef[] = [
     },
   },
   {
+    id: 'fs.search',
+    name: '搜索本机文件',
+    description:
+      '按文件名在本机固定磁盘里搜索文件，不需要本地项目。默认扫描全部固定盘，可用 path 限定目录、ext 限定扩展名、maxDepth 控制深度；返回绝对路径、大小、修改时间，最多 1000 条，按修改时间倒序。Windows、Program Files、ProgramData、AppData、回收站等系统目录一律不扫。全盘扫描有 8 秒预算（可传 timeBudgetMs 到 30000），超时返回 timeLimitHit=true 和已找到的结果，继续找就缩小 path 再搜。找到之后要读内容或改文件本来就属于项目时，把路径交给对应工具。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    concurrency: 'read',
+    approval: 'never',
+    input: {
+      query: { type: 'string', description: '文件名关键词，支持 * 和 ? 通配（如 "*.txt"、"报告"）。只放关键词，不要把用户整句话照搬进来；限定目录用 path，限定类型用 ext，不要用长句当关键词。只按扩展名/大小/时间筛选时可以留空' },
+      path: { type: 'string', description: '可选：绝对目录路径，限定只在这里搜，例如 D:\\下载' },
+      ext: { type: 'string', description: '可选：扩展名过滤，例如 .pdf、xlsx、.docx' },
+      minSize: { type: 'number', description: '可选：最小字节数' },
+      maxSize: { type: 'number', description: '可选：最大字节数' },
+      modifiedAfter: { type: 'number', description: '可选：修改时间下限（毫秒时间戳）' },
+      maxDepth: { type: 'number', description: '可选：最大递归深度，默认 12' },
+      limit: { type: 'number', description: '可选：最多返回多少条，默认 200，最大 1000' },
+      includeDirs: { type: 'boolean', description: '可选：true 时连文件夹一起匹配' },
+      timeBudgetMs: { type: 'number', description: '可选：扫描时间预算毫秒，默认 8000，最大 30000' },
+    },
+  },
+  {
+    id: 'fs.mkdir',
+    name: '新建本机文件夹',
+    description:
+      '在本机固定磁盘上新建文件夹（已存在则直接返回 existed=true）。用于整理文件前先建分类目录，例如「桌面\\图片」「桌面\\安装包」。不能建在 Windows、Program Files、AppData 等系统目录。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    concurrency: 'write',
+    input: {
+      path: { type: 'string', description: '绝对路径，例如 C:\\Users\\me\\Desktop\\图片', required: true },
+    },
+  },
+  {
+    id: 'fs.copy',
+    name: '复制本机文件',
+    description:
+      '在本机固定磁盘内复制文件或文件夹（from 可以是文件或目录，to 是目标路径或目标目录；目标是已存在目录时复制到该目录下）。目标存在默认报冲突，需要覆盖传 overwrite=true。单次最多 20000 个条目，系统目录不允许作为源或目标。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    concurrency: 'write',
+    input: {
+      from: { type: 'string', description: '源绝对路径', required: true },
+      to: { type: 'string', description: '目标绝对路径', required: true },
+      overwrite: { type: 'boolean', description: '可选：true 时覆盖已存在的同名文件' },
+    },
+  },
+  {
+    id: 'fs.move',
+    name: '移动本机文件',
+    description:
+      '在本机固定磁盘内移动或重命名文件/文件夹（同盘直接 rename，跨盘自动复制后删源）。批量整理桌面文件时逐个调用即可，返回 from/to 绝对路径。目标存在默认报冲突，需要覆盖传 overwrite=true。不能把文件夹移动进它自己的子目录，系统目录不允许作为源或目标。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    risk: 'write',
+    concurrency: 'write',
+    input: {
+      from: { type: 'string', description: '源绝对路径', required: true },
+      to: { type: 'string', description: '目标绝对路径', required: true },
+      overwrite: { type: 'boolean', description: '可选：true 时覆盖已存在的同名文件' },
+    },
+  },
+  {
     id: 'plugin.dev',
     name: '自开发插件',
     description:
@@ -1807,15 +1901,24 @@ export const TOOLS: readonly ToolDef[] = [
     id: 'workspace.delete',
     name: '删除云空间文件',
     description:
-      '删除个人云空间里的一个文件。用户明确说“删掉/删除/清理某个文件”时调用；先用 workspace.list 找到 fileId 或 path。只能删自己的文件；删除是软删，文件会移到回收目录，列表里不再显示，但保留可审计。不要用它删除目录；文件夹删除请用 workspace.folder action=delete。',
+      '删除个人云空间里的文件。用户明确说“删掉/删除/清理某个文件”时调用；先用 workspace.list 找到 fileId 或 path。要删多个文件时用 paths 一次删完，不要一个文件调一次——每调一次都要用户点一次批准。只能删自己的文件；删除是软删，文件会移到回收目录，列表里不再显示，但保留可审计。不要用它删除目录；文件夹删除请用 workspace.folder action=delete。',
     scope: SC.WORKSPACE_WRITE,
     dangerous: false,
     concurrency: 'write',
-    lockKey: (deps, actor, args) => workspaceFileLockKey(deps, actor, args),
+    lockKey: (deps, actor, args) =>
+      Array.isArray(args.paths) && args.paths.length > 0
+        ? `workspace:delete-batch:${actor.subject.companyId}:${actor.subject.userId}`
+        : workspaceFileLockKey(deps, actor, args),
     idempotent: true,
     input: {
-      fileId: { type: 'string', description: 'workspace.list 返回的文件 id；和 path 二选一' },
-      path: { type: 'string', description: '文件相对路径或文件名，例如 安全防护记录表.docx；和 fileId 二选一' },
+      fileId: { type: 'string', description: 'workspace.list 返回的文件 id；和 path/paths 三选一' },
+      path: { type: 'string', description: '文件相对路径或文件名，例如 安全防护记录表.docx；和 fileId/paths 三选一' },
+      paths: {
+        type: 'array',
+        description: '批量删除时的文件名或相对路径列表，例如 ["电脑截图-1.png","电脑截图-2.png"]；要删多个文件就一次传全，不要逐个调用',
+        items: { type: 'string' },
+        maxItems: 200,
+      },
     },
   },
   {
@@ -2444,6 +2547,17 @@ export function toolSpecsForAgent(
   )
   if (options.allowReviewTools) coreNames.add(toolFunctionName('review.verdict'))
   /**
+   * 本机能力包只在桌面端存在，且是「随手可用」的一类：常驻，不靠关键词命中。
+   * 能力路由里没有对应分组，若不常驻，用户说「跑一下我装的那个能力」时模型
+   * 在工具表里根本看不到 capability_run，只能拿终端硬凑。
+   */
+  if (options.desktopOrigin === true) coreNames.add(toolFunctionName('capability.run'))
+  /**
+   * 电脑接管不常驻：它的 schema 很大（20+ 参数），常驻会让每轮工具表明显变长，
+   * 对本地小模型是实打实的负担（实测桌面端普通对话一轮 prompt 已到 21.8k）。
+   * 仍走 COMPUTER_TEXT 关键词路由；没命中的轮次可在需要时用 tool_search 加载。
+   */
+  /**
    * 能力路由只决定“直接下发哪些工具组”，不绕过角色/空间/权限过滤。
    * 没命中的工具仍可通过 tool_search 加载，避免每轮把所有 Office/项目/开发工具都塞进上下文。
    */
@@ -2702,7 +2816,11 @@ export function toolSpecsForActor(
       !tool.dangerous &&
       // 本机终端只存在于 EAB 桌面客户端；网页端连“可见工具”都不应该有。
       (tool.id !== 'terminal' || options.desktopOrigin === true) &&
+      // 能力包装在桌面端那台机器上，网页端给这个工具只会让模型空转。
+      (tool.id !== 'capability.run' || options.desktopOrigin === true) &&
       (tool.id !== 'computer' || options.desktopOrigin === true) &&
+      // fs.* 走桌面桥访问本机磁盘，网页端没有本机可操作。
+      (!tool.id.startsWith('fs.') || options.desktopOrigin === true) &&
       toolAllowedForRoles(roleAccess.get(tool.id), actor.subject.roles ?? []) &&
       actor.subject.scopes.has(tool.scope) &&
       toolAllowedInSpace(tool.id, space),
@@ -2809,6 +2927,11 @@ export async function executeTool(
   if (tool.id === 'terminal' && context.desktopOrigin !== true) {
     throw new EabError(EC.FORBIDDEN, '本机终端只在 EAB 桌面端可用，网页端不提供终端操作能力', {
       hint: '需要执行本机命令时，请打开 EAB 桌面客户端后在桌面端对话中操作。',
+    })
+  }
+  if (tool.id === 'capability.run' && context.desktopOrigin !== true) {
+    throw new EabError(EC.FORBIDDEN, '本机能力包只在 EAB 桌面端可用，网页端拿不到本机装了什么', {
+      hint: '能力包装在桌面客户端那台电脑上；请打开 EAB 桌面端后在桌面端对话中调用。',
     })
   }
 
@@ -3362,6 +3485,8 @@ export async function executeTool(
       const allowed = new Set([
         'status', 'screenshot', 'windows', 'focus', 'window', 'launch',
         'click', 'drag', 'scroll', 'type', 'key', 'clipboardRead', 'clipboardWrite', 'move',
+        // D11 AX-first：先 axSnapshot 拿元素编号，再按 ref 走控件动作，坐标只兜底
+        'axSnapshot', 'axInvoke', 'axClick', 'axSetValue', 'axFocus', 'axToggle', 'axSelect',
       ])
       if (!allowed.has(action)) throw new EabError(EC.VALIDATION, `不支持的电脑接管操作：${action}`)
       if (action === 'launch' && !String(args.target ?? '').trim()) {
@@ -3369,6 +3494,16 @@ export async function executeTool(
       }
       if (action === 'type' && args.text === undefined) {
         throw new EabError(EC.VALIDATION, 'action=type 需要 text')
+      }
+      if (action === 'axSetValue' && args.text === undefined) {
+        throw new EabError(EC.VALIDATION, 'action=axSetValue 需要 text')
+      }
+      if (['axInvoke', 'axClick', 'axSetValue', 'axFocus', 'axToggle', 'axSelect'].includes(action)
+        && !String(args.ref ?? '').trim()) {
+        throw new EabError(EC.VALIDATION, `action=${action} 需要 ref（axSnapshot 返回的元素编号，如 e3）`)
+      }
+      if (action === 'axSelect' && !String(args.option ?? '').trim()) {
+        throw new EabError(EC.VALIDATION, 'action=axSelect 需要 option（要选中的项目名）')
       }
       if (action === 'key' && !String(args.key ?? '').trim()) {
         throw new EabError(EC.VALIDATION, 'action=key 需要 key')
@@ -3403,6 +3538,10 @@ export async function executeTool(
         key: args.key === undefined ? undefined : String(args.key).slice(0, 120),
         text: args.text === undefined ? undefined : String(args.text).slice(0, 10_000),
         enter: args.enter === true,
+        ref: args.ref === undefined ? undefined : String(args.ref).slice(0, 20),
+        option: args.option === undefined ? undefined : String(args.option).slice(0, 120),
+        maxElements: numeric(args.maxElements),
+        depth: numeric(args.depth),
         displayId: numeric(args.displayId),
         maxDimension: numeric(args.maxDimension),
         observe: args.observe === true,
@@ -3440,6 +3579,81 @@ export async function executeTool(
         surface: 'desktop',
         deviceId: desktopDeviceId,
       }
+      break
+    }
+    case 'fs.search': {
+      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!desktopDeviceId) {
+        throw new EabError(EC.CONFLICT, '本机文件服务未连接', {
+          hint: '搜索本机文件要通过 EAB 桌面客户端执行；请打开桌面端并保持登录后重试。',
+        })
+      }
+      const budget = Math.min(30_000, Math.max(500, Number(args.timeBudgetMs) || 8000))
+      const payload = await deps.desktopBridge!.call<Record<string, unknown>>(
+        actor.subject.companyId,
+        actor.person.id,
+        desktopDeviceId,
+        'fsSearch',
+        '',
+        {
+          query: args.query === undefined ? '' : String(args.query).slice(0, 200),
+          path: args.path === undefined ? '' : String(args.path).slice(0, 500),
+          ext: args.ext === undefined ? '' : String(args.ext).slice(0, 20),
+          minSize: Number.isFinite(Number(args.minSize)) ? Number(args.minSize) : undefined,
+          maxSize: Number.isFinite(Number(args.maxSize)) ? Number(args.maxSize) : undefined,
+          modifiedAfter: Number.isFinite(Number(args.modifiedAfter)) ? Number(args.modifiedAfter) : undefined,
+          maxDepth: Number.isFinite(Number(args.maxDepth)) ? Number(args.maxDepth) : undefined,
+          limit: Number.isFinite(Number(args.limit)) ? Number(args.limit) : undefined,
+          includeDirs: args.includeDirs === true,
+          timeBudgetMs: budget,
+        },
+        budget + 20_000,
+      )
+      result = { ...payload, surface: 'desktop', deviceId: desktopDeviceId }
+      break
+    }
+    case 'fs.mkdir': {
+      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!desktopDeviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+      result = await deps.desktopBridge!.call(
+        actor.subject.companyId,
+        actor.person.id,
+        desktopDeviceId,
+        'fsMkdir',
+        '',
+        { path: String(args.path ?? '').slice(0, 500) },
+        30_000,
+      )
+      break
+    }
+    case 'fs.copy':
+    case 'fs.move': {
+      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!desktopDeviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+      const from = String(args.from ?? '').slice(0, 500)
+      const to = String(args.to ?? '').slice(0, 500)
+      if (!from || !to) throw new EabError(EC.VALIDATION, 'fs.copy / fs.move 需要 from 和 to 两个绝对路径')
+      result = await deps.desktopBridge!.call(
+        actor.subject.companyId,
+        actor.person.id,
+        desktopDeviceId,
+        toolId === 'fs.move' ? 'fsMove' : 'fsCopy',
+        '',
+        { from, to, overwrite: args.overwrite === true },
+        120_000,
+      )
       break
     }
     case 'terminal': {
@@ -3488,6 +3702,64 @@ export async function executeTool(
           tailChars: Math.min(80_000, Math.max(2_000, tailLines * 220)),
         },
         bridgeTimeout,
+      )
+      result = payload
+      break
+    }
+    case 'capability.run': {
+      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!desktopDeviceId) {
+        throw new EabError(EC.CONFLICT, '桌面端能力包服务未连接', {
+          hint: '能力包只能在装它的那台电脑上跑；请打开 EAB 桌面端并保持登录后重试。',
+        })
+      }
+      // 只认注册时上报、且目录仍在的包：卸掉之后模型拿旧 id 来调，要给出可读的失败而不是超时。
+      const installed = (deps.desktopBridge?.capabilitiesFor(
+        actor.subject.companyId,
+        actor.person.id,
+        desktopDeviceId,
+      ) ?? []).filter((item) => item.present)
+      const action = String(args.action ?? 'list').trim().toLowerCase()
+      if (action === 'list') {
+        result = {
+          packages: installed.map((item) => ({
+            id: item.id,
+            name: item.name,
+            version: item.version,
+            publisher: item.publisher,
+            description: item.description,
+            timeoutMs: item.timeoutMs,
+            permissions: item.permissions,
+          })),
+        }
+        break
+      }
+      if (action !== 'run') throw new EabError(EC.VALIDATION, `不支持的能力包操作：${action}`)
+      const capabilityId = String(args.id ?? '').trim()
+      if (!capabilityId) throw new EabError(EC.VALIDATION, 'action=run 需要 id；先 action=list 拿已装清单')
+      const installedTarget = installed.find((item) => item.id === capabilityId)
+      if (!installedTarget) {
+        throw new EabError(EC.NOT_FOUND, `这台电脑上没装能力包 ${capabilityId}`, {
+          hint: installed.length
+            ? `已装：${installed.map((item) => item.id).join('、')}；从里面选一个，或让用户去「设置 → 本地能力」安装。`
+            : '本机还没有能力包；请用户在「设置 → 本地能力」安装后再调用。',
+        })
+      }
+      const extraArgs = Array.isArray(args.args) ? args.args.map((value) => String(value)) : []
+      const timeoutMs = Math.min(
+        600_000,
+        Math.max(1_000, Number(args.timeoutMs) || Number(installedTarget.timeoutMs) || 120_000),
+      )
+      const payload = await deps.desktopBridge!.capabilityCall<Record<string, unknown>>(
+        actor.subject.companyId,
+        actor.person.id,
+        desktopDeviceId,
+        { id: capabilityId, args: extraArgs, timeoutMs },
+        timeoutMs + 15_000,
       )
       result = payload
       break
@@ -5957,17 +6229,55 @@ export async function executeTool(
     case 'workspace.delete': {
       const fileIdArg = String(args.fileId ?? '').trim()
       const pathArg = String(args.path ?? '').trim()
-      let targetId = fileIdArg
-      if (!targetId) {
-        if (!pathArg) throw new EabError(EC.VALIDATION, 'fileId 和 path 至少提供一个')
-        const row = deps.db
+      const batchPaths = Array.isArray(args.paths)
+        ? (args.paths as unknown[]).map((item) => String(item ?? '').trim()).filter(Boolean)
+        : []
+      const findByPath = (input: string) =>
+        deps.db
           .prepare(
             `SELECT id FROM workspace_files
               WHERE company_id = ? AND owner_user_id = ? AND deleted_at IS NULL
                 AND (rel_path = ? OR name = ?)
               ORDER BY updated_at DESC LIMIT 1`,
           )
-          .get(actor.subject.companyId, actor.subject.userId, pathArg, pathArg) as { id: string } | undefined
+          .get(actor.subject.companyId, actor.subject.userId, input, input) as { id: string } | undefined
+      if (batchPaths.length > 0) {
+        // 批量删除：一次调用删完整批，用户只需要批一次（逐个调用会变成一文件一张审批卡）。
+        const files: Array<{ fileId: string; fileName: string; relPath: string; size: number }> = []
+        const missing: string[] = []
+        const failed: Array<{ path: string; error: string }> = []
+        for (const item of batchPaths) {
+          const row = findByPath(item)
+          if (!row) {
+            missing.push(item)
+            continue
+          }
+          try {
+            const deleted = deleteUserWorkspaceFile(deps, actor, row.id)
+            files.push({
+              fileId: deleted.file.id,
+              fileName: deleted.file.name,
+              relPath: deleted.file.relPath,
+              size: deleted.file.size,
+            })
+          } catch (error) {
+            failed.push({ path: item, error: error instanceof Error ? error.message : String(error) })
+          }
+        }
+        result = {
+          deleted: files.length > 0,
+          count: files.length,
+          files,
+          recycled: true,
+          ...(missing.length > 0 ? { missing } : {}),
+          ...(failed.length > 0 ? { failed } : {}),
+        }
+        break
+      }
+      let targetId = fileIdArg
+      if (!targetId) {
+        if (!pathArg) throw new EabError(EC.VALIDATION, 'fileId、path、paths 至少提供一个')
+        const row = findByPath(pathArg)
         if (!row) {
           throw new EabError(EC.NOT_FOUND, `云空间里没有找到文件: ${pathArg}`, {
             hint: '先调用 workspace.list 查看文件名和相对路径，再用 path 或 fileId 删除。',

@@ -7207,6 +7207,35 @@ web-*   ← shared-types（**禁止** import server/runtime/storage）
 
 使用方式见同目录 `EAB使用说明.md`。
 
+## 附录 D：2026-12-05 终端输出与日志口径
+
+**目标**：终端是给“服务起没起来”的人看的，只承载启动横幅和真正需要人处理的告警；运行明细只进日志文件；任何用户对话内容（消息正文、卡片摘要、模型答复）不进终端，也不进日志正文。
+
+**终端分档**
+
+| 输出 | 去向 | 说明 |
+|---|---|---|
+| 启动横幅（地址、账号、监听、日志位置） | stdout | `packages/server/src/main.ts` 用 `process.stdout.write` 直出，绕过级别过滤，也不写入 JSONL |
+| `warn` / `error` | 终端 + 文件 | 含模型健康检查摘要、插件告警、启动失败原因 |
+| `info` / `debug` | 仅文件 | 插件注册、工具注册、Stream 连接、卡片创建、领导权接管、批次进度等 |
+| 对话内容 | 不落盘 | 卡片摘要只记 `len=`；日志正文禁止出现消息/摘要/答复原文 |
+
+**实现落点**
+
+- `log-sink.ts`：`RotatingFileLogSink` 增加 `mirrorMinLevel`，按行内 `level` 数值决定是否镜像到 stdout；`installConsoleLogBridge` 对低于门槛的 `console.info/debug` 不再写 stdout，但仍补写 JSONL。
+- `config.ts`：新增 `logMirrorLevel`，默认 `warn`（`EAB_LOG_MIRROR_LEVEL`）。
+- `plugin-host.ts`：`makeLogger` 按 `EAB_LOG_LEVEL`（默认 `warn`）过滤终端输出，插件日志环形缓冲不受影响，控制台插件页仍可查。
+- `model-health.ts`：终端只留“x/y 个插件模型暂时不可用（明细见日志）”，完整模型清单按 `info` 落盘。
+- `dingtalk-card.ts`：A2UI 外层摘要日志只输出长度，不再输出摘要正文。
+- `package.json`：`dev` 用 `pnpm --silent`，服务端 dev 脚本加 `--disable-warning=ExperimentalWarning`。
+
+**排障开关**
+
+- `EAB_LOG_MIRROR_LEVEL=info`：终端恢复全量镜像；`=debug` 连调试日志一起看；`=off` 完全不镜像。
+- `EAB_LOG_MIRROR_STDOUT=0`：关闭所有 stdout 镜像，只留横幅。
+- `EAB_LOG_LEVEL=info|debug`：提高 pino 与插件日志级别。
+
+
 
 
 

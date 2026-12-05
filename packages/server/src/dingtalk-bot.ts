@@ -55,6 +55,7 @@ import {
   ensureChannelSession,
   historyOf,
   loadModelCatalogCached,
+  forceReleaseTurnLock,
   modelFailoverNotice,
   modelSupportsVision,
   releaseTurn,
@@ -883,6 +884,13 @@ export async function handleDingTalkMessage(
       cardKind?: string | null
       agentTurnId?: string | null
       priorTools?: string[]
+      /**
+       * 恢复启动时已接管好的原卡：直接用它继续写，不要再 resume 一遍，
+       * 否则会多打一帧、也拖慢第一屏。
+       */
+      card?: DingTalkAICardStream
+      /** 中断前已经推到卡片上的正文快照，恢复时先回填，再接着写。 */
+      priorAnswer?: string
     }
   } = {},
 ): Promise<DingTalkResult> {
@@ -1349,7 +1357,11 @@ export async function handleDingTalkMessage(
     const channelSecret = cfg.secret_ref ? resolveSecret(deps.config.dbPath, cfg.secret_ref) : null
     const robotCode = cfg.robot_code || cfg.app_id
     const initialRichState: DingTalkRichCardState = {
-      answer: '',
+      // 旧卡救不回来时，新卡第一屏就把“接着上一轮回答”说清楚。
+      answer:
+        options.resume && !options.resume.card
+          ? '**上一轮回复被服务重启打断，下面接着回答**'
+          : '',
       reasoning: options.resume
         ? '服务重启，正在继续上一轮回答…'
         : imageUrls.length > 0
@@ -1371,7 +1383,13 @@ export async function handleDingTalkMessage(
     ) {
       // 服务重启恢复时优先复用原卡：不新建机器人消息，直接在旧卡里继续刷新。
       const resumeCardId = String(options.resume?.cardInstanceId ?? '').trim()
-      if (resumeCardId) {
+      const heldCard = options.resume?.card
+      if (heldCard) {
+        // 恢复流程启动时已经接管并 resume 过这张卡，这里直接拿来继续写。
+        card = heldCard
+        console.info('[eab] 钉钉 A2UI 卡片已由恢复流程接管，继续写同一张卡：', resumeCardId)
+      }
+      if (resumeCardId && !card) {
         const resumeKind =
           options.resume?.cardKind || (resumeCardId.startsWith('eab_a2ui_') ? 'a2ui' : 'legacy')
         if (resumeKind === 'legacy') {
@@ -1398,9 +1416,12 @@ export async function handleDingTalkMessage(
             card = resumed
             console.info('[eab] 钉钉 A2UI 卡片已复用，继续中断的回合：', resumeCardId)
           } else {
-            await resumed.closeAfterResumeFailure(
+            // 续用失败几乎都意味着旧卡已经进了终态（FINISH/FAILED）：
+            // 真机上终态卡只接受 FINISH 更新，所以把它改写成“本轮中断”，
+            // 用户不会看到一条永远停在处理中的空白卡，下面再新建一条继续回答。
+            await resumed.overwriteAnswer(
               resumeCardId,
-              '服务重启后这一轮已转到新消息继续，请查看下方回复。',
+              '**这一轮回复被服务重启打断**\n\n下面用一条新消息接着回答。',
             )
           }
         }
@@ -1608,10 +1629,17 @@ export async function handleDingTalkMessage(
     const turnTiming = createTurnTimingTracker(turnStartedAt)
     let thinkingStartedAt = 0
     let thinkingMs = 0
+    /**
+     * 恢复路径已写出的正文（中断前已经推到卡片上的那部分）。
+     * 恢复时先把这段原样留在卡上，新生成的正文如果接着它往下写就直接增量渲染；
+     * 如果模型整段重写，就等新内容成型到七成再整体替换，避免半句闪动。
+     */
+    const priorAnswerDraft = String(options.resume?.priorAnswer ?? '')
+    const renderCardAnswer = (next: string): string => mergeResumeAnswer(priorAnswerDraft, next)
     const pushCard = () => {
       if (card) {
         card.update({
-          answer: cardState.answer,
+          answer: renderCardAnswer(cardState.answer),
           reasoning: cardState.reasoning,
           tools: toolsUsed,
           thinkingDone,
@@ -1624,23 +1652,38 @@ export async function handleDingTalkMessage(
         legacyCard.update(
           renderDingTalkProgressCard({
             ...cardState,
+            answer: renderCardAnswer(cardState.answer),
             tools: toolsUsed,
             thinkingDone,
             toolDetails,
           }),
         )
       }
+      noteTurnProgress()
     }
-    /** 只在工具状态变化时写一次进度，供进程重启后提示模型哪些工具已经执行过。 */
-    const noteTurnProgress = () => {
+    /**
+     * 只在工具状态或正文快照变化时写一次进度：
+     * - tools 供进程重启后提示模型哪些工具已经执行过；
+     * - draft 供重启恢复时先把中断前已写出的正文原样回填到同一张卡，
+     *   用户看到的就不是“半页答案被清空重写”，而是文字停住后继续长。
+     */
+    let draftSavedAt = 0
+    let draftSavedText = String(options.resume?.priorAnswer ?? '')
+    const noteTurnProgress = (force = false) => {
       if (!trackedTurnId) return
+      const now = Date.now()
+      const draft = cardState.answer.slice(0, 20_000)
+      if (!force && now - draftSavedAt < 1_500 && draft === draftSavedText) return
+      draftSavedAt = now
+      draftSavedText = draft
       setChannelTurnProgress(deps.db, trackedTurnId, {
         tools: toolDetails.map((tool) => ({
           name: tool.name,
           toolId: tool.toolId,
           status: tool.status,
         })),
-        updatedAt: Date.now(),
+        draft,
+        updatedAt: now,
       })
     }
     const modelSwitchContext: ModelSwitchContext = {
@@ -2077,6 +2120,11 @@ export async function handleDingTalkMessage(
 // ---------- 服务重启后的中断回合恢复 ----------
 
 const MAX_TURN_RECOVERY_ATTEMPTS = 3
+/**
+ * 本进程正在恢复的回合。恢复要跑几十秒，期间任何一次重扫或重启探测
+ * 都必须跳过它们，否则两个 stream 会同时写同一张卡、并多插一条用户消息。
+ */
+const recoveringTurnIds = new Set<string>()
 /** 超过 24 小时的旧回合不再重新调用模型，只把卡片收口，避免把很早以前的问题重新答一遍。 */
 const TURN_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000
 
@@ -2087,6 +2135,79 @@ function priorToolNames(turn: ChannelTurn): string[] {
     .map((tool) => String(tool?.name ?? '').trim())
     .filter((name, index, all) => Boolean(name) && all.indexOf(name) === index)
     .slice(0, 20)
+}
+
+/**
+ * 接管一张被中断的 A2UI 卡：先发一帧「正在继续」，再用心跳把它保持在活跃态。
+ *
+ * 真机结论（2026-12-05）：活跃态的卡即使静默几分钟仍可续写，
+ * 只有被推进 FINISH/FAILED 才会锁死。心跳是为了防止恢复期间用户点开面板
+ * 或旧帧残留把卡推到终态。
+ */
+async function holdInterruptedTurnCard(
+  deps: ServerDeps,
+  turn: ChannelTurn,
+  priorAnswer: string,
+): Promise<{ card: DingTalkAICardStream; stop: () => void } | null> {
+  if (turn.cardKind === 'legacy') return null
+  const cardId = String(turn.cardInstanceId ?? '').trim()
+  if (!cardId.startsWith('eab_a2ui_')) return null
+  const cfg = dingTalkConfig(deps.db, deps.companyId)
+  if (!cfg?.app_id || cfg.status !== 'bound') return null
+  const secret = cfg.secret_ref ? resolveSecret(deps.config.dbPath, cfg.secret_ref) : null
+  if (!secret) return null
+  const card = new DingTalkAICardStream(
+    cfg.app_id,
+    secret,
+    turn.externalId,
+    cfg.robot_code || cfg.app_id,
+  )
+  const state: DingTalkRichCardState = {
+    // 中断前已经写出来的正文优先原样留在卡上：用户看到的是“停住”，不是“被清空”。
+    answer: priorAnswer.trim() || '服务重启，正在继续上一轮回答…',
+    reasoning: '',
+    tools: [],
+    thinkingDone: false,
+    toolDetails: [],
+    sessionId: turn.sessionId,
+  }
+  if (!(await card.resume(cardId, state))) {
+    // 原卡已在终态：真机上它只接受 FINISH 更新，只能被改写成“中断说明”，
+    // 不能再流式续写。下面按新卡兜底，旧卡不会停在“处理中”。
+    const rewritten = await card.overwriteAnswer(
+      cardId,
+      '**这一轮回复被服务重启打断**\n\n下面用一条新消息接着回答。',
+    )
+    console.warn(
+      `[eab] 中断回合原卡无法续用，已改写为中断说明：${cardId} rewritten=${rewritten}`,
+    )
+    return null
+  }
+  const startedAt = Date.now()
+  const timer = setInterval(() => {
+    // 心跳只负责把卡留在活跃态，正文一个字都不动：
+    // 递增秒数会让用户以为在等超时，也会让“接着写”看起来像重新加载。
+    if (Date.now() - startedAt > 5 * 60_000) return
+    void card.pingActive(state.answer)
+  }, 30_000)
+  timer.unref?.()
+  return { card, stop: () => clearInterval(timer) }
+}
+
+/**
+ * 恢复时把“中断前已写出的正文”和“重跑生成的新正文”合成一版给用户看。
+ *
+ * - 新正文接着旧正文往下写（互为前缀）：直接渲染新正文，视觉上就是继续长；
+ * - 模型整段重写：等新正文成型到七成左右再整体替换，避免半句旧半句新的闪动；
+ * - 新正文还很短：先留着旧正文，卡片上不出现“清空重来”。
+ */
+export function mergeResumeAnswer(prior: string, next: string): string {
+  const draft = prior.trim()
+  if (!draft) return next
+  const current = next.trim()
+  if (!current) return prior
+  if (current.startsWith(draft) || draft.startsWith(current)) return next
+  return current.length >= Math.max(200, Math.round(draft.length * 0.7)) ? next : prior
 }
 
 /**
@@ -2123,6 +2244,10 @@ async function closeInterruptedCard(
     const card = new DingTalkAICardStream(cfg.app_id, secret, turn.externalId, robotCode)
     if (await card.resume(cardId, state)) {
       await card.finish(state, message)
+    } else {
+      // 旧卡已经在终态：真机上它只接受 FINISH 更新，只能改写成说明，
+      // 不能把“处理中”一直挂在那里。
+      await card.overwriteAnswer(cardId, `**这一轮回复被服务重启打断**\n\n${message}`)
     }
   } catch (error) {
     console.warn('[eab] 中断回合卡片收口失败：', (error as Error).message)
@@ -2145,8 +2270,8 @@ function markInterruptedEventFailed(deps: ServerDeps, turn: ChannelTurn, error: 
 export async function recoverInterruptedDingTalkTurns(
   deps: ServerDeps,
   runTurn: typeof handleDingTalkMessage = handleDingTalkMessage,
-): Promise<{ resumed: number; closed: number; failed: number }> {
-  const summary = { resumed: 0, closed: 0, failed: 0 }
+): Promise<{ resumed: number; closed: number; failed: number; sameCard: number; newCard: number }> {
+  const summary = { resumed: 0, closed: 0, failed: 0, sameCard: 0, newCard: 0 }
   // 先把升级前只留下 channel_events、没有 channel_turns 的旧中断事件补登，
   // 这样它们和 0057 之后的新回合走同一条恢复路径。
   try {
@@ -2172,6 +2297,9 @@ export async function recoverInterruptedDingTalkTurns(
   console.log(`[eab] 发现 ${turns.length} 个重启前未完成的钉钉回合，开始恢复`)
 
   for (const turn of turns) {
+    // 同一进程内不重复恢复同一轮：恢复要跑几十秒，任何一次重扫撞上来
+    // 都会让两个 stream 同时写同一张卡、并多插一条用户消息。
+    if (recoveringTurnIds.has(turn.id)) continue
     if (!claimChannelTurn(deps.db, turn.id, MAX_TURN_RECOVERY_ATTEMPTS)) {
       const current = getChannelTurn(deps.db, turn.id)
       if (current && current.status !== 'completed' && current.attempts >= MAX_TURN_RECOVERY_ATTEMPTS) {
@@ -2244,34 +2372,53 @@ export async function recoverInterruptedDingTalkTurns(
     }
 
     try {
+      recoveringTurnIds.add(turn.id)
       console.log(`[eab] 恢复中断回合 ${turn.id}（第 ${turn.attempts + 1} 次，会话 ${turn.sessionId}）`)
-      const result = await runTurn(deps, messagePayload as DingTalkMessage, {
-        dedupe: false,
-        sessionId: turn.sessionId,
-        resume: {
-          turnId: turn.id,
-          userMessageId: turn.userMessageId || '',
-          assistantMessageId: turn.assistantMessageId || turn.id,
-          cardInstanceId: turn.cardInstanceId,
-          cardKind: turn.cardKind,
-          agentTurnId: turn.agentTurnId,
-          priorTools: priorToolNames(turn),
-        },
-        // 恢复 clarify 续跑时允许续用原卡；suppressNewCard 只用于正常回调路径，
-        // 恢复路径没有外部 card，必须靠 resume.cardInstanceId 把旧卡接回来。
-        clarifyFlow: isClarifyTurn
-          ? {
-              flowId: String(clarifyEnvelope.clarifyFlow?.flowId || ''),
-              step: Math.max(1, Math.trunc(Number(clarifyEnvelope.clarifyFlow?.step) || 1)),
-              assistantMessageId: turn.assistantMessageId || turn.id,
-              suppressNewCard: false,
-            }
-          : undefined,
-      })
-      if (!result.handled) {
-        throw new Error(result.text || result.reason || '恢复后未能继续回答')
+      // 上一次进程是被杀掉退出的，它留下的会话锁不会自己释放；
+      // 不强释放就要等满 TURN_STALE_MS（120s）才可能开跑，用户会先盯着空白卡两分钟。
+      await forceReleaseTurnLock(turn.sessionId)
+      // 中断前已经推到卡片上的正文：恢复时先原样回填，再接着往下写。
+      const priorAnswer = String(
+        (turn.progress as { draft?: unknown } | null)?.draft ?? '',
+      ).slice(0, 20_000)
+      // 先接管原卡：立刻把已有正文留在卡上，之后整轮回答都写回同一张卡。
+      const held = await holdInterruptedTurnCard(deps, turn, priorAnswer)
+      if (held) summary.sameCard += 1
+      else summary.newCard += 1
+      try {
+        const result = await runTurn(deps, messagePayload as DingTalkMessage, {
+          dedupe: false,
+          sessionId: turn.sessionId,
+          resume: {
+            turnId: turn.id,
+            userMessageId: turn.userMessageId || '',
+            assistantMessageId: turn.assistantMessageId || turn.id,
+            cardInstanceId: turn.cardInstanceId,
+            cardKind: turn.cardKind,
+            agentTurnId: turn.agentTurnId,
+            priorTools: priorToolNames(turn),
+            card: held?.card,
+            priorAnswer,
+          },
+          // 恢复 clarify 续跑时允许续用原卡；suppressNewCard 只用于正常回调路径，
+          // 恢复路径没有外部 card，必须靠 resume.cardInstanceId 把旧卡接回来。
+          clarifyFlow: isClarifyTurn
+            ? {
+                flowId: String(clarifyEnvelope.clarifyFlow?.flowId || ''),
+                step: Math.max(1, Math.trunc(Number(clarifyEnvelope.clarifyFlow?.step) || 1)),
+                assistantMessageId: turn.assistantMessageId || turn.id,
+                suppressNewCard: false,
+              }
+            : undefined,
+        })
+        if (!result.handled) {
+          throw new Error(result.text || result.reason || '恢复后未能继续回答')
+        }
+        summary.resumed += 1
+      } finally {
+        held?.stop()
+        recoveringTurnIds.delete(turn.id)
       }
-      summary.resumed += 1
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       console.warn(`[eab] 中断回合恢复失败 ${turn.id}：`, message)
@@ -2283,7 +2430,8 @@ export async function recoverInterruptedDingTalkTurns(
   }
 
   console.log(
-    `[eab] 中断回合恢复完成：继续 ${summary.resumed} / 收口 ${summary.closed} / 失败 ${summary.failed}`,
+    `[eab] 中断回合恢复完成：继续 ${summary.resumed}（同卡 ${summary.sameCard} / 新卡 ${summary.newCard}）` +
+      ` / 收口 ${summary.closed} / 失败 ${summary.failed}`,
   )
   return summary
 }

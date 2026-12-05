@@ -7,9 +7,19 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { FastifyRequest } from 'fastify'
 import type { Db } from '@eab/storage'
+import { requestIsSecure } from './security-headers.js'
 
 export const SESSION_COOKIE = 'eab_session'
 const SESSION_DAYS = 7
+
+/**
+ * 拼 Set-Cookie：登录（auth.ts 自己的同名工具）与手机接力换 cookie 必须完全一致，
+ * 否则同一台手机可能拿到一份缺属性的会话，下次访问就掉登录。
+ */
+export function sessionCookieHeader(req: FastifyRequest, value: string, maxAgeSeconds: number): string {
+  const secure = requestIsSecure(req.headers as Record<string, unknown>, req.protocol) ? '; Secure' : ''
+  return `${SESSION_COOKIE}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure}`
+}
 
 function sha256(input: string): string {
   return createHash('sha256').update(input).digest('hex')

@@ -210,6 +210,10 @@ describe('skills security scanner', () => {
     expect(validateSkillToolArguments('workspace.delete', { path: 'C:\\secret.txt' }).ok).toBe(false)
     expect(validateSkillToolArguments('workspace.delete', { fileId: 'file_1', extra: 'x' }).ok).toBe(false)
     expect(validateSkillToolArguments('workspace.delete', { fileId: 'file_1' }).ok).toBe(true)
+    // 批量删除：paths 逐条走同样的穿越/绝对路径检查
+    expect(validateSkillToolArguments('workspace.delete', { paths: ['a.png', 'b.png'] }).ok).toBe(true)
+    expect(validateSkillToolArguments('workspace.delete', { paths: ['a.png', '../secret'] }).ok).toBe(false)
+    expect(validateSkillToolArguments('workspace.delete', { paths: ['C:\\secret.txt'] }).ok).toBe(false)
 
     const invalid = evaluateSkillToolCall(db, actor, 'workspace.delete', ['runtime-approval'], {
       path: '../secret',

@@ -536,6 +536,17 @@
     })()
   }
 
+  function renderPaneActions(task) {
+    const pause = q('#task-pane-pause')
+    const resume = q('#task-pane-resume')
+    const cancel = q('#task-pane-cancel')
+    if (!pause || !resume || !cancel) return
+    const status = String(task?.status || '')
+    pause.hidden = !task || !RUNNING.has(status)
+    resume.hidden = !task || !RESUMABLE.has(status)
+    cancel.hidden = !task || TERMINAL.has(status)
+  }
+
   function renderPane() {
     const pane = q('#task-pane')
     if (!pane) return
@@ -546,10 +557,14 @@
       q('#task-pane-title').textContent = '工作任务'
       q('#task-pane-status').innerHTML = ''
       q('#task-pane-body').innerHTML = ''
+      renderPaneActions(null)
       return
     }
     q('#task-pane-title').textContent = task.title || '工作任务'
     q('#task-pane-status').innerHTML = statusChip(task.status)
+    // 对话里不再挂常驻任务条（和豆包/DSH 一样，进度只出现在消息内），
+    // 暂停/继续/取消统一收到右侧任务详情里；用户主动打开才看得见。
+    renderPaneActions(task)
     for (const tab of pane.querySelectorAll('[data-task-tab]')) {
       const active = tab.dataset.taskTab === state.tab
       tab.classList.toggle('is-active', active)
@@ -897,6 +912,10 @@
     q('#task-dock-pause')?.addEventListener('click', () => taskAction('pause'))
     q('#task-dock-resume')?.addEventListener('click', () => taskAction('resume'))
     q('#task-dock-cancel')?.addEventListener('click', () => taskAction('cancel'))
+    // 右侧任务详情头部的同一组动作：任务条下线后的唯一入口。
+    q('#task-pane-pause')?.addEventListener('click', () => taskAction('pause'))
+    q('#task-pane-resume')?.addEventListener('click', () => taskAction('resume'))
+    q('#task-pane-cancel')?.addEventListener('click', () => taskAction('cancel'))
 
     q('#task-pane-tabs')?.addEventListener('click', (event) => {
       const tab = event.target.closest('[data-task-tab]')

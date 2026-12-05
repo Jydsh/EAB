@@ -44,6 +44,8 @@ import { registerWorkTaskRoutes } from './routes/work-tasks.js'
 import { registerContentRoutes } from './routes/content.js'
 import { registerLocalProjectRoutes } from './routes/local-projects.js'
 import { registerDesktopBridgeRoutes } from './routes/desktop-bridge.js'
+import { registerDesktopLeaseRoutes } from './routes/desktop-lease.js'
+import { leaseIssuerFor } from './capability-lease.js'
 import { createDesktopBridgeHub } from './desktop-bridge.js'
 import { registerConsoleRoutes } from './routes/console.js'
 import { registerConsoleDatabaseRoutes } from './routes/console-databases.js'
@@ -81,6 +83,7 @@ const CONTENT_TYPES: Record<string, string> = {
   'chat.js': 'text/javascript; charset=utf-8',
   'voice-pcm-player-worklet.js': 'text/javascript; charset=utf-8',
   'chat.css': 'text/css; charset=utf-8',
+  'm-relay.html': 'text/html; charset=utf-8',
   'plugin-host.html': 'text/html; charset=utf-8',
   'plugin-kernel.html': 'text/html; charset=utf-8',
   'dsh-runtime.js': 'text/javascript; charset=utf-8',
@@ -380,13 +383,19 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   const bridgeDeps: ServerDeps = runtimeDeps.desktopBridge
     ? runtimeDeps
     : { ...runtimeDeps, desktopBridge: createDesktopBridgeHub() }
+  // D10：桥任务也要带租约，桌面端才能把每个本地动作和 leaseId 对上
+  bridgeDeps.desktopBridge?.attachLeaseIssuer(leaseIssuerFor(deps.config.dbPath))
 
   app.addHook('onSend', async (req: FastifyRequest, reply: FastifyReply) => {
     reply.header('x-eab-version', readVersion())
     // 安全头对所有响应生效（含 SSE 与静态资源）：以前只回版本号，
     // 控制台可被第三方 iframe 套壳、也没有任何注入缓解。
     const security = buildSecurityHeaders({ secure: requestIsSecure(req.headers as Record<string, unknown>, req.protocol) })
-    for (const [name, value] of Object.entries(security)) reply.header(name, value)
+    for (const [name, value] of Object.entries(security)) {
+      // 预览通道要按自己的策略下发（sandbox 隔离），否则会被这层统一 CSP 覆盖回去。
+      if (name === 'content-security-policy' && reply.hasHeader(name)) continue
+      reply.header(name, value)
+    }
   })
 
   // 两端共用的启动层样式与控制器；只含视觉与状态机，不暴露配置或管理能力。
@@ -402,6 +411,9 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   app.get('/ui-overlay.js', async (_req, reply) => servePublic('ui-overlay.js', reply))
   app.get('/ui-overlay-lab.html', async (_req, reply) => servePublic('ui-overlay-lab.html', reply))
   app.get('/ui-overlay-lab.css', async (_req, reply) => servePublic('ui-overlay-lab.css', reply))
+  // D9 小窗形态：只是聊天页的紧凑皮肤与外壳脚本，不含任何数据接口。
+  app.get('/launcher-embed.css', async (_req, reply) => servePublic('launcher-embed.css', reply))
+  app.get('/launcher-embed.js', async (_req, reply) => servePublic('launcher-embed.js', reply))
 
   // ---- 页面 ----
   /**
@@ -413,6 +425,11 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     app.get('/index.html', async (req, reply) => toChat(req, reply))
     app.get('/chat', async (_req, reply) => servePublic('chat.html', reply))
     app.get('/chat.html', async (_req, reply) => servePublic('chat.html', reply))
+    /**
+     * 手机接力扫码页（D16）：唯一一个「不需要登录」的员工页面。
+     * 它自己带着交接码去 /api/chat/relay/claim 换 cookie，换到 cookie 再跳到 /chat。
+     */
+    app.get('/m/relay', async (_req, reply) => servePublic('m-relay.html', reply))
     app.get('/chat.js', async (_req, reply) => servePublic('chat.js', reply))
   app.get('/task-workspace.js', async (_req, reply) => servePublic('task-workspace.js', reply))
     // AudioWorklet 模块必须由同源脚本 URL 加载，不能塞进普通 JS 闭包。
@@ -529,6 +546,7 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerWorkTaskRoutes(app, bridgeDeps)
   registerLocalProjectRoutes(app, bridgeDeps)
   registerDesktopBridgeRoutes(app, bridgeDeps)
+  registerDesktopLeaseRoutes(app, bridgeDeps)
   if (surface !== 'console') registerContentRoutes(app, runtimeDeps)
   registerMemoryRoutes(app, deps)
   registerPluginRoutes(app, deps)

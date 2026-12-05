@@ -538,6 +538,20 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
+ * 强制删掉一把协作锁：只给“进程被杀后留下的死锁”这种恢复场景用。
+ * 正常释放仍走 lease.release()，保留 token 校验，避免误删别人的锁。
+ */
+export async function forceReleaseCoordinationLock(key: string): Promise<boolean> {
+  if (!coordinationStatus().shared) return false
+  try {
+    await activeCache().cache.del(`lock:${key}`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
  * 分布式互斥锁：Redis 在线时跨进程生效，离线退化为进程内锁（与升级前一致）。
  *
  * - 抢锁：`SET NX EX`，抢不到每 250ms 重试，直到 waitMs 超时抛 `LOCK_TIMEOUT`；
@@ -727,7 +741,8 @@ async function takeOverSameHostDeadLeader(cache: CacheBackend, cacheKey: string)
     if (isProcessAlive(lease.owner.pid)) return false
     const cleared = await cache.compareAndTouch(cacheKey, raw, 0)
     if (cleared) {
-      console.warn(
+      // 接管已退出实例是正常启动行为，不算告警：只进日志文件，不刷终端。
+      console.info(
         `[eab] 接管同机已退出实例的领导权：${lease.owner.instanceId || `${lease.owner.host}:${lease.owner.pid}`}`,
       )
     }

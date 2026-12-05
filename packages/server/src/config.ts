@@ -142,6 +142,11 @@ export interface ServerConfig {
   readonly logRetentionDays?: number
   /** 是否同时输出到 stdout；默认 true，容器部署可关掉只留文件 */
   readonly logMirrorStdout?: boolean
+  /**
+   * 终端镜像的最低级别：默认 warn，只把警告和错误打到终端；
+   * info/debug 仍完整落盘。排查时设 EAB_LOG_MIRROR_LEVEL=info 恢复全量，off 完全不镜像。
+   */
+  readonly logMirrorLevel?: string
   /** 每条日志同步落盘；默认 true，保证进程被强杀时已写入的行不丢 */
   readonly logSync?: boolean
   /** Loki 查询地址；配置后控制台 /api/console/logs 可跨节点查询 */
@@ -567,6 +572,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     ),
     logRetentionDays: readNonNegativeInt(env.EAB_LOG_RETENTION_DAYS, 14, 'EAB_LOG_RETENTION_DAYS'),
     logMirrorStdout: env.EAB_LOG_MIRROR_STDOUT !== '0',
+    // 终端只显示警告和错误，info/debug 只进日志文件；排障用 EAB_LOG_MIRROR_LEVEL=info 临时放开。
+    logMirrorLevel: env.EAB_LOG_MIRROR_LEVEL?.trim() || 'warn',
     logSync: env.EAB_LOG_SYNC !== '0',
     logLokiUrl: env.EAB_LOG_LOKI_URL?.trim() || undefined,
     logS3Bucket: env.EAB_LOG_S3_BUCKET?.trim() || undefined,

@@ -20,3 +20,5 @@ chat-*.png
 .DS_Store
 Thumbs.db
 *.tsbuildinfo
+packages/desktop/tools/
+secrets.json

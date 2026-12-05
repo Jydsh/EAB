@@ -13,6 +13,7 @@ import { migrate } from '@eab/storage'
 import { EC, EabError } from '@eab/domain'
 import { buildApp } from './app.js'
 import { recoverInterruptedDingTalkTurns, refreshDingTalkStream, releaseDingTalkStreamLeadership, startDingTalkStreamMonitor, stopDingTalkStream } from './dingtalk-bot.js'
+import { pingLiveDingTalkCards } from './dingtalk-card.js'
 import { startPermissionApprovalCardRetry } from './permission-approval-dingtalk.js'
 import { refreshFeishuStream, startFeishuStreamMonitor, stopFeishuStream } from './feishu-bot.js'
 import { cleanupTemp } from './routes/workspace.js'
@@ -630,29 +631,38 @@ setInterval(() => {
   void checkForUpdate(true).then((status) => reportUpdateStatus(status, '定时'))
 }, 10 * 60 * 1000).unref()
 
-console.log('')
+// 启动横幅是给“服务起没起来”的人看的：直接写 stdout，不受终端日志门槛过滤，也不进 JSONL。
+const bannerLines: string[] = ['', '  EAB 企业智能体基座']
 const accessHost = config.host === '0.0.0.0' || config.host === '::' ? localIpv4() ?? config.host : config.host
 const scheme = config.tls ? 'https' : 'http'
-console.log(`  员工工作台      →  ${scheme}://${accessHost}:${config.port}/chat`)
-console.log(`  管理控制台      →  ${scheme}://${accessHost}:${config.adminPort}/admin   （超级管理员账号登录，不登录组织成员）`)
-console.log(`  健康检查        →  ${scheme}://${accessHost}:${config.port}/api/health`)
+bannerLines.push(`  员工工作台      →  ${scheme}://${accessHost}:${config.port}/chat`)
+bannerLines.push(
+  `  管理控制台      →  ${scheme}://${accessHost}:${config.adminPort}/admin   （超级管理员账号登录，不登录组织成员）`,
+)
+bannerLines.push(`  健康检查        →  ${scheme}://${accessHost}:${config.port}/api/health`)
 if (accessHost !== config.host) {
-  console.log(`  监听地址        →  ${config.host}（局域网内可用本机 IPv4 访问以上地址）`)
+  bannerLines.push(`  监听地址        →  ${config.host}（局域网内可用本机 IPv4 访问以上地址）`)
 }
-console.log(`  控制台账号      →  ${config.adminUser}`)
+bannerLines.push(`  控制台账号      →  ${config.adminUser}`)
 if (adminPasswordSource === 'auto') {
-  console.log('  控制台密码(自动) →  已写入运行目录的 admin-credentials.txt（不再打印明文）')
+  bannerLines.push('  控制台密码(自动) →  已写入运行目录的 admin-credentials.txt（不再打印明文）')
 } else {
-  console.log('  控制台密码      →  来自 EAB_ADMIN_PASSWORD')
+  bannerLines.push('  控制台密码      →  来自 EAB_ADMIN_PASSWORD')
 }
 if (!config.allowRemoteConsole) {
-  console.log('  控制台网络      →  只允许本机登录（需要远程请设 EAB_CONSOLE_ALLOW_REMOTE=1）')
+  bannerLines.push('  控制台网络      →  只允许本机登录（需要远程请设 EAB_CONSOLE_ALLOW_REMOTE=1）')
 }
+bannerLines.push(`  运行日志        →  ${logDir}（终端只显示警告和错误）`)
 if (config.devAuth) {
-  console.log('')
-  console.warn('  ⚠ 开发预览模式已开启：允许 ?as=<userId> 冒充员工，仅限本机自动化测试；默认关闭')
+  bannerLines.push('')
+  bannerLines.push('  ⚠ 开发预览模式已开启：允许 ?as=<userId> 冒充员工，仅限本机自动化测试；默认关闭')
 }
-console.log('')
+bannerLines.push('')
+try {
+  process.stdout.write(`${bannerLines.join('\n')}\n`)
+} catch {
+  /* stdout 不可写时不影响启动 */
+}
 
 /**
  * 审批卡失败/半发送状态低频补偿；只补当前 active 步骤，不重复打扰已处理节点。
@@ -662,17 +672,36 @@ const stopPermissionApprovalCardRetry = backgroundWorker ? startPermissionApprov
 /**
  * 上次进程被重启/崩溃时没跑完的钉钉回合：Stream 重连不会替我们重推已 ACK 的消息，
  * 所以启动后必须自己从 channel_turns 里捞出来，复用原卡、原消息 id 和原工具幂等键继续跑。
- * 延迟 10 秒等插件模型和工具注册完成，避免恢复时模型目录还没就绪就直接判失败；
+ *
+ * 早扫比晚扫好：用户此刻正盯着那张卡，每多等一秒都像卡死。4 秒只留够插件模型
+ * 和工具注册落地；只扫这一次——恢复本身要跑几十秒，再补扫会撞上正在恢复的同一轮。
  * 异步执行，不阻塞健康检查；单个回合失败只收口，不影响其它回合。
  */
-const recoverTimer = backgroundWorker
-  ? setTimeout(() => {
-      void recoverInterruptedDingTalkTurns(deps).catch((error) => {
-        console.warn('[eab] 中断的钉钉回合恢复失败：', (error as Error).message)
-      })
-    }, 10_000)
-  : null
+const runDingTalkTurnRecovery = () => {
+  void recoverInterruptedDingTalkTurns(deps).catch((error) => {
+    console.warn('[eab] 中断的钉钉回合恢复失败：', (error as Error).message)
+  })
+}
+const recoverTimer = backgroundWorker ? setTimeout(runDingTalkTurnRecovery, 4_000) : null
 recoverTimer?.unref?.()
+
+/** 退出路径上的限时等待：外部接口慢也不能卡住进程收尾。 */
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label}超时 ${ms}ms`)), ms)
+    timer.unref?.()
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (error) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
 
 async function shutdown(): Promise<void> {
   stopRetention()
@@ -684,6 +713,17 @@ async function shutdown(): Promise<void> {
   stopMemoryMaintenance()
   stopDingTalkStreamMonitor()
   stopPermissionApprovalCardRetry()
+  // 先把还在写的钉钉卡片改成「服务正在重启」：卡仍是 INPUTTING，
+  // 重启后可以在同一张卡里继续回答，用户不会看到一张停住的“处理中”。
+  try {
+    await withTimeout(
+      pingLiveDingTalkCards('服务正在重启，稍后在本卡继续回答…'),
+      2500,
+      '钉钉卡片重启告示',
+    )
+  } catch (error) {
+    console.warn('[eab] 退出前更新钉钉卡片失败：', (error as Error).message)
+  }
   stopDingTalkStream()
   // 只断连接不释放租约会让下一次启动等 90 秒；必须在退出时显式释放。
   releaseDingTalkStreamLeadership()

@@ -4,7 +4,9 @@
  *
  * 不再产出 zip 或便携目录；桌面版只通过安装包分发。
  */
-import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { createRequire, isBuiltin } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { rcedit } from 'rcedit'
@@ -56,8 +58,21 @@ async function main() {
   signFileIfConfigured(electronExe)
 
   // 2. 应用代码（只复制运行所需文件，不带 devDependencies）
-  for (const file of ['main.mjs', 'preload.cjs', 'local-files.mjs', 'setup.html', 'terminal-host.mjs', 'computer-control.ps1']) {
+  for (const file of ['main.mjs', 'preload.cjs', 'local-files.mjs', 'lease-guard.mjs', 'file-bridge.mjs', 'setup.html', 'recovery.html', 'launcher.html', 'launcher-preload.cjs', 'launcher-context.ps1', 'local-preview.html', 'local-preview-preload.cjs', 'terminal-host.mjs', 'computer-control.ps1', 'doctor.mjs', 'recorder.mjs', 'voice-input.html', 'voice-input.js', 'voice-input-preload.cjs', 'asr-model.mjs', 'asr-host.mjs', 'capability-sandbox.mjs', 'capability-run.mjs', 'local-tools.mjs']) {
     await cp(path.join(packageRoot, file), path.join(appResources, file))
+  }
+
+  // 2.1 随包自带的本机工具（ffmpeg 这类）：装完就能用，不需要用户再导入能力包。
+  // 走 resources/app/tools/<id>/<exe>，和开发态的 packages/desktop/tools 布局一致，
+  // local-tools.mjs 两处都会找。缺文件直接失败，不要在包里留一个「看起来有其实没有」的清单。
+  const toolsSource = path.join(packageRoot, 'tools')
+  if (existsSync(toolsSource)) {
+    const toolsTarget = path.join(appResources, 'tools')
+    await cp(toolsSource, toolsTarget, { recursive: true })
+    const bundled = await readdir(toolsTarget)
+    console.log(`Bundled tools: ${bundled.join(', ') || '(empty)'}`)
+  } else {
+    console.log('Bundled tools: 源目录不存在，跳过（local-tools.mjs 会返回空清单）')
   }
 
   // 终端宿主在独立子进程里加载 node-pty。node-pty 是带原生 .node 的运行时依赖，
@@ -76,6 +91,92 @@ async function main() {
     // 调试符号 PDB 不参与运行，去掉可少带约 23MB。
     filter: (source) => !source.toLowerCase().endsWith('.pdb'),
   })
+  // D18 端侧离线语音：asr-host.mjs 在子进程里加载 sherpa-onnx-node。
+  // 原生件按「兄弟目录」布局放：sherpa-onnx-node 的加载器会找 ../sherpa-onnx-win-x64/sherpa-onnx.node。
+  const sherpaJs = path.join(packageRoot, 'node_modules', 'sherpa-onnx-node')
+  if (await stat(sherpaJs).catch(() => null)) {
+    const sherpaTarget = path.join(appResources, 'node_modules', 'sherpa-onnx-node')
+    await mkdir(sherpaTarget, { recursive: true })
+    await cp(sherpaJs, sherpaTarget, {
+      recursive: true,
+      // pnpm 的包目录是符号链接，必须解引用后才能按目录拷
+      dereference: true,
+      filter: (source) => !/test|README|\.md$/i.test(path.basename(source)),
+    })
+    const pnpmRoot = path.join(packageRoot, '..', '..', 'node_modules', '.pnpm')
+    const nativeDir = (await readdir(pnpmRoot).catch(() => []))
+      .filter((name) => name.startsWith('sherpa-onnx-win-x64@'))
+      .sort()
+      .pop()
+    if (!nativeDir) throw new Error('未找到 sherpa-onnx-win-x64 原生包，请先在 packages/desktop 执行 pnpm install')
+    await cp(
+      path.join(pnpmRoot, nativeDir, 'node_modules', 'sherpa-onnx-win-x64'),
+      path.join(appResources, 'node_modules', 'sherpa-onnx-win-x64'),
+      { recursive: true, filter: (source) => !/\.md$/i.test(source) },
+    )
+  }
+
+  // D14 本地能力包：运行层用 koffi 调 CreateJobObjectW 做内核级收口。
+  // koffi 3.x 是「JS 壳 + @koromix/koffi-win32-x64 原生包」两层结构：
+  // 壳里的 loadStatic 会 require('@koromix/koffi-win32-x64')，所以两棵都要进 app/node_modules。
+  const koffiShell = path.join(packageRoot, 'node_modules', 'koffi')
+  if (await stat(koffiShell).catch(() => null)) {
+    await cp(koffiShell, path.join(appResources, 'node_modules', 'koffi'), {
+      recursive: true,
+      // pnpm 的包目录是符号链接，必须解引用后才能按目录拷
+      dereference: true,
+      // doc / vendor 是源码与文档，不参与运行
+      filter: (source) => !/\.md$/i.test(source) && !/(^|[\\/])(doc|vendor)([\\/]|$)/i.test(source),
+    })
+    const koffiPnpmRoot = path.join(packageRoot, '..', '..', 'node_modules', '.pnpm')
+    const koffiNativeDir = (await readdir(koffiPnpmRoot).catch(() => []))
+      .filter((name) => name.startsWith('@koromix+koffi-win32-x64@'))
+      .sort()
+      .pop()
+    if (!koffiNativeDir) throw new Error('未找到 @koromix/koffi-win32-x64 原生包，请先在 packages/desktop 执行 pnpm install')
+    await cp(
+      path.join(koffiPnpmRoot, koffiNativeDir, 'node_modules', '@koromix', 'koffi-win32-x64'),
+      path.join(appResources, 'node_modules', '@koromix', 'koffi-win32-x64'),
+      { recursive: true, filter: (source) => !/\.md$/i.test(source) },
+    )
+  }
+
+  // D18：asr-model.mjs 用纯 JS 解 bzip2（Windows 自带 tar 没有 bzip2 后端），
+  // 这两棵依赖树必须随包走。pnpm 的符号链接按真实目录拷贝，依赖平铺到同一个 node_modules。
+  const runtimeDeps = ['unbzip2-stream', 'tar-stream']
+  const copiedDeps = new Set()
+  // pnpm 的依赖只在自己的 node_modules 里可见，所以按「从哪个包目录开始找」来解析
+  const depQueue = runtimeDeps.map((name) => ({ name, from: packageRoot }))
+  while (depQueue.length) {
+    const { name, from } = depQueue.shift()
+    if (copiedDeps.has(name)) continue
+    copiedDeps.add(name)
+    // buffer / stream 这类是老版本为浏览器垫片声明依赖，Node 里是内置模块，不随包
+    if (isBuiltin(name)) continue
+    const localRequire = createRequire(path.join(from, 'package.json'))
+    let entry = ''
+    try {
+      // 有些包（tar-stream）不在 exports 里暴露 package.json，先解析入口再往上找包根
+      entry = await realpath(localRequire.resolve(name))
+    } catch {
+      throw new Error(`打包缺少运行时依赖 ${name}（在 ${from} 里找不到），请先在 packages/desktop 执行 pnpm install`)
+    }
+    let realDir = path.dirname(entry)
+    while (!(await stat(path.join(realDir, 'package.json')).catch(() => null))) {
+      const parent = path.dirname(realDir)
+      if (parent === realDir) throw new Error(`找不到依赖 ${name} 的包根目录`)
+      realDir = parent
+    }
+    const target = path.join(appResources, 'node_modules', name)
+    await mkdir(target, { recursive: true })
+    await cp(realDir, target, {
+      recursive: true,
+      filter: (source) => !/\.md$/i.test(source) && !/(^|[\\/])(test|tests|examples?)([\\/]|$)/i.test(source),
+    })
+    const depPkg = JSON.parse(await readFile(path.join(realDir, 'package.json'), 'utf8'))
+    for (const dep of Object.keys(depPkg.dependencies || {})) depQueue.push({ name: dep, from: realDir })
+  }
+
   const assetSource = path.join(packageRoot, 'installer', 'assets')
   const assetTarget = path.join(appResources, 'assets')
   await mkdir(assetTarget, { recursive: true })

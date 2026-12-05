@@ -63,7 +63,103 @@ function answerInline(text) {
 }
 
 function answerImageOnly(line) {
-  return /^\s*!\[([^\]\n]*)\]\(((?:https?:\/\/|\/api\/kb\/assets\/)[^\s)]+)\)\s*$/.exec(line)
+  const remote = /^\s*!\[([^\]\n]*)\]\(((?:https?:\/\/|\/api\/kb\/assets\/)[^\s)]+)\)\s*$/.exec(line)
+  if (remote) return remote
+  // 本机绝对路径的图片（agent 用本机工具产出的图）：src 不能直接给浏览器，
+  // 先留占位，由桌面桥读成 data URL 再填图。
+  // 只认图片后缀：能力包这类工具也会产出 mp4/zip，按图片渲染只会得到破图。
+  const local = /^\s*!\[([^\]\n]*)\]\(\s*([a-zA-Z]:[\\/][^)\n]*?)\s*\)\s*$/.exec(line)
+  return local && /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i.test(local[2]) ? local : null
+}
+
+/** 整行只写了一个本机图片路径（模型常这么报产物），同样按图片显示。 */
+const ANSWER_LOCAL_IMAGE_PATH = /^[a-zA-Z]:[\\/][^\n]*\.(?:png|jpe?g|webp|gif|bmp|avif)$/i
+function answerLocalImageOnly(line) {
+  const text = String(line ?? '').trim().replace(/^`|`$/g, '').trim()
+  return ANSWER_LOCAL_IMAGE_PATH.test(text) ? text : ''
+}
+
+/* ── 正文里的本机视频/音频：能力包、ffmpeg 这类工具产出的 mp4 / wav ────────
+   图片能读成 data URL，视频不行（几十 MB 塞进渲染进程内存会直接把页面拖死），
+   所以桌面端起了个只绑 127.0.0.1 的小服务，按 Range 分片回字节，播放器自己 seek。 */
+const ANSWER_LOCAL_VIDEO_PATH = /^[a-zA-Z]:[\\/][^\n]*\.(?:mp4|m4v|webm|mov|ogv|mkv)$/i
+const ANSWER_LOCAL_AUDIO_PATH = /^[a-zA-Z]:[\\/][^\n]*\.(?:mp3|m4a|wav|ogg|oga|aac|flac|opus)$/i
+
+function answerLocalVideoOnly(line) {
+  const text = String(line ?? '').trim().replace(/^`|`$/g, '').trim()
+  return ANSWER_LOCAL_VIDEO_PATH.test(text) ? text : ''
+}
+
+function answerLocalAudioOnly(line) {
+  const text = String(line ?? '').trim().replace(/^`|`$/g, '').trim()
+  return ANSWER_LOCAL_AUDIO_PATH.test(text) ? text : ''
+}
+
+/** `![demo.mp4](D:\…\demo.mp4)` 或整行路径，统一返回 [整行, alt, 路径]。 */
+function answerVideoOnly(line) {
+  const local = /^\s*!\[([^\]\n]*)\]\(\s*([a-zA-Z]:[\\/][^)\n]*?)\s*\)\s*$/.exec(line)
+  if (local && ANSWER_LOCAL_VIDEO_PATH.test(local[2])) return local
+  const bare = answerLocalVideoOnly(line)
+  return bare ? ['', '', bare] : null
+}
+
+function answerAudioOnly(line) {
+  const local = /^\s*!\[([^\]\n]*)\]\(\s*([a-zA-Z]:[\\/][^)\n]*?)\s*\)\s*$/.exec(line)
+  if (local && ANSWER_LOCAL_AUDIO_PATH.test(local[2])) return local
+  const bare = answerLocalAudioOnly(line)
+  return bare ? ['', '', bare] : null
+}
+
+/** 产物下面那两颗小按钮：打开、在文件夹中显示。只在桌面端出现。 */
+function answerLocalActionsHtml(filePath) {
+  if (!desktopBrowserHost) return ''
+  return `<span class="answer-local-actions" data-local-path="${esc(filePath)}">${
+    '<button class="answer-local-action" type="button" data-local-open>打开</button>'
+  }<button class="answer-local-action" type="button" data-local-reveal>在文件夹中显示</button></span>`
+}
+
+function answerLocalMediaHtml(kind, rawPath, alt) {
+  const pattern = kind === 'audio' ? ANSWER_LOCAL_AUDIO_PATH : ANSWER_LOCAL_VIDEO_PATH
+  const filePath = htmlUnescape(String(rawPath ?? '')).trim()
+  if (!pattern.test(filePath)) return ''
+  const name = filePath.split(/[\\/]/).pop() || (kind === 'audio' ? '音频' : '视频')
+  const caption = String(alt ?? '').trim() || name
+  const label = kind === 'audio' ? '正在读取本机音频…' : '正在读取本机视频…'
+  return `<figure class="answer-figure answer-figure--local answer-figure--local-${kind}" data-local-${kind}="${esc(filePath)}">${
+    `<span class="answer-local-${kind}-frame"><span class="answer-local-${kind}-note">${label}</span></span>`
+  }${caption || answerLocalActionsHtml(filePath) ? `<figcaption>${esc(caption)}${answerLocalActionsHtml(filePath)}</figcaption>` : ''}</figure>`
+}
+
+function answerLocalVideoHtml(rawPath, alt) {
+  return answerLocalMediaHtml('video', rawPath, alt)
+}
+
+function answerLocalAudioHtml(rawPath, alt) {
+  return answerLocalMediaHtml('audio', rawPath, alt)
+}
+
+function isLocalImagePath(value) {
+  return /^[a-zA-Z]:[\\/]/.test(String(value ?? '').trim())
+}
+
+function htmlUnescape(value) {
+  return String(value ?? '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+/** 本机图片占位：先在正文里留下位置和文件名，读到字节后再换成 <img>。 */
+function answerLocalImageHtml(rawPath, alt) {
+  const filePath = htmlUnescape(String(rawPath ?? '')).trim()
+  if (!ANSWER_LOCAL_IMAGE_PATH.test(filePath)) return ''
+  const name = filePath.split(/[\\/]/).pop() || '图片'
+  const caption = String(alt ?? '').trim() || name
+  return `<figure class="answer-figure answer-figure--local" data-local-image="${esc(filePath)}">${
+    `<span class="answer-local-image-frame"><span class="answer-local-image-note">正在读取本机图片…</span></span>`
+  }${caption || answerLocalActionsHtml(filePath) ? `<figcaption>${esc(caption)}${answerLocalActionsHtml(filePath)}</figcaption>` : ''}</figure>`
 }
 
 function isAnswerTableSeparator(line) {
@@ -81,6 +177,9 @@ function isAnswerBlockStart(lines, index) {
   if (!line.trim()) return true
   if (/^\u0000CODE\d+\u0000$/.test(line)) return true
   if (answerImageOnly(line)) return true
+  if (answerVideoOnly(line)) return true
+  if (answerAudioOnly(line)) return true
+  if (answerLocalImageOnly(line)) return true
   if (/^\s{0,3}(#{1,6})\s+/.test(line)) return true
   if (/^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) return true
   if (/^\s{0,3}>\s?/.test(line)) return true
@@ -1710,14 +1809,50 @@ function renderAnswer(text, options = {}) {
       continue
     }
 
+    const localVideo = answerVideoOnly(line)
+    if (localVideo) {
+      const videoHtml = answerLocalVideoHtml(localVideo[2], localVideo[1])
+      if (videoHtml) {
+        output.push(videoHtml)
+        index += 1
+        continue
+      }
+    }
+
+    const localAudio = answerAudioOnly(line)
+    if (localAudio) {
+      const audioHtml = answerLocalAudioHtml(localAudio[2], localAudio[1])
+      if (audioHtml) {
+        output.push(audioHtml)
+        index += 1
+        continue
+      }
+    }
+
     const image = answerImageOnly(line)
     if (image) {
       const alt = image[1] || ''
+      const src = image[2]
+      if (isLocalImagePath(src)) {
+        const localHtml = answerLocalImageHtml(src, alt)
+        if (localHtml) {
+          output.push(localHtml)
+          index += 1
+          continue
+        }
+      }
       output.push(
-        `<figure class="answer-figure"><img src="${image[2]}" alt="${alt}" loading="lazy">${
+        `<figure class="answer-figure"><img src="${src}" alt="${alt}" loading="lazy">${
           alt ? `<figcaption>${alt}</figcaption>` : ''
         }</figure>`,
       )
+      index += 1
+      continue
+    }
+
+    const bareLocalImage = answerLocalImageOnly(line)
+    if (bareLocalImage) {
+      output.push(answerLocalImageHtml(bareLocalImage, ''))
       index += 1
       continue
     }
@@ -2017,9 +2152,11 @@ async function encryptSecureBody(payload) {
 async function api(path, options) {
   const headers = new Headers(options?.headers || {})
   // 桌面页面把设备标识一并带给服务端，Agent 的 browser 工具才能定位到右侧原生标签页。
-  if (desktopBrowserHost && state.desktopInfo?.deviceId) {
+  // 设备 id 可能还没读回来（刚启动/刚刷新），但“这是桌面端”这个事实一直成立：
+  // 标记必须无条件带上，否则服务端不会下发本机 fs.* 工具，模型就会回“无法访问你的电脑”。
+  if (desktopBrowserHost) {
     headers.set('x-eab-desktop', '1')
-    headers.set('x-eab-desktop-device', state.desktopInfo.deviceId)
+    if (state.desktopInfo?.deviceId) headers.set('x-eab-desktop-device', state.desktopInfo.deviceId)
   }
   let requestOptions = options
   if (SECURE_API_PATHS.has(path) && typeof options?.body === 'string' && options.body) {
@@ -2118,6 +2255,7 @@ const state = {
     shortcut: 'Ctrl+Alt+E',
     taskNotifications: true,
     notificationSound: true,
+    terminalInheritEnv: false,
     notificationCategories: { done: true, failed: true, approval: true, clarify: true },
     quietHours: { enabled: false, start: '22:00', end: '08:00' },
     closeToTray: true,
@@ -2187,6 +2325,8 @@ const state = {
   draftSession: null,
   historyBefore: null,
   historyHasMore: false,
+  /** 已经为哪个会话做过后台补齐历史，避免同一会话反复回填 */
+  railBackfillSession: '',
   historyLoading: false,
   historyMessageIds: new Set(),
   /** 正在实时更新的 AI 回合，按 assistant messageId 索引；节点可脱离当前会话保留 */
@@ -2308,6 +2448,15 @@ const state = {
   terminalRows: 0,
   terminalDataBound: false,
   terminalExitBound: false,
+  /**
+   * 右栏「本轮改动」：把一条 AI 回复里的文件写入/编辑聚合成本轮变更集。
+   * 只存在当前页面内，刷新后由消息自带的工具轨迹重建；不新增后端表。
+   */
+  changesOpen: false,
+  changesMessageId: '',
+  changesNode: null,
+  changesFocusPath: '',
+  changesExpanded: new Set(),
   /** 当前对话回合的子 Agent 团队；key 为 childId，同一子 Agent 复用同一窗口 */
   agentRuns: new Map(),
   /** 父 Agent 名称，用于团队标题 */
@@ -2344,6 +2493,13 @@ const state = {
   /** 右侧网页标签页；每个条目是一个独立 pageId，切换时只换画面不关页面 */
   browserTabs: [],
   browserTabSeq: 0,
+  /** D12 上下文条：当前原生页的标题/网址/选区/可点元素快照 */
+  browserContext: null,
+  browserContextSeq: 0,
+  browserContextTimer: 0,
+  browserContextPoll: 0,
+  /** 已经加入过输入框的那段选区原文；同一段文字不再重复弹按钮 */
+  browserContextConsumed: '',
   /** 用户主动打开过 Agent 团队预览后，即使还没有子 Agent 也保留这个标签页 */
   teamTabOpen: false,
   /** 用户在本回合主动关掉团队标签；持续到下一批团队任务开始，期间不再自动弹回 */
@@ -2371,6 +2527,12 @@ const state = {
   workbenchSplit: false,
   /** 右侧工作台是否折叠为窄条；只收起外观，不丢 tab / 并排状态。默认收起摘要，避免首屏挤占对话区 */
   workbenchCollapsed: true,
+  /**
+   * 用户对「摘要收起」的偏好，只有用户主动收起/展开摘要时才变。
+   * 标签页、团队、审批、云空间、终端会把右栏强制展开，那只是临时状态，
+   * 不能写回这里，否则关掉标签后摘要会被弹成展开。
+   */
+  summaryCollapsedPref: true,
   /** 打开终端/团队/云空间等临时面板前，摘要是否处于收起态；关闭最后一个面板时恢复原状 */
   workbenchSummaryCollapsedBeforeAux: undefined,
   /** 权限审批面板是否被用户主动打开；它不是常驻栏，避免每次对话都占右栏 */
@@ -2395,7 +2557,9 @@ const state = {
   previewSelection: null,
 }
 
-const HISTORY_PAGE_SIZE = 10
+const HISTORY_PAGE_SIZE = 50
+// 首屏一次拉满服务端上限：刻度按 DOM 消息数排，首屏太少会出现「几百条消息只有十几格刻度」且不可滚
+const INITIAL_HISTORY_LIMIT = 100
 const HISTORY_TOP_THRESHOLD = 120
 const SCROLL_STICK_THRESHOLD = 8
 const SIDEBAR_COLLAPSED_KEY = 'eab.chat.sidebarCollapsed'
@@ -2857,6 +3021,8 @@ async function doLogin(event) {
 /* ---------------- 会话历史 ---------------- */
 
 function resetThread() {
+  // 上一会话的懒渲染占位随节点一起被清掉，观察器也一并断开，避免持有已经脱离 DOM 的节点
+  resetLazyBubbleObserver()
   clearClarifyDock({ abort: true })
   clearFileActivity()
   state.parentTeamTurn = null
@@ -4690,8 +4856,29 @@ function resetHistoryState() {
   state.historyMessageIds.clear()
 }
 
-function historyMessagesUrl(sessionId, before) {
-  const params = new URLSearchParams({ limit: String(HISTORY_PAGE_SIZE) })
+/**
+ * 后台把更早的历史补齐（每页 50 条，最多 10 页），让刻度反映整段对话而不是首屏那 100 条。
+ * 会话切走后立刻停：每轮都校验 sessionId，避免把旧会话的消息插到新会话里。
+ */
+// 2000 条以内都能让刻度覆盖整段对话；更早的历史仍按 50 条一页继续回填
+const RAIL_BACKFILL_PAGES = 40
+
+async function backfillHistoryForRail(sessionId) {
+  for (let page = 0; page < RAIL_BACKFILL_PAGES; page += 1) {
+    if (state.sessionId !== sessionId) return
+    if (!state.historyHasMore || !state.historyBefore) break
+    const before = state.historyBefore
+    await loadOlderMessages()
+    // 游标没前进说明这一页没拿到东西，直接收手，避免死循环
+    if (state.historyBefore === before) break
+    // 让出主线程：一页 50 条插 DOM 已经够重，别把连续插入挤成一帧
+    await new Promise((resolve) => setTimeout(resolve, 16))
+  }
+  if (state.sessionId === sessionId) renderThreadRail()
+}
+
+function historyMessagesUrl(sessionId, before, limit = HISTORY_PAGE_SIZE) {
+  const params = new URLSearchParams({ limit: String(limit) })
   if (before) params.set('before', String(before))
   const base = qs()
   return `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages${base}${base ? '&' : '?'}${params.toString()}`
@@ -4774,7 +4961,7 @@ async function loadOlderMessages() {
         message.role === 'assistant'
           ? (teamProgress ? { ...message.meta, teamProgress } : message.meta)
           : undefined,
-        { scroll: false, prepend: true, channel: message.meta?.channel, messageId: message.id, createdAt: message.createdAt },
+        { scroll: false, prepend: true, deferBubble: true, channel: message.meta?.channel, messageId: message.id, createdAt: message.createdAt },
       )
     }
     state.pendingTeamProgress = null
@@ -5003,13 +5190,8 @@ function renderApprovalCard(slot, request) {
           return
         }
         stateLine.textContent = decision === 'approved'
-          ? '已允许，命令即将在右侧终端执行。'
+          ? '已允许，命令在后台执行。'
           : '已拒绝，这条命令不会执行。'
-        if (decision === 'approved') {
-          state.terminalOpen = true
-          state.workbenchTab = 'terminal'
-          syncWorkbenchLayout()
-        }
       } catch (error) {
         stateLine.textContent = error?.message || '审批处理失败'
         for (const button of buttons) button.disabled = false
@@ -5061,7 +5243,7 @@ async function openSession(sessionId) {
   if (state.messageEdit) cancelMessageEdit({ clearInput: true, silent: true })
   const seq = ++state.openSeq
   try {
-    const data = await api(historyMessagesUrl(sessionId))
+    const data = await api(historyMessagesUrl(sessionId, null, INITIAL_HISTORY_LIMIT))
     if (seq !== state.openSeq) return
     // 标签页跟着对话走：切走前先保存旧会话的标签，切回时再按该会话自己的快照恢复。
     switchBrowserTabScope(data.session.id)
@@ -5234,10 +5416,12 @@ function syncSessionHistoryButtons() {
   if (back) {
     back.disabled = state.sessionNavBack.length === 0
     back.setAttribute('aria-disabled', back.disabled ? 'true' : 'false')
+    back.title = back.disabled ? '没有可后退的对话' : '后退'
   }
   if (forward) {
     forward.disabled = state.sessionNavForward.length === 0
     forward.setAttribute('aria-disabled', forward.disabled ? 'true' : 'false')
+    forward.title = forward.disabled ? '没有可前进的对话' : '前进'
   }
 }
 
@@ -7574,6 +7758,17 @@ function bindSideNav() {
     hideSideMoreMenu()
     void beginNewLocalProject()
   })
+  // 侧栏「更多」里的 Agent 团队入口：团队面板只在对话视图里有位置，
+  // 所以先把工作台 / 插件 / 日程 / 设置这些整页收掉，再按普通面板打开（不新建网页标签）。
+  $('#side-more-team')?.addEventListener('click', () => {
+    hideSideMoreMenu()
+    if (isGlobalDrawerOpen()) closeGlobalDrawer()
+    closeSchedulesPage({ restoreFocus: false })
+    closeWorkspacePage({ restoreFocus: false })
+    closePluginsPage({ restoreFocus: false })
+    if ($('#settings-stage') && !$('#settings-stage').hidden) hideSettings({ restoreFocus: false })
+    openWorkbenchKind('team')
+  })
   $('#side-more-cloud')?.addEventListener('click', () => {
     hideSideMoreMenu()
     openCloudSpacePane()
@@ -7660,6 +7855,8 @@ const SESSION_MENU_ICONS = {
   folder: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.4 4.8a1.4 1.4 0 0 1 1.4-1.4h3l1.4 1.8h4a1.4 1.4 0 0 1 1.4 1.4v5.8a1.4 1.4 0 0 1-1.4 1.4H3.8A1.4 1.4 0 0 1 2.4 12.4Z" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
   branch: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.7v4a2.2 2.2 0 0 0 2.2 2.3h5M4 13.3v-4a2.2 2.2 0 0 1 2.2-2.3h5" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="m9.3 6.8 2.4 2.2-2.4 2.2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
   theme: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.1 9.3A5.4 5.4 0 1 1 6.7 2.9 4.3 4.3 0 0 0 6 6.3 4.3 4.3 0 0 0 13.1 9.3Z" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+  export: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.6v7.1M5.1 7l2.9 2.9L10.9 7M3.1 12.8h9.8" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  phone: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.6" y="2.2" width="6.8" height="11.6" rx="2" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M6.9 4.4h3.2M7.3 11.7h1.4" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>',
 }
 
 function sessionMenuHeaderRow(action, label, icon, options = {}) {
@@ -7700,9 +7897,15 @@ function showSessionMenu(sessionId, anchor, options = {}) {
   if (header) {
     menu.innerHTML = `<div class="session-menu-title">${esc(session.title)}</div>
       ${sessionMenuHeaderRow('share', '分享链接', 'share')}
+      ${sessionMenuHeaderRow('relay', '手机接力', 'phone')}
       ${hasTask ? sessionMenuHeaderRow('task', '任务详情', 'task') : ''}
       ${sessionMenuHeaderRow('rename', '重命名', 'rename')}
       ${sessionMenuHeaderRow('delete', '删除', 'delete', { danger: true })}
+      ${sessionMenuHeaderRow('export-sub', '导出对话', 'export', { submenu: true })}
+      <div class="session-menu-submenu" data-submenu="export" hidden>
+        ${sessionMenuHeaderRow('export-md', 'Markdown（阅读稿）', 'export', { hint: '.md' })}
+        ${sessionMenuHeaderRow('export-json', 'JSON（含工具轨迹）', 'export', { hint: '.json' })}
+      </div>
       ${sessionMenuHeaderRow('more-sub', '更多', 'more', { submenu: true })}
       <div class="session-menu-submenu" hidden>
         ${sessionMenuHeaderRow('branch', '在新对话中继续', 'branch')}
@@ -7714,9 +7917,15 @@ function showSessionMenu(sessionId, anchor, options = {}) {
     menu.innerHTML = `
       ${sessionMenuHeaderRow('rename', '重命名', 'rename', { hint: '修改名称' })}
       ${sessionMenuHeaderRow('share', '分享链接', 'share', { hint: '复制链接' })}
+      ${sessionMenuHeaderRow('relay', '手机接力', 'phone', { hint: '扫码到手机' })}
       ${hasTask ? sessionMenuHeaderRow('task', '任务详情', 'task', { hint: '查看任务' }) : ''}
       <div class="session-menu-sep" aria-hidden="true"></div>
       ${sessionMenuHeaderRow('delete', '删除', 'delete', { danger: true, hint: '不可恢复' })}
+      ${sessionMenuHeaderRow('export-sub', '导出对话', 'export', { submenu: true })}
+      <div class="session-menu-submenu" data-submenu="export" hidden>
+        ${sessionMenuHeaderRow('export-md', 'Markdown（阅读稿）', 'export', { hint: '.md' })}
+        ${sessionMenuHeaderRow('export-json', 'JSON（含工具轨迹）', 'export', { hint: '.json' })}
+      </div>
       <div class="session-menu-sep" aria-hidden="true"></div>
       ${sessionMenuHeaderRow('more-sub', '更多', 'more', { submenu: true })}
       <div class="session-menu-submenu" hidden>
@@ -7763,8 +7972,257 @@ function fallbackCopyText(text) {
   return false
 }
 
-async function copySessionWorkdir(session) {
-  const root = String(projectForSession(session)?.rootPath || '').trim()
+/** 从 Content-Disposition 里取下载名，优先 RFC 5987 的 filename*，标题含中文也不会乱码。 */
+function fileNameFromDisposition(header, fallback) {
+  const raw = String(header || '')
+  const star = raw.match(/filename\*=UTF-8''([^;]+)/i)
+  if (star) {
+    try { return decodeURIComponent(star[1].trim()) } catch { /* 落回下面的普通 filename */ }
+  }
+  const plain = raw.match(/filename="?([^";]+)"?/i)
+  return String(plain?.[1] || '').trim() || fallback
+}
+
+/**
+ * 导出会话（D19）：服务端把正文、思考、工具调用、附件、引用、用量一起打成 md / json，
+ * 这里只负责取回并交给浏览器落盘；桌面端走 Chromium 原生下载，会弹另存为。
+ */
+async function exportSessionFile(sessionId, format) {
+  const session = sessionById(sessionId)
+  const ext = format === 'json' ? 'json' : 'md'
+  const fallback = `${String(session?.title || sessionId).trim().slice(0, 60) || sessionId}.${ext}`
+  let response
+  try {
+    response = await fetch(`/api/chat/sessions/${encodeURIComponent(sessionId)}/export?format=${ext}`, {
+      credentials: 'same-origin',
+    })
+  } catch {
+    banner('导出失败：网络不通', 'bad')
+    return
+  }
+  if (response.status === 401) {
+    redirectToLogin()
+    return waitForLoginRedirect()
+  }
+  if (!response.ok) {
+    let detail = ''
+    try {
+      const payload = await response.json()
+      detail = String(payload?.error?.message || payload?.message || '')
+    } catch { /* 非 JSON 错误体就直接用状态码 */ }
+    banner(detail || (response.status === 403 ? '当前账号没有导出会话的权限' : `导出失败（HTTP ${response.status}）`), 'bad')
+    return
+  }
+  const blob = await response.blob()
+  const name = fileNameFromDisposition(response.headers.get('content-disposition'), fallback)
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 2000)
+  const sizeKb = Math.max(1, Math.round(blob.size / 1024))
+  banner(`已导出 ${name} · ${sizeKb} KB`, 'ok')
+}
+
+/**
+ * 手机接力（D16）：在电脑这头签发一张 3 分钟的一次性二维码，手机扫码后
+ * 在 /m/relay 用码换一份属于自己的员工会话，然后直接落到同一个对话上。
+ * 弹窗里同时盯两件事：倒计时（票会过期）和探活（手机真的接上了就翻成「已接上」）。
+ */
+async function openRelayPanel(sessionId) {
+  if (!sessionId) {
+    banner('先打开一个对话再接力到手机', 'warn')
+    return
+  }
+  document.querySelector('.relay-overlay')?.remove()
+  const previousFocus = document.activeElement
+  const overlay = document.createElement('div')
+  overlay.className = 'modal-overlay session-rename-overlay relay-overlay'
+  overlay.innerHTML = `<div class="relay-card" role="dialog" aria-modal="true" aria-labelledby="relay-title" data-eab-focus-owned="1">
+    <div class="relay-head">
+      <h2 id="relay-title">手机接力</h2>
+      <button class="session-rename-x relay-x" type="button" aria-label="关闭">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="relay-body">
+      <div class="relay-qr" data-relay-qr>
+        <div class="relay-qr-spin" aria-hidden="true"></div>
+      </div>
+      <p class="relay-lede">用手机相机扫这张码，就在手机上接着聊这个对话</p>
+      <div class="relay-code" data-relay-code hidden></div>
+      <div class="relay-meta" data-relay-meta role="status" aria-live="polite"></div>
+    </div>
+    <div class="session-rename-actions relay-foot">
+      <button class="session-rename-btn is-ghost" type="button" data-relay-act="copy">复制链接</button>
+      <button class="session-rename-btn is-primary" type="button" data-relay-act="refresh">重新生成</button>
+    </div>
+  </div>`
+  document.body.appendChild(overlay)
+
+  const qrBox = overlay.querySelector('[data-relay-qr]')
+  const codeBox = overlay.querySelector('[data-relay-code]')
+  const metaBox = overlay.querySelector('[data-relay-meta]')
+  const copyBtn = overlay.querySelector('[data-relay-act="copy"]')
+  const refreshBtn = overlay.querySelector('[data-relay-act="refresh"]')
+  const closeBtn = overlay.querySelector('.relay-x')
+
+  let link = ''
+  let malformed = ''
+  let expiresAt = 0
+  let tickTimer = 0
+  let pollTimer = 0
+  let closed = false
+  let claimed = false
+
+  const stopTimers = () => {
+    window.clearInterval(tickTimer)
+    window.clearTimeout(pollTimer)
+    tickTimer = 0
+    pollTimer = 0
+  }
+
+  const close = () => {
+    if (closed) return
+    closed = true
+    stopTimers()
+    document.removeEventListener('keydown', onKeydown, true)
+    overlay.remove()
+    if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+      previousFocus.focus({ preventScroll: true })
+    }
+  }
+
+  function onKeydown(event) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      close()
+    }
+  }
+  document.addEventListener('keydown', onKeydown, true)
+  closeBtn.addEventListener('click', close)
+  overlay.addEventListener('click', (event) => {
+    if (event.target === overlay) close()
+  })
+
+  const setMeta = (text, tone = '') => {
+    metaBox.textContent = text || ''
+    metaBox.className = `relay-meta${tone ? ` is-${tone}` : ''}`
+  }
+
+  const ledeBox = overlay.querySelector('.relay-lede')
+
+  /**
+   * 从弹窗里的按钮上摘掉焦点：按钮被 disable 或状态翻转时焦点会停在关闭键上，
+   * 窗口失焦时 Chrome 会把它画成一圈黑框，看着像报错。
+   */
+  const dropFocus = () => {
+    const active = document.activeElement
+    if (active instanceof HTMLElement && overlay.contains(active)) active.blur()
+  }
+
+  const paintCountdown = () => {
+    if (closed) return
+    if (claimed) return
+    const left = Math.max(0, Math.round((expiresAt - Date.now()) / 1000))
+    if (!left) {
+      stopTimers()
+      qrBox.classList.add('is-expired')
+      setMeta('这张码已经失效，点「重新生成」再扫一张', 'bad')
+      return
+    }
+    setMeta(`还有 ${left} 秒有效 · 只能用一次`, '')
+  }
+
+  const watchClaim = () => {
+    if (closed || claimed) return
+    pollTimer = window.setTimeout(async () => {
+      if (closed || claimed) return
+      try {
+        const payload = await api(`/api/chat/relay/${encodeURIComponent(malformed)}`)
+        if (payload?.state === 'used') {
+          claimed = true
+          stopTimers()
+          qrBox.classList.add('is-claimed')
+          qrBox.innerHTML = '<span class="relay-qr-check" aria-hidden="true">✓</span>'
+          codeBox.hidden = true
+          ledeBox.textContent = '手机已经接手，这个对话可以在手机上继续'
+          setMeta('已经接到手机上，去手机上接着聊吧', 'ok')
+          copyBtn.disabled = true
+          dropFocus()
+          return
+        }
+        if (payload?.state === 'expired' || payload?.state === 'unknown') {
+          stopTimers()
+          qrBox.classList.add('is-expired')
+          setMeta('这张码已经失效，点「重新生成」再扫一张', 'bad')
+          return
+        }
+      } catch {
+        /* 探活失败不打断主流程，下一轮继续 */
+      }
+      watchClaim()
+    }, 2600)
+  }
+
+  const issue = async () => {
+    stopTimers()
+    claimed = false
+    qrBox.classList.remove('is-expired', 'is-claimed')
+    qrBox.innerHTML = '<div class="relay-qr-spin" aria-hidden="true"></div>'
+    codeBox.hidden = true
+    refreshBtn.hidden = false
+    refreshBtn.disabled = true
+    copyBtn.disabled = true
+    ledeBox.textContent = '用手机相机扫这张码，就在手机上接着聊这个对话'
+    setMeta('正在生成二维码…', '')
+    dropFocus()
+    try {
+      const payload = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}/relay`, { method: 'POST' })
+      if (closed) return
+      link = String(payload?.url || '')
+      malformed = String(payload?.code || '').replace(/[^0-9A-Za-z]/g, '')
+      expiresAt = Number(payload?.expiresAt || Date.now())
+      qrBox.innerHTML = payload?.qr
+        ? `<img src="${payload.qr}" alt="手机接力二维码" draggable="false" />`
+        : '<div class="relay-qr-spin" aria-hidden="true"></div>'
+      codeBox.hidden = false
+      codeBox.textContent = String(payload?.code || '')
+      const reachNote = payload?.reach === 'lan' ? '手机和电脑要在同一个 Wi-Fi' : '扫码即在这台手机上登录'
+      setMeta(`${payload?.host || ''} · ${reachNote}`, '')
+      paintCountdown()
+      tickTimer = window.setInterval(paintCountdown, 1000)
+      watchClaim()
+      copyBtn.disabled = !link
+      refreshBtn.disabled = false
+    } catch (error) {
+      if (closed) return
+      qrBox.innerHTML = '<div class="relay-qr-empty" aria-hidden="true">×</div>'
+      setMeta(error?.message || '二维码生成失败，稍后再试', 'bad')
+      copyBtn.disabled = true
+      refreshBtn.disabled = false
+    }
+  }
+
+  copyBtn.addEventListener('click', async () => {
+    if (!link) return
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(link)
+      else if (!fallbackCopyText(link)) throw new Error('clipboard unavailable')
+      banner('接力链接已复制', 'ok')
+    } catch {
+      banner(`接力链接：${link}`, 'info')
+    }
+  })
+  refreshBtn.addEventListener('click', () => void issue())
+
+  void issue()
+}
+
+async function copySessionWorkdir(session) {  const root = String(projectForSession(session)?.rootPath || '').trim()
   if (!root) {
     banner('这个对话没有可复制的工作目录', 'warn')
     return
@@ -8503,7 +8961,8 @@ async function loadWorkspaceFiles(options = {}) {
         api(`/api/workspace/files${qs()}`),
         api(`/api/workspace/quota${qs()}`).catch(() => null),
       ])
-      state.files = data.items || []
+      // 内容被工作区外清掉的文件只剩数据库记录（exists=false），任何入口都不再展示，避免点进去空转。
+      state.files = (data.items || []).filter((file) => file?.exists !== false)
       if (!workspacePathExists(state.files, state.workspacePath)) state.workspacePath = ''
       if (state.cloudSpacePath && !workspacePathExists(state.files, state.cloudSpacePath)) {
         state.cloudSpacePath = ''
@@ -8647,12 +9106,12 @@ function spaceLabelFor(kind) {
 const TERMINAL_APPROVAL_META = {
   always: {
     label: '始终询问',
-    desc: '在本地电脑上编辑外部文件或访问互联网始终询问',
+    desc: '执行每条命令前都先问你',
     icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.2 12V6.2a1.4 1.4 0 0 1 2.8 0v5.2M11 11V4.8a1.4 1.4 0 0 1 2.8 0v6.2M13.8 11V6a1.4 1.4 0 0 1 2.8 0v7.1M16.6 13V9.2a1.4 1.4 0 0 1 2.8 0v5.6c0 3.6-2.5 6.2-6.1 6.2h-1.1c-2 0-3.4-.8-4.5-2.4l-2.8-4.1a1.4 1.4 0 0 1 2.2-1.7l1.9 2.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   },
   smart: {
     label: '按需确认',
-    desc: '只针对有风险的操作进行询问',
+    desc: '直接执行，只在删除文件、改系统设置、关机这类操作前询问',
     icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m8.3 12.2 2.4 2.4 5-5.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   },
   allow: {
@@ -11048,7 +11507,9 @@ function renderCloudPickList() {
   const list = $('#cloud-pick-list')
   const summary = $('#cloud-pick-summary')
   if (!list) return
-  const files = (state.files || []).filter((file) => !file?.workspaceKind || file.workspaceKind === 'file')
+  const files = (state.files || [])
+    .filter((file) => !file?.workspaceKind || file.workspaceKind === 'file')
+    .filter((file) => file?.exists !== false)
   if (files.length === 0) {
     list.innerHTML = '<div class="cloud-pick-empty">云空间里还没有文件。可以先去「云空间」上传，或直接创建项目。</div>'
   } else {
@@ -11177,6 +11638,16 @@ async function loadLocalFiles(path, options = {}) {
 
 let localFilePreviewSeq = 0
 
+/** 网页端预览地址：把项目内相对路径按目录结构拼到只读预览通道上，页面里的相对资源也能加载。 */
+function localProjectPreviewUrl(projectId, relPath) {
+  const segments = String(relPath || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean)
+    .map((segment) => encodeURIComponent(segment))
+  return localApiUrl(`/api/local-projects/${encodeURIComponent(projectId)}/preview/${segments.join('/')}`)
+}
+
 function openLocalProjectFile(relPath, projectId = '') {
   const cleanPath = String(relPath || '').trim()
   if (!cleanPath) return
@@ -11197,15 +11668,40 @@ function openLocalProjectFile(relPath, projectId = '') {
     const rootPath = project?.rootPath || ''
     const absPath = rootPath ? localJoinPath(rootPath, cleanPath) : cleanPath
     const isHtml = /^(html|htm)$/i.test((cleanPath.split('.').pop() || ''))
-    if (isHtml && project?.id && typeof desktopBrowserHost?.openLocalPreview === 'function') {
-      try {
-        const page = await desktopBrowserHost.openLocalPreview(project.id, cleanPath, state.sessionId || '')
-        if (page?.pageId) {
-          banner(`已在右侧标签页预览 ${cleanPath.split(/[\\/]/).pop() || cleanPath}`, 'ok')
+    const fileName = cleanPath.split(/[\\/]/).pop() || cleanPath
+    if (isHtml && project?.id) {
+      if (typeof desktopBrowserHost?.openLocalPreview === 'function') {
+        try {
+          const page = await desktopBrowserHost.openLocalPreview(project.id, cleanPath, state.sessionId || '')
+          if (page?.pageId) {
+            banner(`已在右侧标签页预览 ${fileName}`, 'ok')
+            return
+          }
+        } catch (err) {
+          banner(err.message || '打开项目预览失败', 'bad')
+        }
+      } else if (!desktopBrowserHost) {
+        // 网页端没有桌面桥：走服务端只读预览通道，目录结构原样下发，浏览器新标签页直接跑页面。
+        const win = window.open(localProjectPreviewUrl(project.id, cleanPath), '_blank')
+        if (win) {
+          win.opener = null
+          banner(`已在新标签页预览 ${fileName}`, 'ok')
           return
         }
-      } catch (err) {
-        banner(err.message || '打开项目预览失败', 'bad')
+        banner('浏览器拦了新标签页，先给你看源码', 'bad')
+      }
+    }
+    // D17：桌面端项目内的非网页文件也走预览路由——文本/图片在右侧标签页排版看，Office 交系统应用。
+    if (rootPath && typeof desktopBrowserHost?.previewFilePath === 'function') {
+      try {
+        const page = await desktopBrowserHost.previewFilePath(absPath, state.sessionId || '')
+        if (page?.pageId) return
+        if (page?.external) {
+          banner(page.ok === false ? (page.error || '无法用默认应用打开') : `已用默认应用打开 ${fileName}`, page.ok === false ? 'bad' : 'ok')
+          return
+        }
+      } catch {
+        // 预览通道不可用时落回“打开所在位置”
       }
     }
     if (typeof desktopBrowserHost?.revealPath === 'function') {
@@ -12730,6 +13226,8 @@ function ensureBrowserTab(page, options = {}) {
   tab.pageId = pageId
   tab.sessionId = browserTabsScopeSessionId
   tab.native = Boolean(page.native)
+  // Agent 打开的标签跑在无登录态分区里，标签条上要能认出来。
+  if (page.kind) tab.agent = String(page.kind) === 'agent'
   tab.title = String(page.title || tab.title || '').trim()
   tab.url = String(page.url || tab.url || '').trim()
   if (page.favicon) tab.favicon = safeTabFavicon(page.favicon)
@@ -12881,10 +13379,13 @@ function workbenchTabIcon(kind) {
   if (kind === 'file') {
     return '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.4h5l3 3v8.2H4z" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M9 2.4v3h3M6 8h4M6 10.2h3" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>'
   }
+  if (kind === 'changes') {
+    return '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.4 4.6h9.2M3.4 8h9.2M3.4 11.4h9.2" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/><path d="M2.1 4.6h.9M2.1 8h.9M2.1 11.4h.9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>'
+  }
   return '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.3" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M3 8h10M8 2.8c1.6 1.5 2.3 3.2 2.3 5.2S9.6 12.5 8 13.2C6.4 12.5 5.7 10 5.7 8s.7-3.7 2.3-5.2Z" fill="none" stroke="currentColor" stroke-width="1.05"/></svg>'
 }
 
-function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasTerminal, hasTask }) {
+function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasTerminal, hasTask, hasChanges, changesCount = 0 }) {
   const list = $('#workbench-tab-list')
   if (!list) return
   const tabs = []
@@ -12898,7 +13399,8 @@ function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, ha
       count: 0,
       close: null,
     })
-  }  if (hasTeam) {
+  }
+  if (hasTeam) {
     tabs.push({
       key: 'team',
       kind: 'team',
@@ -12914,6 +13416,15 @@ function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, ha
       title: '任务详情',
       count: 0,
       close: 'task',
+    })
+  }
+  if (hasChanges) {
+    tabs.push({
+      key: 'changes',
+      kind: 'changes',
+      title: '本轮改动',
+      count: changesCount,
+      close: 'changes',
     })
   }
   if (hasCloud) {
@@ -12953,6 +13464,7 @@ function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, ha
         close: 'web',
         tabId: tab.tabId,
         draft: Boolean(tab.draft),
+        agent: Boolean(tab.agent),
         favicon: tab.favicon || '',
       })
     }
@@ -13009,6 +13521,13 @@ function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, ha
     label.className = 'workbench-tab-label'
     label.textContent = tab.title
     button.append(icon, label)
+    if (tab.agent) {
+      const agentTag = document.createElement('span')
+      agentTag.className = 'workbench-tab-agent'
+      agentTag.textContent = 'Agent'
+      agentTag.title = 'Agent 打开的隔离标签：独立分区、没有你的登录态'
+      button.append(agentTag)
+    }
     if (tab.count > 0) {
       const count = document.createElement('span')
       count.className = 'workbench-tab-count'
@@ -13069,6 +13588,12 @@ function workbenchLayoutStateSignature() {
     state.terminalSessionId,
     state.terminalStatus,
     state.terminalCwd,
+    state.terminalShell,
+    state.terminalShellId,
+    state.changesOpen ? '1' : '0',
+    state.changesMessageId,
+    state.changesFocusPath,
+    state.changesExpanded.size,
     state.browserTabs.map((tab) => `${tab.tabId}:${tab.pageId}:${tab.title}:${tab.favicon || ''}`).join(','),
     state.browserPage?.tabId || '',
     state.browserPage?.pageId || '',
@@ -13076,10 +13601,26 @@ function workbenchLayoutStateSignature() {
     state.workbenchCollapsed ? '1' : '0',
     state.workbenchClosed ? '1' : '0',
     state.workbenchSplit ? '1' : '0',
+    // 900px 上下是两套右栏布局，跨断点必须重算，否则 is-split-preview 会留在旧状态。
+    window.innerWidth <= 900 ? 'narrow' : 'wide',
     state.workbenchTab,
     state.permRequests.todo.length,
   ].join('|')
 }
+
+// 右栏在 900px 上下是两套布局（窄屏是文件预览占满、其它面板上下排）。跨断点时强制重算，
+// 否则 is-split-preview 会停留在旧状态，窄屏可能整页空白。
+let workbenchLayoutNarrow = window.innerWidth <= 900
+window.addEventListener(
+  'resize',
+  () => {
+    const narrow = window.innerWidth <= 900
+    if (narrow === workbenchLayoutNarrow) return
+    workbenchLayoutNarrow = narrow
+    syncWorkbenchLayout(true)
+  },
+  { passive: true },
+)
 
 const BROWSER_TABS_STORAGE_PREFIX = 'eab.chat.browserTabs.v2:'
 const LEGACY_BROWSER_TABS_STORAGE_PREFIX = 'eab.chat.browserTabs.v1:'
@@ -13165,6 +13706,8 @@ function currentWorkbenchShell() {
     terminalCwd: String(state.terminalCwd || ''),
     terminalShell: String(state.terminalShell || ''),
     terminalShellId: String(state.terminalShellId || ''),
+    changesOpen: Boolean(state.changesOpen),
+    changesMessageId: String(state.changesMessageId || ''),
   }
 }
 
@@ -13185,6 +13728,8 @@ function emptyWorkbenchShell() {
     terminalCwd: '',
     terminalShell: '',
     terminalShellId: '',
+    changesOpen: false,
+    changesMessageId: '',
   }
 }
 
@@ -13231,7 +13776,12 @@ function applyWorkbenchShell(shell) {
   state.terminalShell = String(next.terminalShell || '')
   state.terminalShellId = String(next.terminalShellId || '') || terminalShellIdFromLabel(state.terminalShell)
   state.terminalStatus = state.terminalSessionId ? 'starting' : state.terminalOpen ? 'starting' : 'idle'
-  state.workbenchTab = ['team', 'web', 'file', 'perm', 'cloud', 'terminal'].includes(next.workbenchTab)
+  state.changesOpen = Boolean(next.changesOpen)
+  state.changesMessageId = String(next.changesMessageId || '')
+  state.changesNode = null
+  state.changesFocusPath = ''
+  state.changesExpanded = new Set()
+  state.workbenchTab = ['team', 'web', 'file', 'perm', 'cloud', 'terminal', 'changes'].includes(next.workbenchTab)
     ? next.workbenchTab
     : 'web'
 }
@@ -13288,6 +13838,11 @@ function clearWorkbenchShell() {
   state.terminalStatus = 'idle'
   state.terminalCwd = ''
   state.terminalBusy = false
+  state.changesOpen = false
+  state.changesMessageId = ''
+  state.changesNode = null
+  state.changesFocusPath = ''
+  state.changesExpanded = new Set()
 }
 
 /** 丢弃空白草稿的右侧标签：关闭真实页面并清掉草稿快照，不留下任何标签。 */
@@ -13451,6 +14006,7 @@ async function restoreBrowserTabsForSession(sessionId) {
           title: String(tab.title || ''),
           url: String(tab.url || ''),
           favicon: String(tab.favicon || ''),
+          kind: String(tab.kind || ''),
           native: true,
         }, { activate: false })
         if (entry) entry.sessionId = target
@@ -13714,12 +14270,88 @@ function summarySkillRow(skill) {
   </button>`
 }
 
+const SUMMARY_THUMB_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif'])
+
+const SUMMARY_DEL_ICON =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2m-9 0 1 13h8l1-13M10.5 11v5M13.5 11v5"/></svg>'
+
 function summaryRecentFileRow(file) {
   const name = file.name || String(file.relPath || '').split('/').pop() || '未命名文件'
-  return `<button class="summary-row" type="button" data-summary-file="${esc(file.id || file.fileId || '')}" data-rel-path="${esc(file.relPath || file.path || '')}" title="${esc(name)}">
-    ${summaryFileBadge(name)}
+  const id = String(file.id || file.fileId || '')
+  const ext = name.includes('.') ? String(name.split('.').pop()).toLowerCase() : ''
+  const withThumb = SUMMARY_THUMB_EXTS.has(ext) && Boolean(id)
+  // 图片先按缩略图渲染但暂不占视觉，取不到内容时整行移除，不再让人点进一个空文件。
+  const head = withThumb
+    ? `<span class="summary-row-thumb" data-file-thumb>
+          ${summaryFileBadge(name)}
+          <img src="${esc(workspaceFileUrl({ ...file, id }))}" alt="" decoding="async" />
+        </span>`
+    : summaryFileBadge(name)
+  // 行本身是 role=button 的容器，删除按钮独立成键，避免嵌套 button。
+  return `<div class="summary-row${withThumb ? ' is-thumb-pending' : ''}" role="button" tabindex="0" data-summary-file="${esc(id)}" data-rel-path="${esc(file.relPath || file.path || '')}" title="${esc(name)}">
+    ${head}
     <span class="summary-row-title">${esc(name)}</span>
-  </button>`
+    ${id ? `<button class="summary-row-del" type="button" data-del-summary-file="${esc(id)}" data-del-summary-name="${esc(name)}" title="删除" aria-label="删除 ${esc(name)}">${SUMMARY_DEL_ICON}</button>` : ''}
+  </div>`
+}
+
+/** 从最近文件里删掉一个真实文件：先气泡确认，确认后走云空间删除接口，成功再刷新摘要。 */
+async function deleteSummaryFile(trigger) {
+  if (!trigger) return
+  const fileId = trigger.dataset.delSummaryFile
+  if (!fileId) return
+  const name = trigger.dataset.delSummaryName || '这个文件'
+  const confirmed = await window.EABOverlay?.popconfirm?.(trigger, {
+    title: '删除这个文件？',
+    message: `《${name}》`,
+    detail: '删除后进入回收站，可在云空间找回。',
+    confirmText: '删除',
+    cancelText: '取消',
+    tone: 'danger',
+    onConfirm: async () => {
+      await api(`/api/workspace/files/${encodeURIComponent(fileId)}${qs()}`, { method: 'DELETE' })
+    },
+  })
+  if (!confirmed) return
+  banner(`已删除《${name}》`)
+  await loadWorkspaceFiles().catch(() => null)
+  renderSessionSummary()
+}
+
+/**
+ * 最近文件的图片只在内容确实存在时出现：
+ * 缩略图加载成功才显示该行；内容已被清理的行直接撤掉，整节空了就收起整节。
+ */
+function markBrokenFileThumbs(root) {
+  const scope = root || document
+  scope.querySelectorAll('.summary-row-thumb').forEach((thumb) => {
+    const img = thumb.querySelector('img')
+    if (!img || img.dataset.thumbBound === '1') return
+    img.dataset.thumbBound = '1'
+    const row = thumb.closest('.summary-row')
+    const show = () => {
+      if (row) row.classList.remove('is-thumb-pending')
+    }
+    const drop = () => {
+      if (!row) return
+      row.dataset.missing = '1'
+      row.hidden = true
+      row.classList.remove('is-thumb-pending')
+      const list = row.parentElement
+      if (!list) return
+      if (!list.querySelector('.summary-row:not([hidden])')) {
+        const section = list.closest('.summary-section')
+        if (section) section.hidden = true
+      }
+    }
+    if (img.complete) {
+      if (img.naturalWidth > 0) show()
+      else drop()
+      return
+    }
+    img.addEventListener('load', show, { once: true })
+    img.addEventListener('error', drop, { once: true })
+  })
 }
 
 function renderSessionSummary() {
@@ -13749,6 +14381,7 @@ function renderSessionSummary() {
     })
   const files = (state.files || [])
     .filter((file) => !file?.workspaceKind || file.workspaceKind === 'file')
+    .filter((file) => file?.exists !== false)
     .slice()
     .sort((a, b) => Number(b.updatedAt || b.createdAt || b.mtime || 0) - Number(a.updatedAt || a.createdAt || a.mtime || 0))
   const stepDone = Number(task?.stepDone || task?.progress?.stepDone || baseTask?.stepDone || baseTask?.progress?.stepDone || 0)
@@ -13802,6 +14435,7 @@ function renderSessionSummary() {
   ].map((section) => summarySectionHtml(session.id, section)).join('')
 
   body.innerHTML = `${state.sessionSummaryError ? `<div class="summary-error">${esc(state.sessionSummaryError)}</div>` : ''}${sections || '<div class="summary-empty"><strong>当前对话还没有摘要内容</strong><p>上传文件、创建产物或开始任务后，这里会自动汇总。</p></div>'}`
+  markBrokenFileThumbs(body)
 }
 
 function summaryRecallHitsFromMessages(messages) {
@@ -14044,7 +14678,7 @@ function bindSummaryPane() {
   pane.dataset.bound = '1'
   $('#summary-refresh')?.addEventListener('click', () => void loadSessionSummary(state.sessionId, { force: true }))
   $('#summary-collapse')?.addEventListener('click', () => {
-    setWorkbenchCollapsed(true)
+    setWorkbenchCollapsed(true, { user: true })
     const focusTarget = state.browserTabs.length ? $('#chat-new-tab') : $('#workbench-restore')
     focusTarget?.focus()
   })
@@ -14056,6 +14690,13 @@ function bindSummaryPane() {
     else newBrowserTabFromToolbar()
   })
   $('#summary-pane-body')?.addEventListener('click', (event) => {
+    const delButton = event.target.closest('[data-del-summary-file]')
+    if (delButton) {
+      event.preventDefault()
+      event.stopPropagation()
+      void deleteSummaryFile(delButton)
+      return
+    }
     const toggle = event.target.closest('[data-summary-toggle-section]')
     if (toggle) {
       const key = toggle.dataset.summaryToggleSection
@@ -14131,11 +14772,24 @@ function bindSummaryPane() {
     }
     const file = event.target.closest('[data-summary-file]')
     if (file && !file.disabled) {
+      if (file.dataset.missing === '1') {
+        banner('这张图的内容已被清理，无法预览。', 'warn')
+        return
+      }
       const fileId = file.dataset.summaryFile
       const relPath = file.dataset.relPath
       if (fileId) window.dispatchEvent(new CustomEvent('eab:task-open-artifact', { detail: { fileId, opener: file } }))
       else if (relPath) window.dispatchEvent(new CustomEvent('eab:task-open-local', { detail: { relPath, opener: file } }))
     }
+  })
+  // 行已从 button 改成 role=button 的容器（要放删除按钮），补齐键盘激活。
+  $('#summary-pane-body')?.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    const row = event.target.closest('.summary-row[role="button"]')
+    if (!row || event.target.closest('[data-del-summary-file]')) return
+    event.preventDefault()
+    event.stopPropagation()
+    row.click()
   })
   $('#summary-create-menu')?.addEventListener('click', (event) => {
     const item = event.target.closest('[data-summary-create-action]')
@@ -14380,8 +15034,9 @@ function syncWorkbenchLayout(force = false) {
   const cloudPane = $('#cloud-pane')
   const terminalPane = $('#terminal-pane')
   const taskPane = $('#task-pane')
+  const changesPane = $('#changes-pane')
   const main = $('.chat-main')
-  if (!rail || !teamPane || !summaryPane || !webPane || !filePane || !permPane || !cloudPane || !terminalPane || !taskPane || !main) return
+  if (!rail || !teamPane || !summaryPane || !webPane || !filePane || !permPane || !cloudPane || !terminalPane || !taskPane || !changesPane || !main) return
   const signature = workbenchLayoutStateSignature()
   if (!force && signature === workbenchLayoutSignature) return
   workbenchLayoutSignature = signature
@@ -14398,7 +15053,8 @@ function syncWorkbenchLayout(force = false) {
       || state.permOpen
       || state.cloudSpaceOpen
       || state.taskPaneOpen
-      || state.terminalOpen)
+      || state.terminalOpen
+      || state.changesOpen)
   ) {
     state.workbenchClosed = false
   }
@@ -14414,6 +15070,26 @@ function syncWorkbenchLayout(force = false) {
   const hasTerminal = inChat && Boolean(desktopBrowserHost) && state.terminalOpen
   // 任务详情不是独立页面，只是当前会话在右侧工作台里的一个标签。
   const hasTask = inChat && state.taskPaneOpen && Boolean(sessionById(state.sessionId)?.workTask)
+  // 本轮改动：绑定某一条 AI 回复；那轮消息被清空时才自动收起。
+  // 文件数为 0 时仍保留面板，显示空态，否则刚点开的按钮会像没反应。
+  const changesNode = resolveTurnNode({ messageId: state.changesMessageId, node: state.changesNode })
+  const changesEntries = changesNode ? turnChangeEntries(changesNode) : []
+  const hasChanges = inChat && state.changesOpen && Boolean(changesNode)
+  if (state.changesOpen && !hasChanges) {
+    state.changesOpen = false
+    state.changesNode = null
+    state.changesMessageId = ''
+    // 消息被清空或换会话时，顺手清掉残留内容，避免下次打开闪旧文件。
+    const staleBody = $('#changes-pane-body')
+    if (staleBody) staleBody.innerHTML = ''
+    const staleStat = $('#changes-pane-stat')
+    if (staleStat) staleStat.innerHTML = ''
+    const staleTitle = $('#changes-pane-title')
+    if (staleTitle) staleTitle.textContent = '本轮改动'
+  } else if (hasChanges && state.changesNode !== changesNode) {
+    state.changesNode = changesNode
+    state.changesMessageId = String(changesNode.dataset.messageId || state.changesMessageId || '')
+  }
   // 对话摘要是右栏常驻主视图；但关掉最后一个网页标签且没有其它面板时右栏应整体关闭。
   const hasSummary = inChat && !state.projectHomeOpen && !state.workbenchClosed
 
@@ -14435,17 +15111,24 @@ function syncWorkbenchLayout(force = false) {
     state.browserPage = null
     stopBrowserFramePolling()
   }
-  const hasWorkbench = hasSummary || hasTeam || hasFile || hasPerm || hasWeb || hasCloud || hasTerminal || hasTask
+  const hasWorkbench = hasSummary || hasTeam || hasFile || hasPerm || hasWeb || hasCloud || hasTerminal || hasTask || hasChanges
   rail.hidden = state.projectHomeOpen || !hasWorkbench
+  // 右栏只剩摘要时，收起状态只跟用户偏好走：标签页/团队/审批/云空间/终端会把右栏
+  // 强制展开，关掉最后一个之后必须回到用户原本的收起状态，不能留在展开。
+  const hasAuxContent =
+    hasTeam || hasFile || hasPerm || hasWeb || hasCloud || hasTerminal || hasTask || hasChanges
+  if (hasSummary && !hasAuxContent) {
+    state.workbenchCollapsed = Boolean(state.summaryCollapsedPref)
+  }
   const collapsed = hasWorkbench && state.workbenchCollapsed
   rail.classList.toggle('is-collapsed', collapsed)
 
   // 当前面板没有内容时自动切到另一个，避免打开一个空白面板。
   const tabAvailable = (name) =>
-    name === 'summary' ? hasSummary : name === 'team' ? hasTeam : name === 'web' ? hasWeb : name === 'file' ? hasFile : name === 'cloud' ? hasCloud : name === 'terminal' ? hasTerminal : name === 'task' ? hasTask : hasPerm
+    name === 'summary' ? hasSummary : name === 'team' ? hasTeam : name === 'web' ? hasWeb : name === 'file' ? hasFile : name === 'cloud' ? hasCloud : name === 'terminal' ? hasTerminal : name === 'task' ? hasTask : name === 'changes' ? hasChanges : hasPerm
   if (state.workbenchSplit && !(hasTeam && hasFile)) state.workbenchSplit = false
   if (!state.workbenchClosed && !tabAvailable(state.workbenchTab)) {
-    state.workbenchTab = hasTask ? 'task' : hasTeam ? 'team' : hasCloud ? 'cloud' : hasWeb ? 'web' : hasTerminal ? 'terminal' : hasFile ? 'file' : hasPerm ? 'perm' : 'summary'
+    state.workbenchTab = hasTask ? 'task' : hasChanges ? 'changes' : hasTeam ? 'team' : hasCloud ? 'cloud' : hasWeb ? 'web' : hasTerminal ? 'terminal' : hasFile ? 'file' : hasPerm ? 'perm' : 'summary'
   }
 
   const showSummary = hasSummary && !state.workbenchSplit && state.workbenchTab === 'summary'
@@ -14456,6 +15139,7 @@ function syncWorkbenchLayout(force = false) {
   const showPerm = hasPerm && !state.workbenchSplit && state.workbenchTab === 'perm'
   const showCloud = hasCloud && !state.workbenchSplit && state.workbenchTab === 'cloud'
   const showTerminal = hasTerminal && !state.workbenchSplit && state.workbenchTab === 'terminal'
+  const showChanges = hasChanges && !state.workbenchSplit && state.workbenchTab === 'changes'
   summaryPane.hidden = !showSummary
   teamPane.hidden = !showTeam
   webPane.hidden = !showWeb
@@ -14464,10 +15148,12 @@ function syncWorkbenchLayout(force = false) {
   permPane.hidden = !showPerm
   cloudPane.hidden = !showCloud
   terminalPane.hidden = !showTerminal
+  changesPane.hidden = !showChanges
   $('#workbench-body')?.classList.toggle('is-split', state.workbenchSplit && showTeam && showFile)
   if (showSummary) renderSessionSummary()
+  if (showChanges) renderChangesPane({ node: changesNode, entries: changesEntries })
 
-  renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasTerminal, hasTask })
+  renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasTerminal, hasTask, hasChanges, changesCount: changesEntries.length })
   const split = $('#workbench-split')
   if (split) {
     split.hidden = !(hasTeam && hasFile)
@@ -14483,7 +15169,9 @@ function syncWorkbenchLayout(force = false) {
     const restoreLabel =
       state.workbenchTab === 'summary' && hasSummary
         ? '摘要'
-        : state.workbenchTab === 'task' && hasTask
+        : state.workbenchTab === 'changes' && hasChanges
+          ? '改动'
+          : state.workbenchTab === 'task' && hasTask
           ? '任务'
           : state.workbenchTab === 'web' && hasWeb
             ? '网页'
@@ -14506,8 +15194,12 @@ function syncWorkbenchLayout(force = false) {
     dock.hidden = !inChat || state.projectHomeOpen
   }
 
-  if (inChat) main.classList.toggle('is-split-preview', !rail.hidden)
-  else main.classList.remove('is-split-preview')
+  // is-split-preview 在宽屏表示“右栏并排分屏”，在 ≤900px 时表示“文件预览占满对话区”。
+  // 窄屏必须额外要求真有文件预览且右栏已展开：否则摘要/团队等面板、或者收起成窄条时，
+  // 这个类会把对话和输入区一起隐藏，而 file-pane 又不可见，整页只剩空白。
+  const narrowLayout = window.innerWidth <= 900
+  const splitPreviewActive = inChat && !rail.hidden && (!narrowLayout || (hasFile && !collapsed))
+  main.classList.toggle('is-split-preview', splitPreviewActive)
   // 右栏（团队或文件）出现时就是可拖拽分栏，鼠标拖分界线即可改两边宽度。
   main.classList.toggle('is-workbench-open', !rail.hidden)
   main.classList.toggle('is-workbench-collapsed', collapsed)
@@ -14516,6 +15208,7 @@ function syncWorkbenchLayout(force = false) {
   main.classList.toggle('is-perm-only', !rail.hidden && hasPerm && !hasTeam && !hasFile)
   main.classList.toggle('is-web-only', !rail.hidden && hasWeb && !hasTeam && !hasFile && !hasPerm)
   main.classList.toggle('is-terminal-only', !rail.hidden && hasTerminal && !hasWeb && !hasTeam && !hasFile && !hasPerm)
+  main.classList.toggle('is-changes-only', !rail.hidden && hasChanges && !hasWeb && !hasTeam && !hasFile && !hasPerm && !hasTerminal)
   main.classList.toggle('is-web-active', !rail.hidden && !collapsed && showWeb)
   main.classList.toggle('is-summary-only', !rail.hidden && !collapsed && showSummary)
   const resizer = $('#file-split-resizer')
@@ -14600,6 +15293,7 @@ function hasOpenWorkbenchAuxPane() {
     || state.filePreview
     || state.taskPaneOpen
     || state.terminalOpen
+    || state.changesOpen
     || state.browserTabs.length
   )
 }
@@ -14613,30 +15307,40 @@ function rememberWorkbenchSummaryCollapsedForAuxPane() {
   if (state.view !== 'chat') return
   if (hasOpenWorkbenchAuxPane()) return
   if (state.workbenchSummaryCollapsedBeforeAux !== undefined) return
-  state.workbenchSummaryCollapsedBeforeAux = Boolean(state.workbenchCollapsed)
+  // 记用户偏好而不是当前布局：从「新标签页」里再点开团队/审批/云空间时，
+  // 右栏已经被网页标签撑开了，此时的 workbenchCollapsed 不代表用户的收起选择。
+  state.workbenchSummaryCollapsedBeforeAux = Boolean(state.summaryCollapsedPref)
 }
 
 function restoreWorkbenchSummaryCollapsedAfterAuxPane() {
-  if (state.workbenchSummaryCollapsedBeforeAux === undefined) return
   if (hasOpenWorkbenchAuxPane()) return
-  const collapsed = Boolean(state.workbenchSummaryCollapsedBeforeAux)
+  const recorded = state.workbenchSummaryCollapsedBeforeAux
+  const collapsed = recorded === undefined ? Boolean(state.summaryCollapsedPref) : Boolean(recorded)
   state.workbenchSummaryCollapsedBeforeAux = undefined
   state.workbenchCollapsed = collapsed
   state.workbenchSplit = false
   if (collapsed) state.workbenchTab = 'summary'
 }
 
+function persistWorkbenchCollapsedPref() {
+  try {
+    localStorage.setItem(WORKBENCH_COLLAPSED_KEY, state.summaryCollapsedPref ? '1' : '0')
+  } catch {
+    /* 本地存储不可用时只影响记忆，不影响本次折叠 */
+  }
+}
+
 function setWorkbenchCollapsed(collapsed, options = {}) {
   const next = Boolean(collapsed)
-  if (state.workbenchCollapsed === next) return
-  state.workbenchCollapsed = next
-  if (options.persist !== false) {
-    try {
-      localStorage.setItem(WORKBENCH_COLLAPSED_KEY, next ? '1' : '0')
-    } catch {
-      /* 本地存储不可用时只影响记忆，不影响本次折叠 */
-    }
+  // 只有用户主动收起/展开摘要才更新偏好；系统为展示标签页强制展开时不动偏好。
+  const byUser = options.user === true
+  if (byUser) state.summaryCollapsedPref = next
+  if (state.workbenchCollapsed === next) {
+    if (byUser && options.persist !== false) persistWorkbenchCollapsedPref()
+    return
   }
+  state.workbenchCollapsed = next
+  if (byUser && options.persist !== false) persistWorkbenchCollapsedPref()
   syncWorkbenchLayout()
 }
 
@@ -14649,7 +15353,7 @@ document.addEventListener('keydown', (event) => {
   const rail = $('#workbench-rail')
   if (!rail || rail.hidden) return
   event.preventDefault()
-  setWorkbenchCollapsed(!state.workbenchCollapsed)
+  setWorkbenchCollapsed(!state.workbenchCollapsed, { user: true })
 })
 
 /* ---------------- 权限审批面板 ---------------- */
@@ -16656,6 +17360,246 @@ async function openWorkspaceOffice(file, mode) {
   }
 }
 
+/* ---------------------------------------------------------------------------
+ * 原生只读 Office 预览
+ *
+ * 服务端没配 OnlyOffice（单机部署的常态）时，docx / xlsx / pptx 不再只有一句
+ * 「暂不支持」：服务端用自己的 OOXML 解析摊成结构化块，这里画成能读的样子。
+ * 只读、不编辑、不落盘；版式不做像素级还原，只保证字和表格看得见。
+ * ------------------------------------------------------------------------- */
+
+let nativeOfficeRequestToken = 0
+
+function nativeOfficeNote(text, tone = '') {
+  const note = document.createElement('div')
+  note.className = `native-office-note${tone ? ` is-${tone}` : ''}`
+  const dot = document.createElement('span')
+  dot.className = 'native-office-note-dot'
+  dot.setAttribute('aria-hidden', 'true')
+  note.appendChild(dot)
+  const label = document.createElement('span')
+  label.textContent = text
+  note.appendChild(label)
+  return note
+}
+
+function nativeOfficeTable(block) {
+  const wrap = document.createElement('div')
+  wrap.className = 'native-office-table-wrap'
+  const table = document.createElement('table')
+  table.className = 'native-office-table'
+  const body = document.createElement('tbody')
+  for (const row of block.grid) {
+    const tr = document.createElement('tr')
+    for (const cell of row) {
+      const td = document.createElement('td')
+      td.textContent = String(cell ?? '')
+      if (!td.textContent) td.classList.add('is-blank')
+      tr.appendChild(td)
+    }
+    body.appendChild(tr)
+  }
+  table.appendChild(body)
+  wrap.appendChild(table)
+  if (block.truncated) {
+    const hint = document.createElement('p')
+    hint.className = 'native-office-table-hint'
+    hint.textContent = `表格共 ${block.rows} 行 × ${block.columns} 列，这里只展开了一部分`
+    wrap.appendChild(hint)
+  }
+  return wrap
+}
+
+function renderNativeDocx(data) {
+  const root = document.createElement('div')
+  root.className = 'native-office'
+  const summary = data.tables
+    ? `只读预览 · ${data.paragraphs} 段 / ${data.tables} 张表`
+    : `只读预览 · ${data.paragraphs} 段`
+  root.appendChild(
+    nativeOfficeNote(data.truncated ? `${summary}，内容较多只展开了一部分` : summary, data.truncated ? 'warn' : ''),
+  )
+  const page = document.createElement('div')
+  page.className = 'native-office-page'
+  for (const block of data.blocks) {
+    if (block.t === 'table') {
+      page.appendChild(nativeOfficeTable(block))
+      continue
+    }
+    if (block.level >= 1) {
+      const heading = document.createElement('div')
+      heading.className = `native-office-heading is-l${Math.min(block.level, 4)}`
+      heading.textContent = block.text
+      page.appendChild(heading)
+      continue
+    }
+    const paragraph = document.createElement('p')
+    paragraph.className = 'native-office-para'
+    paragraph.textContent = block.text
+    page.appendChild(paragraph)
+  }
+  if (!data.blocks.length) {
+    const empty = document.createElement('p')
+    empty.className = 'native-office-empty'
+    empty.textContent = '这份文档没有可展示的文字内容（可能是扫描图片或空白文档）。'
+    page.appendChild(empty)
+  }
+  root.appendChild(page)
+  return root
+}
+
+function renderNativeXlsx(data) {
+  const root = document.createElement('div')
+  root.className = 'native-office'
+  root.appendChild(
+    nativeOfficeNote(
+      data.truncated ? `只读预览 · ${data.sheets.length} 个工作表，内容较多只展开了一部分` : `只读预览 · ${data.sheets.length} 个工作表`,
+      data.truncated ? 'warn' : '',
+    ),
+  )
+  for (const sheet of data.sheets) {
+    const section = document.createElement('section')
+    section.className = 'native-sheet'
+    const head = document.createElement('div')
+    head.className = 'native-sheet-head'
+    const name = document.createElement('span')
+    name.className = 'native-sheet-name'
+    name.textContent = sheet.name
+    const size = document.createElement('span')
+    size.className = 'native-sheet-size'
+    size.textContent = `${sheet.rows} 行 × ${sheet.columns} 列`
+    head.appendChild(name)
+    head.appendChild(size)
+    section.appendChild(head)
+    const wrap = document.createElement('div')
+    wrap.className = 'native-office-table-wrap is-grid'
+    const table = document.createElement('table')
+    table.className = 'native-office-table is-grid'
+    const thead = document.createElement('thead')
+    const headRow = document.createElement('tr')
+    const corner = document.createElement('th')
+    corner.className = 'is-corner'
+    headRow.appendChild(corner)
+    for (const label of sheet.colLabels) {
+      const th = document.createElement('th')
+      th.className = 'is-collabel'
+      th.textContent = label
+      headRow.appendChild(th)
+    }
+    thead.appendChild(headRow)
+    table.appendChild(thead)
+    const body = document.createElement('tbody')
+    for (const row of sheet.grid) {
+      const tr = document.createElement('tr')
+      const rowHead = document.createElement('th')
+      rowHead.className = 'is-rowlabel'
+      rowHead.textContent = String(row.index)
+      tr.appendChild(rowHead)
+      row.cells.forEach((text, index) => {
+        const td = document.createElement('td')
+        const value = String(text ?? '')
+        td.textContent = value
+        if (!value) td.classList.add('is-blank')
+        if (row.formulas.includes(index)) {
+          td.classList.add('is-formula')
+          td.title = '公式单元格，这里显示计算结果'
+        }
+        tr.appendChild(td)
+      })
+      body.appendChild(tr)
+    }
+    table.appendChild(body)
+    wrap.appendChild(table)
+    section.appendChild(wrap)
+    if (sheet.truncated) {
+      const hint = document.createElement('p')
+      hint.className = 'native-office-table-hint'
+      hint.textContent = '这个工作表较大，这里只展开了左上角一部分'
+      section.appendChild(hint)
+    }
+    root.appendChild(section)
+  }
+  if (!data.sheets.length) {
+    const empty = document.createElement('p')
+    empty.className = 'native-office-empty'
+    empty.textContent = '这个工作簿里没有可展示的工作表。'
+    root.appendChild(empty)
+  }
+  return root
+}
+
+function renderNativePptx(data) {
+  const root = document.createElement('div')
+  root.className = 'native-office'
+  root.appendChild(
+    nativeOfficeNote(
+      data.truncated ? `只读预览 · 共 ${data.slides.length} 页，内容较多只展开了一部分` : `只读预览 · 共 ${data.slides.length} 页`,
+      data.truncated ? 'warn' : '',
+    ),
+  )
+  for (const slide of data.slides) {
+    const card = document.createElement('section')
+    card.className = 'native-slide'
+    const tag = document.createElement('span')
+    tag.className = 'native-slide-tag'
+    tag.textContent = `第 ${slide.index} 页`
+    card.appendChild(tag)
+    const paragraphs = slide.paragraphs
+    if (!paragraphs.length) {
+      const empty = document.createElement('p')
+      empty.className = 'native-office-empty'
+      empty.textContent = '这一页没有文字。'
+      card.appendChild(empty)
+    } else {
+      paragraphs.forEach((text, index) => {
+        const line = document.createElement('p')
+        line.className = index === 0 ? 'native-slide-title' : 'native-slide-line'
+        line.textContent = text
+        card.appendChild(line)
+      })
+    }
+    if (slide.truncated) {
+      const hint = document.createElement('p')
+      hint.className = 'native-office-table-hint'
+      hint.textContent = '这一页文字较多，只展开了前一部分'
+      card.appendChild(hint)
+    }
+    root.appendChild(card)
+  }
+  if (!data.slides.length) {
+    const empty = document.createElement('p')
+    empty.className = 'native-office-empty'
+    empty.textContent = '这份演示文稿里没有可展示的页面。'
+    root.appendChild(empty)
+  }
+  return root
+}
+
+async function openNativeOfficePreview(file) {
+  const token = ++nativeOfficeRequestToken
+  filePaneMessage('正在展开文档内容…')
+  try {
+    const data = await api(`/api/workspace/files/${encodeURIComponent(file.id)}/native-preview`)
+    if (token !== nativeOfficeRequestToken || state.filePreview?.id !== file.id) return
+    if (!data?.kind) throw new Error('服务端没有返回可展示的内容')
+    const node =
+      data.kind === 'xlsx' ? renderNativeXlsx(data) : data.kind === 'pptx' ? renderNativePptx(data) : renderNativeDocx(data)
+    setFilePaneBody(node)
+  } catch (err) {
+    if (token !== nativeOfficeRequestToken) return
+    filePaneState({
+      kicker: '只读预览',
+      title: '这个文件读不出来',
+      message: `${uiFailureMessage(err)}；下载后用本地 Office 打开最稳。`,
+      tone: 'bad',
+      actions: [
+        { label: '下载文件', primary: true, onClick: downloadWorkspacePreview },
+        { label: '重试', onClick: () => void openNativeOfficePreview(file) },
+      ],
+    })
+  }
+}
+
 
 function isImageLike(file) {
   const mime = file.mime || file.type || ''
@@ -18072,6 +19016,10 @@ async function openWorkspaceImagePreview(file) {
       redirectToLogin()
       return waitForLoginRedirect()
     }
+    if (response.status === 404) {
+      banner(`《${file.name}》的内容已被清理，无法预览。`, 'warn')
+      return
+    }
     if (!response.ok) throw new Error(`读取图片失败（HTTP ${response.status}）`)
     const blob = await response.blob()
     if (token !== workspaceImagePreviewToken) return
@@ -18235,6 +19183,10 @@ async function openWorkspaceFile(id, options = {}) {
     return
   }
   startWorkspacePreviewWatch(file)
+  if (kind === 'native') {
+    await openNativeOfficePreview(file)
+    return
+  }
   if (isOfficeLike(file)) {
     await openWorkspaceOffice(file, options.mode === 'edit' ? 'edit' : 'view')
     return
@@ -19139,6 +20091,155 @@ function usesNativeBrowser(page = state.browserPage) {
   return Boolean(desktopBrowserHost && page?.native && page.pageId)
 }
 
+const BROWSER_CONTEXT_POLL_MS = 2500
+
+function stopBrowserContextPoll() {
+  if (!state.browserContextPoll) return
+  window.clearInterval(state.browserContextPoll)
+  state.browserContextPoll = 0
+}
+
+function ensureBrowserContextPoll() {
+  if (state.browserContextPoll) return
+  state.browserContextPoll = window.setInterval(() => {
+    if (document.visibilityState === 'hidden') return
+    // 工作台关掉或切到别的标签时不读页面，省掉无意义的跨进程序列化。
+    const pane = $('#web-pane')
+    if (!pane || pane.hidden) return
+    if (!usesNativeBrowser()) return
+    void refreshBrowserContext({ selectionOnly: true })
+  }, BROWSER_CONTEXT_POLL_MS)
+}
+
+function scheduleBrowserContextRefresh(delay = 350) {
+  if (state.browserContextTimer) window.clearTimeout(state.browserContextTimer)
+  state.browserContextTimer = window.setTimeout(() => {
+    state.browserContextTimer = 0
+    void refreshBrowserContext()
+  }, delay)
+}
+
+/** 拉一次当前页面的上下文：标题/网址/选区/前 10 个可点元素；只读，不改页面。 */
+async function refreshBrowserContext(options = {}) {
+  const page = state.browserPage
+  if (!desktopBrowserHost || !usesNativeBrowser(page)) {
+    renderWebContextBar()
+    return
+  }
+  if (typeof desktopBrowserHost.getBrowserContext !== 'function') return
+  const pageId = page.pageId
+  const seq = ++state.browserContextSeq
+  let result = null
+  try {
+    result = await desktopBrowserHost.getBrowserContext({
+      pageId,
+      selectionOnly: options.selectionOnly === true,
+    })
+  } catch {
+    result = { ok: false, reason: 'error' }
+  }
+  // 切标签或连续刷新时，只认最后一次的结果。
+  if (seq !== state.browserContextSeq) return
+  if (!state.browserPage || state.browserPage.pageId !== pageId) return
+  const previous = state.browserContext && state.browserContext.pageId === pageId ? state.browserContext : null
+  // 换了标签页，上一页的“已经加入过”状态不能跟着走。
+  if (!previous) state.browserContextConsumed = ''
+  if (result && result.ok) {
+    state.browserContext = {
+      ...result,
+      // 轻查询只带选区；元素列表沿用上一次的完整快照。
+      elements: Array.isArray(result.elements) && result.elements.length ? result.elements : (previous?.elements || []),
+    }
+  } else {
+    state.browserContext = {
+      ok: false,
+      pageId,
+      reason: String(result?.reason || ''),
+      title: page.title || previous?.title || '',
+      url: page.url || previous?.url || '',
+      selection: { text: '', length: 0, truncated: false },
+      elements: previous?.elements || [],
+    }
+  }
+  renderWebContextBar()
+}
+
+/** 上下文条：一行标题 + 域名；选中文字后才长出字数与「加入对话」。 */
+function renderWebContextBar() {
+  const bar = $('#web-context-bar')
+  if (!bar) return
+  const page = state.browserPage
+  if (!usesNativeBrowser(page)) {
+    bar.hidden = true
+    stopBrowserContextPoll()
+    return
+  }
+  const ctx = state.browserContext && state.browserContext.pageId === page.pageId ? state.browserContext : null
+  bar.hidden = false
+  const titleEl = $('#web-context-title')
+  const hostEl = $('#web-context-host')
+  const dot = $('#web-context-dot')
+  const selectionEl = $('#web-context-selection')
+  const insertBtn = $('#web-context-insert')
+  const elementsBtn = $('#web-context-elements')
+  const title = String(ctx?.title || page.title || '').trim() || '未命名页面'
+  const url = String(ctx?.url || page.url || '').trim()
+  if (titleEl && titleEl.textContent !== title) titleEl.textContent = title
+  if (titleEl) titleEl.title = title
+  const host = browserAddressHost(url) || ''
+  if (hostEl && hostEl.textContent !== host) hostEl.textContent = host
+  if (hostEl) hostEl.title = url
+  if (dot) {
+    dot.classList.toggle('is-warn', Boolean(ctx && !ctx.ok))
+    dot.title = ctx && !ctx.ok ? `读不到页面内容（${ctx.reason || 'unknown'}）` : '页面可读，选区与可点元素已同步'
+  }
+  const text = String(ctx?.selection?.text || '').trim()
+  const length = Math.max(Number(ctx?.selection?.length) || 0, text.length)
+  const consumed = state.browserContextConsumed === text && text !== ''
+  if (selectionEl) {
+    selectionEl.hidden = length < 2
+    selectionEl.textContent = length < 2 ? '' : `选中 ${length} 字`
+  }
+  if (insertBtn) {
+    const show = length >= 2 && !consumed
+    insertBtn.hidden = !show
+    insertBtn.title = text.length > 80 ? `加入对话：${text.slice(0, 78)}…` : `加入对话：${text}`
+  }
+  const elements = Array.isArray(ctx?.elements) ? ctx.elements : []
+  if (elementsBtn) {
+    elementsBtn.hidden = elements.length === 0
+    elementsBtn.textContent = elements.length ? `可点 ${elements.length} 处` : ''
+    elementsBtn.title = elements.length
+      ? elements.slice(0, 6).map((item) => `${item.index}. ${item.label || item.tag}`).join('\n')
+      : ''
+  }
+}
+
+/** 「加入对话」只带选区原文 + 页面出处，不把整页塞进上下文。 */
+function insertBrowserSelectionToComposer() {
+  const page = state.browserPage
+  const ctx = state.browserContext
+  if (!usesNativeBrowser(page) || !ctx || ctx.pageId !== page.pageId) return
+  const text = String(ctx.selection?.text || '').trim()
+  if (!text) return
+  const input = $('#input')
+  if (!input) return
+  const title = String(ctx.title || page.title || '').trim()
+  const url = String(ctx.url || page.url || '').trim()
+  const source = title && url ? `${title}｜${url}` : title || url
+  const quote = `网页选中内容${source ? `（${source}）` : ''}：\n${text}`
+  const current = String(input.value || '')
+  const joined = current.trim() ? `${current.replace(/\s+$/, '')}\n\n${quote}` : quote
+  input.value = joined
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+  input.focus({ preventScroll: true })
+  input.setSelectionRange(joined.length, joined.length)
+  // 同一段选区不重复提示；用户重新划词（文字变了）按钮会再出现。
+  state.browserContextConsumed = text
+  renderWebContextBar()
+  banner('已把选中的网页内容加入输入框')
+}
+
 /** 把原生 WebContentsView 的矩形对齐到 #web-frame-shell；非原生页一律隐藏。 */
 let desktopBrowserViewSyncTimer = 0
 let desktopWindowChromeBound = false
@@ -19221,6 +20322,8 @@ function applyDesktopBrowserState(view) {
   state.browserPage.canGoBack = Boolean(view.canGoBack)
   state.browserPage.canGoForward = Boolean(view.canGoForward)
   if (nextUrl) updateBrowserAddress(nextUrl)
+  // D12：换页/换路后重拍上下文，标题与可点元素不能停在旧页面。
+  if (urlChanged && state.browserPage?.pageId === pageId) scheduleBrowserContextRefresh()
   if (view.error) setBrowserStatus(String(view.error), true)
   else if (view.loading) setBrowserStatus('正在加载…')
   else setBrowserStatus('已连接')
@@ -19493,8 +20596,9 @@ async function refreshDesktopServerHint() {
   try {
     const info = await desktopBrowserHost.getServerInfo?.()
     const url = String(info?.serverUrl || '').trim()
+    const profileName = String(info?.profile?.name || '').trim()
     hint.textContent = url
-      ? `${formatDesktopServerAddress(url)} · 点击修改服务地址`
+      ? `${profileName ? `${profileName} · ` : ''}${formatDesktopServerAddress(url)} · 点击切换或修改连接`
       : '尚未配置 EAB 服务地址，点击填写'
   } catch {
     hint.textContent = '读取当前服务地址失败，点击重试'
@@ -19600,6 +20704,21 @@ function renderDesktopPreferences() {
       ? '已静音：通知仍会弹出，但不播放提示音'
       : '系统通知弹出时播放默认提示音'
   }
+  const voiceHint = $('#settings-desktop-voice-hint')
+  if (voiceHint) {
+    const hotkey = prefs.voiceHotkey || 'Ctrl+Alt+M'
+    voiceHint.textContent = prefs.voiceInput === false
+      ? `已关闭；开启后按 ${hotkey} 说话，文字直接写进当前输入框`
+      : prefs.voiceHotkeyRegistered === false
+        ? `${hotkey} 已被其他软件占用，当前按了没反应；先关掉占用它的软件`
+        : `按下 ${hotkey} 说话，说完再按一次，文字直接写进当前输入框`
+  }
+  const terminalEnvHint = $('#settings-desktop-terminal-env-hint')
+  if (terminalEnvHint) {
+    terminalEnvHint.textContent = prefs.terminalInheritEnv === true
+      ? '已开启全继承：终端能看到本机全部环境变量，包括各类密钥和令牌'
+      : '终端默认剥离 *_KEY、*_TOKEN、*_SECRET、*_PASSWORD 等凭据变量'
+  }
   const quiet = prefs.quietHours || { enabled: false, start: '22:00', end: '08:00' }
   const quietHint = $('#settings-desktop-quiet-hint')
   if (quietHint) {
@@ -19617,6 +20736,404 @@ function renderDesktopPreferences() {
   for (const button of document.querySelectorAll('#settings-desktop-categories [data-notify-category]')) {
     button.classList.toggle('is-active', categories[button.dataset.notifyCategory] !== false)
   }
+  renderDesktopAsrModel()
+}
+
+/* D18 端侧离线语音：模型状态只从主进程取，页面不猜也不缓存到 localStorage。 */
+let desktopAsrModel = null
+let desktopAsrBusy = false
+let desktopAsrLoading = false
+
+function renderDesktopAsrModel() {
+  const hint = $('#settings-desktop-asr-hint')
+  const row = $('#settings-desktop-asr')
+  if (!hint || !row) return
+  // 第一次渲染时顺手拉一次真实状态，之后只由操作与进度事件推动
+  if (!desktopAsrModel && !desktopAsrLoading) void refreshDesktopAsrModel()
+  const model = desktopAsrModel || {}
+  const download = row.querySelector('[data-asr-model-action="download"]')
+  const remove = row.querySelector('[data-asr-model-action="remove"]')
+  const progress = model.downloading
+  const downloading = Boolean(progress && progress.phase && !['done', 'error'].includes(progress.phase))
+  if (downloading) {
+    const total = Number(progress.total || 0)
+    const received = Number(progress.received || 0)
+    const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0
+    const label = progress.phase === 'verify'
+      ? '下载完成，正在校验'
+      : progress.phase === 'extract'
+        ? '校验通过，正在解包'
+        : `下载中 ${pct}%`
+    const size = total > 0 ? ` · ${Math.round(received / 1048576)}/${Math.round(total / 1048576)}MB` : ''
+    hint.textContent = `${label}${size}`
+    if (download) { download.hidden = false; download.disabled = true }
+    if (remove) remove.hidden = true
+    return
+  }
+  if (model.present) {
+    hint.textContent = `已装 ${model.sizeMb || 0} MB：说话时优先离线识别，音频不出这台机器`
+    // 装好之后只剩「删除」有意义，留着「下载」等于给用户一个空按钮。
+    if (download) download.hidden = true
+    if (remove) { remove.hidden = false; remove.disabled = desktopAsrBusy }
+    return
+  }
+  hint.textContent = `装好中文识别模型（约 ${model.expectedMb || 74}MB）后，没联网也能用 Ctrl+Alt+M 说话`
+  if (download) { download.hidden = false; download.disabled = desktopAsrBusy }
+  if (remove) remove.hidden = true
+}
+
+async function refreshDesktopAsrModel() {
+  if (!desktopBrowserHost?.voiceModelStatus) return
+  desktopAsrLoading = true
+  try {
+    desktopAsrModel = await desktopBrowserHost.voiceModelStatus()
+  } catch {
+    desktopAsrModel = null
+  } finally {
+    desktopAsrLoading = false
+  }
+  renderDesktopAsrModel()
+}
+
+async function handleAsrModelAction(action) {
+  if (!desktopBrowserHost || desktopAsrBusy) return
+  if (action === 'download') {
+    desktopAsrBusy = true
+    desktopAsrModel = { ...(desktopAsrModel || {}), downloading: { phase: 'download', received: 0, total: 0 } }
+    renderDesktopAsrModel()
+    try {
+      const result = await desktopBrowserHost.voiceModelDownload()
+      if (result?.ok === false) banner(String(result.error || '模型下载失败'), 'bad')
+      else banner('离线语音模型已装好，下次说话就不用联网了')
+    } catch (error) {
+      banner(String(error?.message || '模型下载失败'), 'bad')
+    } finally {
+      desktopAsrBusy = false
+      await refreshDesktopAsrModel()
+    }
+    return
+  }
+  if (action === 'remove') {
+    desktopAsrBusy = true
+    try {
+      const result = await desktopBrowserHost.voiceModelRemove()
+      if (result?.ok === false) banner(String(result.error || '删除失败'), 'bad')
+      else banner('已删除离线语音模型，恢复走服务端识别')
+    } catch (error) {
+      banner(String(error?.message || '删除失败'), 'bad')
+    } finally {
+      desktopAsrBusy = false
+      await refreshDesktopAsrModel()
+    }
+  }
+}
+
+if (desktopBrowserHost?.onVoiceModelProgress) {
+  desktopBrowserHost.onVoiceModelProgress((payload) => {
+    desktopAsrModel = { ...(desktopAsrModel || {}), downloading: payload || null }
+    renderDesktopAsrModel()
+    if (payload?.phase === 'done') void refreshDesktopAsrModel()
+    if (payload?.phase === 'error') banner(String(payload.error || '模型下载失败'), 'bad')
+  })
+}
+
+/* D14 本地能力包：装在 <userData>\capabilities，页面只认主进程报的状态，不猜路径也不缓存到 localStorage。 */
+let capabilityItems = []
+let capabilityRuntime = null
+let capabilityRoot = ''
+let capabilityLoaded = false
+let capabilityBusy = ''
+let capabilityLogLines = []
+
+function capabilityMetaLine(item) {
+  const head = item.activeVersion ? `${item.id}@${item.activeVersion}` : item.id
+  const parts = [head, item.publisher || '']
+  parts.push(item.signatureKeyLabel ? `签发 ${item.signatureKeyLabel}` : '签发未知')
+  return parts.filter(Boolean).join(' · ')
+}
+
+function setCapabilityPill(state, label) {
+  const pill = $('#cap-pill')
+  if (!pill) return
+  pill.dataset.state = state
+  pill.textContent = label
+}
+
+function appendCapabilityLog(text) {
+  if (!text) return
+  for (const line of String(text).split('\n')) {
+    const trimmed = line.replace(/\s+$/, '')
+    if (trimmed) capabilityLogLines.push(trimmed)
+  }
+  if (capabilityLogLines.length > 240) capabilityLogLines = capabilityLogLines.slice(-240)
+  const wrap = $('#cap-log-wrap')
+  const log = $('#cap-log')
+  if (wrap) wrap.hidden = capabilityLogLines.length === 0
+  if (log) {
+    log.textContent = capabilityLogLines.join('\n')
+    log.scrollTop = log.scrollHeight
+  }
+}
+
+function setCapabilityLogState(text) {
+  const state = $('#cap-log-state')
+  if (state) state.textContent = text || ''
+}
+
+/* 随客户端自带的本机工具（ffmpeg / 7-Zip / Poppler 这类）：只读，来自桌面端 localTools()。 */
+let bundledTools = []
+
+/* 一个工具一行：名称+版本、摘要、右侧「内置」胶囊。数量变了也跟着长，不用改结构。 */
+function renderBundledTools() {
+  const list = $('#cap-bundled-list')
+  if (!list) return
+  list.textContent = ''
+  if (bundledTools.length === 0) {
+    list.hidden = true
+    return
+  }
+  list.hidden = false
+  for (const tool of bundledTools) {
+    const row = document.createElement('div')
+    row.className = 'settings-row is-static'
+    row.dataset.toolId = tool.id || ''
+    const text = document.createElement('span')
+    text.className = 'settings-row-text'
+    const strong = document.createElement('strong')
+    strong.textContent = `${tool.name || tool.id}${tool.version ? ` ${tool.version}` : ''}`
+    const em = document.createElement('em')
+    em.textContent = tool.summary || ''
+    text.append(strong, em)
+    const pill = document.createElement('span')
+    pill.className = 'cap-pill'
+    pill.dataset.state = 'ready'
+    pill.textContent = '内置'
+    row.append(text, pill)
+    list.append(row)
+  }
+}
+
+async function refreshBundledTools() {
+  if (!desktopBrowserHost?.localTools || !$('#cap-bundled-list')) return
+  try {
+    const payload = await desktopBrowserHost.localTools()
+    bundledTools = Array.isArray(payload?.data?.tools) ? payload.data.tools : []
+  } catch {
+    bundledTools = []
+  }
+  renderBundledTools()
+}
+
+function renderCapabilityPanel() {
+  const list = $('#cap-list')
+  if (!list) return
+  const items = capabilityItems
+  const install = $('#cap-install')
+  const trust = $('#cap-trust')
+  if (install) install.disabled = Boolean(capabilityBusy)
+  if (trust) trust.disabled = Boolean(capabilityBusy)
+  if (!capabilityLoaded) setCapabilityPill('empty', '读取中')
+  else if (items.length === 0) setCapabilityPill('empty', '未装')
+  else setCapabilityPill('ready', `已装 ${items.length}`)
+  const headline = $('#cap-headline')
+  if (headline) headline.textContent = items.length ? `本机装了 ${items.length} 个能力包` : '本机还没装能力包'
+  const hint = $('#cap-hint')
+  if (hint) {
+    hint.textContent = capabilityBusy
+      ? '正在处理，跑完再动别的'
+      : '装上签名过的本地工具，EAB 就能在这台机器上多干一类活；装之前逐文件比 SHA256，签名对不上就不装'
+  }
+  const empty = $('#cap-empty')
+  if (empty) empty.hidden = items.length > 0 || !capabilityLoaded
+  list.textContent = ''
+  for (const item of items) {
+    const row = document.createElement('div')
+    row.className = 'cap-row'
+    const copy = document.createElement('div')
+    copy.className = 'cap-copy'
+    const name = document.createElement('div')
+    name.className = 'cap-name'
+    name.textContent = item.name || item.id
+    const meta = document.createElement('div')
+    meta.className = 'cap-meta'
+    meta.textContent = capabilityMetaLine(item)
+    copy.append(name, meta)
+    const acts = document.createElement('div')
+    acts.className = 'cap-acts'
+    const runButton = document.createElement('button')
+    runButton.type = 'button'
+    runButton.className = 'cap-act'
+    runButton.textContent = capabilityBusy === item.id ? '跑着…' : '试跑'
+    runButton.disabled = Boolean(capabilityBusy) || !item.present
+    if (!item.present) runButton.title = '目录不在了，重装一次'
+    runButton.addEventListener('click', () => void runCapabilityItem(item))
+    const removeButton = document.createElement('button')
+    removeButton.type = 'button'
+    removeButton.className = 'cap-act is-danger'
+    removeButton.textContent = '卸载'
+    removeButton.disabled = Boolean(capabilityBusy)
+    removeButton.addEventListener('click', () => void removeCapabilityItem(item))
+    acts.append(runButton, removeButton)
+    row.append(copy, acts)
+    list.append(row)
+  }
+  const runtime = $('#cap-runtime')
+  if (runtime) {
+    const label = !capabilityRuntime
+      ? '-'
+      : capabilityRuntime.containment === 'job+taskkill'
+        ? 'Job Object + 树杀'
+        : '树杀（Job Object 不可用）'
+    runtime.textContent = `收口方式：${label}`
+  }
+  const root = $('#cap-root')
+  if (root) root.textContent = `目录：${capabilityRoot || '-'}`
+}
+
+async function refreshCapabilityPanel() {
+  void refreshBundledTools()
+  if (!desktopBrowserHost?.capabilityList) return
+  try {
+    const payload = await desktopBrowserHost.capabilityList()
+    if (payload?.ok === false) {
+      setCapabilityPill('bad', '读不出来')
+      appendCapabilityLog(`✕ ${payload?.error?.message || '读取能力包列表失败'}`)
+    } else {
+      const data = payload?.data || {}
+      capabilityItems = Array.isArray(data.items) ? data.items : []
+      capabilityRuntime = data.runtime || null
+      capabilityRoot = data.root || ''
+    }
+  } catch (error) {
+    setCapabilityPill('bad', '读不出来')
+    appendCapabilityLog(`✕ ${error?.message || '读取能力包列表失败'}`)
+  } finally {
+    capabilityLoaded = true
+  }
+  renderCapabilityPanel()
+}
+
+async function installCapabilityPackage() {
+  if (!desktopBrowserHost?.capabilityInstall || capabilityBusy) return
+  capabilityBusy = 'install'
+  setCapabilityPill('busy', '正在验签')
+  renderCapabilityPanel()
+  try {
+    const payload = await desktopBrowserHost.capabilityInstall({})
+    if (payload?.ok === false) {
+      const code = payload?.error?.code
+      if (code !== 'EAB_CANCELED') {
+        appendCapabilityLog(`✕ ${payload?.error?.message || '没装上'}`)
+        setCapabilityPill('bad', '没装上')
+        banner(String(payload?.error?.message || '没装上'), 'bad')
+      }
+    } else {
+      const data = payload?.data || {}
+      const label = `${data.name || data.id || '能力包'} ${data.activeVersion || ''}`.trim()
+      appendCapabilityLog(`✔ ${label} 装好`)
+      setCapabilityLogState('安装完成')
+      banner(`${label} 已装好`)
+    }
+  } catch (error) {
+    appendCapabilityLog(`✕ ${error?.message || '没装上'}`)
+    banner(String(error?.message || '没装上'), 'bad')
+  } finally {
+    capabilityBusy = ''
+    await refreshCapabilityPanel()
+  }
+}
+
+async function runCapabilityItem(item) {
+  if (!desktopBrowserHost?.capabilityRun || capabilityBusy) return
+  capabilityBusy = item.id
+  capabilityLogLines = []
+  appendCapabilityLog(`▸ ${item.name || item.id} ${item.activeVersion || ''} 开始运行`.trim())
+  setCapabilityLogState('跑着…')
+  const wrap = $('#cap-log-wrap')
+  // 用户主动点了试跑，日志直接展开给他看；平时收起，不占设置页的版面。
+  if (wrap) wrap.open = true
+  renderCapabilityPanel()
+  try {
+    const payload = await desktopBrowserHost.capabilityRun({ id: item.id, args: [] })
+    if (payload?.ok === false) {
+      appendCapabilityLog(`✕ ${payload?.error?.message || '运行失败'}`)
+      setCapabilityLogState('失败')
+    } else {
+      const run = payload?.data || {}
+      appendCapabilityLog(`▸ 退出 ${run.code ?? '-'} · ${run.durationMs ?? '-'}ms · ${run.containment || '-'}${run.swept ? ` · 清掉 ${run.swept} 个残留` : ''}`)
+      if (run.timedOut) appendCapabilityLog('✕ 超时，已收口')
+      if (run.result !== undefined) appendCapabilityLog(`结果 ${JSON.stringify(run.result).slice(0, 600)}`)
+      if (run.error) appendCapabilityLog(`✕ ${run.error}`)
+      setCapabilityLogState(`${run.ok ? '成功' : '失败'} · ${run.durationMs ?? '-'}ms`)
+    }
+  } catch (error) {
+    appendCapabilityLog(`✕ ${error?.message || '运行失败'}`)
+    setCapabilityLogState('失败')
+  } finally {
+    capabilityBusy = ''
+    renderCapabilityPanel()
+  }
+}
+
+async function removeCapabilityItem(item) {
+  if (!desktopBrowserHost?.capabilityRemove || capabilityBusy) return
+  capabilityBusy = item.id
+  renderCapabilityPanel()
+  try {
+    const payload = await desktopBrowserHost.capabilityRemove({ id: item.id })
+    if (payload?.ok === false) {
+      if (payload?.error?.code !== 'EAB_CANCELED') {
+        appendCapabilityLog(`✕ ${payload?.error?.message || '卸载失败'}`)
+        banner(String(payload?.error?.message || '卸载失败'), 'bad')
+      }
+    } else {
+      appendCapabilityLog(`✔ 已卸载 ${item.name || item.id}`)
+      banner(`已卸载 ${item.name || item.id}`)
+    }
+  } catch (error) {
+    appendCapabilityLog(`✕ ${error?.message || '卸载失败'}`)
+  } finally {
+    capabilityBusy = ''
+    await refreshCapabilityPanel()
+  }
+}
+
+async function importCapabilityTrustKey() {
+  if (!desktopBrowserHost?.capabilityTrustAdd || capabilityBusy) return
+  capabilityBusy = 'trust'
+  renderCapabilityPanel()
+  try {
+    const payload = await desktopBrowserHost.capabilityTrustAdd({})
+    if (payload?.ok === false) {
+      if (payload?.error?.code !== 'EAB_CANCELED') {
+        appendCapabilityLog(`✕ ${payload?.error?.message || '公钥没导进来'}`)
+        banner(String(payload?.error?.message || '公钥没导进来'), 'bad')
+      }
+    } else {
+      const keys = payload?.data?.keys
+      const added = Array.isArray(keys) ? keys[keys.length - 1] : null
+      const label = added?.id ? `已导入企业公钥 ${added.id}` : '已导入企业公钥'
+      appendCapabilityLog(`✔ ${label}`)
+      banner(label)
+    }
+  } catch (error) {
+    appendCapabilityLog(`✕ ${error?.message || '公钥没导进来'}`)
+  } finally {
+    capabilityBusy = ''
+    await refreshCapabilityPanel()
+  }
+}
+
+if (desktopBrowserHost?.onCapabilityEvent) {
+  desktopBrowserHost.onCapabilityEvent((event) => {
+    if (!event) return
+    if (event.type === 'log') appendCapabilityLog(String(event.text || ''))
+    else if (event.type === 'progress') {
+      const total = Number(event.total || 0)
+      const value = Number(event.value || 0)
+      appendCapabilityLog(`进度 ${total ? `${Math.min(value, total).toFixed(2)} / ${total}` : value}`)
+    }
+  })
 }
 
 async function refreshDesktopPreferences() {
@@ -19746,7 +21263,7 @@ async function updateComputerConfirm(value) {
 
 async function updateDesktopPreference(pref, value) {
   if (!desktopBrowserHost || typeof desktopBrowserHost.setDesktopPreferences !== 'function') return
-  if (!['launchAtLogin', 'globalShortcut', 'taskNotifications', 'notificationSound'].includes(pref)) return
+  if (!['launchAtLogin', 'globalShortcut', 'taskNotifications', 'notificationSound', 'terminalInheritEnv', 'voiceInput'].includes(pref)) return
   if (Boolean(state.desktopPreferences[pref]) === Boolean(value)) return
   const previous = state.desktopPreferences[pref]
   state.desktopPreferences[pref] = value
@@ -19765,6 +21282,18 @@ async function updateDesktopPreference(pref, value) {
       banner(value ? '已开启后台任务通知' : '已关闭后台任务通知', 'ok')
     } else if (pref === 'notificationSound') {
       banner(value ? '已开启提醒声音' : '已静音提醒声音', 'ok')
+    } else if (pref === 'voiceInput') {
+      const hotkey = state.desktopPreferences.voiceHotkey || 'Ctrl+Alt+M'
+      if (!value) banner('已关闭跨应用语音输入', 'ok')
+      else if (state.desktopPreferences.voiceHotkeyRegistered === false) banner(`${hotkey} 已被占用，语音输入暂时按不出来`, 'warn')
+      else banner(`已开启语音输入：按 ${hotkey} 说话`, 'ok')
+    } else if (pref === 'terminalInheritEnv') {
+      banner(
+        value
+          ? '终端将完整继承环境变量，新建终端后生效'
+          : '终端已剥离凭据类环境变量，新建终端后生效',
+        'ok',
+      )
     } else if (pref === 'globalShortcut') {
       banner(value ? '已开启快捷唤回' : '已关闭快捷唤回', 'ok')
     } else if (pref === 'launchAtLogin') {
@@ -19931,6 +21460,12 @@ function bindDesktopBrowser() {
       void openNotificationTarget(payload).catch(() => undefined)
     })
   }
+  // D9：启动器把上下文送进输入框（选中文字 / 正文 / 截图附件 / 最近文件路径）
+  if (typeof desktopBrowserHost.onLauncherSubmit === 'function') {
+    desktopBrowserHost.onLauncherSubmit((payload) => {
+      void handleLauncherSubmit(payload).catch(() => undefined)
+    })
+  }
   // 深链/通知落点必须等启动流程完成后再确认就绪：否则冷启动时会在
   // 会话列表和上次浏览位置恢复之前先切一次会话，随后又被启动恢复覆盖。
   const shell = $('#web-frame-shell')
@@ -19947,6 +21482,8 @@ function renderWebPane() {
 }
 
 function renderWebPaneContent() {
+  renderWebContextBar()
+  renderRecordPanel()
   const page = state.browserPage
   const img = $('#web-frame')
   const empty = $('#web-empty')
@@ -20038,6 +21575,13 @@ function renderWebPaneContent() {
       if (draftInput.dataset.tabId !== String(page.tabId || '')) {
         draftInput.value = value
         draftInput.dataset.tabId = String(page.tabId || '')
+        // 换了一个草稿标签：上一个标签的建议列表要关掉，避免串到新标签上。
+        const suggestBox = $('#web-newtab-suggest')
+        if (suggestBox) {
+          suggestBox.hidden = true
+          suggestBox.textContent = ''
+        }
+        draftInput.setAttribute('aria-expanded', 'false')
       } else if (document.activeElement !== draftInput && draftInput.value !== value) {
         draftInput.value = value
       }
@@ -20049,6 +21593,10 @@ function renderWebPaneContent() {
   if (usesNativeBrowser(page)) {
     if (bar) bar.hidden = false
     if (addressInput) updateBrowserAddress(page.url || '')
+    ensureBrowserContextPoll()
+    if (!state.browserContext || state.browserContext.pageId !== page.pageId) {
+      scheduleBrowserContextRefresh(120)
+    }
     if (status) {
       const text = state.browserNotice || (page.title ? '已连接' : '正在打开…')
       status.textContent = text
@@ -20400,6 +21948,101 @@ function syncBrowserFromTrace(view) {
 // 与豆包桌面版默认搜索保持一致，裸词统一走必应；360 搜索不再作为默认入口。
 const BROWSER_SEARCH_URL = 'https://www.bing.com/search'
 
+// 新标签页搜索框的历史输入：只存在本机，用来在输入时给回填建议。
+const WEB_INPUT_HISTORY_KEY = 'eab.chat.webInputHistory.v1'
+const WEB_INPUT_HISTORY_MAX = 30
+
+function readWebInputHistory() {
+  try {
+    const raw = localStorage.getItem(WEB_INPUT_HISTORY_KEY)
+    if (!raw) return []
+    const list = JSON.parse(raw)
+    if (!Array.isArray(list)) return []
+    return list.filter((item) => item && typeof item.value === 'string' && item.value.trim())
+  } catch {
+    return []
+  }
+}
+
+function rememberWebInput(rawValue, resolvedUrl = '') {
+  const value = String(rawValue || '').trim()
+  if (!value) return
+  const key = normalizeWebInputKey(value)
+  const list = readWebInputHistory().filter(
+    (item) => normalizeWebInputKey(item.value) !== key && normalizeWebInputKey(item.url) !== key,
+  )
+  list.unshift({ value, url: String(resolvedUrl || ''), ts: Date.now() })
+  try {
+    localStorage.setItem(WEB_INPUT_HISTORY_KEY, JSON.stringify(list.slice(0, WEB_INPUT_HISTORY_MAX)))
+  } catch {
+    // 隐私模式或配额满时忽略：历史只影响建议，不影响打开。
+  }
+}
+
+/** 建议列表去重口径：https://example.com/ 和 example.com 算同一条。 */
+function normalizeWebInputKey(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .replace(/\/+$/, '')
+}
+
+/** 输入建议：当前输入的搜索/直达 + 已开标签 + 历史输入，按匹配度拼一张列表。 */
+function buildWebNewtabSuggestions(rawValue) {
+  const query = String(rawValue || '').trim()
+  if (!query) return []
+  const lower = query.toLowerCase()
+  const target = browserInputTarget(query)
+  const items = []
+  const seen = new Set()
+  if (target) {
+    const label = target.kind === 'search' ? query : browserAddressHost(target.url) || query
+    items.push({
+      kind: target.kind === 'search' ? 'search' : 'url',
+      value: query,
+      url: target.url,
+      title: label,
+      meta: target.kind === 'search' ? '搜索' : '打开网址',
+    })
+    seen.add(normalizeWebInputKey(target.url))
+    seen.add(normalizeWebInputKey(query))
+  }
+  for (const tab of state.browserTabs || []) {
+    const url = String(tab.url || '')
+    if (!url || url === 'about:blank' || seen.has(normalizeWebInputKey(url))) continue
+    const title = String(tab.title || '')
+    if (!title.toLowerCase().includes(lower) && !url.toLowerCase().includes(lower)) continue
+    items.push({
+      kind: 'url',
+      value: url,
+      url,
+      title: title || browserAddressHost(url),
+      favicon: tab.favicon || '',
+      meta: browserAddressHost(url),
+    })
+    seen.add(normalizeWebInputKey(url))
+    if (items.length >= 4) break
+  }
+  for (const entry of readWebInputHistory()) {
+    const value = String(entry.value || '')
+    const url = String(entry.url || '')
+    if (seen.has(normalizeWebInputKey(value)) || (url && seen.has(normalizeWebInputKey(url)))) continue
+    if (!value.toLowerCase().includes(lower) && !url.toLowerCase().includes(lower)) continue
+    items.push({
+      kind: 'history',
+      value,
+      url,
+      title: value,
+      meta: url ? browserAddressHost(url) : '',
+    })
+    seen.add(normalizeWebInputKey(value))
+    if (items.length >= 7) break
+  }
+  return items
+}
+
 function looksLikeBrowserAddress(value) {
   if (/^https?:\/\//i.test(value)) return true
   if (/\s/.test(value)) return false
@@ -20527,6 +22170,7 @@ async function openBrowserPage(rawUrl) {
         { ...result, action: 'open', native: true },
         { reuseTab: originTab },
       )
+      rememberWebInput(rawUrl, target.url)
       setBrowserStatus(searching ? '正在搜索…' : '正在打开…')
     } catch (err) {
       setBrowserStatus(err.message || (searching ? '搜索失败' : '打开失败'), true)
@@ -20547,6 +22191,7 @@ async function openBrowserPage(rawUrl) {
       body: JSON.stringify({ url: target.url }),
     })
     applyBrowserPageResult(result, { reuseTab: originTab })
+    rememberWebInput(rawUrl, target.url)
     setBrowserStatus(searching ? '正在搜索…' : '正在加载…')
   } catch (err) {
     setBrowserStatus(err.message || (searching ? '搜索失败' : '打开失败'), true)
@@ -20878,13 +22523,717 @@ window.eabFrameClick = (event) => {
   void sendBrowserInput({ kind: 'click', x: point.x, y: point.y })
 }
 
+/* -------------------------------------------------------------------------- */
+/* D13 浏览器录制为技能                                                        */
+/* -------------------------------------------------------------------------- */
+
+const RECORD_POLL_MS = 900
+const RECORD_DRY_MARK = {
+  ok: { text: '✓', cls: 'is-ok' },
+  skipped: { text: '—', cls: 'is-warn' },
+  blocked: { text: '!', cls: 'is-warn' },
+  failed: { text: '✗', cls: 'is-bad' },
+}
+
+function recordState() {
+  if (!state.record) {
+    state.record = {
+      visible: false,
+      mode: 'idle',
+      id: '',
+      pageId: '',
+      steps: [],
+      name: '',
+      dry: null,
+      result: null,
+      busy: false,
+      timer: 0,
+      note: '',
+      tone: '',
+      savedOpen: false,
+      saved: [],
+    }
+  }
+  return state.record
+}
+
+/** 只有 Agent 自己的原生标签能录：用户标签带登录态，录进流程等于把账号态抄出去。 */
+function recordAgentPage() {
+  const page = state.browserPage
+  if (!page?.pageId || !page.native || !page.agent) return null
+  return page
+}
+
+function recordStepText(step) {
+  if (!step) return ''
+  const target = step.target?.text || step.label || step.target?.tag || '元素'
+  if (step.action === 'navigate') {
+    try {
+      const url = new URL(step.url)
+      return `打开 ${url.host}${url.pathname === '/' ? '' : url.pathname}`
+    } catch {
+      return `打开 ${step.url || ''}`
+    }
+  }
+  if (step.action === 'click') return `点击「${target}」`
+  if (step.action === 'type') {
+    if (step.redacted) return `在「${target}」输入（敏感值已脱敏）`
+    const value = String(step.value || '')
+    const variable = /^\{\{\s*([A-Za-z0-9_-]{1,24})\s*\}\}$/.exec(value)
+    if (variable) return `在「${target}」填入变量 {{${variable[1]}}}`
+    return `在「${target}」输入「${value.length > 18 ? `${value.slice(0, 18)}…` : value}」`
+  }
+  if (step.action === 'select') return `在「${target}」选择「${step.label || step.value}」`
+  if (step.action === 'press') return `在「${target}」按 ${step.key || 'Enter'}`
+  if (step.action === 'wait') return `等待 ${step.ms}ms`
+  if (step.action === 'assert') {
+    return step.kind === 'selector' ? `断言：存在元素「${step.value}」` : `断言：页面包含「${step.value}」`
+  }
+  return step.action
+}
+
+function setRecordNote(text, tone = '') {
+  const rs = recordState()
+  rs.note = String(text || '')
+  rs.tone = tone
+}
+
+function stopRecordPoll() {
+  const rs = recordState()
+  if (!rs.timer) return
+  window.clearInterval(rs.timer)
+  rs.timer = 0
+}
+
+function startRecordPoll() {
+  const rs = recordState()
+  stopRecordPoll()
+  rs.timer = window.setInterval(async () => {
+    if (rs.mode !== 'recording' || !rs.pageId) {
+      stopRecordPoll()
+      return
+    }
+    if (document.visibilityState === 'hidden') return
+    const res = await desktopBrowserHost.recordPoll(rs.pageId)
+    if (rs.mode !== 'recording' || !res?.ok) return
+    rs.steps = Array.isArray(res.steps) ? res.steps : rs.steps
+    if (res.name) rs.name = res.name
+    renderRecordPanel()
+  }, RECORD_POLL_MS)
+}
+
+function renderRecordSteps() {
+  const rs = recordState()
+  const list = $('#web-record-steps')
+  if (!list) return
+  const marks = new Map()
+  for (const item of Array.isArray(rs.result?.steps) ? rs.result.steps : []) {
+    marks.set(Number(item.index) - 1, item)
+  }
+  list.textContent = ''
+  rs.steps.forEach((step, index) => {
+    const row = document.createElement('li')
+    row.className = 'web-record-step'
+    row.dataset.index = String(index)
+    const order = document.createElement('span')
+    order.className = 'web-record-step-index'
+    order.textContent = String(index + 1)
+    const text = document.createElement('span')
+    text.className = `web-record-step-text${step.action === 'navigate' ? ' is-navigate' : ''}`
+    text.textContent = recordStepText(step)
+    text.title = text.textContent
+    row.appendChild(order)
+    row.appendChild(text)
+
+    const mark = document.createElement('span')
+    mark.className = 'web-record-step-mark'
+    const result = marks.get(index)
+    if (result) {
+      const meta = RECORD_DRY_MARK[result.status] || { text: '?', cls: '' }
+      mark.textContent = meta.text
+      if (meta.cls) mark.classList.add(meta.cls)
+      mark.title = result.detail || meta.text
+    }
+    row.appendChild(mark)
+
+    if (rs.mode === 'review' && !rs.busy) {
+      const tools = document.createElement('span')
+      tools.className = 'web-record-step-tools'
+      if (step.action === 'type' && !step.redacted && !/^\{\{/.test(String(step.value || ''))) {
+        const asVar = document.createElement('button')
+        asVar.type = 'button'
+        asVar.className = 'web-record-step-btn'
+        asVar.dataset.recordAction = 'variable'
+        asVar.dataset.recordIndex = String(index)
+        asVar.title = '把这条输入抽成 {{变量}}，回放时向用户要值'
+        asVar.textContent = '变量'
+        tools.appendChild(asVar)
+      }
+      const del = document.createElement('button')
+      del.type = 'button'
+      del.className = 'web-record-step-btn is-danger'
+      del.dataset.recordAction = 'delete'
+      del.dataset.recordIndex = String(index)
+      del.title = '删除这一步'
+      del.textContent = '删'
+      tools.appendChild(del)
+      row.appendChild(tools)
+    }
+    list.appendChild(row)
+  })
+  const empty = $('#web-record-empty')
+  if (empty) empty.hidden = rs.steps.length > 0
+}
+
+function renderSavedRecordings() {
+  const rs = recordState()
+  const box = $('#web-record-saved')
+  if (!box) return
+  box.textContent = ''
+  box.hidden = !rs.savedOpen
+  if (!rs.savedOpen) return
+  if (!rs.saved.length) {
+    const empty = document.createElement('div')
+    empty.className = 'web-record-empty'
+    empty.textContent = '还没有录过流程。点工具条上的红点开始第一次录制。'
+    box.appendChild(empty)
+    return
+  }
+  for (const item of rs.saved) {
+    const row = document.createElement('div')
+    row.className = 'web-record-saved-item'
+    const name = document.createElement('span')
+    name.className = 'web-record-saved-name'
+    name.textContent = item.name || item.id
+    name.title = `${item.startUrl || ''}`
+    const meta = document.createElement('span')
+    meta.className = 'web-record-saved-meta'
+    meta.textContent = `${item.total} 步`
+    const open = document.createElement('button')
+    open.type = 'button'
+    open.className = 'web-record-step-btn'
+    open.dataset.recordAction = 'open'
+    open.dataset.recordId = item.id
+    open.textContent = '打开'
+    const del = document.createElement('button')
+    del.type = 'button'
+    del.className = 'web-record-step-btn is-danger'
+    del.dataset.recordAction = 'remove'
+    del.dataset.recordId = item.id
+    del.textContent = '删'
+    row.appendChild(name)
+    row.appendChild(meta)
+    row.appendChild(open)
+    row.appendChild(del)
+    box.appendChild(row)
+  }
+}
+
+function renderRecordPanel() {
+  const rs = recordState()
+  const panel = $('#web-record-panel')
+  const toggle = $('#web-record-toggle')
+  const page = recordAgentPage()
+  if (toggle) {
+    toggle.hidden = !page
+    const live = rs.mode === 'recording' && rs.pageId === page?.pageId
+    toggle.classList.toggle('is-recording', live)
+    toggle.setAttribute('aria-pressed', live ? 'true' : 'false')
+    toggle.title = live ? '停止录制' : '录制为技能'
+    toggle.setAttribute('aria-label', toggle.title)
+  }
+  if (!panel) return
+  const shouldShow = Boolean(page) && (rs.visible || rs.savedOpen)
+  panel.hidden = !shouldShow
+  if (!shouldShow) {
+    requestAnimationFrame(syncDesktopBrowserView)
+    return
+  }
+  panel.classList.toggle('is-review', rs.mode === 'review' && !rs.busy)
+  panel.classList.toggle('is-busy', rs.busy)
+  const title = $('#web-record-title')
+  if (title) {
+    title.textContent = rs.busy ? '处理中' : rs.mode === 'recording' ? '录制中' : '已录制'
+  }
+  const count = $('#web-record-count')
+  if (count) count.textContent = `${rs.steps.length} 步`
+  const nameRow = $('#web-record-name-row')
+  if (nameRow) nameRow.hidden = rs.mode !== 'review'
+  const nameInput = $('#web-record-name')
+  if (nameInput && rs.mode === 'review' && document.activeElement !== nameInput) {
+    nameInput.value = rs.name || ''
+  }
+  renderRecordSteps()
+  renderSavedRecordings()
+  const stopBtn = $('#web-record-stop')
+  const dryBtn = $('#web-record-dry')
+  const exportBtn = $('#web-record-export')
+  const publishBtn = $('#web-record-publish')
+  if (stopBtn) {
+    stopBtn.hidden = rs.mode !== 'recording'
+    stopBtn.disabled = rs.busy
+  }
+  if (exportBtn) {
+    exportBtn.hidden = rs.mode !== 'review'
+    exportBtn.disabled = rs.busy || !rs.steps.length
+  }
+  if (dryBtn) {
+    dryBtn.hidden = rs.mode !== 'review'
+    dryBtn.disabled = rs.busy || !rs.steps.length
+    dryBtn.textContent = rs.busy && rs.note.includes('回放') ? '回放中…' : '试运行'
+  }
+  if (publishBtn) {
+    publishBtn.hidden = rs.mode !== 'review'
+    publishBtn.disabled = rs.busy || !rs.steps.length
+    publishBtn.textContent = rs.busy && rs.note.includes('发布') ? '发布中…' : '发布为技能'
+  }
+  const note = $('#web-record-note')
+  if (note) {
+    note.textContent = rs.note
+    note.classList.toggle('is-bad', rs.tone === 'bad')
+    note.classList.toggle('is-ok', rs.tone === 'ok')
+    note.title = rs.note
+  }
+  const savedToggle = $('#web-record-saved-open')
+  if (savedToggle) {
+    savedToggle.classList.toggle('is-active', rs.savedOpen)
+    savedToggle.setAttribute('aria-pressed', rs.savedOpen ? 'true' : 'false')
+  }
+  requestAnimationFrame(syncDesktopBrowserView)
+}
+
+async function startBrowserRecording() {
+  const page = recordAgentPage()
+  const rs = recordState()
+  if (!page) return
+  if (rs.busy) return
+  rs.visible = true
+  rs.savedOpen = false
+  rs.busy = true
+  rs.mode = 'idle'
+  rs.dry = null
+  rs.result = null
+  setRecordNote('正在给这个标签装录制器…')
+  renderRecordPanel()
+  const res = await desktopBrowserHost.recordStart({ pageId: page.pageId })
+  rs.busy = false
+  if (!res?.ok) {
+    rs.mode = 'idle'
+    setRecordNote(res?.error || '这个标签不能录制', 'bad')
+    renderRecordPanel()
+    return
+  }
+  rs.mode = 'recording'
+  rs.id = String(res.id || '')
+  rs.pageId = String(res.pageId || page.pageId)
+  rs.steps = Array.isArray(res.steps) ? res.steps : []
+  rs.name = String(res.name || '')
+  setRecordNote('只在 Agent 标签里操作；密码类输入只记有输入，不记值')
+  startRecordPoll()
+  renderRecordPanel()
+}
+
+async function finishBrowserRecording(options = {}) {
+  const rs = recordState()
+  if (rs.mode !== 'recording' || rs.busy) return
+  rs.busy = true
+  setRecordNote('正在保存流程…')
+  renderRecordPanel()
+  const res = await desktopBrowserHost.recordStop({ pageId: rs.pageId, name: rs.name })
+  stopRecordPoll()
+  rs.busy = false
+  if (!res?.ok) {
+    setRecordNote(res?.error || '保存失败', 'bad')
+    renderRecordPanel()
+    return
+  }
+  if (options.discard) {
+    const id = res.flow?.id || rs.id
+    if (id) await desktopBrowserHost.recordDelete(id)
+    Object.assign(rs, { mode: 'idle', visible: false, id: '', pageId: '', steps: [], dry: null, result: null, name: '' })
+    setRecordNote('')
+    renderRecordPanel()
+    return
+  }
+  rs.mode = 'review'
+  rs.id = String(res.flow?.id || rs.id)
+  rs.steps = Array.isArray(res.flow?.steps) ? res.flow.steps : []
+  rs.name = String(res.flow?.name || rs.name || '')
+  setRecordNote(`${rs.steps.length} 步已保存，可直接改步骤、试运行或发布`)
+  renderRecordPanel()
+}
+
+async function updateRecordedFlow(patch) {
+  const rs = recordState()
+  if (!rs.id) return
+  const res = await desktopBrowserHost.recordUpdate({ id: rs.id, ...patch })
+  if (!res?.ok) {
+    setRecordNote(res?.error || '保存改动失败', 'bad')
+    renderRecordPanel()
+    return
+  }
+  rs.steps = Array.isArray(res.flow?.steps) ? res.flow.steps : rs.steps
+  rs.name = String(res.flow?.name || rs.name)
+  rs.result = null
+  renderRecordPanel()
+}
+
+async function deleteRecordedStep(index) {
+  const rs = recordState()
+  if (rs.mode !== 'review' || rs.busy) return
+  const steps = rs.steps.filter((_, position) => position !== index)
+  await updateRecordedFlow({ steps })
+  setRecordNote(`已删掉第 ${index + 1} 步，剩 ${steps.length} 步`)
+  renderRecordPanel()
+}
+
+async function turnStepIntoVariable(index) {
+  const rs = recordState()
+  if (rs.mode !== 'review' || rs.busy) return
+  const target = rs.steps[index]
+  if (!target || target.action !== 'type' || target.redacted) return
+  const steps = rs.steps.map((step, position) => {
+    if (position !== index) return step
+    const used = new Set(
+      rs.steps
+        .map((item) => /^\{\{\s*([A-Za-z0-9_-]{1,24})\s*\}\}$/.exec(String(item.value || ''))?.[1])
+        .filter(Boolean),
+    )
+    let name = 'input1'
+    let seq = 1
+    while (used.has(name)) {
+      seq += 1
+      name = `input${seq}`
+    }
+    return { ...step, value: `{{${name}}}` }
+  })
+  await updateRecordedFlow({ steps })
+  setRecordNote('已把这条输入抽成变量，回放时会先向你取值')
+  renderRecordPanel()
+}
+
+async function dryRunBrowserRecording() {
+  const rs = recordState()
+  if (rs.mode !== 'review' || !rs.id || rs.busy) return
+  rs.busy = true
+  rs.result = null
+  setRecordNote('正在按 locator 回放，提交类按钮会停下…')
+  renderRecordPanel()
+  const page = recordAgentPage()
+  const res = await desktopBrowserHost.recordDryRun({ id: rs.id, pageId: page?.pageId || '' })
+  rs.busy = false
+  if (!res || (res.ok === false && !Array.isArray(res.steps))) {
+    setRecordNote(res?.error || '试运行没跑起来', 'bad')
+    renderRecordPanel()
+    return
+  }
+  rs.result = res
+  const summary = res.summary || {}
+  setRecordNote(summary.text || (res.ok ? '试运行通过' : '试运行失败'), res.ok ? 'ok' : 'bad')
+  renderRecordPanel()
+}
+
+/** 把录制结果落成技能包三件套，方便本地查验或交给别人装。 */
+async function exportRecordedFlow() {
+  const rs = recordState()
+  if (rs.mode !== 'review' || !rs.id || rs.busy) return
+  rs.busy = true
+  setRecordNote('正在导出技能包…')
+  renderRecordPanel()
+  const res = await desktopBrowserHost.recordExport({ id: rs.id, name: rs.name })
+  rs.busy = false
+  if (res?.ok) setRecordNote(`已导出到 ${res.dir || '录制目录'}`, 'ok')
+  else setRecordNote(res?.error || '导出失败', 'bad')
+  renderRecordPanel()
+}
+
+async function publishBrowserRecording() {
+  const rs = recordState()
+  if (rs.mode !== 'review' || !rs.id || rs.busy) return
+  const nameInput = $('#web-record-name')
+  const name = String(nameInput?.value || rs.name || '').trim()
+  if (!name) {
+    setRecordNote('先给技能起个名字再发布', 'bad')
+    renderRecordPanel()
+    return
+  }
+  rs.busy = true
+  setRecordNote('正在发布到我的技能…')
+  renderRecordPanel()
+  const saved = await desktopBrowserHost.recordUpdate({ id: rs.id, name })
+  if (saved?.ok) {
+    rs.steps = Array.isArray(saved.flow?.steps) ? saved.flow.steps : rs.steps
+    rs.name = String(saved.flow?.name || name)
+  }
+  const res = await desktopBrowserHost.recordPublish({ id: rs.id, name })
+  rs.busy = false
+  if (res?.ok) {
+    const label = res.skill?.name || res.skillId
+    setRecordNote(res.approvalId ? `已提交审批：${label}（审批单 ${res.approvalId}）` : `已装到我的技能：${label}`, 'ok')
+  } else {
+    const detail = res?.message || res?.error || '发布失败'
+    setRecordNote(detail, 'bad')
+  }
+  renderRecordPanel()
+}
+
+async function toggleSavedRecordings() {
+  const rs = recordState()
+  rs.savedOpen = !rs.savedOpen
+  if (rs.savedOpen) {
+    const res = await desktopBrowserHost.recordList()
+    rs.saved = Array.isArray(res?.items) ? res.items : []
+  }
+  renderRecordPanel()
+}
+
+async function openSavedRecording(id) {
+  const rs = recordState()
+  const res = await desktopBrowserHost.recordGet(id)
+  if (!res?.ok) {
+    setRecordNote(res?.error || '这条录制读不出来', 'bad')
+    renderRecordPanel()
+    return
+  }
+  rs.mode = 'review'
+  rs.visible = true
+  rs.savedOpen = false
+  rs.id = String(res.flow?.id || id)
+  rs.steps = Array.isArray(res.flow?.steps) ? res.flow.steps : []
+  rs.name = String(res.flow?.name || '')
+  rs.result = null
+  rs.dry = null
+  setRecordNote(`已载入 ${rs.steps.length} 步，可以继续改或试运行`)
+  renderRecordPanel()
+}
+
+async function removeSavedRecording(id) {
+  const rs = recordState()
+  await desktopBrowserHost.recordDelete(id)
+  if (rs.id === id) {
+    Object.assign(rs, { mode: 'idle', visible: false, id: '', steps: [], result: null, name: '' })
+  }
+  const res = await desktopBrowserHost.recordList()
+  rs.saved = Array.isArray(res?.items) ? res.items : []
+  setRecordNote('已删除这条录制')
+  renderRecordPanel()
+}
+
+function onRecordStepAction(event) {
+  const btn = event.target instanceof Element ? event.target.closest('[data-record-action]') : null
+  if (!btn) return
+  const action = btn.dataset.recordAction
+  const index = Number(btn.dataset.recordIndex)
+  if (action === 'delete') {
+    event.preventDefault()
+    void deleteRecordedStep(index)
+    return
+  }
+  if (action === 'variable') {
+    event.preventDefault()
+    void turnStepIntoVariable(index)
+    return
+  }
+  if (action === 'open') {
+    event.preventDefault()
+    void openSavedRecording(String(btn.dataset.recordId || ''))
+    return
+  }
+  if (action === 'remove') {
+    event.preventDefault()
+    void removeSavedRecording(String(btn.dataset.recordId || ''))
+  }
+}
+
+function bindRecordPanel() {
+  if (!desktopBrowserHost) return
+  $('#web-record-toggle')?.addEventListener('click', () => {
+    const rs = recordState()
+    if (rs.mode === 'recording') {
+      void finishBrowserRecording()
+      return
+    }
+    void startBrowserRecording()
+  })
+  $('#web-record-stop')?.addEventListener('click', () => void finishBrowserRecording())
+  $('#web-record-export')?.addEventListener('click', () => void exportRecordedFlow())
+  $('#web-record-dry')?.addEventListener('click', () => void dryRunBrowserRecording())
+  $('#web-record-publish')?.addEventListener('click', () => void publishBrowserRecording())
+  $('#web-record-saved-open')?.addEventListener('click', () => void toggleSavedRecordings())
+  $('#web-record-close')?.addEventListener('click', () => {
+    const rs = recordState()
+    if (rs.mode === 'recording') {
+      void finishBrowserRecording({ discard: true })
+      return
+    }
+    rs.visible = false
+    rs.savedOpen = false
+    renderRecordPanel()
+  })
+  $('#web-record-steps')?.addEventListener('click', onRecordStepAction)
+  $('#web-record-saved')?.addEventListener('click', (event) => {
+    if (!(event.target instanceof Element)?.closest('[data-record-action]')) return
+    onRecordStepAction(event)
+  })
+  $('#web-record-name')?.addEventListener('input', (event) => {
+    recordState().name = String(event.currentTarget.value || '')
+  })
+  $('#web-record-name')?.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return
+    event.preventDefault()
+    void publishBrowserRecording()
+  })
+}
+
 function bindWebPane() {
   let browserWheelAt = 0
   const newtabForm = $('#web-newtab-form')
   const newtabInput = $('#web-newtab-input')
+  const newtabGo = $('#web-newtab-go')
+  const newtabSuggest = $('#web-newtab-suggest')
+  let suggestItems = []
+  let suggestActive = -1
+  let suggestHideTimer = 0
+  const SUG_ICON = {
+    search:
+      '<svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="8" cy="8" r="4.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M11.4 11.4 15 15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+    globe:
+      '<svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="6.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M2.8 9h12.4M9 2.8c1.7 1.6 2.6 3.8 2.6 6.2s-.9 4.6-2.6 6.2c-1.7-1.6-2.6-3.8-2.6-6.2s.9-4.6 2.6-6.2Z" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>',
+  }
+
+  const syncNewtabGo = () => {
+    if (!newtabGo) return
+    newtabGo.hidden = !String(newtabInput?.value || '').trim()
+  }
+
+  const hideNewtabSuggest = () => {
+    if (!newtabSuggest) return
+    newtabSuggest.hidden = true
+    newtabSuggest.textContent = ''
+    suggestItems = []
+    suggestActive = -1
+    newtabInput?.setAttribute('aria-expanded', 'false')
+  }
+
+  const paintSuggestActive = () => {
+    if (!newtabSuggest) return
+    const rows = [...newtabSuggest.children]
+    rows.forEach((row, index) => {
+      const on = index === suggestActive
+      row.classList.toggle('is-active', on)
+      row.setAttribute('aria-selected', on ? 'true' : 'false')
+    })
+    rows[suggestActive]?.scrollIntoView?.({ block: 'nearest' })
+  }
+
+  const renderNewtabSuggest = () => {
+    if (!newtabSuggest) return
+    suggestItems = buildWebNewtabSuggestions(newtabInput?.value || '')
+    suggestActive = suggestItems.length ? 0 : -1
+    newtabSuggest.textContent = ''
+    if (!suggestItems.length) {
+      newtabSuggest.hidden = true
+      newtabInput?.setAttribute('aria-expanded', 'false')
+      return
+    }
+    suggestItems.forEach((item, index) => {
+      const row = document.createElement('button')
+      row.type = 'button'
+      row.className = `web-newtab-sug${item.kind === 'history' ? ' is-history' : ''}`
+      row.setAttribute('role', 'option')
+      row.dataset.index = String(index)
+      const icon = document.createElement('span')
+      icon.className = 'web-newtab-sug-icon'
+      const urlLike = item.kind === 'url' || (item.kind === 'history' && Boolean(item.url))
+      if (item.favicon) {
+        const img = document.createElement('img')
+        img.src = item.favicon
+        img.alt = ''
+        img.referrerPolicy = 'no-referrer'
+        icon.appendChild(img)
+      } else {
+        icon.innerHTML = urlLike ? SUG_ICON.globe : SUG_ICON.search
+      }
+      const title = document.createElement('span')
+      title.className = 'web-newtab-sug-title'
+      title.textContent = item.title
+      row.appendChild(icon)
+      row.appendChild(title)
+      if (urlLike) {
+        if (item.meta && item.meta !== item.title) {
+          const url = document.createElement('span')
+          url.className = 'web-newtab-sug-url'
+          url.textContent = item.meta
+          row.appendChild(url)
+        }
+      } else if (item.meta) {
+        const meta = document.createElement('span')
+        meta.className = 'web-newtab-sug-meta'
+        meta.textContent = `— ${item.meta}`
+        row.appendChild(meta)
+      }
+      newtabSuggest.appendChild(row)
+    })
+    newtabSuggest.hidden = false
+    newtabInput?.setAttribute('aria-expanded', 'true')
+    paintSuggestActive()
+  }
+
+  const pickNewtabSuggestion = (item) => {
+    if (!item || !newtabInput) return
+    newtabInput.value = item.value
+    syncNewtabGo()
+    hideNewtabSuggest()
+    void openBrowserPage(item.value)
+  }
+
   newtabForm?.addEventListener('submit', (event) => {
     event.preventDefault()
+    hideNewtabSuggest()
     void openBrowserPage(newtabInput?.value || '')
+  })
+  newtabInput?.addEventListener('focus', () => {
+    syncNewtabGo()
+    if (String(newtabInput.value || '').trim()) renderNewtabSuggest()
+  })
+  newtabInput?.addEventListener('blur', () => {
+    window.clearTimeout(suggestHideTimer)
+    suggestHideTimer = window.setTimeout(() => hideNewtabSuggest(), 120)
+  })
+  newtabInput?.addEventListener('keydown', (event) => {
+    if (event.isComposing) return
+    if (event.key === 'Escape' && newtabSuggest && !newtabSuggest.hidden) {
+      event.preventDefault()
+      hideNewtabSuggest()
+      return
+    }
+    if (newtabSuggest?.hidden) {
+      // 列表被外部关掉（例如切换草稿标签）后，键盘导航不应再用旧数据。
+      suggestItems = []
+      suggestActive = -1
+      return
+    }
+    if (!suggestItems.length) return
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      const delta = event.key === 'ArrowDown' ? 1 : -1
+      suggestActive = (suggestActive + delta + suggestItems.length) % suggestItems.length
+      paintSuggestActive()
+      return
+    }
+    if (event.key === 'Enter') {
+      // 有建议时回车走当前高亮项，否则交给表单默认提交。
+      if (suggestActive < 0) return
+      event.preventDefault()
+      pickNewtabSuggestion(suggestItems[suggestActive])
+    }
+  })
+  // 按下时保住输入焦点，点击才不会被 blur 抢走。
+  newtabSuggest?.addEventListener('mousedown', (event) => event.preventDefault())
+  newtabSuggest?.addEventListener('click', (event) => {
+    const row = event.target instanceof Element ? event.target.closest('.web-newtab-sug') : null
+    if (!row) return
+    pickNewtabSuggestion(suggestItems[Number(row.dataset.index)] || null)
   })
   newtabInput?.addEventListener('input', (event) => {
     if (state.browserPage?.draft) state.browserPage.draftInput = event.currentTarget.value
@@ -20893,6 +23242,8 @@ function bindWebPane() {
       state.browserNoticeBad = false
       setBrowserStatus(state.browserPage?.draft ? '输入网址后打开' : '已连接')
     }
+    syncNewtabGo()
+    renderNewtabSuggest()
   })
   const addressInput = $('#web-address-input')
   addressInput?.addEventListener('focus', () => {
@@ -20962,6 +23313,14 @@ function bindWebPane() {
   })
   $('#web-reload')?.addEventListener('click', () => {
     void navigateBrowserPage('reload')
+  })
+  $('#web-context-insert')?.addEventListener('click', () => {
+    insertBrowserSelectionToComposer()
+  })
+  $('#web-context-elements')?.addEventListener('click', () => {
+    const ctx = state.browserContext
+    if (!ctx || !Array.isArray(ctx.elements) || !ctx.elements.length) return
+    void refreshBrowserContext()
   })
   $('#web-pane-pause')?.addEventListener('click', () => {
     state.browserPaused = !state.browserPaused
@@ -21595,7 +23954,8 @@ function bindTerminalStreams() {
       scheduleBrowserTabsPersist()
     }
   })
-  // Agent 在同一个对话里首次使用终端时，自动把这个对话的终端标签打开并接上同一个 PTY。
+  // Agent 跑命令时终端在后台执行：只把会话接上，不主动展开面板（对齐豆包，过程收在消息里）。
+  // 用户自己点了「终端」标签才看到同一个 PTY，那时也能看到 agent 留下的输出。
   desktopBrowserHost.onTerminalOpen?.((payload) => {
     const conversationId = String(payload?.conversationId || '')
     const currentScope = String(browserTabsScopeSessionId || state.sessionId || '')
@@ -21611,7 +23971,7 @@ function bindTerminalStreams() {
     state.terminalShell = String(payload?.shell || state.terminalShell || 'PowerShell')
     state.terminalShellId = String(payload?.shellId || '') || terminalShellIdFromLabel(state.terminalShell)
     state.terminalStatus = 'starting'
-    void openTerminalPane()
+    if (!payload?.agent) void openTerminalPane()
   })
 }
 
@@ -21832,9 +24192,9 @@ async function renderTerminalShellMenu() {
       const isActive = shell.id === active
       const disabled = shell.available === false
       return `<button class="web-terminal-shell-item${isActive ? ' is-active' : ''}" type="button" role="menuitem" data-terminal-shell="${esc(shell.id)}" ${disabled ? 'disabled aria-disabled="true"' : ''} title="${esc(disabled ? shell.reason || '当前不可用' : shell.title || shell.label)}">
-        <span class="web-terminal-shell-check" aria-hidden="true">${isActive ? '✓' : ''}</span>
         <span class="web-terminal-shell-name">${esc(shell.label)}</span>
         ${disabled ? `<span class="web-terminal-shell-reason">${esc(shell.reason || '不可用')}</span>` : ''}
+        <span class="web-terminal-shell-check" aria-hidden="true">${isActive ? '✓' : ''}</span>
       </button>`
     })
     .join('')
@@ -22039,6 +24399,7 @@ function bindWorkbenchAddMenu() {
 
 function bindWorkbenchTabs() {
   bindWebPane()
+  bindRecordPanel()
   bindDesktopBrowser()
   bindDesktopUpdates()
   bindBrowserPaneShortcuts()
@@ -22056,8 +24417,10 @@ function bindWorkbenchTabs() {
   try {
     const savedCollapsed = localStorage.getItem(WORKBENCH_COLLAPSED_KEY)
     state.workbenchCollapsed = savedCollapsed === null ? true : savedCollapsed === '1'
+    state.summaryCollapsedPref = state.workbenchCollapsed
   } catch {
     state.workbenchCollapsed = true
+    state.summaryCollapsedPref = true
   }
   const tabs = $('#workbench-tabs')
   if (tabs) {
@@ -22115,6 +24478,10 @@ function bindWorkbenchTabs() {
           closeTaskPane({ focus: true })
           return
         }
+        if (kind === 'changes') {
+          closeChangesPane({ focus: true })
+          return
+        }
         if (kind === 'perm') {
           closePermissionPane()
           if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
@@ -22141,11 +24508,14 @@ function bindWorkbenchTabs() {
       if (kind === 'summary') {
         state.workbenchSummaryCollapsedBeforeAux = undefined
         state.workbenchTab = 'summary'
+        // 用户主动点回摘要 = 想看摘要，把「收起」偏好一起改掉。
+        state.summaryCollapsedPref = false
+        persistWorkbenchCollapsedPref()
         syncWorkbenchLayout()
         void loadSessionSummary(state.sessionId)
         return
       }
-      state.workbenchTab = kind === 'file' ? 'file' : kind === 'perm' ? 'perm' : kind === 'cloud' ? 'cloud' : kind === 'terminal' ? 'terminal' : 'team'
+      state.workbenchTab = kind === 'file' ? 'file' : kind === 'perm' ? 'perm' : kind === 'cloud' ? 'cloud' : kind === 'terminal' ? 'terminal' : kind === 'changes' ? 'changes' : 'team'
       if (kind === 'team') {
         state.teamTabDismissed = false
         state.teamTabOpen = true
@@ -22169,7 +24539,7 @@ function bindWorkbenchTabs() {
   })
   $('#task-pane-close')?.addEventListener('click', () => closeTaskPane({ focus: true }))
   $('#workbench-restore')?.addEventListener('click', () => {
-    setWorkbenchCollapsed(false)
+    setWorkbenchCollapsed(false, { user: true })
     $('#workbench-add')?.focus()
   })
   // 子 Agent 列表：点哪一行，右边的详情窗口就切到哪个 Agent 的工作过程。
@@ -26703,15 +29073,15 @@ function attachmentCardHtml(file) {
   }
   if (isRasterImageAttachment(file)) {
     const url = attachmentPreviewUrl(file)
-    return `<button class="bubble-attach is-image" type="button" data-attachment-open="${esc(id)}" data-attachment-file-id="${esc(id)}" data-attachment-name="${esc(name)}" data-attachment-size="${esc(size)}" data-attachment-image-src="${esc(url)}" aria-label="预览图片 ${esc(name)}">
-      <img src="${esc(url)}" alt="${esc(name)}" loading="lazy" decoding="async">
-      <span class="bubble-attach-caption"><span class="bubble-attach-name">${esc(name)}</span><span class="bubble-attach-meta">${esc(size)} · 点击预览</span></span>
+    return `<button class="bubble-attach is-image" type="button" data-attachment-open="${esc(id)}" data-attachment-file-id="${esc(id)}" data-attachment-name="${esc(name)}" data-attachment-size="${esc(size)}" data-attachment-image-src="${esc(url)}" aria-label="预览图片 ${esc(name)} ${esc(size)}" title="${esc(`${name} · ${size}`)}">
+      <img src="${esc(url)}" alt="${esc(name)}" decoding="async">
     </button>`
   }
   const parseLabel = attachmentParseLabel(file)
+  const extLabel = (name.split('.').pop() || '').toLowerCase()
   const metaText = file.persistent
     ? `${size}${parseLabel ? ` · ${parseLabel}` : ''} · 云空间文件`
-    : `${size}${parseLabel ? ` · ${parseLabel}` : ''} · 已保存到云空间`
+    : `${extLabel && extLabel !== name.toLowerCase() ? `${extLabel} · ` : ''}${size}${parseLabel ? ` · ${parseLabel}` : ''}`
   return `<button class="bubble-attach is-file" type="button" data-attachment-open="${esc(id)}" data-attachment-file-id="${esc(id)}" data-attachment-name="${esc(name)}" data-attachment-size="${esc(size)}" aria-label="预览文件 ${esc(name)}">
     <span class="bubble-attach-icon" data-kind="${esc(attachmentKindLabel(file))}" aria-hidden="true">${esc(attachmentKindLabel(file))}</span>
     <span class="bubble-attach-body"><span class="bubble-attach-name">${esc(name)}</span><span class="bubble-attach-meta">${esc(metaText)}</span></span>
@@ -26775,7 +29145,14 @@ function applyImageLightboxTransform() {
   if (!parts?.image) return
   parts.image.style.transform = `translate3d(${imageLightboxX}px, ${imageLightboxY}px, 0) scale(${imageLightboxScale})`
   parts.overlay.classList.toggle('is-zoomed', imageLightboxScale > IMAGE_LIGHTBOX_MIN_SCALE + 0.001)
-  if (parts.value) parts.value.textContent = `${Math.round(imageLightboxScale * 100)}%`
+  if (parts.value) {
+    // 百分比对"原图像素"算，而不是对"已适配后的尺寸"算：
+    // 一张 1920 宽的截图在 520 的小窗里打开是 26%，而不是看着像没缩放的 100%。
+    const natural = Number(parts.image.naturalWidth) || 0
+    const layout = Number(parts.image.clientWidth) || 0
+    const fit = natural > 0 && layout > 0 ? layout / natural : 1
+    parts.value.textContent = `${Math.max(1, Math.round(fit * imageLightboxScale * 100))}%`
+  }
   if (parts.zoomOut) parts.zoomOut.disabled = imageLightboxScale <= IMAGE_LIGHTBOX_MIN_SCALE + 0.001
   if (parts.zoomIn) parts.zoomIn.disabled = imageLightboxScale >= IMAGE_LIGHTBOX_MAX_SCALE - 0.001
 }
@@ -26945,6 +29322,8 @@ function openImageLightbox(src, name = '图片', options = {}) {
   const image = overlay.querySelector('img')
   const title = overlay.querySelector('.image-lightbox-name')
   if (image) {
+    // 图还没解码完时 naturalWidth 是 0，百分比会先显示 100%；load 之后再校正一次
+    image.onload = () => applyImageLightboxTransform()
     image.src = url
     image.alt = name
   }
@@ -26982,6 +29361,7 @@ function updateAttachmentCards(node, list) {
   if (!files) return
   files.innerHTML = attachmentChips(node.chatAttachments)
   bindAttachmentCards(node)
+  if (lazyBubble) observeLazyBubble(node, { text, meta, rich, options })
 }
 
 /** 云空间删除事件：消息卡片就地变成“已被删除”，不重新加载整段历史。 */
@@ -28027,17 +30407,29 @@ function fileOperationCardHtml(trace) {
   if (!op) return ''
   const badge = fileBadgeLabel(op.name)
   const canOpen = op.status !== 'running' && op.kind !== 'delete' && Boolean(op.fileId || op.path)
+  const canReview = op.status === 'done' && TURN_CHANGE_KINDS.has(op.kind) && Boolean(op.path || op.from || op.to)
   const duration = op.status === 'done' && op.durationMs > 0 ? ` · ${formatElapsed(op.durationMs)}` : ''
   const actionText = op.kind === 'write'
     ? (op.created ? '新建文件' : op.status === 'done' ? '修改文件' : '写入文件')
     : op.copy.action
+  // 文件卡直接给 +A −D：用户不展开工具详情也能看出改了多少。
+  const changeStat = op.status === 'done' ? traceChangeStat(trace, op) : null
+  const changeStatHtml = changeStat && (changeStat.added || changeStat.removed || changeStat.linesTotal)
+    ? `<span class="file-op-diffstat">${
+      changeStat.added ? `<span class="is-add">+${changeStat.added}</span>` : ''
+    }${
+      changeStat.removed ? `<span class="is-del">−${changeStat.removed}</span>` : ''
+    }${
+      !changeStat.added && changeStat.linesTotal ? `<span class="is-plain">${changeStat.linesTotal} 行</span>` : ''
+    }</span>`
+    : ''
   return `<div class="file-op-card is-${op.status} is-${op.kind}" data-file-op-kind="${op.kind}">
     <div class="file-op-head">
       <span class="file-op-badge is-${badge.tone}">${badge.label}</span>
       <div class="file-op-main">
         <span class="file-op-kicker">Agent 文件操作</span>
         <strong>${esc(op.name)}</strong>
-        <span class="file-op-sub">${esc(actionText)}${duration}</span>
+        <span class="file-op-sub">${esc(actionText)}${duration}${changeStatHtml}</span>
       </div>
       <span class="file-op-state"><span class="file-op-dot"></span>${esc(op.statusLabel)}</span>
     </div>
@@ -28045,6 +30437,7 @@ function fileOperationCardHtml(trace) {
     <div class="file-op-foot">
       <span class="file-op-path" title="${esc(op.path || op.name)}">${esc(op.path || op.name)}</span>
       ${op.status === 'error' ? `<span class="file-op-error">${esc(oneLinePreview(op.errorText, 60))}</span>` : ''}
+      ${canReview ? `<button class="file-op-open" type="button" data-file-op-changes="${esc(op.path || op.from || op.to)}">本轮改动</button>` : ''}
       ${canOpen ? `<button class="file-op-open" type="button" data-file-op-open="${esc(op.fileId)}" data-file-op-path="${esc(op.path)}">在右侧预览</button>` : ''}
     </div>
   </div>`
@@ -28056,6 +30449,376 @@ function fileOpsPanelHtml(tools) {
     .filter(Boolean)
   if (cards.length === 0) return ''
   return `<div class="file-op-stack">${cards.slice(-4).join('')}</div>`
+}
+
+/* ---------------- 本轮改动：按一条 AI 回复聚合的变更评审 ---------------- */
+
+/** 这些操作会改文件内容或位置；read / send 不算改动。 */
+const TURN_CHANGE_KINDS = new Set(['write', 'edit', 'insert', 'format', 'comment', 'rename', 'delete'])
+
+const TURN_CHANGE_GROUPS = [
+  { key: 'new', label: '本轮新建' },
+  { key: 'edit', label: '本轮修改' },
+  { key: 'other', label: '删除与重命名' },
+]
+
+function currentChatTurnNodes() {
+  return [...document.querySelectorAll('#thread .msg.ai')]
+}
+
+/** 用消息 id 或节点本身定位“哪一轮”；节点仍在页面里时优先用节点，避免草稿轮没有 id。 */
+function resolveTurnNode({ messageId = '', node = null } = {}) {
+  if (node && node.isConnected && node.classList.contains('ai')) return node
+  const id = String(messageId || '').trim()
+  if (!id) return null
+  return currentChatTurnNodes().find((item) =>
+    item.dataset.messageId === id || String(item.chatMessage?.id || '') === id,
+  ) || null
+}
+
+/** 实时轮用 createAiTurn 暴露的轨迹数组；历史轮用落库的 rich.toolCalls。 */
+function turnToolCallsOf(node) {
+  if (!node) return []
+  if (Array.isArray(node.chatToolTraces)) return node.chatToolTraces
+  const calls = node.chatRich?.toolCalls
+  return Array.isArray(calls) ? calls : []
+}
+
+/** 历史轨迹里偶尔是 workspace_write 这种下划线名，先归一再交给 fileOperationInfo。 */
+function turnChangeTrace(trace) {
+  if (!trace) return null
+  const raw = String(trace.toolId || '').trim()
+  if (FILE_OPERATION_TOOLS.has(raw)) return trace
+  const normalize = (value) => String(value || '')
+    .replace(/^workspace_/, 'workspace.')
+    .replace(/^office_/, 'office.')
+  const toolId = [normalize(raw), normalize(trace.name)].find((id) => FILE_OPERATION_TOOLS.has(id))
+  return toolId ? { ...trace, toolId } : null
+}
+
+function countTextLines(text) {
+  const value = String(text || '').replace(/\r\n?/g, '\n').replace(/\n$/, '')
+  return value ? value.split('\n').length : 0
+}
+
+/** 编辑给真实行级增减；整篇写入只能给“写了多少行”，覆盖写不谎报删除数。 */
+function traceChangeStat(trace, op) {
+  if (op.kind === 'edit' && trace.diff && Array.isArray(trace.diff.lines)) {
+    return {
+      added: Math.max(0, Number(trace.diff.added) || 0),
+      removed: Math.max(0, Number(trace.diff.removed) || 0),
+      lines: trace.diff.lines.map((line) => ({
+        type: line?.type === 'add' ? 'add' : 'del',
+        text: String(line?.text ?? ''),
+      })),
+      truncated: trace.diff.truncated === true,
+    }
+  }
+  if (op.kind === 'write') {
+    const total = countTextLines(op.text)
+    const created = op.created === true
+    return {
+      added: created ? total : 0,
+      removed: 0,
+      lines: [],
+      linesTotal: total,
+      approximate: !created,
+    }
+  }
+  return { added: 0, removed: 0, lines: [] }
+}
+
+/**
+ * 同一轮里对同一文件的多次编辑合并成一条；新建文件单独分组。
+ * 只读当前轮的工具轨迹，不跨轮累加，保证“第 N 轮改动”就是这一轮。
+ */
+function turnChangeEntries(node) {
+  const entries = []
+  const index = new Map()
+  for (const rawTrace of turnToolCallsOf(node)) {
+    const trace = turnChangeTrace(rawTrace)
+    if (!trace || trace.status === 'error' || trace.status === 'running') continue
+    const op = fileOperationInfo(trace)
+    if (!op || !TURN_CHANGE_KINDS.has(op.kind)) continue
+    const targetPath = op.kind === 'rename'
+      ? String(op.to || op.path || '')
+      : op.kind === 'delete'
+        ? String(op.from || op.path || '')
+        : String(op.path || '')
+    const key = `${op.kind === 'rename' ? 'rename:' : ''}${targetPath || op.name}`
+    const stat = traceChangeStat(trace, op)
+    const current = index.get(key)
+    if (current) {
+      current.operations += 1
+      current.added += stat.added
+      current.removed += stat.removed
+      if (stat.lines?.length) current.lines.push(...stat.lines)
+      current.truncated = current.truncated || stat.truncated === true
+      current.approximate = current.approximate || stat.approximate === true
+      current.linesTotal = Math.max(current.linesTotal, Number(stat.linesTotal) || 0)
+      if (op.fileId && !current.fileId) current.fileId = op.fileId
+      continue
+    }
+    const entry = {
+      key,
+      path: targetPath || op.name,
+      name: op.name,
+      kind: op.kind,
+      created: op.kind === 'write' && op.created === true,
+      from: String(op.from || ''),
+      to: String(op.to || ''),
+      fileId: String(op.fileId || ''),
+      added: stat.added,
+      removed: stat.removed,
+      lines: Array.isArray(stat.lines) ? stat.lines.slice() : [],
+      truncated: stat.truncated === true,
+      approximate: stat.approximate === true,
+      linesTotal: Number(stat.linesTotal) || 0,
+      operations: 1,
+      status: op.status,
+    }
+    index.set(key, entry)
+    entries.push(entry)
+  }
+  return entries
+}
+
+function turnChangeGroupOf(entry) {
+  if (entry.kind === 'delete' || entry.kind === 'rename') return 'other'
+  if (entry.kind === 'write' && entry.created) return 'new'
+  return 'edit'
+}
+
+function turnChangeStatHtml(entry) {
+  if (entry.kind === 'delete') return '<span class="turn-change-stat"><span class="is-del">已删除</span></span>'
+  if (entry.kind === 'rename') return '<span class="turn-change-stat">已重命名</span>'
+  if (entry.added || entry.removed) {
+    return `<span class="turn-change-stat"><span class="is-add">+${entry.added}</span><span class="is-del">−${entry.removed}</span></span>`
+  }
+  if (entry.linesTotal) {
+    return `<span class="turn-change-stat">${entry.approximate ? '重写' : '写入'} ${entry.linesTotal} 行</span>`
+  }
+  return '<span class="turn-change-stat">结构修改</span>'
+}
+
+function turnChangeDiffHtml(entry) {
+  if (entry.kind === 'rename') {
+    return `<div class="turn-change-none">${esc(entry.from || '—')} → ${esc(entry.to || '—')}</div>`
+  }
+  if (entry.kind === 'delete') {
+    return '<div class="turn-change-none">文件已移入回收目录，本轮不再提供行级差异。</div>'
+  }
+  const lines = Array.isArray(entry.lines) ? entry.lines : []
+  if (lines.length === 0) {
+    const office = isOfficeFileName(entry.name)
+    return `<div class="turn-change-none">${office
+      ? 'Word / Excel / PPT 属于结构修改，不做行级差异；可在右侧预览当前内容。'
+      : (entry.linesTotal
+        ? '本轮是整篇写入，没有可对比的旧内容，因此不逐行标红绿。'
+        : '这次操作没有产生可展示的行级差异。')}</div>`
+  }
+  const rows = lines
+    .map((line) => {
+      const isAdd = line.type === 'add'
+      return `<div class="tool-diff-line ${isAdd ? 'is-add' : 'is-del'}"><span class="tool-diff-sign" aria-hidden="true">${isAdd ? '+' : '-'}</span><span class="tool-diff-text">${esc(line.text || ' ') || ' '}</span></div>`
+    })
+    .join('')
+  return `<div class="tool-diff is-inline" role="group" aria-label="${esc(entry.name)} 修改差异">
+    <div class="tool-diff-head"><span>修改差异</span><span class="tool-diff-stat"><span class="tool-diff-add">+${entry.added}</span><span class="tool-diff-del">−${entry.removed}</span>${entry.truncated ? '<span class="tool-diff-more">已截断</span>' : ''}</span></div>
+    <div class="tool-diff-body">${rows}</div>
+  </div>`
+}
+
+function turnChangeFileHtml(entry) {
+  const badge = fileBadgeLabel(entry.name)
+  const open = state.changesExpanded.has(entry.key)
+  const focused = state.changesFocusPath && (
+    state.changesFocusPath === entry.path
+    || state.changesFocusPath === entry.name
+    || state.changesFocusPath === entry.to
+  )
+  const canPreview = entry.kind !== 'delete' && Boolean(entry.fileId || entry.path)
+  const operationNote = entry.operations > 1 ? `<span class="turn-change-op">${entry.operations} 次操作</span>` : ''
+  return `<div class="turn-change-file${open ? ' is-open' : ''}${focused ? ' is-focused' : ''}" data-change-file="${esc(entry.key)}">
+    <button class="turn-change-head" type="button" data-change-toggle="${esc(entry.key)}" aria-expanded="${open ? 'true' : 'false'}" title="${open ? '收起差异' : '展开差异'}">
+      <span class="turn-change-badge is-${badge.tone}">${esc(badge.label)}</span>
+      <span class="turn-change-name">${esc(entry.name)}</span>
+      ${turnChangeStatHtml(entry)}
+      ${operationNote}
+      <span class="turn-change-chevron" aria-hidden="true">⌄</span>
+    </button>
+    <div class="turn-change-body"${open ? '' : ' hidden'}>
+      <div class="turn-change-meta"><span title="${esc(entry.path)}">${esc(entry.path)}</span></div>
+      ${turnChangeDiffHtml(entry)}
+      <div class="turn-change-actions">
+        ${canPreview ? `<button class="turn-change-preview" type="button" data-change-preview="${esc(entry.fileId)}" data-change-path="${esc(entry.path)}">在右侧预览</button>` : ''}
+      </div>
+    </div>
+  </div>`
+}
+
+function turnChangeLabel(node) {
+  const nodes = currentChatTurnNodes()
+  const index = nodes.indexOf(node)
+  return index >= 0 ? `第 ${index + 1} 轮改动` : '本轮改动'
+}
+
+function renderChangesPane({ node = null, entries = null } = {}) {
+  const body = $('#changes-pane-body')
+  if (!body) return
+  const turnNode = node || resolveTurnNode({ messageId: state.changesMessageId, node: state.changesNode })
+  const list = Array.isArray(entries) ? entries : (turnNode ? turnChangeEntries(turnNode) : [])
+  const title = $('#changes-pane-title')
+  if (title) title.textContent = turnNode ? turnChangeLabel(turnNode) : '本轮改动'
+  const stat = $('#changes-pane-stat')
+  if (stat) {
+    const added = list.reduce((sum, entry) => sum + entry.added, 0)
+    const removed = list.reduce((sum, entry) => sum + entry.removed, 0)
+    const createdCount = list.filter((entry) => turnChangeGroupOf(entry) === 'new').length
+    stat.innerHTML = list.length === 0
+      ? ''
+      : `${list.length} 个文件${createdCount > 0 ? ` · ${createdCount} 个新建` : ''}<span class="changes-pane-sep">·</span><span class="is-add">+${added}</span><span class="is-del">−${removed}</span>`
+  }
+  if (list.length === 0) {
+    body.innerHTML = '<div class="turn-change-empty" role="status">这一轮没有写入或修改文件。<br>Agent 生成文件后，改动会按文件汇总到这里。</div>'
+    return
+  }
+  const html = TURN_CHANGE_GROUPS
+    .map((group) => {
+      const items = list.filter((entry) => turnChangeGroupOf(entry) === group.key)
+      if (items.length === 0) return ''
+      return `<div class="turn-change-group">
+        <div class="turn-change-group-head"><span>${group.label}</span><span class="turn-change-group-count">${items.length}</span></div>
+        ${items.map((entry) => turnChangeFileHtml(entry)).join('')}
+      </div>`
+    })
+    .join('')
+  body.innerHTML = html
+  if (state.changesFocusPath) {
+    requestAnimationFrame(() => {
+      body.querySelector('.turn-change-file.is-focused')?.scrollIntoView({ block: 'nearest' })
+    })
+  }
+}
+
+/** 实时轮的工具轨迹是引用数组，工具一返回就重绘，不需要等整轮结束。 */
+function refreshChangesPane(node = null) {
+  if (!state.changesOpen) return
+  const target = resolveTurnNode({ messageId: state.changesMessageId, node: state.changesNode })
+  if (!target) return
+  if (node && node !== target) return
+  renderChangesPane({ node: target, entries: turnChangeEntries(target) })
+}
+
+function openTurnChanges({ node = null, messageId = '', path = '' } = {}) {
+  const target = resolveTurnNode({ messageId, node })
+  if (!target) {
+    banner('找不到这一轮对话，无法查看改动。', 'bad')
+    return
+  }
+  rememberWorkbenchSummaryCollapsedForAuxPane()
+  state.changesOpen = true
+  state.changesNode = target
+  state.changesMessageId = String(target.dataset.messageId || messageId || '')
+  state.changesFocusPath = String(path || '')
+  if (path) state.changesExpanded.add(path)
+  state.workbenchTab = 'changes'
+  state.workbenchCollapsed = false
+  state.workbenchSplit = false
+  stopBrowserFramePolling()
+  syncWorkbenchLayout(true)
+}
+
+function closeChangesPane({ focus = false } = {}) {
+  if (!state.changesOpen) return
+  state.changesOpen = false
+  state.changesNode = null
+  state.changesMessageId = ''
+  state.changesFocusPath = ''
+  state.changesExpanded = new Set()
+  state.workbenchSplit = false
+  if (state.workbenchTab === 'changes') state.workbenchTab = 'summary'
+  // 清掉旧内容，避免下一次打开先闪上一轮的文件。
+  const body = $('#changes-pane-body')
+  if (body) body.innerHTML = ''
+  const stat = $('#changes-pane-stat')
+  if (stat) stat.innerHTML = ''
+  const title = $('#changes-pane-title')
+  if (title) title.textContent = '本轮改动'
+  restoreWorkbenchSummaryCollapsedAfterAuxPane()
+  syncWorkbenchLayout(true)
+  if (focus) {
+    if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
+    else $('#workbench-dock')?.focus()
+  }
+}
+
+/** 改动面板里的「在右侧预览」：优先用 fileId，没有就按路径在已同步文件里找。 */
+async function openChangePreview(button) {
+  if (!button || button.disabled) return
+  let fileId = String(button.getAttribute('data-change-preview') || '').trim()
+  const path = String(button.getAttribute('data-change-path') || '').trim()
+  button.disabled = true
+  try {
+    if (!fileId || !state.files.some((file) => file.id === fileId)) await loadWorkspaceFiles()
+    if (fileId && !state.files.some((file) => file.id === fileId)) fileId = ''
+    if (!fileId && path) {
+      const match = state.files.find((file) => file.relPath === path || file.name === path || baseFileName(file.relPath) === path)
+      fileId = match?.id || ''
+    }
+    if (!fileId) {
+      // 列表已同步但找不到，说明文件被删除或移走了，别再让用户反复点。
+      banner(state.files.length > 0
+        ? '这个文件已经不在云空间，可能被删除或移动了。'
+        : '文件列表还没有同步，稍后再试一次。', 'bad')
+      return
+    }
+    await openWorkspaceFile(fileId, { split: true })
+  } catch (error) {
+    banner(`预览失败：${error.message}`, 'bad')
+  } finally {
+    button.disabled = false
+  }
+}
+
+function bindChangesPane() {
+  $('#changes-pane-close')?.addEventListener('click', () => closeChangesPane({ focus: true }))
+  const body = $('#changes-pane-body')
+  if (body) {
+    body.addEventListener('click', (event) => {
+      const toggle = event.target.closest('[data-change-toggle]')
+      if (toggle) {
+        event.preventDefault()
+        const key = toggle.getAttribute('data-change-toggle') || ''
+        if (!key) return
+        // 展开集合一变就立刻重绘：workbench 签名只记 size，一开一关不会触发 sync。
+        if (state.changesExpanded.has(key)) state.changesExpanded.delete(key)
+        else state.changesExpanded.add(key)
+        refreshChangesPane()
+        return
+      }
+      const preview = event.target.closest('[data-change-preview]')
+      if (preview) {
+        event.preventDefault()
+        void openChangePreview(preview)
+      }
+    })
+  }
+  // 聊天里的文件卡：进本轮改动 / 在右侧预览（后者此前没绑事件，点了没反应）
+  $('#thread')?.addEventListener('click', (event) => {
+    const review = event.target.closest('[data-file-op-changes]')
+    if (review) {
+      event.preventDefault()
+      const node = review.closest('.msg.ai')
+      openTurnChanges({ node, path: review.getAttribute('data-file-op-changes') || '' })
+      return
+    }
+    const open = event.target.closest('[data-file-op-open]')
+    if (open) {
+      event.preventDefault()
+      void openFileOperationPreview(open)
+    }
+  })
 }
 
 async function openFileOperationPreview(button) {
@@ -28072,7 +30835,9 @@ async function openFileOperationPreview(button) {
       fileId = match?.id || ''
     }
     if (!fileId) {
-      banner('文件列表还没有同步完成，请稍后再试。', 'bad')
+      banner(state.files.length > 0
+        ? '这个文件已经不在云空间，可能被删除或移动了。'
+        : '文件列表还没有同步完成，请稍后再试。', 'bad')
       return
     }
     await openWorkspaceFile(fileId)
@@ -28292,7 +31057,9 @@ async function openFileDockPreview() {
       fileId = match?.id || ''
     }
     if (!fileId) {
-      banner('文件列表还没有同步完成，请稍后再试。', 'bad')
+      banner(state.files.length > 0
+        ? '这个文件已经不在云空间，可能被删除或移动了。'
+        : '文件列表还没有同步完成，请稍后再试。', 'bad')
       return
     }
     await openWorkspaceFile(fileId, { split: true })
@@ -30712,9 +33479,12 @@ function historyAiBubble(text, meta, rich, options = {}) {
     ? `<div class="answer-text">${renderAnswer(answerDisplayText, { omitCodeBlocks: writtenFileContentBlocks(tools) })}</div>`
     : ''
   const sourceCard = kbSourcePanelHtml(rich?.citations)
-  const attachmentStrip = answerAttachmentsHtml(rich?.attachments)
-  const evidenceHtml = `${sourceCard}${attachmentStrip}`
-  // 最终回答固定为：任务工作记录 → 思考 → 团队进度 → 结论；过程材料先给依据，正文随后落地。
+  const localFilesStrip = localFilesHtml(tools, options.createdAt)
+  const shotsStrip = answerShotsHtml(tools)
+  const evidenceHtml = sourceCard
+  const filesHtml = localFilesStrip
+  // 最终回答固定为：任务工作记录 → 思考 → 团队进度 → 本轮产出的文件卡 → 结论；过程材料先给依据，正文随后落地。
+  // 文件卡跟豆包一样摆在正文之前（紧跟执行记录），避免用户读完一屏字才看到产物。
   // 即使来源/附件为空也保留同一层 DOM，避免流式收尾换成历史气泡后结构缩水。
   return `<div class="process-stack">
       ${runCard}
@@ -30724,11 +33494,12 @@ function historyAiBubble(text, meta, rich, options = {}) {
     <div class="answer-block">
       <div class="clarify-slot" hidden></div>
       <div class="approval-slot" hidden></div>
+      <div class="answer-files"${filesHtml ? '' : ' hidden'}>${filesHtml}</div>
       ${answerBody}
+      <div class="answer-shots-slot"${shotsStrip ? '' : ' hidden'}>${shotsStrip}</div>
       <div class="answer-error" hidden></div>
       <div class="answer-evidence"${evidenceHtml ? '' : ' hidden'}>
         <div class="answer-sources"${sourceCard ? '' : ' hidden'}>${sourceCard}</div>
-        <div class="answer-attachments"${attachmentStrip ? '' : ' hidden'}>${attachmentStrip}</div>
         <div class="memory-slot" hidden>${memoryCard}</div>
       </div>
     </div>
@@ -30897,47 +33668,534 @@ function kbSourcePanelHtml(input) {
   </div>`
 }
 
-function answerAttachmentKind(file) {
-  if (file?.conversationId) return '对话'
-  if (file?.workspaceKind === 'folder') return '文件夹'
-  if (file?.workspaceKind === 'file') return '文件'
-  if (isRasterImageAttachment(file)) return '图片'
-  return '附件'
+/* 用户附件不在回答里回声（2026-12-05）：豆包和 DSH 都只在用户那条消息里显示附件，
+   AI 回复正文后面再列一遍「附件 · N」纯属重复占版面。附件仍随 rich 存库并在用户气泡渲染，
+   这里只保留 DOM 占位，保证流式收尾与历史气泡结构一致，内容恒为空、始终 hidden。 */
+
+/* ── 消息里的文件卡（豆包同款：一列宽卡片，图标 + 文件名 + 时间） ─────
+   agent 在项目里新建/改过/读过/搜到的文件，以及在本机全盘搜到、搬动过的文件，
+   都在回答下方聚合成一列卡；点一下在资源管理器中定位，网页端退化成复制完整路径。 */
+const LOCAL_FILE_WRITE_TOOLS = new Set(['project.write', 'project.edit'])
+const LOCAL_FILE_DELETE_TOOLS = new Set(['project.delete'])
+const MACHINE_FILE_TOOLS = new Set(['fs.move', 'fs.copy'])
+const ANSWER_FILE_CARD_LIMIT = 8
+/** 卡片摆在正文之前，默认只露这几张，其余折进「展开其余 N 个文件」；4 张刚好两列两行。 */
+const ANSWER_FILE_VISIBLE_COUNT = 4
+const ANSWER_FILE_ACTION_RANK = { write: 4, edit: 3, read: 2, search: 1 }
+
+function answerFileExt(name) {
+  const text = String(name || '')
+  const dot = text.lastIndexOf('.')
+  if (dot <= 0 || dot >= text.length - 1) return ''
+  return text.slice(dot + 1).replace(/^\./, '').toLowerCase().slice(0, 5)
 }
 
-function answerAttachmentState(file) {
-  const status = String(file?.workspaceStatus || '')
-  if (!status || status === 'active') return ''
-  if (status === 'pending') return '处理中'
-  if (status === 'deleted' || status === 'removed') return '已失效'
-  return '不可用'
-}
-
-/** 附件不重复整张卡片，只保留“名称 + 类型 + 状态”；可打开的文件直接接到右侧预览。 */
-function answerAttachmentsHtml(input) {
-  const list = Array.isArray(input) ? input.filter((file) => file && typeof file === 'object') : []
-  if (list.length === 0) return ''
-  const chips = list.map((file) => {
-    const name = attachmentDisplayName(file)
-    const size = attachmentDisplaySize(file)
-    const kind = answerAttachmentKind(file)
-    const state = answerAttachmentState(file)
-    const fileId = String(file.workspaceFileId || '').trim()
-    const canOpen = Boolean(fileId && file.workspaceKind === 'file' && !state)
-    const tip = [name, size, state, canOpen ? '点击在右侧打开' : ''].filter(Boolean).join(' · ')
-    const content = `<span class="answer-attachment-kind">${esc(kind)}</span>
-      <span class="answer-attachment-name">${esc(name)}</span>
-      ${state ? `<span class="answer-attachment-state">${esc(state)}</span>` : ''}`
-    const attrs = `class="answer-attachment${canOpen ? ' is-link' : ''}${state ? ' is-muted' : ''}" data-tip="${esc(tip)}"`
-    if (canOpen) {
-      return `<button type="button" ${attrs} data-answer-file-id="${esc(fileId)}">${content}</button>`
+/** 同一路径只留一张卡：以最强动作为准（写 > 改 > 读 > 搜），缺的字段由后出现的补齐。 */
+function answerFilesFromTools(tools, createdAt) {
+  const entries = new Map()
+  const put = (entry) => {
+    const key = entry.path.toLowerCase()
+    const prev = entries.get(key)
+    if (!prev) {
+      entries.set(key, entry)
+      return
     }
-    return `<span ${attrs}>${content}</span>`
-  }).join('')
-  return `<div class="answer-attach-strip" aria-label="本轮附件">
-    <span class="answer-attach-label">附件 · ${list.length}</span>
-    <div class="answer-attach-list">${chips}</div>
+    const stronger = (ANSWER_FILE_ACTION_RANK[entry.action] || 0) > (ANSWER_FILE_ACTION_RANK[prev.action] || 0)
+    entries.set(key, {
+      ...(stronger ? entry : prev),
+      size: entry.size || prev.size,
+      updatedAt: entry.updatedAt || prev.updatedAt,
+      stampAt: entry.stampAt || prev.stampAt,
+    })
+  }
+  let foundTotal = 0
+  for (const call of Array.isArray(tools) ? tools : []) {
+    if (!call || call.status !== 'done') continue
+    const toolId = String(call.toolId || call.name || '')
+    const args = call.args && typeof call.args === 'object' ? call.args : {}
+    if (LOCAL_FILE_DELETE_TOOLS.has(toolId)) {
+      const relPath = String(args.path ?? args.relPath ?? '').replace(/\\/g, '/').replace(/^\/+/, '').trim()
+      if (relPath) entries.delete(relPath.toLowerCase())
+      continue
+    }
+    if (LOCAL_FILE_WRITE_TOOLS.has(toolId)) {
+      const relPath = String(args.path ?? args.relPath ?? '').replace(/\\/g, '/').replace(/^\/+/, '').trim()
+      if (!relPath) continue
+      const name = relPath.split('/').pop() || relPath
+      put({
+        path: relPath,
+        name,
+        ext: answerFileExt(name),
+        size: 0,
+        updatedAt: 0,
+        kind: 'file',
+        origin: 'project',
+        action: toolId === 'project.edit' ? 'edit' : 'write',
+        stampAt: createdAt,
+      })
+      continue
+    }
+    const view = call.view && typeof call.view === 'object' ? call.view : null
+    if (view && view.kind === 'files' && Array.isArray(view.items)) {
+      // project.list 只用于工具行说明，不铺成卡片，避免把整个目录倒进消息里。
+      if (view.action !== 'list') {
+        const origin = view.origin === 'project' ? 'project' : 'machine'
+        if (origin === 'machine') foundTotal += Math.max(0, Number(view.total) || view.items.length)
+        const action = view.action === 'read' ? 'read' : view.action === 'move' ? 'edit' : 'search'
+        for (const item of view.items) {
+          const rawPath = String(item?.path || '').trim()
+          if (!rawPath) continue
+          const path = origin === 'project'
+            ? rawPath.replace(/\\/g, '/').replace(/^\/+/, '')
+            : rawPath
+          const name = String(item.name || path.split(/[\\/]/).pop() || path)
+          put({
+            path,
+            name,
+            ext: String(item.ext || answerFileExt(name)).replace(/^\./, '').toLowerCase().slice(0, 5),
+            size: Math.max(0, Number(item.size) || 0),
+            updatedAt: Math.max(0, Number(item.updatedAt) || 0),
+            kind: item.type === 'dir' ? 'dir' : 'file',
+            origin,
+            action,
+            stampAt: origin === 'project' ? createdAt : 0,
+          })
+        }
+      }
+      continue
+    }
+    if (toolId === 'fs.mkdir') {
+      const created = String(args.path || '').trim()
+      if (!created) continue
+      put({
+        path: created,
+        name: created.split(/[\\/]/).filter(Boolean).pop() || created,
+        ext: '',
+        size: 0,
+        updatedAt: 0,
+        kind: 'dir',
+        origin: 'machine',
+        action: 'write',
+        stampAt: 0,
+      })
+      continue
+    }
+    if (!MACHINE_FILE_TOOLS.has(toolId)) continue
+    const target = String(args.to || '').trim()
+    if (!target) continue
+    put({
+      path: target,
+      name: target.split(/[\\/]/).pop() || target,
+      ext: answerFileExt(target),
+      size: 0,
+      updatedAt: 0,
+      kind: 'file',
+      origin: 'machine',
+      action: 'edit',
+      stampAt: 0,
+    })
+  }
+  const files = [...entries.values()]
+  const total = Math.max(foundTotal, files.length)
+  return { files: files.slice(0, ANSWER_FILE_CARD_LIMIT), total }
+}
+
+/** 副标题按豆包写法：「修改时间：21:44」，有大小就先写大小。 */
+function answerFileMetaText(file) {
+  const sizeText = file.size > 0 ? fmtSize(file.size) : ''
+  let timeText = ''
+  if (file.updatedAt > 0) {
+    // 磁盘上真实改过的文件一律按修改时间写，不猜创建时间。
+    const when = formatMessageStamp(file.updatedAt)
+    timeText = when ? `修改时间：${when.short}` : ''
+  } else if (file.stampAt > 0) {
+    const when = formatMessageStamp(file.stampAt)
+    const verb = file.action === 'write' ? '创建' : file.action === 'edit' ? '修改' : file.action === 'read' ? '读取' : ''
+    timeText = when && verb ? `${verb}时间：${when.short}` : ''
+  }
+  const merged = [sizeText, timeText].filter(Boolean).join(' · ')
+  if (merged) return merged
+  if (file.origin === 'project') {
+    const slash = file.path.lastIndexOf('/')
+    return slash > 0 ? `项目内 · ${file.path.slice(0, slash)}` : '项目根目录'
+  }
+  return '本机文件'
+}
+
+function answerFilesHtml(tools, createdAt) {
+  const { files, total } = answerFilesFromTools(tools, createdAt)
+  if (files.length === 0) return ''
+  if (state.spaceKind !== 'local' && !state.localProject && files.every((file) => file.origin === 'project')) return ''
+  const canReveal = typeof desktopBrowserHost?.revealPath === 'function'
+  const projectName = state.localProject?.name || '本地项目'
+  const cardOf = (file, extra) => {
+    const meta = answerFileMetaText(file)
+    const pathLine = file.origin === 'project' ? `${projectName} · ${file.path}` : file.path
+    const isDir = file.kind === 'dir'
+    // D17 双入口：卡体=预览（桌面端所有文件都进预览路由：文本/图片/网页直开，其余交系统应用），
+    // 卡角文件夹=在资源管理器里定位。网页端够不着本机文件，仍降级成“复制路径”。
+    const previewable = !isDir && (Boolean(desktopBrowserHost) || file.origin === 'project')
+    const canLocate = canReveal || file.origin === 'project'
+    // D4 文件桥：只有桌面端、且卡片指向本机绝对路径时，才给「另存为」和拖出。
+    const absTarget = isDir ? '' : resolveAnswerFilePath({ dataset: { answerPath: file.path } })
+    const canSave = !isDir
+      && typeof desktopBrowserHost?.saveFile === 'function'
+      && /^[a-zA-Z]:[\\/]/.test(absTarget)
+    const canDrag = canSave && typeof desktopBrowserHost?.dragFile === 'function'
+    const hint = previewable ? '点击预览' : canReveal ? '点击打开所在位置' : '点击复制完整路径'
+    const tip = `${pathLine}\n${hint}${canLocate ? ' · 右下角文件夹按钮打开所在位置' : ''}${canDrag ? ' · 卡片可直接拖到资源管理器或 Word' : ''}`
+    const iconText = isDir ? 'DIR' : (file.ext || 'file').toUpperCase().slice(0, 3)
+    // 图标按类别上色：文本蓝、图片绿、网页紫、目录琥珀，和豆包的字母徽标同一种读法。
+    const iconTone = isDir ? 'dir' : /^(png|jpe?g|webp|gif|bmp|svg|avif|ico)$/i.test(file.ext || '')
+      ? 'image'
+      : /^(html?|htm)$/i.test(file.ext || '')
+        ? 'web'
+        : 'text'
+    return `<div class="answer-file-card${previewable ? ' answer-file-card--preview' : ''}${extra ? ' answer-file-card--extra' : ''}" data-answer-path="${esc(file.path)}" data-answer-origin="${esc(file.origin)}" data-answer-preview="${previewable ? '1' : '0'}" data-answer-saveable="${canSave ? '1' : '0'}" draggable="${canDrag ? 'true' : 'false'}" data-tip="${esc(tip)}">
+      <button type="button" class="answer-file-main" data-answer-open="1" aria-label="${esc(`${hint}：${file.name}`)}">
+        <span class="answer-file-head">
+          <span class="answer-file-ico is-${iconTone}" aria-hidden="true">${esc(iconText)}</span>
+          <span class="answer-file-name">${esc(file.name)}</span>
+        </span>
+        <span class="answer-file-peek" data-answer-peek hidden></span>
+        <span class="answer-file-foot">
+          <span class="answer-file-meta">${esc(meta)}</span>
+        </span>
+      </button>
+      ${canSave ? `<button type="button" class="answer-file-save" data-answer-save-btn="1" title="另存为" aria-label="${esc(`另存为 ${file.name}`)}">${ANSWER_FILE_SAVE_ICON}</button>` : ''}
+      ${canLocate ? `<button type="button" class="answer-file-locate" data-answer-locate="1" title="打开所在位置" aria-label="${esc(`打开 ${file.name} 所在位置`)}">${WORKSPACE_FOLDER_ICON}</button>` : ''}
+    </div>`
+  }
+  // 卡片摆在正文之前，张数一多会把结论顶到屏幕外：前 3 张常显，其余折起来按需展开。
+  const folded = files.length > ANSWER_FILE_VISIBLE_COUNT
+  const cards = files
+    .map((file, index) => cardOf(file, folded && index >= ANSWER_FILE_VISIBLE_COUNT))
+    .join('')
+  const hiddenCount = folded ? files.length - ANSWER_FILE_VISIBLE_COUNT : 0
+  const toggle = folded
+    ? `<button type="button" class="answer-files-toggle" data-answer-files-toggle="1" aria-expanded="false">
+        <span class="answer-files-toggle-text">展开其余 ${hiddenCount} 个文件</span>
+        <span class="answer-files-chevron" aria-hidden="true">⌄</span>
+      </button>`
+    : ''
+  const more = total > files.length
+    ? `<div class="answer-files-more">共 ${total} 个文件，这里显示前 ${files.length} 个</div>`
+    : ''
+  return `<div class="answer-files-strip" aria-label="本轮相关文件">
+    <div class="answer-files-list">${cards}</div>
+    ${toggle}
+    ${more}
   </div>`
+}
+
+/** 项目写入/读取/搜索卡 + 本机搜索/搬动卡，共用同一个插槽。 */
+function localFilesHtml(tools, createdAt) {
+  return answerFilesHtml(tools, createdAt)
+}
+
+/** 本轮工具留下的截图：网页截图和电脑桌面截屏都算，同 fileId 只留一张。 */
+function answerShotsFromTools(tools) {
+  const seen = new Set()
+  const shots = []
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    const screenshot = tool?.view?.screenshot
+    const fileId = String(screenshot?.fileId || '').trim()
+    if (!fileId || seen.has(fileId)) continue
+    seen.add(fileId)
+    shots.push({
+      fileId,
+      name: String(screenshot.name || '').trim() || '截图',
+      source: tool.view.kind === 'computer' ? '电脑桌面' : '网页',
+    })
+  }
+  return shots
+}
+
+/**
+ * 正文之后跟本节截图，对齐豆包的读法：先读结论，再核对当时屏幕的样子。
+ * 单张限宽、两张并排、三张以上三列；点开走消息里同一套图片灯箱。
+ */
+function answerShotsHtml(tools) {
+  const shots = answerShotsFromTools(tools)
+  if (shots.length === 0) return ''
+  const layout = shots.length === 1 ? 'is-single' : shots.length > 4 ? 'is-many' : ''
+  const items = shots
+    .map((shot) => {
+      const src = `/api/workspace/files/${encodeURIComponent(shot.fileId)}/preview${qs()}`
+      return `<button class="answer-shot" type="button" data-attachment-open="${esc(shot.fileId)}" data-attachment-image-src="${esc(src)}" data-attachment-name="${esc(shot.name)}" aria-label="预览${esc(shot.source)}截图 ${esc(shot.name)}" title="${esc(`${shot.source} · ${shot.name}`)}">
+        <img src="${esc(src)}" alt="${esc(`${shot.source}截图 ${shot.name}`)}" decoding="async">
+      </button>`
+    })
+    .join('')
+  return `<div class="answer-shots${layout ? ` ${layout}` : ''}" role="group" aria-label="本轮截图">${items}</div>`
+}
+
+/** 折叠展开：只动当前这条消息里的卡片块，不重新渲染整轮。 */function toggleAnswerFiles(button) {
+  const strip = button.closest('.answer-files-strip')
+  if (!strip) return
+  const expanded = strip.classList.toggle('is-expanded')
+  button.setAttribute('aria-expanded', expanded ? 'true' : 'false')
+  const hiddenCount = strip.querySelectorAll('.answer-file-card--extra').length
+  const text = button.querySelector('.answer-files-toggle-text')
+  if (text) text.textContent = expanded ? '收起多余文件' : `展开其余 ${hiddenCount} 个文件`
+}
+
+/** 卡片里存的是项目内相对路径；点开时再用当前项目的根目录还原绝对路径。 */
+function resolveAnswerFilePath(card) {
+  const relPath = String(card?.dataset.answerPath || '').trim()
+  if (!relPath) return ''
+  if (/^[a-zA-Z]:[\\/]/.test(relPath) || relPath.startsWith('\\\\')) return relPath
+  const root = state.localProject?.rootRealPath || state.localProject?.rootPath || ''
+  return root ? localJoinPath(root, relPath) : relPath
+}
+
+/* ── 卡片摘要（豆包同款：文件名下面直接露几行内容） ─────────────────
+   桌面端每张卡向主进程要一小段：文本给前 14 行、图片给缩略图，读盘和限长都在主进程。
+   网页端没有桥，卡片保持“文件名 + 时间”的紧凑形态。 */
+const answerFilePeekCache = new Map()
+// 代码类摘要用等宽字体读结构，文档类用正文字体读内容，和豆包一致。
+const ANSWER_PEEK_CODE_EXT = new Set([
+  'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'json', 'jsonc', 'css', 'scss', 'less',
+  'html', 'htm', 'xml', 'yml', 'yaml', 'toml', 'ini', 'env', 'py', 'go', 'rs',
+  'java', 'c', 'h', 'cpp', 'cs', 'sh', 'bash', 'ps1', 'sql', 'log',
+])
+
+function peekExcerpt(text) {
+  // 卡上只留五六行：多给也没有用，点开才是全文。
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n').slice(0, 6)
+  const excerpt = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+  return excerpt.length > 360 ? `${excerpt.slice(0, 360)}…` : excerpt
+}
+
+function hydrateAnswerFilePeeks(root, round = 0) {
+  if (!root || typeof desktopBrowserHost?.filePeek !== 'function') return
+  const cards = root.querySelectorAll('.answer-file-card[data-answer-preview="1"]:not([data-peek-done])')
+  let waiting = 0
+  for (const card of cards) {
+    const slot = card.querySelector('[data-answer-peek]')
+    if (!slot) {
+      card.dataset.peekDone = 'skip'
+      continue
+    }
+    const absPath = resolveAnswerFilePath(card)
+    // 项目根还没回填时不打标记，过一会儿再试（最多三轮）。
+    if (!absPath || !/^[a-zA-Z]:[\\/]/.test(absPath)) {
+      waiting += 1
+      continue
+    }
+    const cached = answerFilePeekCache.get(absPath)
+    if (cached) {
+      fill(card, slot, cached)
+      continue
+    }
+    card.dataset.peekDone = 'pending'
+    Promise.resolve(desktopBrowserHost.filePeek(absPath))
+      .then((info) => {
+        if (!info || info.ok === false) {
+          card.dataset.peekDone = 'empty'
+          return
+        }
+        answerFilePeekCache.set(absPath, info)
+        fill(card, slot, info)
+      })
+      .catch(() => {
+        card.dataset.peekDone = 'empty'
+      })
+  }
+  if (waiting > 0 && round < 3) {
+    setTimeout(() => hydrateAnswerFilePeeks(root, round + 1), 1200)
+  }
+}
+
+function fill(card, slot, info) {
+  if (info.kind === 'image') {
+    slot.innerHTML = `<img class="answer-file-peek-img" src="${info.dataUrl}" alt="" />`
+    slot.hidden = false
+  } else {
+    const excerpt = peekExcerpt(info.text)
+    if (!excerpt) {
+      card.dataset.peekDone = 'empty'
+      return
+    }
+    slot.textContent = excerpt
+    slot.hidden = false
+    slot.classList.toggle('is-code', ANSWER_PEEK_CODE_EXT.has(String(info.ext || '').toLowerCase()))
+  }
+  card.dataset.peekDone = 'ok'
+  card.classList.add('has-peek')
+}
+
+/* ── 正文里的本机图片：和文件卡摘要共用 filePeek，读到字节后直接显示 ──────
+   命令可能还在写文件，所以失败会短间隔重试；成功结果按绝对路径缓存，流式重绘不重复读盘。 */
+const answerLocalImageCache = new Map()
+
+function fillAnswerLocalImage(figure, info) {
+  const frame = figure.querySelector('.answer-local-image-frame')
+  if (!frame) return
+  const name = String(info?.name || '').trim() || '图片'
+  frame.classList.remove('is-failed')
+  frame.classList.add('is-loaded')
+  frame.innerHTML = `<img src="${info.dataUrl}" alt="${esc(name)}" loading="lazy" decoding="async" title="点击查看大图">`
+  frame.querySelector('img')?.addEventListener('click', () => {
+    if (typeof openImageLightbox === 'function') openImageLightbox(info.dataUrl, name)
+  })
+  figure.dataset.localImageState = 'ok'
+}
+
+function failAnswerLocalImage(figure, message) {
+  const frame = figure.querySelector('.answer-local-image-frame')
+  if (frame) {
+    frame.classList.remove('is-loaded')
+    frame.classList.add('is-failed')
+    frame.textContent = message || '图片没读出来'
+  }
+  const attempt = Number(figure.dataset.localImageAttempt || 0)
+  if (attempt >= 3) {
+    figure.dataset.localImageState = 'fail'
+    return
+  }
+  figure.dataset.localImageAttempt = String(attempt + 1)
+  figure.dataset.localImageState = 'retry'
+  setTimeout(() => {
+    delete figure.dataset.localImageState
+    const thread = document.getElementById('thread')
+    if (thread) hydrateAnswerLocalImages(thread)
+  }, 1200 * (attempt + 1))
+}
+
+function hydrateAnswerLocalImages(root) {
+  if (!root) return
+  const figures = root.querySelectorAll('.answer-figure--local[data-local-image]:not([data-local-image-state])')
+  if (figures.length === 0) return
+  const bridge = typeof desktopBrowserHost?.filePeek === 'function' ? desktopBrowserHost : null
+  if (!bridge) {
+    for (const figure of figures) failAnswerLocalImage(figure, '本机图片只在这台电脑的桌面版里预览')
+    return
+  }
+  for (const figure of figures) {
+    const absPath = htmlUnescape(String(figure.dataset.localImage || '')).trim()
+    if (!absPath) {
+      figure.dataset.localImageState = 'skip'
+      continue
+    }
+    const cached = answerLocalImageCache.get(absPath)
+    if (cached) {
+      fillAnswerLocalImage(figure, cached)
+      continue
+    }
+    figure.dataset.localImageState = 'loading'
+    Promise.resolve(bridge.filePeek(absPath))
+      .then((info) => {
+        if (!info || info.ok === false || info.kind !== 'image' || !info.dataUrl) {
+          const error = String(info?.error || '')
+          failAnswerLocalImage(figure, /过大/.test(error) ? '图片太大，点开文件卡看原图' : '图片还没出来…')
+          return
+        }
+        answerLocalImageCache.set(absPath, info)
+        fillAnswerLocalImage(figure, info)
+      })
+      .catch(() => failAnswerLocalImage(figure, '图片没读出来'))
+  }
+}
+
+/** 本机视频：桌面端拼 eab-media 地址交给播放器；网页端只说明「桌面端能播」。 */
+/** 本机视频/音频：桌面端把绝对路径换成带 token 的回环地址交给播放器；网页端只说明。 */
+function fillAnswerLocalPlayer(figure, kind) {
+  const stateKey = kind === 'audio' ? 'localAudioState' : 'localVideoState'
+  if (!figure || figure.dataset[stateKey] === 'ok' || figure.dataset[stateKey] === 'loading') return
+  const frame = figure.querySelector(`.answer-local-${kind}-frame`)
+  const datasetKey = kind === 'audio' ? 'localAudio' : 'localVideo'
+  const absPath = htmlUnescape(String(figure.dataset[datasetKey] || '')).trim()
+  if (!frame || !absPath) return
+  const noun = kind === 'audio' ? '音频' : '视频'
+  if (typeof desktopBrowserHost?.localMediaUrl !== 'function') {
+    figure.dataset[stateKey] = 'unsupported'
+    frame.innerHTML = `<span class="answer-local-${kind}-note">本机${noun}只在这台电脑的 EAB 桌面端里播放</span>`
+    return
+  }
+  figure.dataset[stateKey] = 'loading'
+  Promise.resolve(desktopBrowserHost.localMediaUrl(absPath))
+    .then((info) => {
+      if (!info || info.ok === false || !info.url) {
+        figure.dataset[stateKey] = 'fail'
+        frame.innerHTML = `<span class="answer-local-${kind}-note">${esc(String(info?.error || `${noun}没读出来`))}</span>`
+        return
+      }
+      const player = document.createElement(kind)
+      player.controls = true
+      player.preload = 'metadata'
+      if (kind === 'video') player.playsInline = true
+      player.src = info.url
+      player.addEventListener('loadedmetadata', () => {
+        figure.dataset[stateKey] = 'ok'
+        figure.classList.add('is-loaded')
+      }, { once: true })
+      player.addEventListener('error', () => {
+        figure.dataset[stateKey] = 'fail'
+        figure.classList.remove('is-loaded')
+        frame.innerHTML = `<span class="answer-local-${kind}-note">${noun}没读出来，可能文件已被移走</span>`
+      }, { once: true })
+      frame.replaceChildren(player)
+    })
+    .catch(() => {
+      figure.dataset[stateKey] = 'fail'
+      frame.innerHTML = `<span class="answer-local-${kind}-note">${noun}没读出来</span>`
+    })
+}
+
+function fillAnswerLocalVideo(figure) {
+  fillAnswerLocalPlayer(figure, 'video')
+}
+
+function hydrateAnswerLocalVideos(root) {
+  if (!root) return
+  for (const figure of root.querySelectorAll('.answer-figure--local-video[data-local-video]')) {
+    fillAnswerLocalVideo(figure)
+  }
+  for (const figure of root.querySelectorAll('.answer-figure--local-audio[data-local-audio]')) {
+    fillAnswerLocalPlayer(figure, 'audio')
+  }
+}
+
+/** 产物那颗「打开 / 在文件夹中显示」：桌面端 IPC，网页端没渲染按钮所以不会走到这里。 */
+function onAnswerLocalActionClick(event) {
+  const button = event.target?.closest?.('[data-local-open],[data-local-reveal]')
+  if (!button) return
+  const holder = button.closest('[data-local-path]')
+  const absPath = htmlUnescape(String(holder?.dataset?.localPath || '')).trim()
+  if (!absPath) return
+  event.preventDefault()
+  event.stopPropagation()
+  const reveal = button.hasAttribute('data-local-reveal')
+  const run = reveal ? desktopBrowserHost?.revealFile : desktopBrowserHost?.openFile
+  if (typeof run !== 'function') return
+  Promise.resolve(run(absPath)).catch(() => {})
+}
+
+/** 会话线程里任何一处新增卡片（历史渲染、流式收尾、展开折叠）都补一次摘要。 */
+function watchAnswerFilePeeks() {
+  const thread = $('#thread')
+  if (!thread || typeof MutationObserver !== 'function') return
+  let timer = 0
+  const sweep = () => {
+    hydrateAnswerFilePeeks(thread)
+    hydrateAnswerLocalImages(thread)
+    hydrateAnswerLocalVideos(thread)
+  }
+  const observer = new MutationObserver(() => {
+    clearTimeout(timer)
+    timer = setTimeout(sweep, 120)
+  })
+  observer.observe(thread, { childList: true, subtree: true })
+  if (!thread.dataset.localActionsBound) {
+    thread.dataset.localActionsBound = '1'
+    thread.addEventListener('click', onAnswerLocalActionClick)
+  }
+  // 历史消息可能在 observer 建好之前就渲染完（刷新后没有新的 DOM 变动），
+  // 先立刻扫一遍，再补两次延迟兜底，避免本机图片一直停在“正在读取”。
+  sweep()
+  setTimeout(sweep, 800)
+  setTimeout(sweep, 2400)
 }
 
 function answerFailureInfo(message, info = {}) {
@@ -33580,7 +36838,9 @@ async function switchAccountForAnswer() {
  * 直传图片和普通上传附件没有 workspaceKind，仍按原样显示。
  */
 function bubbleVisibleAttachments(list) {
-  return (Array.isArray(list) ? list : []).filter((file) => !file?.workspaceKind)
+  // 云空间拖入的持久引用（persistent）已在右侧文件栏展示，气泡里不重复；
+  // 用户自己上传、只是先落盘拿 ID 的附件（persistent=false）照常显示成缩略图。
+  return (Array.isArray(list) ? list : []).filter((file) => !file?.workspaceKind || file.persistent !== true)
 }
 
 /**
@@ -33591,6 +36851,84 @@ function markMessageNew(node) {
   if (!node) return
   node.classList.add('is-new')
   window.setTimeout(() => node.classList.remove('is-new'), 650)
+}
+
+/**
+ * 历史消息正文懒渲染。
+ *
+ * 会话越长，一次性把每条 AI 正文都跑一遍 historyAiBubble（markdown / 代码高亮 / 表格 / 图表 /
+ * 附件卡）就越慢：3000 条的 348350px 全量 DOM 打开要好几秒。这里只给「后台回填的更早历史」
+ * 建骨架 + 占位，等消息进入视口上方 1500px 内再真正渲染正文。
+ *
+ * 只走回填路径：首屏消息、实时流式回答都不进这条分支，实时对话行为完全不变。
+ */
+const LAZY_BUBBLE = {
+  enabled: true,
+  minChars: 400,        // 短消息直接渲染，没必要占位
+  rootMargin: '1500px', // 提前一屏半渲染，滚到之前就已经填好
+}
+
+let lazyBubbleObserver = null
+
+/** 占位高度：只为让滚动条长度稳定，渲染后以实测为准并补偿 scrollTop。 */
+function estimateBubbleHeight(text, attachments) {
+  const len = String(text || '').length
+  const lines = Math.ceil(len / 46)
+  let height = 24 + lines * 22
+  if (Array.isArray(attachments) && attachments.length) height += 96
+  return Math.max(64, Math.min(2400, height))
+}
+
+function lazyBubbleObserverInstance(thread) {
+  if (lazyBubbleObserver) return lazyBubbleObserver
+  lazyBubbleObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue
+      lazyBubbleObserver.unobserve(entry.target)
+      hydrateLazyBubble(entry.target)
+    }
+  }, { root: thread, rootMargin: `${LAZY_BUBBLE.rootMargin} 0px` })
+  return lazyBubbleObserver
+}
+
+function observeLazyBubble(node, payload) {
+  const thread = node.closest('.chat-thread') || document.getElementById('thread')
+  if (!thread) return
+  node.__lazyBubble = payload
+  lazyBubbleObserverInstance(thread).observe(node)
+}
+
+function hydrateLazyBubble(node) {
+  const payload = node.__lazyBubble
+  if (!payload) return
+  node.__lazyBubble = null
+  const bubble = node.querySelector('.bubble.ai-turn')
+  if (!bubble) return
+  const thread = node.closest('.chat-thread') || document.getElementById('thread')
+  const threadRect = thread ? thread.getBoundingClientRect() : null
+  const beforeTop = bubble.getBoundingClientRect().top
+  const beforeHeight = bubble.offsetHeight
+  bubble.innerHTML = historyAiBubble(payload.text, payload.meta, payload.rich || {}, payload.options || {})
+  bubble.removeAttribute('data-lazy')
+  bubble.style.removeProperty('min-height')
+  // 正文换了 DOM，工具卡折叠、文件预览要重新挂一次
+  bindToolToggles(node)
+  hydrateAnswerFilePeeks(node)
+  if (!thread || !threadRect) return
+  const delta = bubble.offsetHeight - beforeHeight
+  // 占位在视口上方时，撑高会把正在读的内容往下推；按差值把 scrollTop 补回来
+  if (delta && beforeTop < threadRect.top) {
+    const previous = thread.style.scrollBehavior
+    thread.style.scrollBehavior = 'auto'
+    thread.scrollTop += delta
+    thread.style.scrollBehavior = previous
+  }
+}
+
+function resetLazyBubbleObserver() {
+  if (!lazyBubbleObserver) return
+  lazyBubbleObserver.disconnect()
+  lazyBubbleObserver = null
 }
 
 function appendMessage(role, text, meta, attachments, rich, options = {}) {
@@ -33616,6 +36954,12 @@ function appendMessage(role, text, meta, attachments, rich, options = {}) {
       reported: Boolean(options.reported),
     }
   }
+  // 只有回填的历史 AI 消息、且正文够长才占位；首屏与实时回答照旧整段渲染
+  const lazyBubble = Boolean(options.deferBubble)
+    && role !== 'me'
+    && !options.animate
+    && LAZY_BUBBLE.enabled
+    && String(text || '').length > LAZY_BUBBLE.minChars
   const visibleAttachments = bubbleVisibleAttachments(attachments)
   const files = visibleAttachments.length ? `<div class="bubble-files">${attachmentChips(visibleAttachments)}</div>` : ''
   const meName = myDisplayName()
@@ -33625,9 +36969,9 @@ function appendMessage(role, text, meta, attachments, rich, options = {}) {
   if (options.reported) node.dataset.reported = '1'
   node.innerHTML =
     role === 'me'
-      ? `<div class="msg-body"><div class="bubble">${esc(text)}${files}</div>${footer}</div>
+      ? `<div class="msg-body">${files}${text ? `<div class="bubble">${esc(text)}</div>` : ''}${footer}</div>
         <div class="who-me"><span class="who-name">${esc(meName)}</span>${channel}${avatarMarkup(meName, meAvatarUrl(), 'who-badge me')}</div>`
-      : `${aiWhoMarkup()}<div class="msg-body"><div class="bubble ai-turn">${historyAiBubble(text, meta, rich || {}, options)}</div>${footer}</div>`
+      : `${aiWhoMarkup()}<div class="msg-body"><div class="bubble ai-turn"${lazyBubble ? ` data-lazy="1" style="min-height:${estimateBubbleHeight(text, attachments)}px"` : ""}>${lazyBubble ? "" : historyAiBubble(text, meta, rich || {}, options)}</div>${footer}</div>`
   const thread = $('#thread')
   if (options.animate) markMessageNew(node)
   if (options.prepend) {
@@ -33639,9 +36983,11 @@ function appendMessage(role, text, meta, attachments, rich, options = {}) {
   setMessageTime(node, options.createdAt)
   refreshMessageActions(node)
   syncMessageFeedback(node)
+  hydrateAnswerFilePeeks(node)
   bindToolToggles(node)
   node.chatAttachments = Array.isArray(attachments) ? attachments.slice() : []
   bindAttachmentCards(node)
+  if (lazyBubble) observeLazyBubble(node, { text, meta, rich, options })
   if (options.scroll !== false) {
     if (threadScrollPinned) node.scrollIntoView({ block: 'end', behavior: 'smooth' })
     else markThreadNewContent()
@@ -33671,17 +37017,19 @@ function createAiTurn(options = {}) {
       <div class="ai-waiting" hidden><span class="ai-waiting-dot"></span><span class="ai-waiting-text">等待回复中…</span></div>
       <div class="clarify-slot" hidden></div>
       <div class="approval-slot" hidden></div>
+      <div class="answer-files" hidden></div>
       <div class="answer-text" hidden></div>
+      <div class="answer-shots-slot" hidden></div>
       <div class="answer-error" hidden></div>
       <div class="answer-evidence" hidden>
         <div class="answer-sources" hidden></div>
-        <div class="answer-attachments" hidden></div>
         <div class="memory-slot" hidden></div>
       </div>
     </div>
     <span class="meta" hidden></span>
   </div>${messageFooterMarkup('ai')}</div>`
-  setMessageTime(node, options.createdAt || Date.now())
+  const turnCreatedAt = options.createdAt || Date.now()
+  setMessageTime(node, turnCreatedAt)
   refreshMessageActions(node)
   if (append) {
     markMessageNew(node)
@@ -33701,7 +37049,8 @@ function createAiTurn(options = {}) {
   const answer = node.querySelector('.answer-text')
   const answerEvidence = node.querySelector('.answer-evidence')
   const answerSources = node.querySelector('.answer-sources')
-  const answerAttachments = node.querySelector('.answer-attachments')
+  const answerLocalFiles = node.querySelector('.answer-files')
+  const answerShots = node.querySelector('.answer-shots-slot')
   const answerError = node.querySelector('.answer-error')
   const metaLine = node.querySelector('.meta')
   const clarifySlot = node.querySelector('.clarify-slot')
@@ -33727,6 +37076,8 @@ function createAiTurn(options = {}) {
   let scrollQueued = false
   let renderGeneration = 0
   const toolTraces = []
+  // 右栏「本轮改动」直接读这个数组：工具一返回就聚合，不必等整轮落库。
+  node.chatToolTraces = toolTraces
   /** 本轮思考段和工具动作的真实到达顺序；完成时用服务端最终 timeline 覆盖。 */
   let workTimeline = []
   /**
@@ -33920,9 +37271,13 @@ function createAiTurn(options = {}) {
       answerSources.innerHTML = ''
       answerSources.hidden = true
     }
-    if (answerAttachments) {
-      answerAttachments.innerHTML = ''
-      answerAttachments.hidden = true
+    if (answerLocalFiles) {
+      answerLocalFiles.innerHTML = ''
+      answerLocalFiles.hidden = true
+    }
+    if (answerShots) {
+      answerShots.innerHTML = ''
+      answerShots.hidden = true
     }
     if (memorySlot) {
       memorySlot.innerHTML = ''
@@ -33940,12 +37295,18 @@ function createAiTurn(options = {}) {
     if (html) bindToolToggles(node)
     updateEvidence()
   }
-  const setAnswerAttachments = (attachments) => {
-    if (!answerAttachments) return
-    const html = answerAttachmentsHtml(attachments)
-    answerAttachments.innerHTML = html
-    answerAttachments.hidden = !html
-    updateEvidence()
+  const setAnswerLocalFiles = (tools) => {
+    if (!answerLocalFiles) return
+    const html = localFilesHtml(tools, turnCreatedAt)
+    answerLocalFiles.innerHTML = html
+    answerLocalFiles.hidden = !html
+    hydrateAnswerFilePeeks(answerLocalFiles)
+  }
+  const setAnswerShots = (tools) => {
+    if (!answerShots) return
+    const html = answerShotsHtml(tools)
+    answerShots.innerHTML = html
+    answerShots.hidden = !html
   }
   const setMemorySources = (hits, scope, longTermTraces) => {
     if (!memorySlot) return
@@ -34073,6 +37434,8 @@ function createAiTurn(options = {}) {
     // 父回合结束后子 Agent 仍在跑时，任何一次任务卡重绘都不能把秒表停掉。
     if (runStatus === 'running' || teamProgressIsLive(parentTeamProgressView)) startRunClock()
     else stopRunClock()
+    // 本轮改动面板正开着这一轮时，工具一返回就把新文件/新行数补进去。
+    refreshChangesPane(node)
     scroll()
   }
   /** 思考流式增量只改折叠行里的实时摘要和展开正文，不重排整张任务卡。 */
@@ -34168,6 +37531,10 @@ function createAiTurn(options = {}) {
         round: Number(item.round) || 0,
         atMs: Number(item.atMs),
         answerOffset: Number(item.answerOffset),
+        // 文件编辑差异和读取/终端视图随快照一起补回：重连或丢事件后仍能看改动。
+        ...(item.diff && typeof item.diff === 'object' ? { diff: item.diff } : {}),
+        ...(item.view && typeof item.view === 'object' ? { view: item.view } : {}),
+        ...(item.batch && typeof item.batch === 'object' ? { batch: item.batch } : {}),
       }
       const existing = toolTraces.find((entry) => entry.id === id)
       if (existing) {
@@ -34176,6 +37543,9 @@ function createAiTurn(options = {}) {
         existing.status = trace.status
         existing.summary = trace.summary || existing.summary
         existing.durationMs = trace.durationMs || existing.durationMs
+        if (trace.diff) existing.diff = trace.diff
+        if (trace.view) existing.view = trace.view
+        if (trace.batch) existing.batch = trace.batch
       } else {
         toolTraces.push(trace)
       }
@@ -34701,7 +38071,11 @@ function createAiTurn(options = {}) {
         card.dataset.approvalId = id
         card.innerHTML = `<div class="approval-head"><span class="approval-badge">需批准</span><span>${esc(request.toolName || request.toolId || '工具执行')}</span></div>
           <div class="approval-args">${esc(String(request.argsSummary || '等待审批参数…'))}</div>
-          <div class="approval-note">${request.expiresAt ? `请在 ${new Date(Number(request.expiresAt)).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 前处理；超时会自动取消。` : '审批通过后只执行这一次，不会记住长期授权。'}</div>
+          <div class="approval-note">${String(request.toolId || '') === 'workspace.delete'
+            ? '同一轮里后续的同类删除会沿用这次批准，不再逐张询问。'
+            : request.expiresAt
+              ? `请在 ${new Date(Number(request.expiresAt)).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 前处理；超时会自动取消。`
+              : '审批通过后只执行这一次，不会记住长期授权。'}</div>
           <div class="approval-actions"><button class="approval-allow" type="button">允许执行</button><button type="button" data-approval-reject>拒绝</button></div>
           <div class="approval-state" hidden></div>`
         const allow = card.querySelector('.approval-allow')
@@ -34723,13 +38097,10 @@ function createAiTurn(options = {}) {
             })
             card.classList.add('is-decided')
             stateLine.textContent = decision === 'approved'
-              ? '已允许，命令即将在右侧终端执行。'
+              ? (String(request.toolId || '') === 'workspace.delete'
+                ? '已允许，本轮内同类删除将自动放行。'
+                : '已允许，命令在后台执行。')
               : '已拒绝，这条命令不会执行。'
-            if (decision === 'approved') {
-              state.terminalOpen = true
-              state.workbenchTab = 'terminal'
-              syncWorkbenchLayout()
-            }
           } catch (error) {
             stateLine.textContent = error?.message || '审批处理失败'
             for (const button of buttons) button.disabled = false
@@ -34826,7 +38197,8 @@ function createAiTurn(options = {}) {
           answerError.hidden = true
         }
         setAnswerSources(data?.citations || [])
-        setAnswerAttachments(data?.attachments || [])
+        setAnswerLocalFiles(data?.toolCalls || toolTraces)
+        setAnswerShots(data?.toolCalls || toolTraces)
         setMemorySources(data?.memoryHits || [], data?.memoryScope, data?.longTermMemoryRecall || [])
         clarifySlot.hidden = true
         clarifySlot.innerHTML = ''
@@ -34997,12 +38369,29 @@ function renderDenied(err) {
 
 /* ---------------- 附件 ---------------- */
 
-const MAX_FILES = 4
 const MAX_FILE_SIZE = 10 * 1024 * 1024
 const WORKSPACE_DRAG_MIME = 'application/x-eab-workspace-ref'
 const CONVERSATION_DRAG_MIME = 'application/x-eab-conversation-ref'
 const WORKSPACE_FOLDER_ICON =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5A2 2 0 0 1 5.5 4.5h4l2 2h7A2 2 0 0 1 20.5 8.5v9A2 2 0 0 1 18.5 19.5h-13A2 2 0 0 1 3.5 17.5v-11Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>'
+// D4：另存为按钮用「箭头落盘」的下载语义，和文件夹定位区分开。
+const ANSWER_FILE_SAVE_ICON =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="m8.2 10.6 3.8 3.8 3.8-3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 18.5h14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>'
+
+// D4 拖出：按住卡片拖到资源管理器或 Word，主进程用 startDrag 交出真实文件。
+// 只有 data-answer-saveable=1 的卡片会被拖，其它卡片（目录/相对路径）仍走原来的点击逻辑。
+document.addEventListener('dragstart', (event) => {
+  const card = event.target?.closest?.('.answer-file-card[draggable="true"]')
+  if (!card) return
+  if (typeof desktopBrowserHost?.dragFile !== 'function') return
+  const target = resolveAnswerFilePath(card)
+  if (!target) return
+  desktopBrowserHost.dragFile(target)
+})
+// 拖拽是单向 send，主进程拒了只能回一条事件，这里统一提示。
+if (typeof desktopBrowserHost?.onFileDragError === 'function') {
+  desktopBrowserHost.onFileDragError((message) => banner(message || '拖拽失败', 'bad'))
+}
 const CONVERSATION_ICON =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v7A2.5 2.5 0 0 1 17.5 15H10l-4.5 3v-3.5A2.5 2.5 0 0 1 4 12.5v-7Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 7.5h8M8 10.2h5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>'
 
@@ -35179,7 +38568,6 @@ function applySessionReferences(references) {
     if (String(file?.previewUrl || '').startsWith('blob:')) URL.revokeObjectURL(file.previewUrl)
   }
   state.attachments = list
-    .slice(0, MAX_FILES)
     .map(attachmentFromSessionReference)
     .filter(Boolean)
   renderAttachments()
@@ -35194,10 +38582,6 @@ function addWorkspaceReference(ref) {
   if (kind === 'folder' && !path) return
   const key = kind === 'folder' ? `folder:${path}` : `file:${fileId}`
   if (state.attachments.some((file) => workspaceAttachmentKey(file) === key)) return
-  if (state.attachments.length >= MAX_FILES) {
-    banner(`一次最多引用 ${MAX_FILES} 个文件或文件夹`, 'warn')
-    return
-  }
   const name = String(ref.name || path.split('/').pop() || '云空间对象').trim()
   const type = kind === 'folder' ? 'inode/directory' : String(ref.mime || 'application/octet-stream')
   const isImage = kind === 'file' && (
@@ -35230,10 +38614,6 @@ function addConversationReference(ref) {
   const conversationId = String(ref?.conversationId || ref?.sessionId || '').trim()
   if (!conversationId) return
   if (state.attachments.some((file) => file.conversationId === conversationId)) return
-  if (state.attachments.length >= MAX_FILES) {
-    banner(`一次最多引用 ${MAX_FILES} 个文件、文件夹或对话`, 'warn')
-    return
-  }
   const conversationTitle = String(ref?.title || ref?.conversationTitle || '未命名对话').trim()
   state.attachments.push({
     name: conversationTitle,
@@ -35300,6 +38680,15 @@ function renderAttachments() {
             : file.conversationIsCurrent ? '本对话历史' : '对话历史')
         : isFolder ? workspaceFolderSummaryText(file) : (file.sizeLabel || fmtSize(file.size))
       const removeLabel = isPersistentAttachment(file) ? '移除引用，下一轮不再使用' : '移除'
+      // 图片不再铺文件名和标签，做成豆包那种纯缩略图：点图开大图，× 悬浮在右上角。
+      if (isImage && previewUrl) {
+        return `<div class="attach-chip is-image${kindMuted ? ' is-blocked' : ''}" title="${esc(file.name)} · ${esc(sizeText)} · ${esc(kindText)}">
+        <button class="attach-thumb" type="button" data-preview="${index}" aria-label="预览 ${esc(file.name)}" title="预览 ${esc(file.name)}">
+          <img src="${esc(previewUrl)}" alt="${esc(file.name)}" loading="lazy" />
+        </button>
+        <button class="attach-remove" type="button" data-remove="${index}" aria-label="${esc(removeLabel)}" title="${esc(removeLabel)}">×</button>
+      </div>`
+      }
       return `<div class="attach-chip">
         ${thumb}
         <div class="attach-meta">
@@ -35310,6 +38699,18 @@ function renderAttachments() {
       </div>`
     })
     .join('')
+  for (const button of strip.querySelectorAll('[data-preview]')) {
+    button.addEventListener('click', () => {
+      const file = state.attachments[Number(button.dataset.preview)]
+      if (!file) return
+      const src = String(
+        file.previewUrl || (String(file.type || '').startsWith('image/') && file.workspaceFileId ? attachmentPreviewUrl(file) : ''),
+      ).trim()
+      if (!src) return
+      // blob: 预览地址属于附件本身，不能交给灯箱回收，否则关掉大图后缩略图会空白。
+      openImageLightbox(src, file.name || '图片')
+    })
+  }
   for (const button of strip.querySelectorAll('[data-remove]')) {
     button.addEventListener('click', () => {
       const index = Number(button.dataset.remove)
@@ -35337,10 +38738,99 @@ async function readClipboardImage() {
   return null
 }
 
+/**
+ * D9：AI 启动器提交过来的内容。
+ * 选中文字 + 用户输入 → 落到输入框；屏幕截图 → 走已有的附件通道；最近文件 → 以路径追加。
+ */
+async function handleLauncherSubmit(payload) {
+  const input = $('#input')
+  const parts = []
+  if (payload?.selection) parts.push(String(payload.selection))
+  if (payload?.text) parts.push(String(payload.text))
+  if (Array.isArray(payload?.recentFiles) && payload.recentFiles.length > 0) {
+    parts.push(payload.recentFiles.map((item) => String(item?.path || item?.name || '')).filter(Boolean).join('\n'))
+  }
+  const merged = parts.filter(Boolean).join('\n\n')
+  if (input && merged) {
+    const existing = String(input.value || '').trim()
+    input.value = existing ? `${existing}\n\n${merged}` : merged
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.focus()
+    try {
+      input.setSelectionRange(input.value.length, input.value.length)
+    } catch {
+      /* 某些浏览器不支持 setSelectionRange，忽略 */
+    }
+  }
+  const shot = payload?.screenshot
+  if (shot?.dataUrl) {
+    try {
+      const blob = await (await fetch(shot.dataUrl)).blob()
+      const file = new File([blob], String(shot.name || `屏幕截图-${Date.now()}.png`), {
+        type: blob.type || 'image/png',
+      })
+      await addFiles([file])
+    } catch (error) {
+      console.warn('[launcher] attach screenshot failed', error)
+    }
+  }
+}
+
+/* 图片在进消息前先压一道：长边 2048、JPEG 0.85。
+   豆包同样先压后传，否则几十 MB 原图会同时撑爆上传请求和模型上下文。 */
+const IMAGE_COMPRESS_EDGE = 2048
+const IMAGE_COMPRESS_BYTES = 1.2 * 1024 * 1024
+const IMAGE_COMPRESS_QUALITY = 0.85
+
+async function compressImageFile(file) {
+  const type = String(file?.type || '')
+  if (!type.startsWith('image/')) return file
+  // 动图压缩只剩第一帧，矢量图压缩会糊，原样上传
+  if (/^image\/(gif|svg\+xml)$/i.test(type)) return file
+  if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') return file
+  let bitmap
+  try {
+    bitmap = await createImageBitmap(file)
+  } catch {
+    return file
+  }
+  const longest = Math.max(Number(bitmap.width) || 0, Number(bitmap.height) || 0)
+  if (!longest) {
+    bitmap.close?.()
+    return file
+  }
+  // 已经够小就不重编码，避免无谓掉画质
+  if (longest <= IMAGE_COMPRESS_EDGE && file.size <= IMAGE_COMPRESS_BYTES) {
+    bitmap.close?.()
+    return file
+  }
+  const scale = Math.min(1, IMAGE_COMPRESS_EDGE / longest)
+  const width = Math.max(1, Math.round(bitmap.width * scale))
+  const height = Math.max(1, Math.round(bitmap.height * scale))
+  let blob = null
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d')
+    // PNG/WebP 的透明区写进 JPEG 会变黑，先铺白底
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, width, height)
+    ctx.drawImage(bitmap, 0, 0, width, height)
+    blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', IMAGE_COMPRESS_QUALITY))
+  } catch {
+    blob = null
+  } finally {
+    bitmap.close?.()
+  }
+  if (!blob || blob.size >= file.size) return file
+  const base = String(file.name || 'image').replace(/\.[^.]+$/, '') || 'image'
+  return new File([blob], `${base}.jpg`, { type: 'image/jpeg', lastModified: file.lastModified || Date.now() })
+}
+
 async function addFiles(fileList) {
   const incoming = [...fileList]
   for (const raw of incoming) {
-    if (state.attachments.length >= MAX_FILES) break
     let file = raw
     // 部分浏览器把剪贴板截图给成 0 字节 File；此时退回读剪贴板原图
     if (file.size === 0 && (file.type || '').startsWith('image/')) {
@@ -35354,6 +38844,8 @@ async function addFiles(fileList) {
       banner('没读到剪贴板图片：请在浏览器弹窗里允许读取剪贴板，或直接点「上传图片」。', 'warn')
       continue
     }
+    // 先压再判体积：手机原图能进来，卡的是压完之后的 10MB
+    if ((file.type || '').startsWith('image/')) file = await compressImageFile(file)
     if (file.size > MAX_FILE_SIZE) {
       banner(`「${safeFileName(file)}」超过 10MB，先不加入。`, 'warn')
       continue
@@ -35493,9 +38985,9 @@ function newClientMessageId() {
 /** 读取后端 SSE：meta / reasoning / delta / tool / tool_result / done / error。 */
 async function streamChat(payload, onEvent, signal) {
   const headers = { 'content-type': 'application/json' }
-  if (desktopBrowserHost && state.desktopInfo?.deviceId) {
+  if (desktopBrowserHost) {
     headers['x-eab-desktop'] = '1'
-    headers['x-eab-desktop-device'] = state.desktopInfo.deviceId
+    if (state.desktopInfo?.deviceId) headers['x-eab-desktop-device'] = state.desktopInfo.deviceId
   }
   const response = await fetch(`/api/chat/messages${qs()}`, {
     method: 'POST',
@@ -35601,10 +39093,27 @@ async function uploadChatAttachment(entry) {
   })
 }
 
-/** 按顺序逐个上传，避免 4 个并发写同时抢个人配额；失败只影响当前附件。 */
+/** 分批并发跑，避免一次丢 20 张附件把上传接口压满；失败只影响当前附件。 */
+async function runWithConcurrency(list, limit, worker) {
+  const items = [...list]
+  let cursor = 0
+  const runners = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor
+      cursor += 1
+      await worker(items[index], index)
+    }
+  })
+  await Promise.all(runners)
+}
+
+/**
+ * 豆包式附件落盘：不管哪种空间，先把附件传到工作区，消息只带文件 ID。
+ * 只有上传失败的图片才回退内联 dataUrl，保证消息仍能发出。
+ */
 async function prepareChatAttachments(item) {
   const messageList = item.pending.filter((entry) => !isPersistentAttachment(entry))
-  if (item.spaceKind !== 'cloud') return buildAttachmentPayload(messageList)
+  const uploadTargets = []
   for (let index = 0; index < item.pending.length; index += 1) {
     const entry = item.pending[index]
     const meta = item.attachmentMeta[index]
@@ -35612,7 +39121,10 @@ async function prepareChatAttachments(item) {
     meta.workspaceStatus = 'pending'
     meta.clientUploadId = entry.uploadId
     delete meta.workspaceError
-    updateAttachmentCards(item.node, item.attachmentMeta)
+    uploadTargets.push({ entry, meta })
+  }
+  if (uploadTargets.length > 0) updateAttachmentCards(item.node, item.attachmentMeta)
+  await runWithConcurrency(uploadTargets, 3, async ({ entry, meta }) => {
     try {
       const uploaded = await uploadChatAttachment(entry)
       entry.workspaceFileId = uploaded.id
@@ -35628,7 +39140,7 @@ async function prepareChatAttachments(item) {
       meta.workspaceError = String(err?.message || '保存到云空间失败').slice(0, 120)
     }
     updateAttachmentCards(item.node, item.attachmentMeta)
-  }
+  })
   return buildAttachmentPayload(messageList)
 }
 
@@ -36618,7 +40130,8 @@ async function send(options = {}) {
     }
     return {
       ...base,
-      ...(spaceKind === 'cloud' ? { workspaceStatus: 'pending' } : {}),
+      // 所有空间都先把附件落到工作区，卡片从一开始就显示「保存中」
+      workspaceStatus: 'pending',
     }
   })
 
@@ -37212,7 +40725,7 @@ async function logout() {
 
 let settingsBound = false
 let settingsActiveTab = 'account'
-const SETTINGS_TAB_ORDER = ['account', 'chat', 'notifications', 'client', 'diagnostics']
+const SETTINGS_TAB_ORDER = ['account', 'chat', 'notifications', 'client', 'local', 'diagnostics']
 const SETTINGS_TAB_STORAGE_KEY = 'eab.settings.tab'
 
 function settingsTabAvailable(tab) {
@@ -37238,6 +40751,14 @@ function selectSettingsTab(tab, options = {}) {
     group.hidden = owner !== next || (desktopOnly && !desktopBrowserHost)
   }
   try { localStorage.setItem(SETTINGS_TAB_STORAGE_KEY, next) } catch { /* 隐私模式忽略 */ }
+  // 第一次进「诊断」时自动跑一次快速体检，用户不用先点按钮才知道状态。
+  if (next === 'diagnostics' && desktopBrowserHost && typeof desktopBrowserHost.runDoctor === 'function' && !doctorReport && !doctorBusy) {
+    void runDesktopDoctor(DOCTOR_QUICK_SAMPLE_MS)
+  }
+  // 第一次进「本地能力」时拉一次能力包列表，之后只由操作与事件推动。
+  if (next === 'local' && desktopBrowserHost?.capabilityList && !capabilityLoaded) {
+    void refreshCapabilityPanel()
+  }
   if (options.resetScroll) {
     const main = $('#settings-stage .settings-main')
     if (main) main.scrollTop = 0
@@ -37249,6 +40770,10 @@ function bindSettingsNavigation() {
   const nav = $('#settings-nav')
   if (!nav) return
   document.body.classList.toggle('is-desktop-host', Boolean(desktopBrowserHost))
+  // D15：跨应用语音输入只在桌面端存在，网页端直接不显示这一行。
+  for (const row of document.querySelectorAll('#settings-stage .settings-row[data-desktop-row]')) {
+    row.hidden = !desktopBrowserHost
+  }
   for (const item of nav.querySelectorAll('[data-desktop-only]')) {
     item.hidden = !desktopBrowserHost
   }
@@ -37260,6 +40785,196 @@ function bindSettingsNavigation() {
   let saved = ''
   try { saved = localStorage.getItem(SETTINGS_TAB_STORAGE_KEY) || '' } catch { /* 隐私模式忽略 */ }
   selectSettingsTab(settingsTabAvailable(saved) ? saved : 'account')
+}
+
+/* D7 桌面体检：六项检查的结论只在这里渲染，主进程负责真正去摸系统。 */
+const DOCTOR_STATUS_TEXT = { ok: '通过', warn: '注意', fail: '失败', skip: '跳过' }
+const DOCTOR_OVERALL_TEXT = { ok: '全部正常', warn: '有需要注意的项', fail: '有失败项', skip: '未检查' }
+const DOCTOR_QUICK_SAMPLE_MS = 3000
+const DOCTOR_DEEP_SAMPLE_MS = 30000
+let doctorReport = null
+let doctorBusy = false
+
+function doctorReportText(report) {
+  if (!report) return ''
+  const lines = [
+    `EAB 桌面体检 ${new Date(report.generatedAt).toLocaleString('zh-CN')}`,
+    `客户端 ${report.app?.version || '未知'}（${report.app?.packaged ? '安装版' : '开发版'}） · ${report.app?.platform || ''}/${report.app?.arch || ''}`,
+    `结论：${DOCTOR_OVERALL_TEXT[report.overall] || report.overall} —— ${report.summary}`,
+    '',
+  ]
+  for (const item of report.checks || []) {
+    lines.push(`[${DOCTOR_STATUS_TEXT[item.status] || item.status}] ${item.title}：${item.summary}`)
+    for (const detail of item.details || []) lines.push(`    ${detail}`)
+    if (item.fix) lines.push(`    修复建议：${item.fix}`)
+  }
+  if (report.memory) {
+    lines.push('')
+    lines.push(`内存采样 ${Math.round(report.memory.windowMs / 1000)}s：${report.memory.firstTotalMb}MB → ${report.memory.lastTotalMb}MB（峰值 ${report.memory.maxTotalMb}MB，${report.memory.processes} 个进程）`)
+  }
+  return lines.join('\n')
+}
+
+function renderDoctorBusy(sampleMs) {
+  const badge = $('#doctor-badge')
+  const title = $('#doctor-title')
+  const summary = $('#doctor-summary')
+  const button = $('#doctor-run')
+  const box = $('#doctor')
+  if (box) box.dataset.busy = 'true'
+  if (badge) {
+    badge.dataset.status = 'idle'
+    badge.textContent = '体检中'
+  }
+  if (title) title.textContent = '正在检查这台机器'
+  if (summary) summary.textContent = `内存采样 ${Math.round(sampleMs / 1000)} 秒，其余检查并行跑，稍等`
+  if (button) {
+    button.disabled = true
+    button.textContent = '体检中…'
+  }
+  const copy = $('#doctor-copy')
+  if (copy) copy.disabled = true
+}
+
+function renderDesktopDoctor() {
+  const report = doctorReport
+  const badge = $('#doctor-badge')
+  const title = $('#doctor-title')
+  const summary = $('#doctor-summary')
+  const list = $('#doctor-checks')
+  const button = $('#doctor-run')
+  const box = $('#doctor')
+  const copy = $('#doctor-copy')
+  if (box) box.dataset.busy = 'false'
+  if (button) {
+    button.disabled = false
+    button.textContent = '重新体检'
+  }
+  if (!report) {
+    if (copy) copy.disabled = true
+    return
+  }
+  if (badge) {
+    badge.dataset.status = report.overall
+    badge.textContent = DOCTOR_OVERALL_TEXT[report.overall] || '已体检'
+  }
+  if (title) title.textContent = report.overall === 'ok' ? '这台机器状态正常' : report.overall === 'fail' ? '有链路是断的' : '能用，但有需要注意的地方'
+  if (summary) {
+    const at = new Date(report.generatedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    const seconds = Math.max(1, Math.round((report.durationMs || 0) / 1000))
+    summary.textContent = `${at} 体检 · 用时 ${seconds}s · ${report.summary}`
+  }
+  if (copy) copy.disabled = false
+  if (!list) return
+  list.textContent = ''
+  for (const item of report.checks || []) {
+    const row = document.createElement('li')
+    row.className = 'doctor-check'
+    row.dataset.status = item.status
+    const dot = document.createElement('span')
+    dot.className = 'doctor-dot'
+    const body = document.createElement('div')
+    body.className = 'doctor-check-body'
+    const line = document.createElement('div')
+    line.className = 'doctor-check-line'
+    const name = document.createElement('strong')
+    name.textContent = `${item.title} · ${DOCTOR_STATUS_TEXT[item.status] || item.status}`
+    const text = document.createElement('span')
+    text.textContent = item.summary || ''
+    text.title = (item.details || []).join('\n')
+    line.append(name, text)
+    body.append(line)
+    if (item.status === 'fail' && item.fix) {
+      const fix = document.createElement('p')
+      fix.className = 'doctor-check-fix'
+      fix.textContent = `修复建议：${item.fix}`
+      body.append(fix)
+    }
+    row.append(dot, body)
+    list.append(row)
+  }
+  // 内存采样单独一行小字，别混进六项结论里。
+  if (report.memory) {
+    const row = document.createElement('li')
+    row.className = 'doctor-check'
+    row.dataset.status = 'skip'
+    const dot = document.createElement('span')
+    dot.className = 'doctor-dot'
+    const body = document.createElement('div')
+    body.className = 'doctor-check-body'
+    const meta = document.createElement('p')
+    meta.className = 'doctor-check-meta'
+    const growth = Number(report.memory.growthMb) || 0
+    meta.textContent = `内存采样 ${Math.round(report.memory.windowMs / 1000)}s：${report.memory.firstTotalMb}MB → ${report.memory.lastTotalMb}MB（峰值 ${report.memory.maxTotalMb}MB · ${report.memory.processes} 个进程${growth > 30 ? ` · 增长 ${growth}MB` : ''}）`
+    body.append(meta)
+    row.append(dot, body)
+    list.append(row)
+  }
+  list.hidden = false
+}
+
+async function runDesktopDoctor(sampleMs = DOCTOR_QUICK_SAMPLE_MS) {
+  if (doctorBusy) return
+  if (!desktopBrowserHost || typeof desktopBrowserHost.runDoctor !== 'function') {
+    banner('当前桌面客户端不支持体检，请更新桌面版后重试', 'warn')
+    return
+  }
+  doctorBusy = true
+  renderDoctorBusy(sampleMs)
+  try {
+    const report = await desktopBrowserHost.runDoctor({ sampleMs })
+    if (!report || report.ok === false) {
+      banner(report?.error || '体检失败', 'bad')
+      return
+    }
+    doctorReport = report
+    renderDesktopDoctor()
+    const counts = report.counts || {}
+    if (report.overall === 'fail') banner(`体检发现 ${counts.fail || 0} 项失败，按下面的修复建议处理`, 'bad')
+    else if (report.overall === 'warn') banner(`体检完成，${counts.warn || 0} 项需要注意`, 'warn')
+    else banner('体检完成，六项都正常', 'ok')
+  } catch (error) {
+    banner(error?.message || '体检失败', 'bad')
+  } finally {
+    doctorBusy = false
+    const button = $('#doctor-run')
+    if (button) {
+      button.disabled = false
+      button.textContent = doctorReport ? '重新体检' : '开始体检'
+    }
+    const box = $('#doctor')
+    if (box) box.dataset.busy = 'false'
+  }
+}
+
+async function copyDoctorReport() {
+  const text = doctorReportText(doctorReport)
+  if (!text) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      throw new Error('no-clipboard')
+    }
+  } catch {
+    // 非安全上下文没有 clipboard API，退回 textarea + execCommand。
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', 'readonly')
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.append(area)
+    area.select()
+    try {
+      document.execCommand('copy')
+    } catch {
+      banner('复制失败，请手动截图或导出诊断包', 'warn')
+      area.remove()
+      return
+    }
+    area.remove()
+  }
+  banner('体检结论已复制', 'ok')
 }
 
 function bindSettings() {
@@ -37366,6 +41081,22 @@ function bindSettings() {
         void toggleDesktopNotificationCategory(categoryButton.dataset.notifyCategory)
         return
       }
+      const asrButton = event.target.closest?.('[data-asr-model-action]')
+      if (asrButton && !asrButton.disabled) {
+        event.preventDefault()
+        void handleAsrModelAction(asrButton.dataset.asrModelAction)
+        return
+      }
+      if (event.target.closest?.('#cap-install')) {
+        event.preventDefault()
+        void installCapabilityPackage()
+        return
+      }
+      if (event.target.closest?.('#cap-trust')) {
+        event.preventDefault()
+        void importCapabilityTrustKey()
+        return
+      }
       const button = event.target.closest?.('[data-desktop-value]')
       if (!button || button.disabled) return
       const segment = button.closest('[data-desktop-pref]')
@@ -37396,6 +41127,15 @@ function bindSettings() {
       } catch (err) {
         banner(err.message || '打开服务连接设置失败', 'bad')
       }
+    })
+    $('#doctor-run')?.addEventListener('click', () => {
+      void runDesktopDoctor(DOCTOR_QUICK_SAMPLE_MS)
+    })
+    $('#doctor-deep')?.addEventListener('click', () => {
+      void runDesktopDoctor(DOCTOR_DEEP_SAMPLE_MS)
+    })
+    $('#doctor-copy')?.addEventListener('click', () => {
+      void copyDoctorReport()
     })
     $('#settings-diagnostics-open')?.addEventListener('click', async () => {
       if (typeof desktopBrowserHost.openLogsDirectory !== 'function') {
@@ -38562,6 +42302,7 @@ async function boot() {
   bindSideSectionResizer()
   bindWorkspaceFilePane()
   bindWorkbenchTabs()
+  bindChangesPane()
   bindChatHeadControls()
   bindPermissionPane()
   bindRuntimePicker()
@@ -38666,11 +42407,19 @@ async function boot() {
     void syncDesktopProjectBindings()
     setupChatEvents()
     await loadActiveRuns()
+    // 手机接力进来时 URL 带着会话 id（?session=<id>&relay=1）：手机上 localStorage 是空的，
+    // 不按这个 id 落位就会停在一个无关的最新对话上。
+    const relayParams = new URLSearchParams(location.search)
+    const relaySessionId = String(relayParams.get('session') || '').trim()
+    const relayedFromPhone = relayParams.get('relay') === '1'
     const savedLocation = deniedFromConsole ? null : readChatLocation()
     if (state.sessions.length > 0) {
-      const savedSessionId = savedLocation?.sessionId
+      const savedSessionId = relaySessionId || savedLocation?.sessionId
       if (savedSessionId && state.sessions.some((session) => session.id === savedSessionId)) {
         await openSession(savedSessionId)
+      } else if (relaySessionId) {
+        // 会话不在最近列表里（比如很久没动过）也照样试着打开，失败再退回最新一条。
+        await openSession(relaySessionId).catch(() => openSession(state.sessions[0].id))
       } else if (savedSessionId === '') {
         newSession({ create: false })
       } else {
@@ -38678,6 +42427,14 @@ async function boot() {
       }
     } else {
       newSession({ create: false })
+    }
+    if (relayedFromPhone) {
+      banner('已接到这台手机上，可以接着这个对话聊', 'ok')
+      // 把参数从地址栏抹掉：刷新时不该再当成一次新的接力。
+      const clean = new URL(location.href)
+      clean.searchParams.delete('relay')
+      clean.searchParams.delete('session')
+      history.replaceState(null, '', `${clean.pathname}${clean.search}${clean.hash}`)
     }
     await loadWorkspaceFiles()
     // 标签页恢复放在会话与工作台布局初始化之后，避免刚加上的标签被后续初始化覆盖掉。
@@ -38692,6 +42449,7 @@ async function boot() {
 
   // 输入区
   $('#thread').addEventListener('scroll', onThreadScroll, { passive: true })
+watchAnswerFilePeeks()
   $('#scroll-bottom').addEventListener('click', scrollThreadToBottomSmooth)
   window.addEventListener('resize', queueScrollBottomButtonUpdate)
 
@@ -39045,13 +42803,22 @@ async function boot() {
     const menu = $('#session-menu')
     const sessionId = menu.dataset.session
     const session = sessionById(sessionId)
-    if (action.dataset.act === 'more-sub') {
+    if (action.dataset.act === 'more-sub' || action.dataset.act === 'export-sub') {
       event.preventDefault()
-      const submenu = menu.querySelector('.session-menu-submenu')
+      const next = action.nextElementSibling
+      const submenu = next && next.classList?.contains('session-menu-submenu')
+        ? next
+        : menu.querySelector('.session-menu-submenu')
       if (!submenu) return
-      submenu.hidden = !submenu.hidden
-      action.classList.toggle('is-open', !submenu.hidden)
-      action.setAttribute('aria-expanded', submenu.hidden ? 'false' : 'true')
+      const willOpen = submenu.hidden
+      menu.querySelectorAll('.session-menu-submenu').forEach((el) => { el.hidden = true })
+      menu.querySelectorAll('[data-act="more-sub"], [data-act="export-sub"]').forEach((el) => {
+        el.classList.remove('is-open')
+        el.setAttribute('aria-expanded', 'false')
+      })
+      submenu.hidden = !willOpen
+      action.classList.toggle('is-open', willOpen)
+      action.setAttribute('aria-expanded', willOpen ? 'true' : 'false')
       if (menu.dataset.surface === 'chat-head') {
         placeSessionMenu($('#chat-more')?.getBoundingClientRect() || menu._anchorRect || menu.getBoundingClientRect())
       } else if (menu._anchorRect) {
@@ -39062,6 +42829,9 @@ async function boot() {
     hideSessionMenu()
     if (action.dataset.act === 'theme') document.querySelector('.chat-head .theme-toggle')?.click()
     else if (action.dataset.act === 'share') void copyCurrentChatLink()
+    else if (action.dataset.act === 'relay') void openRelayPanel(sessionId)
+    else if (action.dataset.act === 'export-md') void exportSessionFile(sessionId, 'md')
+    else if (action.dataset.act === 'export-json') void exportSessionFile(sessionId, 'json')
     else if (action.dataset.act === 'rename') renameSession(sessionId, session?.title)
     else if (action.dataset.act === 'task') void showTaskDetailForSession(sessionId)
     else if (action.dataset.act === 'copy-workdir') void copySessionWorkdir(session)
@@ -39195,6 +42965,97 @@ async function boot() {
       if (fileId) {
         openWorkspaceFile(fileId).catch((err) => banner(`打开附件失败：${err.message}`, 'bad'))
       }
+      return
+    }
+    const filesToggle = event.target.closest('[data-answer-files-toggle]')
+    if (filesToggle) {
+      event.preventDefault()
+      event.stopPropagation()
+      toggleAnswerFiles(filesToggle)
+      return
+    }
+    // D4 卡角另存为：先于卡体与定位处理，避免一次点击既弹窗又预览。
+    const saveBtn = event.target.closest('[data-answer-save-btn]')
+    if (saveBtn) {
+      event.preventDefault()
+      event.stopPropagation()
+      const card = saveBtn.closest('[data-answer-path]')
+      const target = card ? resolveAnswerFilePath(card) : ''
+      if (!target) return
+      if (typeof desktopBrowserHost?.saveFile !== 'function') {
+        banner('当前环境没有文件桥，请在 EAB 桌面端另存', 'bad')
+        return
+      }
+      Promise.resolve(desktopBrowserHost.saveFile({ absPath: target }))
+        .then((res) => {
+          if (!res) return
+          if (res.ok) banner(`已另存为 ${res.name || '文件'}（${localFileSizeLabel(res.size)}）`, 'ok')
+          else if (!res.canceled) banner(String(res.error || '另存为失败'), 'bad')
+        })
+        .catch((err) => banner(err?.message || '另存为失败', 'bad'))
+      return
+    }
+    // D17 卡角文件夹：只定位，不预览。先于卡体处理，避免和预览抢同一个点击。
+    const locateBtn = event.target.closest('[data-answer-locate]')
+    if (locateBtn) {
+      event.preventDefault()
+      event.stopPropagation()
+      const card = locateBtn.closest('[data-answer-path]')
+      const target = card ? resolveAnswerFilePath(card) : ''
+      if (!target) return
+      if (typeof desktopBrowserHost?.revealPath === 'function') {
+        Promise.resolve(desktopBrowserHost.revealPath(target))
+          .then((res) => {
+            if (res && res.ok === false) banner(String(res.error || `无法定位：${target}`), 'bad')
+          })
+          .catch((err) => banner(err?.message || '打开所在位置失败', 'bad'))
+        return
+      }
+      const done = () => banner(`已复制路径：${target}`, 'ok')
+      if (navigator.clipboard?.writeText) navigator.clipboard.writeText(target).then(done, done)
+      else banner(target, 'ok')
+      return
+    }
+    const localFileCard = event.target.closest('[data-answer-path]')
+    if (localFileCard) {
+      event.preventDefault()
+      event.stopPropagation()
+      const target = resolveAnswerFilePath(localFileCard)
+      if (!target) return
+      const origin = String(localFileCard.dataset.answerOrigin || 'machine')
+      const relPath = String(localFileCard.dataset.answerPath || '')
+      const previewable = localFileCard.dataset.answerPreview === '1'
+      // 项目内文件：html 开标签页，其余按项目预览/定位走同一条路。
+      if (origin === 'project') {
+        openLocalProjectFile(relPath, state.localProject?.id || '')
+        return
+      }
+      // 本机文件：桌面端统一交给主进程按扩展名分流（网页/文本/图片/系统应用）。
+      if (previewable && typeof desktopBrowserHost?.previewFilePath === 'function') {
+        Promise.resolve(desktopBrowserHost.previewFilePath(target, state.sessionId || ''))
+          .then((page) => {
+            if (!page) return
+            if (page.external) {
+              banner(page.ok === false ? (page.error || '无法用默认应用打开') : `已用默认应用打开 ${target.split(/[\\/]/).pop()}`, page.ok === false ? 'bad' : 'ok')
+              return
+            }
+            if (!page.pageId) banner(`无法预览：${target}`, 'bad')
+          })
+          .catch((err) => banner(err?.message || '打开预览失败', 'bad'))
+        return
+      }
+      if (typeof desktopBrowserHost?.revealPath === 'function') {
+        Promise.resolve(desktopBrowserHost.revealPath(target))
+          .then((res) => {
+            if (res && res.ok === false) banner(String(res.error || `无法定位：${target}`), 'bad')
+          })
+          .catch((err) => banner(err?.message || '打开所在位置失败', 'bad'))
+        return
+      }
+      // 网页端没有桌面桥：退化成复制完整路径，用户拿去资源管理器粘贴即可
+      const done = () => banner(`已复制路径：${target}`, 'ok')
+      if (navigator.clipboard?.writeText) navigator.clipboard.writeText(target).then(done, done)
+      else banner(target, 'ok')
       return
     }
     const action = event.target.closest('.msg-actions [data-message-act]')
@@ -39356,5 +43217,1067 @@ window.addEventListener('eab:task-open-local', (event) => {
   const relPath = String(event.detail?.relPath || '')
   if (relPath) openLocalProjectFile(relPath, String(event.detail?.projectId || ''))
 })
+
+// D9 小窗：页面被启动器装进小窗后，外层 launcher-embed.js 需要这两个内部能力，
+// 否则它只能自己造一套附件/会话逻辑——那会和主窗口的发送链路长出两份实现。
+if (window.eabLauncher) {
+  window.__eabLauncherBridge = {
+    addImageFile: async (dataUrl, name) => {
+      try {
+        // 聊天页的 CSP 不放行 fetch(data:)，这里直接把 base64 解成 Blob
+        const raw = String(dataUrl || '')
+        const comma = raw.indexOf(',')
+        if (comma < 0) return false
+        const mime = /^data:([^;]+)/.exec(raw.slice(0, comma))?.[1] || 'image/png'
+        const binary = atob(raw.slice(comma + 1))
+        const bytes = new Uint8Array(binary.length)
+        for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+        const blob = new Blob([bytes], { type: mime })
+        await addFiles([
+          new File([blob], String(name || `屏幕截图-${Date.now()}.png`), { type: mime }),
+        ])
+        return true
+      } catch (error) {
+        console.warn('[launcher] attach screenshot failed', error)
+        return false
+      }
+    },
+    // 小窗每次唤起都是"干净的一张白纸"：上一次没发出去的图片不跟过来（文档类引用保留）
+    clearImages: () => {
+      const keep = state.attachments.filter((file) => !String(file?.type || '').startsWith('image/'))
+      if (keep.length === state.attachments.length) return false
+      for (const file of state.attachments) {
+        if (keep.includes(file)) continue
+        const url = String(file?.previewUrl || '')
+        if (url.startsWith('blob:')) {
+          try {
+            URL.revokeObjectURL(url)
+          } catch {
+            /* 已被释放 */
+          }
+        }
+      }
+      state.attachments = keep
+      renderAttachments()
+      return true
+    },
+    newChat: () => document.querySelector('#chat-compose')?.click(),
+    // 小窗里点附件缩略图直接看大图，复用主窗口那套可缩放/可拖动的灯箱
+    previewImage: (src, name) => openImageLightbox(String(src || ''), String(name || '图片')),
+    // 小窗标题栏「在主窗口打开 / 新建标签页」要把"当前这一条会话"交给主窗口
+    sessionId: () => String(state.sessionId || ''),
+    // 小窗标题栏的 › 列表直接切会话，走和侧栏同一条 openSession 路径
+    openSession: (sessionId) => openSession(String(sessionId || '')),
+  }
+}
+
+// 主窗口收到小窗的转交：先切到同一条会话，需要时再新开一个网页标签页。
+// 只挂在有 eabDesktop 的桌面宿主上，网页端不会走到这里。
+window.eabDesktop?.onOpenSession?.((payload) => {
+  const sessionId = String(payload?.sessionId || '')
+  const land = async () => {
+    if (sessionId && sessionId !== state.sessionId) {
+      try {
+        await openSession(sessionId)
+      } catch (error) {
+        console.warn('[launcher] open session in main failed', error)
+      }
+    }
+    if (payload?.newTab) {
+      setTimeout(() => document.querySelector('#chat-new-tab')?.click(), 500)
+    }
+    inputEl()?.focus?.()
+  }
+  void land()
+})
+/* ======================================================================
+   2026-12-05 · 对话消息刻度导航（对齐豆包对话左侧消息刻度）
+
+   一条消息一个刻度（窄屏按最小间距合并）；节距固定 11.5px 永不压缩，
+   整列比可用高度长时刻度条自己变成可滚动条。当前阅读位置那条是纯黑；
+   指针压上去那一条变宽变黑，前后各 3 条按梯度一起变长；点击跳转、
+   悬停延迟出预览。
+
+   为长对话（1000+ 条消息）不掉帧做的三件事：
+   1. 几何数据由 MessageMapAdapter 一次性批量量测后缓存，滚动路径上
+      不读 getBoundingClientRect / offsetTop，只做二分查找；
+   2. 刻度本身也窗口化：只有落在刻度条可视范围（上下各 4 条 overscan）
+      的刻度才占 DOM，滚动刻度条时回收复用，不常驻 N 个节点；
+   3. 滚动事件用 rAF 合并，数据变化用 debounce，不用 setInterval 轮询。
+   ====================================================================== */
+
+const THREAD_RAIL = {
+  minMessages: 4,
+  minSpare: 160,
+  minWidth: 380,
+  /** 节距：豆包实测恒定 11.5px，长对话不压缩，改为刻度条自身滚动 */
+  step: 11.5,
+  inset: 12,
+  /** 窄屏（<768px）换紧凑模式：无悬停卡、刻度变细、必要时合并刻度 */
+  compactWidth: 768,
+  minPitch: 8,
+  /** 刻度窗口化：可视范围上下各多留几条，保证 hover 梯度在边缘不断层 */
+  overscan: 4,
+  /** 悬停预览延迟（规范 120–200ms，豆包实测体感接近 150ms） */
+  tipDelay: 140,
+  /** 跳转后目标消息距视口顶部的留白（豆包实测：目标停在顶部偏下，不是正中） */
+  jumpOffset: 14,
+  /** 'start' = 豆包实测对齐方式；改成 'center' 即按“目标进视口中心”的通用规范 */
+  align: 'start',
+}
+
+const threadRailState = {
+  thread: null,
+  rail: null,
+  track: null,
+  tip: null,
+  main: null,
+  stage: null,
+  adapter: null,
+  list: null,
+  /** 刻度列几何：count = 刻度数，step/offset/listHeight 为刻度条内部坐标 */
+  model: { count: 0, step: THREAD_RAIL.step, offset: THREAD_RAIL.inset, listHeight: 0, viewportH: 0, compact: false, merged: false },
+  modelKey: '',
+  /** 刻度 → 消息下标（合并模式下是每组的末条） */
+  indices: [],
+  /** 已渲染的刻度：index → element */
+  rendered: new Map(),
+  /** 回收池：滚出窗口的刻度节点留着复用 */
+  pool: [],
+  active: -1,
+  visible: false,
+  frame: 0,
+  windowFrame: 0,
+  timer: 0,
+  tipTimer: 0,
+  hovering: false,
+  tipIndex: -1,
+  /** 手动推刻度的动画状态：panTo 目标值、panFrame/panTimer 双驱动、panUntil 期间暂停自动跟随 */
+  panTo: null,
+  panFrame: 0,
+  panTimer: 0,
+  panUntil: 0,
+  observer: null,
+  resize: null,
+}
+
+/**
+ * MessageMapAdapter —— 唯一直接接触消息 DOM 的一层。
+ *
+ * 它把「第 index 条消息在内容坐标里的位置」抽象成四个数（offset / height /
+ * total / viewport），rail 的渲染、滚动、悬停、跳转全部只依赖这四个数与
+ * 一个可滚动的 scroll 订阅，因此换成虚拟列表时只要替换本函数的实现
+ * （用列表公开接口的 itemOffset / itemSize，或从 scrollTop + 高度估算），
+ * 上层代码一行都不用改，也不会去碰被回收的 DOM。
+ *
+ * 约束：scroll 路径上零量测。offsets/heights 只在 measure() 里批量读一次，
+ * 读到的是内容坐标（与 thread.scrollTop 同一坐标系），所以消息 DOM 被回收、
+ * 被复用、被移动都不影响已经缓存的刻度位置。
+ */
+function createMessageMapAdapter(thread) {
+  let nodes = []
+  let offsets = []
+  let heights = []
+  let summaryCache = new Map()
+  const scrollSubs = new Set()
+  const dataSubs = new Set()
+
+  /** 批量量测：先一次性把 rect 全读完，再做任何写入，避免读写交错引发布局抖动。 */
+  function measure() {
+    const rect = thread.getBoundingClientRect()
+    // 内容坐标 0 点：视口顶 + 已滚动距离
+    const base = rect.top - thread.scrollTop
+    const nextNodes = []
+    const rects = []
+    const all = thread.querySelectorAll('.msg')
+    for (let i = 0; i < all.length; i += 1) {
+      const r = all[i].getBoundingClientRect()
+      // 高度为 0 的是折叠/收起/未渲染的消息，不该在尺子上占位
+      if (r.height < 1) continue
+      nextNodes.push(all[i])
+      rects.push(r)
+    }
+    const nextOffsets = new Array(rects.length)
+    const nextHeights = new Array(rects.length)
+    for (let i = 0; i < rects.length; i += 1) {
+      nextOffsets[i] = Math.round((rects[i].top - base) * 100) / 100
+      nextHeights[i] = Math.max(1, Math.round(rects[i].height * 100) / 100)
+    }
+    nodes = nextNodes
+    offsets = nextOffsets
+    heights = nextHeights
+    summaryCache = new Map()
+    return nodes.length
+  }
+
+  /** 二分：第一个“底部越过 y”的消息下标 */
+  function firstCrossing(y) {
+    let lo = 0
+    let hi = offsets.length - 1
+    let hit = offsets.length
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1
+      if (offsets[mid] + heights[mid] > y) {
+        hit = mid
+        hi = mid - 1
+      } else {
+        lo = mid + 1
+      }
+    }
+    return hit
+  }
+
+  const api = {
+    measure,
+    nodeAt: (index) => nodes[index] || null,
+    getMessageCount: () => nodes.length,
+    /**
+     * 用户消息在 measure() 结果里的下标。刻度只给用户提问建格子（豆包就是这么做的）：
+     * AI 回答又多又长，全量一格会把尺子铺满，也失去"跳到某个问题"的意义。
+     */
+    getUserIndexes() {
+      const out = []
+      for (let i = 0; i < nodes.length; i += 1) {
+        if (nodes[i].classList.contains('me')) out.push(i)
+      }
+      return out
+    },
+    getTotalScrollHeight: () => thread.scrollHeight,
+    getItemOffset: (index) => offsets[index] ?? 0,
+    getItemHeight: (index) => heights[index] ?? 0,
+    getScrollTop: () => thread.scrollTop,
+    getViewportHeight: () => thread.clientHeight,
+    /** 视口里可见的消息区间 + 40% 锚点落在的那条（与豆包的高亮锚点一致） */
+    getVisibleRange() {
+      const n = offsets.length
+      if (!n) return { start: 0, end: 0, center: 0 }
+      const top = thread.scrollTop
+      const bottom = top + thread.clientHeight
+      const start = Math.min(n - 1, firstCrossing(top))
+      let lo = start
+      let hi = n - 1
+      let end = start
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1
+        if (offsets[mid] < bottom) {
+          end = mid
+          lo = mid + 1
+        } else {
+          hi = mid - 1
+        }
+      }
+      const anchor = top + thread.clientHeight * 0.4
+      lo = start
+      hi = end
+      let center = start
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1
+        if (offsets[mid] <= anchor) {
+          center = mid
+          lo = mid + 1
+        } else {
+          hi = mid - 1
+        }
+      }
+      return { start, end, center }
+    },
+    scrollToIndex(index, opts = {}) {
+      const offset = offsets[index] ?? 0
+      const height = heights[index] ?? 0
+      const view = thread.clientHeight
+      const max = Math.max(0, thread.scrollHeight - view)
+      const align = opts.align || THREAD_RAIL.align
+      const target = align === 'center'
+        ? offset + height / 2 - view / 2
+        : offset - THREAD_RAIL.jumpOffset
+      const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+      const behavior = opts.smooth === false || reduce ? 'instant' : 'smooth'
+      // 点击跳转是"定点落地"，先把滚轮留下的平滑推进作废，否则两边会互相拽
+      cancelThreadRailPan()
+      unpinThreadFromBottom()
+      thread.scrollTo({ top: Math.max(0, Math.min(max, target)), behavior })
+    },
+    subscribeScroll(cb) {
+      scrollSubs.add(cb)
+      return () => scrollSubs.delete(cb)
+    },
+    subscribeDataChange(cb) {
+      dataSubs.add(cb)
+      return () => dataSubs.delete(cb)
+    },
+    /** 悬停摘要：按 index 缓存，文本长度变了才算失效（流式输出时才重建） */
+    getDetail(index) {
+      const node = nodes[index]
+      if (!node) return null
+      const bodyEl = node.querySelector('.answer-text') || node.querySelector('.bubble') || node
+      const raw = String(bodyEl.innerText || bodyEl.textContent || '')
+      const cached = summaryCache.get(index)
+      if (cached && cached.raw === raw) return cached.detail
+      const lines = raw.replace(/\r/g, '').split('\n').map((line) => line.trim()).filter(Boolean)
+      const plain = lines.map((line) => line.replace(/^#{1,6}\s*/, '').replace(/^[-*>]\s*/, ''))
+      const detail = {
+        title: (plain[0] || '').slice(0, 60),
+        body: plain.slice(1).join(' ').replace(/\s+/g, ' ').trim().slice(0, 160),
+        files: node.querySelectorAll('.bubble-attach, .bubble-files > span').length,
+        time: node.querySelector('.msg-time')?.textContent?.trim() || '',
+        mine: node.classList.contains('me'),
+      }
+      summaryCache.set(index, { raw, detail })
+      return detail
+    },
+    /** 数据侧变化（新消息、历史 prepend、流式长高）以数据变化事件通知上层 */
+    notifyDataChange() {
+      for (const cb of dataSubs) cb()
+    },
+  }
+  return api
+}
+
+/**
+ * 刻度列规划：决定刻度数、节距、上下留白。
+ * 传进来的是「用户消息下标数组」——一条提问一格，AI 回答不占格（对齐豆包）。
+ * 窄屏放不下时按最小间距合并，合并后每格代表一组提问，取该组最后一条提问。
+ */
+function planThreadRailTicks(userIndexes, viewportH, compact) {
+  const indexes = Array.isArray(userIndexes) ? userIndexes : []
+  const count = indexes.length
+  const indices = []
+  let step = THREAD_RAIL.step
+  let merged = false
+  if (compact && count > 0) {
+    const usable = Math.max(0, viewportH - THREAD_RAIL.inset * 2)
+    const maxTicks = Math.max(6, Math.floor(usable / THREAD_RAIL.minPitch) + 1)
+    if (count > maxTicks) {
+      merged = true
+      const group = count / maxTicks
+      let last = -1
+      for (let i = 0; i < maxTicks; i += 1) {
+        const end = Math.min(count - 1, Math.round((i + 1) * group) - 1)
+        if (end > last) {
+          indices.push(indexes[end])
+          last = end
+        }
+      }
+      step = Math.min(THREAD_RAIL.step, Math.max(THREAD_RAIL.minPitch, usable / Math.max(1, indices.length - 1)))
+    }
+  }
+  if (!indices.length) {
+    // 一条提问一格：一屏放得下就整列居中、不可滚；放不下就交给刻度条自己滚
+    for (const index of indexes) indices.push(index)
+  }
+  const stack = Math.max(0, indices.length - 1) * step
+  const listHeight = Math.max(viewportH, stack + THREAD_RAIL.inset * 2)
+  const offset = listHeight > viewportH
+    ? THREAD_RAIL.inset
+    : Math.max(THREAD_RAIL.inset, (listHeight - stack) / 2)
+  return { indices, count: indices.length, step, offset, listHeight, merged }
+}
+
+function initThreadRail() {
+  const thread = document.getElementById('thread')
+  const rail = document.getElementById('thread-rail')
+  const track = document.getElementById('thread-rail-track')
+  const tip = document.getElementById('thread-rail-tip')
+  if (!thread || !rail || !track) return
+  const state = threadRailState
+  state.thread = thread
+  state.stage = document.getElementById('chat-stage')
+  state.rail = rail
+  state.track = track
+  state.tip = tip
+  state.main = document.querySelector('.chat-main')
+  state.adapter = createMessageMapAdapter(thread)
+
+  // 滚动 → rAF 合并后只更新高亮；不在滚动回调里量任何几何
+  state.adapter.subscribeScroll(scheduleThreadRailActive)
+  thread.addEventListener('scroll', scheduleThreadRailActive, { passive: true })
+
+  // 数据变化 → debounce 重算（含新消息追加、历史 prepend、流式长高）
+  state.adapter.subscribeDataChange(() => scheduleThreadRailLayout(120))
+
+  window.addEventListener('resize', () => {
+    scheduleThreadRailLayout(160)
+    scheduleThreadRailActive()
+  })
+
+  if (typeof ResizeObserver === 'function') {
+    state.resize = new ResizeObserver(() => scheduleThreadRailLayout(160))
+    state.resize.observe(thread)
+  }
+
+  if (typeof MutationObserver === 'function') {
+    // 只作为「数据可能变了」的触发器：不依赖被回收 DOM 的物理位置，
+    // 位置永远来自 adapter 的缓存（虚拟列表下由列表接口提供）。
+    state.observer = new MutationObserver(() => {
+      observeThreadRailMessages()
+      scheduleThreadRailLayout(120)
+    })
+    state.observer.observe(thread, { childList: true, subtree: true })
+  }
+
+  track.addEventListener('click', (event) => {
+    const el = event.target.closest?.('.thread-rail-tick')
+    if (!el) return
+    event.preventDefault()
+    jumpToThreadRail(Number(el.dataset.index))
+  })
+
+  // 刻度条自己滚动：窗口化重排 + 收掉预览（指针下面是别的刻度了）
+  track.addEventListener('scroll', () => {
+    hideThreadRailTip()
+    scheduleThreadRailWindow()
+  }, { passive: true })
+
+  // 指针停在刻度上时，滚轮归刻度：整列比可视高度长就平滑推刻度条，正文不碰。
+  // 整列本来就全露着（短会话补格通高，没有可滚的刻度）时不能把滚轮吞掉：刻度条是 fixed 层，
+  // 浏览器找不到 #thread 这条滚动链，不显式转发就是一块死区——指针在刻度上滚半天页面纹丝不动。
+  // 这种情况把滚轮原样交给正文，当前条照样跟着走。
+  // 指针停在刻度上滚动，滚的只有刻度尺：正文一格不动，滚到顶/底就停，不接力滚页面。
+  // 刻度整列全露（短会话）时没有可滚空间，这里就是空操作——故意不把滚轮转给正文。
+  track.addEventListener('wheel', (event) => {
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? (track.clientHeight || 400) : 1
+    const raw = event.deltaY * unit
+    event.preventDefault()
+    panThreadRail(raw * RAIL_WHEEL_SCALE)
+  }, { passive: false })
+
+  // 指针停在刻度上就别自动跟随：正在手动推尺子，被拽回原位会很别扭
+  track.addEventListener('pointerenter', () => {
+    threadRailState.hovering = true
+  })
+  // 推完尺子把指针移开：把「当前阅读位置」那条重新摆回刻度条中间，深色条回到原处，
+  // 不然刻度停在手动推开的位置，深色条可能已经滚出视野，看着像选中状态丢了。
+  track.addEventListener('pointerleave', () => {
+    const st = threadRailState
+    st.hovering = false
+    st.panUntil = 0
+    const el = st.track
+    if (!el || st.active < 0) return
+    const maxScroll = el.scrollHeight - el.clientHeight
+    if (maxScroll <= 1) return
+    const y = st.model.offset + st.active * st.model.step
+    const target = Math.max(0, Math.min(maxScroll, y - el.clientHeight / 2))
+    if (Math.abs(target - el.scrollTop) < 1) return
+    panThreadRail(target - el.scrollTop)
+  })
+
+  track.addEventListener('pointerover', (event) => {
+    const el = event.target.closest?.('.thread-rail-tick')
+    if (!el || el.contains(event.relatedTarget)) return
+    if (threadRailState.model.compact) return
+    showThreadRailTip(el)
+  })
+
+  track.addEventListener('pointerout', (event) => {
+    const el = event.target.closest?.('.thread-rail-tick')
+    if (!el || el.contains(event.relatedTarget)) return
+    hideThreadRailTip()
+  })
+
+  track.addEventListener('focusin', (event) => {
+    const el = event.target.closest?.('.thread-rail-tick')
+    if (el && !threadRailState.model.compact) showThreadRailTip(el)
+  })
+
+  track.addEventListener('focusout', () => hideThreadRailTip())
+
+  track.addEventListener('keydown', (event) => {
+    const state2 = threadRailState
+    if (event.key === 'Escape') {
+      hideThreadRailTip()
+      return
+    }
+    const el = event.target.closest?.('.thread-rail-tick')
+    if (!el) return
+    const index = Number(el.dataset.index)
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      jumpToThreadRail(index)
+      return
+    }
+    if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault()
+      const to = event.key === 'Home' ? 0 : state2.model.count - 1
+      jumpToThreadRail(to)
+      state2.rendered.get(to)?.focus()
+      return
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    event.preventDefault()
+    const next = Math.max(0, Math.min(threadRailState.model.count - 1, index + (event.key === 'ArrowDown' ? 1 : -1)))
+    const nextEl = threadRailState.rendered.get(next)
+    if (nextEl) {
+      nextEl.focus()
+      return
+    }
+    // 目标刻度在窗口外：先跳过去（会带着刻度条滚到位），等重排后聚焦
+    jumpToThreadRail(next)
+    scheduleThreadRailWindow()
+    requestAnimationFrame(() => threadRailState.rendered.get(next)?.focus())
+  })
+
+  observeThreadRailMessages()
+  scheduleThreadRailLayout(0)
+}
+
+/** 消息高度会随流式输出变化，逐条观察比整列轮询便宜；但只在消息集合变化时重挂。 */
+function observeThreadRailMessages() {
+  const state = threadRailState
+  if (!state.resize || !state.thread) return
+  const nodes = state.thread.querySelectorAll('.msg')
+  const first = nodes[0] || null
+  const last = nodes[nodes.length - 1] || null
+  // 流式输出时 mutation 很密，逐个节点重挂观察者是 O(n) 的浪费，集合没变就跳过
+  if (state.observedCount === nodes.length && state.observedFirst === first && state.observedLast === last) return
+  state.observedCount = nodes.length
+  state.observedFirst = first
+  state.observedLast = last
+  state.resize.disconnect()
+  state.resize.observe(state.thread)
+  for (const node of nodes) {
+    try { state.resize.observe(node) } catch { /* 节点已移除 */ }
+  }
+}
+
+function scheduleThreadRailLayout(delay = 120) {
+  const state = threadRailState
+  clearTimeout(state.timer)
+  state.timer = setTimeout(() => {
+    state.timer = 0
+    renderThreadRail()
+  }, delay)
+}
+
+function positionThreadRail(rect) {
+  const state = threadRailState
+  if (!state.rail) return
+  // 贴住对话区最左侧（紧邻侧边栏）：刻度条左对齐，左边缘离分隔线只有 2px。
+  const stage = state.stage?.getBoundingClientRect()
+  const stageLeft = stage ? stage.left : rect.left
+  const preferred = stageLeft + 2
+  const safe = rect.left - 34
+  const left = Math.max(stageLeft, Math.min(preferred, safe))
+  state.rail.style.left = `${Math.round(left)}px`
+  state.rail.style.top = `${Math.round(rect.top + 6)}px`
+  state.rail.style.height = `${Math.max(0, Math.round(rect.height - 12))}px`
+}
+
+function setThreadRailVisible(visible) {
+  const state = threadRailState
+  if (state.visible === visible) return
+  state.visible = visible
+  state.rail?.classList.toggle('is-visible', visible)
+  state.rail?.setAttribute('aria-hidden', visible ? 'false' : 'true')
+  state.main?.classList.toggle('has-thread-rail', visible)
+  if (!visible) hideThreadRailTip()
+}
+
+function resetThreadRail() {
+  const state = threadRailState
+  setThreadRailVisible(false)
+  state.model = { count: 0, step: THREAD_RAIL.step, offset: THREAD_RAIL.inset, listHeight: 0, viewportH: 0, compact: false, merged: false }
+  state.modelKey = ''
+  state.indices = []
+  state.rendered = new Map()
+  state.pool = []
+  state.active = -1
+  state.list = null
+  if (state.track) state.track.textContent = ''
+}
+
+function renderThreadRail() {
+  const state = threadRailState
+  const thread = state.thread
+  const adapter = state.adapter
+  if (!thread || !state.rail || !adapter) return
+
+  const rect = thread.getBoundingClientRect()
+  // 先量一次再判定：缓存的 offsets 也是这次顺带刷新的（滚动路径上不再量）
+  const count = adapter.measure()
+  const spare = thread.scrollHeight - thread.clientHeight
+  const canReserve = count >= THREAD_RAIL.minMessages
+    && rect.width >= THREAD_RAIL.minWidth
+    && rect.height >= 240
+
+  // 先决定是否让出左侧悬挂槽，再按让位后的布局测量。
+  state.main?.classList.toggle('has-thread-rail', canReserve && spare > THREAD_RAIL.minSpare)
+  const visible = canReserve
+    && spare > THREAD_RAIL.minSpare
+    && rect.bottom > 0
+    && rect.top < window.innerHeight
+  if (!visible) {
+    resetThreadRail()
+    return
+  }
+
+  positionThreadRail(rect)
+  setThreadRailVisible(true)
+
+  // 刻度按 DOM 里的消息数排，但对话历史是分页的（首屏 100 条，更早的每页 50 条）。
+  // 不补齐的话，一百多条消息的会话只有十几格刻度、还不可滚。这里在刻度可见后静默回填，
+  // 插入时 loadOlderMessages 会按新增高度补偿 scrollTop，阅读位置不跳。
+  if (state.historyHasMore && state.railBackfillSession !== state.sessionId) {
+    state.railBackfillSession = state.sessionId
+    void backfillHistoryForRail(state.sessionId)
+  }
+
+  const compact = window.innerWidth < THREAD_RAIL.compactWidth
+  const railH = Math.max(24, Math.round(rect.height - 12))
+  const viewportH = railH
+  // 刻度只挂用户提问：纯 AI 会话（或还没提问）没有可跳的目标，直接不显示刻度条
+  const userIndexes = adapter.getUserIndexes()
+  if (!userIndexes.length) {
+    state.main?.classList.remove('has-thread-rail')
+    resetThreadRail()
+    return
+  }
+
+  const plan = planThreadRailTicks(userIndexes, viewportH, compact)
+
+  const model = {
+    count: plan.count,
+    step: plan.step,
+    offset: plan.offset,
+    listHeight: plan.listHeight,
+    viewportH,
+    compact,
+    merged: plan.merged,
+  }
+  const modelKey = `${plan.count}|${plan.step}|${plan.offset}|${plan.listHeight}`
+  const rebuild = state.modelKey !== modelKey
+  state.model = model
+  state.indices = plan.indices
+  if (rebuild) {
+    state.modelKey = modelKey
+    // 结构变了：全部刻度回池，按新规划重排（窗口渲染只补可视的那几条）
+    for (const el of state.rendered.values()) {
+      el.remove()
+      state.pool.push(el)
+    }
+    state.rendered.clear()
+    state.active = -1
+  }
+  ensureThreadRailList(model.listHeight)
+  renderThreadRailWindow(true)
+  updateThreadRailActive()
+}
+
+function ensureThreadRailList(listHeight) {
+  const state = threadRailState
+  const track = state.track
+  if (!track) return null
+  let list = state.list
+  if (!list || list.parentElement !== track) {
+    list = document.createElement('div')
+    list.className = 'thread-rail-list'
+    list.setAttribute('role', 'presentation')
+    track.appendChild(list)
+    state.list = list
+    state.rendered.clear()
+    state.pool = []
+  }
+  if (listHeight > 0) list.style.height = `${Math.round(listHeight)}px`
+  return list
+}
+
+function scheduleThreadRailWindow() {
+  const state = threadRailState
+  if (state.windowFrame) return
+  state.windowFrame = requestAnimationFrame(() => {
+    state.windowFrame = 0
+    renderThreadRailWindow()
+  })
+}
+
+/** 把一个刻度按 index 顺序插到正确的位置，保证 + 相邻选择器的梯度不断层 */
+function insertThreadRailTick(list, el, index) {
+  const state = threadRailState
+  let next = null
+  let nextIndex = Infinity
+  for (const [i, node] of state.rendered) {
+    if (i > index && i < nextIndex) {
+      nextIndex = i
+      next = node
+    }
+  }
+  if (next) list.insertBefore(el, next)
+  else list.appendChild(el)
+}
+
+/**
+ * 刻度窗口化：只为落在刻度条可视范围内的刻度建 DOM（上下各留 overscan 条），
+ * 滚出窗口的节点回池复用。1000 条消息时 DOM 里始终只有 ~100 个刻度节点。
+ */
+function renderThreadRailWindow(force = false) {
+  const state = threadRailState
+  const track = state.track
+  const list = state.list
+  const model = state.model
+  if (!track || !list || !model.count) return
+
+  const viewTop = track.scrollTop
+  const viewH = track.clientHeight || model.viewportH
+  const step = model.step
+  const from = Math.max(0, Math.floor((viewTop - model.offset) / step) - THREAD_RAIL.overscan)
+  const to = Math.min(model.count - 1, Math.ceil((viewTop + viewH - model.offset) / step) + THREAD_RAIL.overscan)
+  if (!force && state.windowFrom === from && state.windowTo === to) return
+  state.windowFrom = from
+  state.windowTo = to
+
+  // 回收窗口外的
+  for (const [index, el] of state.rendered) {
+    if (index < from || index > to) {
+      el.remove()
+      state.rendered.delete(index)
+      state.pool.push(el)
+    }
+  }
+
+  // 命中区跟着节距走：刻度只有 2px 厚，但指针落在整条走廊上就该亮那一条。
+  const hitHeight = Math.max(10, Math.min(28, step))
+  // 刻度条自己滚动时窗口可能没变，两端柔化还是要按新位置重算一遍
+  paintThreadRailFade()
+  const labelPrefix = model.merged ? '附近' : ''
+
+  for (let index = from; index <= to; index += 1) {
+    if (state.rendered.has(index)) continue
+    let el = state.pool.pop()
+    if (!el) {
+      el = document.createElement('button')
+      el.type = 'button'
+      el.className = 'thread-rail-tick'
+    }
+    el.dataset.index = String(index)
+    el.tabIndex = index === state.active ? 0 : -1
+    el.classList.toggle('is-active', index === state.active)
+    el.setAttribute('aria-current', index === state.active ? 'true' : 'false')
+    el.style.top = `${(model.offset + index * step).toFixed(1)}px`
+    el.style.height = `${hitHeight.toFixed(1)}px`
+    const msgIndex = state.indices[index] ?? index
+    const role = state.adapter?.nodeAt(msgIndex)?.classList.contains('me') ? '你' : 'EAB'
+    const label = `第 ${index + 1} 条提问，你${labelPrefix}`
+    if (el.getAttribute('aria-label') !== label) el.setAttribute('aria-label', label)
+    insertThreadRailTick(list, el, index)
+    state.rendered.set(index, el)
+  }
+  // 新露出来的刻度也要按当前位置定透明度
+  paintThreadRailFade()
+  // 悬停的那条被滚出渲染窗口了，立即收卡，别让它指着一片空白
+  if (state.tipIndex >= 0 && !state.rendered.has(state.tipIndex)) hideThreadRailTip()
+}
+
+function applyThreadRailActive() {
+  const state = threadRailState
+  const index = state.active
+  for (const [i, el] of state.rendered) {
+    const on = i === index
+    el.classList.toggle('is-active', on)
+    el.setAttribute('aria-current', on ? 'true' : 'false')
+    el.tabIndex = on ? 0 : -1
+  }
+}
+
+/** 刻度 index → 当前阅读位置（消息下标）：取“最后一个刻度消息下标 ≤ 当前消息”的那条 */
+function findThreadRailIndex(msgIndex) {
+  const indices = threadRailState.indices
+  let lo = 0
+  let hi = indices.length - 1
+  let hit = 0
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (indices[mid] <= msgIndex) {
+      hit = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return hit
+}
+
+function updateThreadRailActive() {
+  const state = threadRailState
+  const thread = state.thread
+  const adapter = state.adapter
+  if (!state.model.count || !adapter || !thread) return
+  // 刚点完刻度那 450ms 里，正文还在平滑滚动；此时若按当前 scrollTop 重算，高亮会先跳回原处再追上来
+  if (state.jumpLock && performance.now() < state.jumpLock) return
+  const msgCount = adapter.getMessageCount()
+  if (!msgCount) return
+
+  const bottomGap = thread.scrollHeight - thread.clientHeight - thread.scrollTop
+  let msgIndex = 0
+  if (thread.scrollTop > 4 && bottomGap > 4) {
+    // 手滚时用 40% 锚点；这里只读缓存（adapter 内部二分），不做任何 DOM 量测
+    msgIndex = adapter.getVisibleRange().center
+  } else if (bottomGap <= 4) {
+    msgIndex = msgCount - 1
+  }
+  const index = findThreadRailIndex(msgIndex)
+  if (state.active === index) return
+  state.active = index
+  applyThreadRailActive()
+  keepThreadRailActiveVisible()
+}
+
+/** 整列比可视高度长时，让刻度条自己跟着阅读位置走：光标那条快出视野了就把刻度条滚过去。 */
+/**
+ * 刻度条两端的柔化：按「这一格离可视上/下沿多远」逐条算透明度（写的是复用过的那一个节点，
+ * 所以每帧按当前位置重算，节点回收也不会跟错位置）。
+ * 上沿恒定渐隐（豆包实测：最上面那条 alpha≈0.27，跨 7 格回到 1.0）；
+ * 下沿只在"下面还有刻度没露出来"时才渐隐，滚到底就干净收尾（豆包实测底部 204 一路到底）。
+ */
+const RAIL_FADE_SPAN = 84
+const RAIL_FADE_MIN = 0.22
+
+function paintThreadRailFade() {
+  const state = threadRailState
+  const track = state.track
+  if (!track) return
+  const model = state.model
+  const view = track.clientHeight
+  const colTop = model.offset
+  // 上沿：只有「这一列真的贴到视口上沿」时才渐隐（豆包实测顶端 7 格从 alpha≈0.27 回到 1）。
+  // 列比可视高度短、整体居中时（短会话）没有任何遮挡，整列都得是实的，否则首格会被无故压暗。
+  // 列被滚出去时跟着可视上沿走。
+  const topEdge = colTop >= RAIL_FADE_SPAN ? track.scrollTop : Math.max(track.scrollTop, colTop)
+  // 下沿：只有"下面还有刻度没露出来"时才柔化，滚到底就干净收尾（豆包实测底部 204 一路到底）
+  const overflow = track.scrollHeight - view - track.scrollTop
+  const bottomEdge = overflow > 2 ? track.scrollTop + view : Infinity
+  const ramp = (d) => (d >= RAIL_FADE_SPAN ? 1 : RAIL_FADE_MIN + (1 - RAIL_FADE_MIN) * (Math.max(0, d) / RAIL_FADE_SPAN))
+  for (const [index, el] of state.rendered) {
+    const y = model.offset + index * model.step
+    const a = Math.min(ramp(y - topEdge), ramp(bottomEdge - y))
+    if (a >= 0.995) {
+      if (el.dataset.fade) {
+        el.style.removeProperty('opacity')
+        delete el.dataset.fade
+      }
+      continue
+    }
+    const s = a.toFixed(3)
+    if (el.dataset.fade !== s) {
+      el.style.opacity = s
+      el.dataset.fade = s
+    }
+  }
+}
+
+/**
+ * 滚轮滚刻度：像推一把尺子那样平滑位移，而不是一格一格硬跳（对齐豆包手感）。
+ * 只改刻度条自己的 scrollTop，正文一格都不碰。
+ */
+const RAIL_PAN_TAU = 70
+// 滚轮换算成刻度位移的系数：一格滚轮（100）大约推 4~5 条刻度，推到边就停
+const RAIL_WHEEL_SCALE = 0.6
+
+function cancelThreadRailPan() {
+  const state = threadRailState
+  if (state.panFrame) cancelAnimationFrame(state.panFrame)
+  if (state.panTimer) clearTimeout(state.panTimer)
+  state.panFrame = 0
+  state.panTimer = 0
+  state.panTo = null
+}
+
+function panThreadRail(delta) {
+  const state = threadRailState
+  const track = state.track
+  if (!track) return
+  const maxScroll = track.scrollHeight - track.clientHeight
+  if (maxScroll <= 1) return
+  // 尺子一动就把预览卡收掉：滑动中卡片会跟着刻度乱跳，指针再动一下自然会重出
+  hideThreadRailTip()
+  // 上一轮动画被打断（结构重建 / 外部改了位置）时 panTo 可能悬着，这里直接作废
+  if (state.panTo != null && !state.panFrame && !state.panTimer) state.panTo = null
+  const base = state.panTo == null ? track.scrollTop : state.panTo
+  // 连续滚轮会累加到目标值，所以快速滚几下不会丢位移
+  state.panTo = Math.max(0, Math.min(maxScroll, base + delta))
+  if (state.panFrame || state.panTimer) return
+  let last = performance.now()
+  const clearPending = () => {
+    if (state.panFrame) cancelAnimationFrame(state.panFrame)
+    if (state.panTimer) clearTimeout(state.panTimer)
+    state.panFrame = 0
+    state.panTimer = 0
+  }
+  const step = (now) => {
+    clearPending()
+    const st = threadRailState
+    const t = st.track
+    if (!t || st.panTo == null) {
+      st.panUntil = 0
+      return
+    }
+    // 按真实帧间隔做指数逼近：60fps 与掉帧/后台节流下速度一致，长停顿后直接补齐到位
+    const stamp = now || performance.now()
+    const dt = Math.max(1, stamp - last)
+    last = stamp
+    const gap = st.panTo - t.scrollTop
+    // 最后 4px 直接补齐：收口干脆，不拖一条看不见的长尾
+    if (Math.abs(gap) < 4) {
+      t.scrollTop = st.panTo
+      st.panTo = null
+      st.panUntil = 0
+      return
+    }
+    t.scrollTop += gap * (1 - Math.exp(-dt / RAIL_PAN_TAU))
+    // 时间戳守卫：手动滚刻度期间暂停"当前条自动跟随"，两边不互相拽
+    st.panUntil = performance.now() + 200
+    // rAF 管顺滑，32ms 定时器兜底：窗口被节流/最小化时也能推到位，不会卡在半路
+    st.panFrame = requestAnimationFrame(step)
+    st.panTimer = setTimeout(() => {
+      st.panTimer = 0
+      step(performance.now())
+    }, 32)
+  }
+  state.panFrame = requestAnimationFrame(step)
+  state.panTimer = setTimeout(() => {
+    state.panTimer = 0
+    step(performance.now())
+  }, 32)
+}
+
+/**
+ * 把当前刻度摆到刻度条正中。
+ * 点上方刻度时，这一步会顺势把更早的那一段刻度露出来，玩家可以继续一格一格往上点。
+ */
+function centerThreadRailActive() {
+  const state = threadRailState
+  const track = state.track
+  if (!track || state.active < 0) return
+  const maxScroll = track.scrollHeight - track.clientHeight
+  if (maxScroll <= 1) return
+  const y = state.model.offset + state.active * state.model.step
+  track.scrollTop = Math.max(0, Math.min(maxScroll, y - track.clientHeight / 2))
+  paintThreadRailFade()
+  scheduleThreadRailWindow()
+}
+
+function keepThreadRailActiveVisible() {
+  const state = threadRailState
+  const track = state.track
+  if (!track) return
+  // 手动推刻度（或指针还停在刻度上）时不要自动跟随：两边互相拽会被拽回阅读位置
+  if (state.hovering || (state.panUntil && performance.now() < state.panUntil)) return
+  const maxScroll = track.scrollHeight - track.clientHeight
+  if (maxScroll <= 1 || state.active < 0) return
+  const model = state.model
+  const y = model.offset + state.active * model.step
+  const view = track.clientHeight
+  const pad = Math.min(64, view * 0.16)
+  const top = track.scrollTop
+  if (y > top + pad && y < top + view - pad) return
+  const target = Math.max(0, Math.min(maxScroll, y - view / 2))
+  track.scrollTop = target
+  scheduleThreadRailWindow()
+}
+
+function scheduleThreadRailActive() {
+  const state = threadRailState
+  if (state.frame) return
+  state.frame = requestAnimationFrame(() => {
+    state.frame = 0
+    updateThreadRailActive()
+    hideThreadRailTip()
+  })
+}
+
+function jumpToThreadRail(index) {
+  const state = threadRailState
+  const adapter = state.adapter
+  if (!adapter || index < 0 || index >= state.model.count) return
+  hideThreadRailTip()
+  // 目标消息可能还是懒渲染占位（高度是估的），先渲染再量，否则跳转落点会偏
+  const target = adapter.nodeAt(state.indices[index] ?? index)
+  if (target && target.__lazyBubble) {
+    hydrateLazyBubble(target)
+    adapter.measure()
+  }
+  state.jumpLock = performance.now() + 450
+  adapter.scrollToIndex(state.indices[index] ?? index)
+  state.active = index
+  applyThreadRailActive()
+  // 跳完一定把目标摆到刻度条正中：往上点一条，就顺手再露一段更早的刻度
+  centerThreadRailActive()
+}
+
+function showThreadRailTip(el) {
+  const state = threadRailState
+  // 已经指着这一条就不重出（滚动中刻度从指针下穿过也会触发 pointerover）
+  const index = Number(el.dataset.index)
+  if (index === state.tipIndex && state.tip && !state.tip.hidden) return
+  clearTimeout(state.tipTimer)
+  // 延迟出卡：快速扫过刻度列时不闪一堆卡片
+  state.tipTimer = setTimeout(() => {
+    state.tipTimer = 0
+    paintThreadRailTip(el, index)
+  }, THREAD_RAIL.tipDelay)
+}
+
+function paintThreadRailTip(el, index) {
+  const state = threadRailState
+  const detail = state.adapter?.getDetail(state.indices[index] ?? index)
+  if (!detail || !state.tip) return
+  state.tipIndex = index
+
+  const head = document.createElement('div')
+  head.className = 'thread-rail-tip-head'
+  const avatar = document.createElement('span')
+  avatar.className = `thread-rail-tip-avatar${detail.mine ? ' is-me' : ''}`
+  if (detail.mine) {
+    avatar.textContent = '你'
+  } else {
+    avatar.innerHTML = '<svg viewBox="0 0 12 12" aria-hidden="true"><path fill="currentColor" d="M6 1.1c2.8 0 5 1.8 5 4s-2.2 4-5 4c-.5 0-1-.06-1.5-.18L2 10.4l.5-1.7C1.55 7.9.99 6.6 1 5.1c0-2.2 2.2-4 5-4Z"/></svg>'
+  }
+  const title = document.createElement('span')
+  title.className = 'thread-rail-tip-title'
+  title.textContent = detail.title || (detail.mine ? '（图片或文件）' : '（无文本内容）')
+  head.append(avatar, title)
+  if (detail.files) {
+    const more = document.createElement('span')
+    more.className = 'thread-rail-tip-more'
+    more.textContent = `+${detail.files}`
+    head.append(more)
+  }
+
+  const bodyEl = document.createElement('p')
+  bodyEl.className = 'thread-rail-tip-body'
+  bodyEl.textContent = detail.body || ''
+
+  const metaEl = document.createElement('div')
+  metaEl.className = 'thread-rail-tip-meta'
+  const near = state.indices[index] ?? index
+  metaEl.textContent = detail.time || (state.model.merged ? `第 ${index + 1} 组提问附近` : `第 ${index + 1} 条提问`)
+
+  state.tip.textContent = ''
+  state.tip.append(head)
+  if (detail.body) state.tip.append(bodyEl)
+  state.tip.append(metaEl)
+  state.tip.hidden = false
+  const tickRect = el.getBoundingClientRect()
+  const tipRect = state.tip.getBoundingClientRect()
+  // 浮层贴在刻度左侧，越界就夹回视口（不溢出屏幕）
+  const top = Math.min(
+    Math.max(8, tickRect.top + tickRect.height / 2 - tipRect.height / 2),
+    Math.max(8, window.innerHeight - tipRect.height - 8),
+  )
+  const left = Math.max(8, Math.min(tickRect.right + 8, window.innerWidth - tipRect.width - 8))
+  state.tip.style.left = `${Math.round(left)}px`
+  state.tip.style.top = `${Math.round(top)}px`
+}
+
+function hideThreadRailTip() {
+  const state = threadRailState
+  clearTimeout(state.tipTimer)
+  state.tipTimer = 0
+  state.tipIndex = -1
+  const tip = state.tip
+  if (!tip || tip.hidden) return
+  tip.hidden = true
+  tip.textContent = ''
+}
+
+initThreadRail()
 
 boot()

@@ -1,0 +1,614 @@
+/* D9 小窗形态：同一个聊天页，切成"一扇能连续对话的小窗口"。
+   只在小窗里加载（chat.html 检测到 ?embed=launcher 时才挂这张表），主窗口不受影响。 */
+
+html.eab-embed-launcher,
+html.eab-embed-launcher body {
+  background: var(--bg, #fff);
+}
+
+/* 小窗只有一列对话：右栏预览/工作台/分屏拖拽条一律不进来 */
+html.eab-embed-launcher .file-pane,
+html.eab-embed-launcher .workbench-rail,
+html.eab-embed-launcher .project-pane,
+html.eab-embed-launcher .file-split-resizer {
+  display: none !important;
+}
+
+/* 聊天页在窄屏（<900px）会隐藏分屏下的消息区与输入区，小窗必须把这两块要回来 */
+@media (max-width: 900px) {
+  html.eab-embed-launcher .chat-main.is-split-preview .chat-thread {
+    display: flex;
+  }
+
+  html.eab-embed-launcher .chat-main.is-split-preview .composer {
+    display: block;
+  }
+}
+
+html.eab-embed-launcher .chat-thread {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+/* 主窗口那套 chrome 全部让位：自绘标题栏、聊天页自己的头部；
+   侧边栏不隐藏——它在这里是标题栏「展开侧边栏」调出来的抽屉。 */
+html.eab-embed-launcher #desktop-titlebar,
+html.eab-embed-launcher .chat-head,
+html.eab-embed-launcher .chat-head-rail,
+html.eab-embed-launcher .login-gate,
+html.eab-embed-launcher .global-drawer-scrim {
+  display: none !important;
+}
+
+/* 抽屉和它的遮罩都从标题栏下面开始，不能盖住自绘的 40px 条 */
+html.eab-embed-launcher .chat-side {
+  top: 40px;
+  width: 260px;
+  max-width: 78vw;
+  padding: 12px 10px 10px;
+  gap: 12px;
+  border-radius: 0 14px 14px 0;
+}
+
+html.eab-embed-launcher .side-drawer-scrim {
+  top: 40px;
+}
+
+/* 面板自己的头：窄屏下聊天页不渲染原头，这里补一条 */
+html.eab-embed-launcher .lch-pane-head {
+  flex: 0 0 auto;
+  height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px 0 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+html.eab-embed-launcher .lch-pane-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* 对话摘要：小窗里没有横向空间分栏，挪到 body 上做右侧浮层。
+   唤起时聊天页可能带着上次的右栏状态（摘要开着），小窗里一律先收起来，
+   只有用户点了标题栏的摘要按钮才显示。 */
+html.eab-embed-launcher body:not(.lch-summary-forced) .summary-pane.lch-summary-pane {
+  display: none !important;
+}
+
+html.eab-embed-launcher .summary-pane:not([hidden]),
+html.eab-embed-launcher .summary-pane.lch-summary-pane:not([hidden]) {
+  position: fixed;
+  top: 40px;
+  right: 0;
+  bottom: 0;
+  left: auto;
+  z-index: 2147483200;
+  width: min(320px, 86vw);
+  height: auto;
+  padding: 0 0 6px;
+  border: 1px solid var(--line);
+  border-right: 0;
+  border-radius: 14px 0 0 0;
+  background: var(--surface);
+  box-shadow: -18px 0 44px rgba(12, 28, 22, 0.18);
+  animation: lch-pane-in 160ms var(--eab-ease, ease);
+}
+
+@keyframes lch-pane-in {
+  from { opacity: 0; transform: translateX(12px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+html.eab-embed-launcher .chat-body {
+  box-sizing: border-box;
+  height: 100vh;
+  padding-top: 40px;
+}
+
+html.eab-embed-launcher .chat-stage {
+  width: 100%;
+  flex: 1;
+}
+
+html.eab-embed-launcher .chat-main {
+  padding: 0;
+}
+
+html.eab-embed-launcher .chat-thread {
+  padding: 14px 14px 6px;
+}
+
+html.eab-embed-launcher .chat-empty {
+  padding-top: 28px;
+}
+
+html.eab-embed-launcher .chat-empty h2 {
+  font-size: 17px;
+}
+
+html.eab-embed-launcher .composer {
+  padding: 6px 10px 10px;
+}
+
+html.eab-embed-launcher .composer-shell {
+  padding: 0;
+}
+
+html.eab-embed-launcher .composer-box {
+  border-radius: 16px;
+}
+
+/* ── 自绘标题栏：拖动区 + 会话标题 + 置顶/最小化/新对话/关闭 ────────────── */
+.lch-bar {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 2147483600;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 6px 0 8px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  -webkit-app-region: drag;
+  app-region: drag;
+  user-select: none;
+}
+
+.lch-title {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  padding: 0 8px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 16px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lch-title-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 标题末尾的 ›：点开最近会话列表，和豆包一致 */
+html.eab-embed-launcher .lch-chev {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  width: 17px;
+  height: 17px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: .7;
+  transition: opacity .12s ease, background-color .12s ease, color .12s ease;
+}
+
+html.eab-embed-launcher .lch-chev:hover {
+  opacity: 1;
+  color: var(--text);
+  background: var(--surface);
+}
+
+html.eab-embed-launcher .lch-chev svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 最近会话浮层：贴着标题下方展开，右侧对齐 */
+html.eab-embed-launcher .lch-sessions {
+  position: fixed;
+  top: 44px;
+  right: 8px;
+  z-index: 2147483500;
+  width: min(280px, 84vw);
+  max-height: min(60vh, 420px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 18px 46px rgba(12, 28, 22, 0.18);
+  animation: lch-pane-in 140ms var(--eab-ease, ease);
+}
+
+html.eab-embed-launcher .lch-sessions-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px 7px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+html.eab-embed-launcher .lch-sessions-head > span {
+  flex: 1;
+  min-width: 0;
+}
+
+html.eab-embed-launcher .lch-sessions-head .lch-btn {
+  width: 22px;
+  height: 22px;
+}
+
+html.eab-embed-launcher .lch-sessions-body {
+  overflow-y: auto;
+  padding: 5px;
+}
+
+html.eab-embed-launcher .lch-session {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 18px;
+  text-align: left;
+  cursor: pointer;
+}
+
+html.eab-embed-launcher .lch-session:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+html.eab-embed-launcher .lch-session.is-on {
+  color: var(--accent);
+}
+
+html.eab-embed-launcher .lch-session-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+html.eab-embed-launcher .lch-sessions-empty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.lch-btn {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color .12s ease, color .12s ease;
+}
+
+.lch-btn:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.lch-btn.is-on {
+  color: var(--accent);
+}
+
+/* 摘要这类"当前会话还没有内容"的入口保持可见但不可点，和豆包的灰态一致 */
+.lch-btn.is-muted {
+  opacity: .38;
+  pointer-events: none;
+}
+
+.lch-btn svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ── 图片附件：按 豆包 的样子来——缩略图保持原图比例（横图就是横条，竖图就是窄条），
+   统一 56 高、最长 112 宽，右上角常驻一个深色圆形 × 徽标 ─────────────────── */
+html.eab-embed-launcher .attach-strip {
+  /* chat.css 在 @container chat-composer (≤560px) 里把它改成两列网格，小窗 520 正好命中；
+     这里必须显式退回单行 flex，否则缩略图会被摊成两列大格子。 */
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  gap: 8px;
+  padding: 8px 12px 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+html.eab-embed-launcher .attach-strip::-webkit-scrollbar {
+  display: none;
+}
+
+/* 豆包同款：不管原图什么比例，缩略图一律正方形（cover 裁切），一行里大小完全一致。
+   注意必须压过 chat.css 的 .attach-chip.is-image .attach-thumb（height:96px、width:fit-content）
+   和 .attach-thumb img（width:auto; max-width:180px），所以选择器带 .is-image + .attach-thumb。 */
+html.eab-embed-launcher .attach-chip:has(img) {
+  position: relative;
+  align-self: flex-start;
+  flex: 0 0 auto;
+  width: 64px;
+  max-width: none;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 10px;
+}
+
+html.eab-embed-launcher .attach-chip.is-image .attach-thumb:has(img) {
+  display: block;
+  flex: 0 0 auto;
+  width: 64px;
+  height: 64px;
+  max-width: 64px;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+html.eab-embed-launcher .attach-chip:has(img) .attach-meta {
+  display: none;
+}
+
+html.eab-embed-launcher .attach-chip:has(img) .attach-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  object-fit: cover;
+  background: var(--surface-2);
+  cursor: zoom-in;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, transform 0.12s ease;
+}
+
+html.eab-embed-launcher .attach-chip:has(img):hover img {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  box-shadow: 0 4px 12px rgba(16, 24, 40, 0.14);
+  transform: translateY(-1px);
+}
+
+/* 文件类附件：宽度跟着内容走（窄屏容器查询里被设成 width:100%，会拖一截空白），
+   同时给右上角常驻徽标留出位置，避免压住文件名 */
+html.eab-embed-launcher .attach-strip .attach-chip:not(.is-image) {
+  position: relative;
+  flex: 0 0 auto;
+  width: fit-content;
+  max-width: min(230px, 100%);
+  padding: 5px 32px 5px 5px;
+  border-radius: 10px;
+}
+
+/* 移除徽标：常驻在卡片右上角（豆包就是这样，不需要先悬停），深色圆底白 ×。
+   图片缩略图和文件类附件共用同一套徽标。 */
+html.eab-embed-launcher .attach-chip .attach-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.38);
+  border-radius: 50%;
+  background: rgba(17, 24, 39, 0.72);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(16, 24, 40, 0.28);
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  transition: background 0.12s ease, transform 0.12s ease;
+}
+
+html.eab-embed-launcher .attach-chip .attach-remove:active {
+  transform: scale(0.92);
+}
+
+html.eab-embed-launcher .attach-chip .attach-remove:hover {
+  background: rgba(185, 28, 28, 0.92);
+  border-color: rgba(255, 255, 255, 0.5);
+  color: #ffffff;
+}
+
+/* ── 图片大图预览：小窗里必须能退出 ────────────────────────────────
+   chat.css 在 ≤640px 把 .image-lightbox 做成 inset:0 全屏、head 48px，
+   小窗正好命中，于是"名字 + 关闭 ×"整条 head 被 40px 自绘标题栏压住，
+   看起来就是"预览打开了退不出去"。这里把灯箱整体下移到标题栏下面，
+   并让 head 常驻可见；Esc 在 launcher-embed.js 里优先关灯箱。 */
+html.eab-embed-launcher .image-lightbox {
+  inset: 40px 0 0 0;
+  padding: 0;
+  z-index: 2147483500;
+}
+
+html.eab-embed-launcher .image-lightbox-dialog {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: 100%;
+  border: 0;
+  border-radius: 0;
+}
+
+html.eab-embed-launcher .image-lightbox-head {
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 6px 10px 6px 14px;
+  background: var(--surface);
+}
+
+html.eab-embed-launcher .image-lightbox-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  font-size: 17px;
+  line-height: 1;
+}
+
+html.eab-embed-launcher .image-lightbox-body img {
+  max-height: calc(100vh - 200px);
+}
+
+html.eab-embed-launcher .image-lightbox-foot {
+  flex: 0 0 auto;
+  justify-content: center;
+  padding: 7px 10px;
+}
+
+html.eab-embed-launcher .image-lightbox-hint {
+  display: none;
+}
+
+/* ── 顶部瞬时提示：小窗宽 520，正好命中 app.css / ui-overlay.css 的窄屏规则
+   （.top-toast-host top 12px、.chat-toast-host top 56px），toast 会吊到自绘标题栏
+   底下被切掉一半。小窗里统一让 40px 标题栏，从 48px 起。 ─────────────── */
+html.eab-embed-launcher .top-toast-host,
+html.eab-embed-launcher .chat-toast-host {
+  top: 52px !important;
+  z-index: 2147483550;
+}
+
+/* 提示条本体在小窗里要压住底下的消息，不能靠半透明背景“透”出正文 */
+html.eab-embed-launcher .top-toast-host .top-toast {
+  background: #ffffff;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: 0 8px 22px rgba(16, 24, 40, 0.14), 0 1px 2px rgba(16, 24, 40, 0.06);
+}
+
+/* ── 输入胶囊里的上下文：最近改动是一个可选入口，和 豆包「对话 ›」同一种写法 ── */
+html.eab-embed-launcher .lch-context {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px 0;
+  overflow: hidden;
+}
+
+html.eab-embed-launcher .lch-chip {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 3px 7px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: background-color .12s ease, color .12s ease;
+}
+
+html.eab-embed-launcher .lch-chip:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+html.eab-embed-launcher .lch-chip.is-on {
+  color: var(--text);
+}
+
+html.eab-embed-launcher .lch-chip.is-on .lch-chip-ico {
+  color: var(--accent);
+}
+
+html.eab-embed-launcher .lch-chip .lch-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+html.eab-embed-launcher .lch-chip svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 划词唤起时的引用条：只占一行，点主体落进输入框，点 × 丢掉 */
+html.eab-embed-launcher .lch-quote {
+  max-width: 100%;
+  background: color-mix(in srgb, var(--surface) 86%, transparent);
+}
+
+html.eab-embed-launcher .lch-quote .lch-chip-label {
+  max-width: min(320px, 62vw);
+}
+
+html.eab-embed-launcher .lch-quote .lch-chip-tail {
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  color: var(--muted);
+}
+
+html.eab-embed-launcher .lch-quote .lch-chip-tail:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+/* 小窗不需要主窗口那些装饰性留白 */
+html.eab-embed-launcher .scroll-bottom {
+  bottom: 6px;
+}

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>EAB · 恢复模式</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f7f8f9;
+        --card: #ffffff;
+        --line: rgba(0, 0, 0, 0.08);
+        --title: #0f1115;
+        --text: #4b5158;
+        --muted: #81858c;
+        --accent: #2563eb;
+        --accent-text: #ffffff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #1c1d1f;
+          --card: #232324;
+          --line: rgba(255, 255, 255, 0.14);
+          --title: #f9fafb;
+          --text: #adb2b8;
+          --muted: #81858c;
+          --accent: #3b82f6;
+        }
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        -webkit-app-region: drag;
+      }
+      .card {
+        width: min(520px, calc(100% - 48px));
+        padding: 28px 28px 22px;
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        background: var(--card);
+        -webkit-app-region: no-drag;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 18px;
+        color: var(--muted);
+        font-size: 12px;
+        letter-spacing: .08em;
+      }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+      h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; color: var(--title); }
+      p { margin: 0 0 14px; }
+      .reason {
+        margin: 0 0 18px;
+        padding: 10px 12px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: rgba(127, 127, 127, .06);
+        color: var(--muted);
+        font-size: 12px;
+        word-break: break-all;
+      }
+      .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+      button {
+        appearance: none;
+        padding: 8px 16px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        cursor: pointer;
+        transition: background .15s ease, border-color .15s ease, color .15s ease;
+      }
+      button:hover { background: rgba(127, 127, 127, .1); }
+      button.primary {
+        border-color: transparent;
+        background: var(--accent);
+        color: var(--accent-text);
+      }
+      button.primary:hover { filter: brightness(1.06); }
+      .hint { margin: 16px 0 0; color: var(--muted); font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="brand"><span class="dot"></span>EAB 企业智能体基座</div>
+      <h1>工作台没能恢复</h1>
+      <p>页面连续几次重载都没有起来，EAB 已进入恢复模式。右侧标签页和终端进程都还在，重新加载后会按原状接回去。</p>
+      <p class="reason" id="reason" hidden></p>
+      <div class="actions">
+        <button type="button" class="primary" id="reload">重新加载工作台</button>
+        <button type="button" id="logs">打开日志目录</button>
+        <button type="button" id="quit">退出 EAB</button>
+      </div>
+      <p class="hint">如果反复进入这一页，请先确认 EAB 服务可访问，再把日志目录里的 main.log 发给管理员。</p>
+    </main>
+    <script>
+      const params = new URLSearchParams(location.search)
+      const reason = params.get('reason') || ''
+      const reasonEl = document.getElementById('reason')
+      if (reason) {
+        reasonEl.textContent = '原因：' + reason
+        reasonEl.hidden = false
+      }
+      const host = window.eabDesktop || {}
+      document.getElementById('reload').addEventListener('click', async () => {
+        if (typeof host.recoverWorkspace !== 'function') {
+          location.reload()
+          return
+        }
+        await host.recoverWorkspace().catch(() => {})
+      })
+      document.getElementById('logs').addEventListener('click', () => {
+        host.openLogsDirectory?.()
+      })
+      document.getElementById('quit').addEventListener('click', () => {
+        host.quitApp?.()
+      })
+    </script>
+  </body>
+</html>

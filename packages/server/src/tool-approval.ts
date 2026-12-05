@@ -56,6 +56,14 @@ const HIGH_RISK_WRITE_TOOLS = new Set([
 const APPROVAL_TTL_MS = 5 * 60_000
 const APPROVAL_WAIT_MS = 120_000
 const APPROVAL_POLL_MS = 300
+/**
+ * 一次批准覆盖整轮的批量型工具。
+ * 只放这一类「用户已经看过并同意的那批文件操作」：审批卡上是具体文件名，
+ * 而同轮后续调用仍然是同一个工具、同一批对象，再点一次没有新的知情价值。
+ * 终端命令不在此列——一条危险命令被批准，不代表下一条也该放行。
+ */
+const BATCH_APPROVAL_TOOLS = new Set(['workspace.delete'])
+const BATCH_APPROVAL_WINDOW_MS = 10 * 60_000
 
 export interface ToolRiskInput {
   readonly id: string
@@ -172,66 +180,37 @@ export function approvalAction(toolId: string): string {
   return `tool:${toolId}`
 }
 
-const SAFE_TERMINAL_HEADS = new Set([
-  'echo', 'write-output', 'write-host', 'get-childitem', 'gci', 'dir', 'ls',
-  'get-location', 'pwd', 'cd', 'set-location', 'sl',
-  'get-content', 'gc', 'cat', 'type', 'get-item', 'gi', 'test-path',
-  'get-command', 'where', 'where.exe', 'get-process', 'ps', 'tasklist',
-  'get-service', 'get-date', 'get-help', 'help', 'get-history', 'history',
-  'get-alias', 'whoami', 'hostname', 'ipconfig', 'netstat',
-  'select-string', 'findstr', 'measure-object', 'sort-object', 'select-object',
-  'format-table', 'format-list', 'out-string',
-])
-
-const DANGEROUS_TERMINAL_PATTERN = /(?:^|[\s;|&(])(remove-item|ri|rm|del|erase|rmdir|rd|format|diskpart|shutdown|restart-computer|stop-computer|stop-process|kill|taskkill|set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|set-itemproperty|reg\s+(?:add|delete|import)|sc(?:\.exe)?\s+(?:create|config|delete|start|stop)|start-process|invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget|bitsadmin|certutil|net\s+(?:user|localgroup|share|start|stop)|netsh|wmic|schtasks|takeown|icacls|bcdedit|vssadmin|fsutil|winget|choco|scoop|apt|brew|docker\s+(?:run|rm|rmi|stop|kill|exec|compose|build|push|pull|system|volume|network)|kubectl\s+(?:apply|create|delete|edit|patch|scale|set|rollout|exec|run)|ssh|scp|sftp|rsync|sudo|runas|powershell|pwsh|cmd(?:\.exe)?|bash|wsl|iex|invoke-expression)\b/i
-
 /**
- * 终端命令“按需确认”的风险判断。
- * 只放行明确的只读命令；未知命令、组合脚本、重定向、网络下载、安装/删除/改文件、
- * 启停进程和结束会话都按风险处理。宁可多问一次，也不把未知命令自动放行。
+ * 终端命令“按需确认”的风险判断（黑名单制）。
+ *
+ * 口径和豆包一致：日常命令直接跑，只有真正会毁数据、改系统或把下载内容当代码执行的
+ * 命令才先问一句。以前的实现是“白名单放行”，本机工具（pdftoppm、7za、ffmpeg…）
+ * 全是未知命令，导致每条命令都弹审批，等于把执行器做成了审批器。
+ *
+ * 拦什么：删/清空、格式化与分区、关机重启、结束进程、注册表/服务/计划任务/权限、
+ * 系统级安装、下载即执行、提权。
+ * 放什么：读写文件、转换格式、解压、构建、跑脚本、联网查询、装项目依赖。
  */
+const DANGEROUS_TERMINAL_PATTERN =
+  /(?:^|[\s;&|()])(?:remove-item|ri|rm|del|erase|rmdir|rd|clear-content|clc|format|diskpart|vssadmin|bcdedit|fsutil|chkdsk|shutdown|restart-computer|stop-computer|logoff|taskkill|stop-process|kill|icacls|takeown|schtasks|netsh|msiexec|sudo|runas|iex|invoke-expression|reg\s+(?:add|delete|import|load|restore)|set-itemproperty|new-itemproperty)(?:\.exe)?(?![=\w-])/i
+/** `sc` 只在建/改/删服务时算危险，`sc query` 这类查询放行。 */
+const DANGEROUS_SERVICE_PATTERN = /\bsc(?:\.exe)?\s+(?:create|config|delete|start|stop|failure|sidtype)\b/i
+/** 下载完直接丢给解释器执行，等于把外部代码跑在本机。 */
+const DANGEROUS_PIPE_EXEC_PATTERN = /\|\s*(?:iex|invoke-expression|powershell|pwsh|cmd|bash|sh|zsh|node|python|python3)\b/i
+/** 系统级安装/卸载（项目依赖不在此列，npm/pnpm 装包照常执行）。 */
+const DANGEROUS_INSTALL_PATTERN =
+  /\b(?:winget\s+(?:install|uninstall|upgrade|remove)|choco(?:latey)?\s+(?:install|uninstall|upgrade)|scoop\s+(?:install|uninstall|update))\b/i
+const DANGEROUS_DOWNLOAD_PATTERN = /\b(?:certutil\b[^|;]*-urlcache|bitsadmin\b[^|;]*\/transfer)\b/i
+
 export function terminalCommandIsRisky(command: string): boolean {
   const raw = String(command || '').trim()
-  if (!raw) return true
-  if (/[>`]/.test(raw)) return true
-  if (/\$\(|`/.test(raw)) return true
+  // 空命令交给终端自己报错，不值得为它弹一次审批。
+  if (!raw) return false
   if (DANGEROUS_TERMINAL_PATTERN.test(raw)) return true
-
-  const segments = raw
-    .split(/(?:&&|\|\||[;|\n])/)
-    .map((segment) => segment.trim())
-    .filter(Boolean)
-  if (segments.length === 0) return true
-
-  for (const segment of segments) {
-    const tokens = segment.split(/\s+/)
-    const head = (tokens[0] || '').toLowerCase().replace(/^['"]|['"]$/g, '')
-    if (!head || head.startsWith('&') || head.startsWith('$')) return true
-    if (SAFE_TERMINAL_HEADS.has(head)) continue
-
-    if (head === 'git') {
-      const sub = (tokens[1] || '').toLowerCase()
-      if (['status', 'log', 'diff', 'branch', 'remote', 'show', 'rev-parse', 'version'].includes(sub)) continue
-      return true
-    }
-    if (['node', 'python', 'python3', 'npm', 'pnpm', 'yarn'].includes(head)) {
-      const versionOnly = tokens.slice(1).every((token) => ['-v', '-V', '--version'].includes(token))
-      if (versionOnly) continue
-      return true
-    }
-    if (head === 'docker') {
-      const sub = (tokens[1] || '').toLowerCase()
-      if (['ps', 'images', 'version', 'info', 'logs'].includes(sub)) continue
-      return true
-    }
-    if (head === 'kubectl') {
-      const sub = (tokens[1] || '').toLowerCase()
-      if (['get', 'describe', 'version', 'config'].includes(sub)) continue
-      return true
-    }
-    if (/^git\.exe$|^node\.exe$|^python\.exe$/.test(head)) return true
-    return true
-  }
+  if (DANGEROUS_SERVICE_PATTERN.test(raw)) return true
+  if (DANGEROUS_PIPE_EXEC_PATTERN.test(raw)) return true
+  if (DANGEROUS_INSTALL_PATTERN.test(raw)) return true
+  if (DANGEROUS_DOWNLOAD_PATTERN.test(raw)) return true
   return false
 }
 
@@ -245,13 +224,12 @@ export function terminalActionNeedsApproval(
   if (!['run', 'exec', 'send', 'input', 'close', 'restart'].includes(normalized)) return false
   if (mode === 'allow') return false
   if (mode === 'always') return true
-  // 按需确认：写命令按命令风险判断；向已批准的交互程序输入不再重复打扰，
-  // 但输入内容本身是删改文件/联网/装软件/结束进程时就地拦截；
+  // 按需确认：命令和交互输入都只看内容风险，日常操作不再逐次打扰；
   // 关闭/重启会结束当前 PTY 和正在跑的任务，仍按风险动作询问。
   if (normalized === 'send' || normalized === 'input') {
     const text = String(args.text ?? args.input ?? args.data ?? '').trim()
     if (!text) return false
-    return /[>`]|(?:^|[^\\])\$(?:\(|env:)|`/.test(text) || DANGEROUS_TERMINAL_PATTERN.test(text)
+    return terminalCommandIsRisky(text)
   }
   if (normalized === 'close' || normalized === 'restart') return true
   const command = String(args.command ?? args.text ?? args.data ?? args.input ?? '').trim()
@@ -383,6 +361,33 @@ function findApproval(
        FROM approvals
       WHERE id = ? AND company_id = ? AND requester_user_id = ? AND action = ? AND resource_id = ?`,
   ).get(approvalId, subject.companyId, subject.userId, action, argsHash) as ApprovalRow | undefined
+}
+
+/**
+ * 本轮内是否已经有一张同工具的批文被核销过。
+ * runId 从创建审批单时的 payload 里取，和 listPendingToolApprovalsForSession 用的是同一套匹配方式。
+ */
+function findApprovalInTurn(
+  db: Db,
+  subject: ToolApprovalSubject,
+  action: string,
+  runId: string,
+  now: number,
+): string | undefined {
+  const row = db.prepare(
+    `SELECT id FROM approvals
+      WHERE company_id = ? AND requester_user_id = ? AND action = ?
+        AND status = 'approved' AND used_at IS NOT NULL AND used_at > ?
+        AND payload_json LIKE ?
+      ORDER BY used_at DESC LIMIT 1`,
+  ).get(
+    subject.companyId,
+    subject.userId,
+    action,
+    now - BATCH_APPROVAL_WINDOW_MS,
+    `%"runId":"${runId}"%`,
+  ) as { id: string } | undefined
+  return row?.id
 }
 
 function createPending(
@@ -592,6 +597,20 @@ export async function ensureToolApproval(
       details: { approvalId: options.approvalId, toolId: tool.id, risk },
       hint: '重新发起一次调用生成新的审批待办，不要复用旧 approvalId。',
     })
+  }
+
+  // 同一轮里用户已经批准过这个工具：后续同类动作用同一份批文放行。
+  // 不这么做的话，一次「清理 17 张截图」要点 17 次允许——每个文件的参数哈希都不同，
+  // 每张审批单只能核销一次，于是变成一文件一卡片。这里把范围严格锁在
+  // 「同工具 + 同 runId + 批准后 10 分钟内」，跨轮、跨会话绝不继承。
+  if (BATCH_APPROVAL_TOOLS.has(tool.id) && options.runId) {
+    const covered = findApprovalInTurn(db, subject, action, options.runId, now)
+    if (covered) {
+      audit(db, subject, 'tool.approval.batch_allowed', 'allow', {
+        toolId: tool.id, risk, approvalId: covered, runId: options.runId,
+      }, options.traceId, options.channel)
+      return
+    }
   }
 
   const requestBase = {

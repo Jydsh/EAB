@@ -925,7 +925,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
   app.post<{ Body: { account?: string; password?: string } }>(
     '/api/auth/login',
     async (req, reply) => {
-      const payload = readSecurePayload<{ account?: unknown; password?: unknown }>(req)
+      const payload = await readSecurePayload<{ account?: unknown; password?: unknown }>(req)
       const account = String(payload.account ?? '').trim()
       const password = String(payload.password ?? '')
       if (!account || !password) {
@@ -1607,7 +1607,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
   }>('/api/me/contact', async (req) => {
     const userId = readSessionUserId(deps.db, req)
     if (!userId) throw new EabError(EC.AUTH_REQUIRED, '未登录')
-    const payload = readSecurePayload<{
+    const payload = await readSecurePayload<{
       phone?: unknown
       email?: unknown
       nationalId?: unknown
@@ -1768,7 +1768,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
     async (req, reply) => {
       const userId = readSessionUserId(deps.db, req)
       if (!userId) throw new EabError(EC.AUTH_REQUIRED, '未登录')
-      const payload = readSecurePayload<{ oldPassword?: unknown; newPassword?: unknown }>(req)
+      const payload = await readSecurePayload<{ oldPassword?: unknown; newPassword?: unknown }>(req)
       const oldPassword = String(payload.oldPassword ?? '')
       const newPassword = String(payload.newPassword ?? '')
       if (newPassword.length < 8) throw new EabError(EC.VALIDATION, '新密码至少 8 位')

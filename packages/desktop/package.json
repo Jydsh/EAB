@@ -1,6 +1,6 @@
 {
   "name": "@eab/desktop",
-  "version": "2026.12.04.01",
+  "version": "2026.12.05",
   "private": true,
   "type": "module",
   "description": "EAB 桌面宿主：原生 Chromium 网页标签，不再使用 JPEG 投屏",
@@ -18,6 +18,10 @@
     "rcedit": "^5.0.2"
   },
   "dependencies": {
-    "node-pty": "1.1.0"
+    "koffi": "^3.4.0",
+    "node-pty": "1.1.0",
+    "sherpa-onnx-node": "1.13.8",
+    "tar-stream": "^3.3.0",
+    "unbzip2-stream": "^1.4.3"
   }
 }

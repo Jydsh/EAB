@@ -382,12 +382,13 @@ export function startModelHealthMonitor(
       if (!lead.ran || !lead.value) return
       const result = lead.value
       if (result.failed.length > 0) {
+        // 终端只留一行摘要；完整清单按 info 落盘，避免启动窗口被模型名铺满。
         console.warn(
-          `[eab] 模型健康检查：${result.failed.length}/${result.checked} 个插件模型暂时不可用：` +
-            result.failed.map((model) => model.name).join('、'),
+          `[eab] 模型健康检查：${result.failed.length}/${result.checked} 个插件模型暂时不可用（明细见日志）`,
         )
+        console.info(`[eab] 模型不可用清单：${result.failed.map((model) => model.name).join('、')}`)
       } else {
-        console.log(`[eab] 模型健康检查：${result.checked} 个插件模型均可用`)
+        console.info(`[eab] 模型健康检查：${result.checked} 个插件模型均可用`)
       }
     } finally {
       running = false

@@ -20,6 +20,17 @@ import {
 } from '../tool-approval.js'
 import { ok } from '../http.js'
 import { resolveActor, actorFor, findActivePerson, type RequestActor } from '../session.js'
+import { createEmployeeSession, sessionCookieHeader } from '../employee-session.js'
+import {
+  RELAY_TICKET_TTL_MS,
+  claimRelayTicket,
+  formatRelayCode,
+  inspectRelayTicket,
+  issueRelayTicket,
+  relayEndpoint,
+  relayEntryUrl,
+  relayQrDataUrl,
+} from '../chat-relay.js'
 import { notifyDingTalkClarifyFromWeb } from '../dingtalk-clarify-sync.js'
 import {
   CONVERSATION_READ_TOOL_NAME,
@@ -86,6 +97,14 @@ import { classifyRuntimeError } from '../error-classifier.js'
 import { endSpan, finishTrace, startSpan, startTrace } from '../runtime-trace.js'
 import { breakerKey, runtimeBreaker } from '../breaker-registry.js'
 import { parseChatDocument } from '../chat-attachment-document.js'
+import {
+  buildSessionJson,
+  buildSessionMarkdown,
+  contentDisposition,
+  exportFileName,
+  type ExportMessageRow,
+  type ExportSessionRow,
+} from '../chat-export.js'
 import { ocrImageWithModel } from '../kb-ocr.js'
 import {
   BATCH_ANALYZE_TOOL_NAME,
@@ -212,7 +231,7 @@ import {
   type ModelPrice,
 } from '../usage-cost.js'
 import { createChatCapacity, type ChatSlot } from '../chat-capacity.js'
-import { acquireCoordinationLock, coordinationShared, type CoordinationLease } from '../backends/coordination.js'
+import { acquireCoordinationLock, coordinationShared, forceReleaseCoordinationLock, type CoordinationLease } from '../backends/coordination.js'
 import type { ChatStore } from '../chat-store.js'
 import { chatWriteStoreOf } from '../chat-write.js'
 import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
@@ -312,6 +331,30 @@ export async function acquireTurn(sessionId: string): Promise<string> {
     activeTurns.set(sessionId, { token, heldAt: Date.now(), waiters: [] })
   }
   return token
+}
+
+/**
+ * 强制释放某个会话的回合锁。只给「服务重启后恢复中断回合」用：
+ * 上一个进程是被杀掉的，它留下的租约不会自己释放，恢复要等满 120s TTL 才开跑，
+ * 用户会先对着空白的「处理中」卡片干等两分钟。
+ */
+export async function forceReleaseTurnLock(sessionId: string): Promise<boolean> {
+  const entry = activeTurns.get(sessionId)
+  if (entry) {
+    activeTurns.delete(sessionId)
+    entry.waiters.forEach((wake) => wake())
+  }
+  const shared = sharedTurnLeases.get(sessionId)
+  if (shared) {
+    sharedTurnLeases.delete(sessionId)
+    try {
+      shared.lease.release()
+    } catch {
+      // 释放失败不影响后面的强制删除。
+    }
+  }
+  if (!coordinationShared()) return true
+  return forceReleaseCoordinationLock(`chat-turn:${sessionId}`)
 }
 
 export function releaseTurn(sessionId: string, token: string): void {
@@ -1315,6 +1358,27 @@ function compileSystemPrompt(opts: {
     activePageId: string
     tabs: readonly { pageId: string; title: string; url: string }[]
   } | null
+  /** 桌面端上报的本机内置工具（ffmpeg / 7-Zip / Poppler 这类）；为空表示这台机器没有。 */
+  localTools?: readonly {
+    id: string
+    name: string
+    summary?: string
+    version?: string
+    path: string
+    origin?: string
+    usage?: readonly string[]
+    companions?: readonly { name: string; role?: string }[]
+  }[]
+  /** 桌面端上报的已装能力包（设置 → 本地能力里装的）；为空表示这台机器没装。 */
+  localCapabilities?: readonly {
+    id: string
+    name: string
+    version?: string
+    publisher?: string
+    description?: string
+    present?: boolean
+    permissions?: { fs?: readonly string[]; net?: readonly string[]; allowChildren?: boolean }
+  }[]
   /** 用途路由 router.intent 的判定结果提示；未配置判定模型时为空 */
   intentHint?: string
   /**
@@ -1338,9 +1402,24 @@ function compileSystemPrompt(opts: {
   /** 当前对话渠道；决定图表能力清单与钉钉原生渲染约束，默认网页。 */
   channel?: ChartChannel
 }): CompiledPrompt {
-  const { actor, chatTools, memories, memoryProfile = '', memoryHits = [], memoryCrossSession = false, sessionSummary = '', conversationReferences = [], userQuestion, kbMode, hits, hasAttachments, hasBatchAttachments = false, pluginPrompts = [], skillPrompts = [], spaceLabel, spaceKind, projectInstructions = '', projectCloudRefs = [], projectDeviceLinked = false, projectMode = 'chat', workTaskContext = '', desktopBrowserTabs = null, intentHint = '', activeFile, teamRoster = '', agentCapabilities = '', remoteAgents = '', availableModels = [], currentModelId = null, channel = 'web' } = opts
+  const { actor, chatTools, memories, memoryProfile = '', memoryHits = [], memoryCrossSession = false, sessionSummary = '', conversationReferences = [], userQuestion, kbMode, hits, hasAttachments, hasBatchAttachments = false, pluginPrompts = [], skillPrompts = [], spaceLabel, spaceKind, projectInstructions = '', projectCloudRefs = [], projectDeviceLinked = false, projectMode = 'chat', workTaskContext = '', desktopBrowserTabs = null, localTools = [], localCapabilities = [], intentHint = '', activeFile, teamRoster = '', agentCapabilities = '', remoteAgents = '', availableModels = [], currentModelId = null, channel = 'web' } = opts
   // 这一轮是不是在要实时数据/需要核实的结论。命中时记忆与摘要都要降级为“只作线索”。
   const dataTurn = wantsBusinessDataAnswer(String(userQuestion || ''))
+  /**
+   * 本轮是否带上了本机磁盘工具（fs.*）：只有 EAB 桌面端派发的回合才有。
+   * 空间规则必须跟着变——否则会出现「工具在手、提示词却说只许项目目录」的自相矛盾，
+   * 模型于是回“我无法访问你电脑桌面”，而其实 fs_search 就在它的工具列表里。
+   */
+  const hasMachineTools = chatTools.some((tool) => /^fs[._]/.test(tool.function.name))
+  const machineRule = hasMachineTools
+    ? [
+        '【本机磁盘｜已授权，直接用】用户这台电脑就是 EAB 桌面端所在的物理机，所有固定盘都可以用 fs_* 工具访问，不需要先建项目、也不需要用户手动搜：',
+        '· fs_search：按文件名搜（不传 path 就是全盘搜），可传 path 限定目录、ext 限定扩展名、timeBudgetMs 提高扫描预算；结果带绝对路径、大小、修改时间。query 只放关键词（如 `*.txt`、`报告`），用户说“桌面 / 下载 / D 盘”时把那个目录放 path，不要把整句话当关键词。',
+        '· fs_mkdir / fs_copy / fs_move：建目录、复制、移动或重命名文件；系统目录（Windows、Program Files、ProgramData、AppData、回收站）会被拒绝。',
+        '用户说「这台电脑 / 我的电脑 / 我电脑上 / 桌面 / D 盘 / 下载文件夹」时，指的就是这台机器：先 fs_search 搜，再按结果回答有哪些、在哪。',
+        '禁止回答“我无法访问你的电脑文件系统”“权限仅限于当前项目目录”——这是没有 fs_* 工具时的旧说法。搜空了就说“在 X 范围里没搜到”，并说明搜了哪些盘/目录。',
+      ].join('\n')
+    : ''
   const nowLabel = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai',
     year: 'numeric',
@@ -1357,17 +1436,80 @@ function compileSystemPrompt(opts: {
         ...desktopBrowserTabs.tabs.slice(0, 8).map((tab, index) =>
           `${index + 1}. ${tab.pageId === desktopBrowserTabs.activePageId ? '[当前] ' : ''}${tab.title || '未命名页面'} — ${tab.url}`,
         ),
-        '用户说“这个网页 / 当前页面 / 右侧标签 / 帮我看看这个网站 / 点这个按钮”时，指的就是这里；先用 browser 工具 action=list 或 action=snapshot（不传 pageId）读取当前标签正文和元素，再操作。不要用 web.fetch 抓同一网址代替，也不要反问用户网址。',
+        '这些是用户自己的标签页，Agent 只能看到标题和网址：browser 工具跑在独立的无登录态分区里，list / snapshot 读到的是 Agent 自己开的标签，用户标签既不在列表里也不能被点击或输入。',
+        '用户说“这个网页 / 当前页面 / 右侧标签 / 帮我看看这个网站”时，先用 browser 工具 action=open 以匿名身份打开同一个网址再读正文；不要用 web.fetch 抓同一网址代替，也不要反问用户网址。',
+        '需要登录态的页面（后台、内网系统、带账号的站点）Agent 打不开内容，直接说明“这个页面要你的登录态，我这边是隔离标签，请你自己在标签里操作或把内容贴给我”，不要假装读过，也不要让用户交出账号密码。',
       ].join('\n')
+    : ''
+  /**
+   * 本机内置工具（随安装包自带，装完就能用）。
+   * 这一段存在的唯一目的：让模型知道「这台电脑上已经有什么、在哪、怎么用」。
+   * 不说它就出两种状况——模型绕去服务端视频分析（要先上传），或者直接回
+   * 「我处理不了你本机的文件」，而工具其实就在它手里。
+   * 用户通常只说想要的效果、不报工具名，所以这里必须给到命令范式与「自己决定」的规则。
+   */
+  const hasTerminalTool = chatTools.some((tool) => tool.function.name === 'terminal')
+  const localToolsBlock = localTools.length > 0
+    ? [
+        '【本机已内置工具｜直接用，不用装也不用传】用户这台电脑（EAB 桌面端所在的机器）随客户端带了下面这些命令行工具，已经在 PATH 里，用 terminal 工具 action=run 直接调用，读写都在这台电脑上：',
+        ...localTools.slice(0, 6).map((tool) => {
+          const head = `· ${tool.name}（${tool.id}${tool.version ? ` ${tool.version}` : ''}）— ${tool.summary || '命令行工具'}；路径 ${tool.path}`
+          const companions = (tool.companions?.length ?? 0) > 1
+            ? `　同目录还有：${(tool.companions ?? []).map((item) => `${item.name}（${item.role || '可执行'}）`).join('、')}`
+            : ''
+          const usage = (tool.usage ?? []).slice(0, 3).map((line) => `　${line}`)
+          return [head, companions, ...usage].filter(Boolean).join('\n')
+        }),
+        '【怎么用：用户只说效果，命令由你定】',
+        '- 用户一般不会报工具名和参数，只会说想要的结果：“把这段视频切成几张图”“把这个压缩包解开”“这个 PDF 转成图片发我”“这 PDF 里写了什么”。你要自己判断用哪个工具、自己拼参数、自己跑完，最后只给结果：产物在哪、是什么，必要时一句话说做了啥。',
+        '- 不要反问“你想用什么命令”，不要贴一堆命令让用户自己敲，也不要说“请先上传文件”。terminal 就在你手上。',
+        '- 参数记不准就先跑帮助自己确认（`7za -h`、`pdftoppm -h`、`pdfinfo -h`、`ffmpeg -hide_banner -h`），再正式执行；不要让用户去查。',
+        '- 用户给的路径原样用，含空格必须加引号。输出路径一律写完整的绝对路径（形如 "D:\\目录\\页"），不要只写相对文件名——终端的当前目录不是源文件所在目录，只写相对名会把产物丢到别处。',
+        '- 产物默认落在源文件同目录，用户指定了目录就写到那；除用户明确要求，不要覆盖原文件。',
+        '- 报错就自己读报错改参数重试，两三次还不行再说清卡在哪一步，不要把活推回给用户。',
+        '- 图片、抽帧、截图这类产物跑完直接给结果；不要用服务端 video 分析工具顶替本机转码（那条路要上传、还更慢）。',
+        '- 产物是图片时，回答里单独用一行 Markdown 图片语法把它显示出来：`![说明](D:\\完整\\路径.png)`。桌面端会读本机文件、在消息里直接出图；只写“已生成在某某目录”用户还得自己去找。一次多张就每张一行。',
+        hasTerminalTool ? '' : '（本轮没有终端工具：宁可让用户在右侧终端里执行，也不要假装已经跑过。）',
+      ].filter(Boolean).join('\n')
+    : ''
+  /**
+   * 本机已装能力包（设置 → 本地能力）。
+   * 和内置工具分开写：内置工具是“随包自带的命令”，走 terminal；能力包是“后装的扩展”，
+   * 走 capability_run，各自有各自的调用方式，混在一起模型会拿错入口。
+   */
+  const usableCapabilities = localCapabilities.filter((item) => item.present !== false)
+  const capabilitiesBlock = usableCapabilities.length > 0
+    ? [
+        '【本机已装能力包｜直接调，不用再装】用户这台电脑（EAB 桌面端所在的机器）在「设置 → 本地能力」里装了下面这些签名过的扩展，用 capability_run 工具调用（action=run，id 用下面的 id，args 按包需要的顺序传）：',
+        ...usableCapabilities.slice(0, 12).map((item) => {
+          const head = `· ${item.name}（id: ${item.id}${item.version ? `，${item.version}` : ''}${item.publisher ? `，${item.publisher}` : ''}）`
+          const desc = item.description ? `　${item.description}` : ''
+          const perms: string[] = []
+          if (item.permissions?.fs?.length) perms.push(`可读写：${item.permissions.fs.slice(0, 4).join('、')}`)
+          if (item.permissions?.net?.length) perms.push(`联网：${item.permissions.net.slice(0, 4).join('、')}`)
+          return [head, desc, perms.length ? `　权限：${perms.join('；')}` : ''].filter(Boolean).join('\n')
+        }),
+        '- 上面已经列出来的 id 直接拿去用，不要再 list 一遍；只有清单里没有、或用户说得含糊时才 action=list 确认。id 记不准就用 list 的结果，不要自己编。',
+        '- 用户只说“跑一下 / 试试 / 我要看产物”而没给参数时，直接 action=run 不带 args 先跑一次默认流程（很多包自带演示输入）；它报缺参数再按报错问用户要，别一上来就追着要路径。',
+        '- 上面这些包是用户亲手装好、专门给这台机器用的：它能干的活就交给它，不要用 terminal 去执行包里的可执行文件，也不要用内置工具做一遍再声称是能力包的产物。',
+        '- 能力包跑在桌面端沙箱里，工作目录是它自己的 .work；产物路径要写绝对路径。产出的图片、视频都是内容，必须在正文里单列一行给出完整路径（图片写 `D:\\…\\frame-01.png`，视频写 `D:\\…\\demo.mp4`，Markdown 图片语法也可以）：桌面端会把它们直接内联预览，不要只说“已生成”“请看文件”。',
+        '- 上面没有能干活的那类包时，直说这台机器没装对应能力包、去「设置 → 本地能力」装，不要拿别的工具冒充。',
+        usableCapabilities.length > 12 ? `（只列了前 12 个；完整清单用 capability_run action=list 取。）` : '',
+      ].filter(Boolean).join('\n')
     : ''
   const spaceRule =
     spaceKind === 'cloud'
       ? [
-          `当前文件空间：${spaceLabel || '云空间'}。云空间是默认空间，用户没有单独选择也可以使用；本轮只允许使用云空间工具（workspace_ 开头），不存在本地空间工具。`,
+          hasMachineTools
+            ? `当前文件空间：${spaceLabel || '云空间'}。云空间文件用 workspace_* 工具读写；本机磁盘用 fs_* 工具读写，两套互不影响。`
+            : `当前文件空间：${spaceLabel || '云空间'}。云空间是默认空间，用户没有单独选择也可以使用；本轮只允许使用云空间工具（workspace_ 开头），不存在本地空间工具。`,
           '不要把历史对话或其他会话里出现的本地目录、本地文件当成云空间文件；回答里提到当前空间时统一说「云空间」。',
-          '用户要操作本地磁盘文件时，说明网页端没有本地文件能力，请把文件上传到对话或保存到云空间，不要假装已经读取了本地文件。',
-          '不要尝试通过 tool_search 或插件寻找访问本地磁盘的工具。',
+          hasMachineTools
+            ? '用户要看本机文件时直接按下面的【本机磁盘】规则用 fs_* 搜；不要说“网页端没有本地文件能力”。'
+            : '用户要操作本地磁盘文件时，说明网页端没有本地文件能力，请把文件上传到对话或保存到云空间，不要假装已经读取了本地文件。',
+          hasMachineTools ? '' : '不要尝试通过 tool_search 或插件寻找访问本地磁盘的工具。',
           '所有文件路径都相对于云空间根目录；不要输出、猜测或编造本地绝对路径。',
+          machineRule,
         ].join('\n')
       : spaceKind === 'local'
         ? [
@@ -1375,12 +1517,17 @@ function compileSystemPrompt(opts: {
             projectDeviceLinked
               ? '这个项目目录在用户安装 EAB 桌面端的电脑上；文件操作由桌面文件桥在你的工具调用时转发到那台电脑执行，失败时提示用户保持桌面端在线。'
               : '',
-            '本轮只允许使用本地项目工具：project_list / project_read / project_search / project_write / project_edit；不要调用 workspace_* 或 office_*，它们属于云空间。',
+            hasMachineTools
+              ? '项目目录内的文件用 project_list / project_read / project_search / project_write / project_edit；项目目录之外的本机文件用 fs_* 工具（见下方【本机磁盘】）。不要调用 workspace_* 或 office_*，它们属于云空间。'
+              : '本轮只允许使用本地项目工具：project_list / project_read / project_search / project_write / project_edit；不要调用 workspace_* 或 office_*，它们属于云空间。',
             '所有 path 都相对于项目根目录，例如 `src/index.ts`；不要输出、猜测或编造项目根目录的绝对路径，用户不需要看到它。',
             '先 project_list / project_search 了解结构，再 project_read 读原文，最后才 project_write 或 project_edit；改代码要保留原有风格，不要整篇重写无关内容。',
             '写文件前先确认目标路径；创建新文件可以直接 project_write，它会自动建父目录。不要删除用户文件，除非用户明确要求。',
             '敏感文件（.env、私钥、云厂商凭据）默认不可读写；遇到拒绝时如实说明，不要绕过。',
-            '当前项目目录在桌面端电脑上时不提供命令执行工具；需要装依赖、构建、测试或运行脚本时，请让用户在桌面终端里手动执行。',
+            hasTerminalTool
+              ? '项目目录之外的本机文件（含用户直接在对话里给出的本机路径）用 fs_* 或 terminal 工具在这台电脑上直接读写；需要转码、解压、转换格式时用 terminal 跑本机工具，不要推给用户手动敲。'
+              : '当前不提供命令执行工具；需要装依赖、构建、测试或运行脚本时，请让用户在桌面终端里手动执行。',
+            machineRule,
             projectInstructions
               ? `【项目指令｜本项目的长期规则，优先遵守】\n${projectInstructions.slice(0, 8000)}`
               : '',
@@ -1392,9 +1539,11 @@ function compileSystemPrompt(opts: {
               : '',
           ].filter(Boolean).join('\n')
         : spaceKind === 'none'
-          ? '当前未选择文件空间：本轮没有任何文件读写工具，云空间和本地磁盘都不能操作；用户要读写文件时，请先让他选择云空间（可直接使用）或进入一个本地项目。'
+          ? hasMachineTools
+            ? ['当前未选择文件空间：云空间和项目目录都不能读写；但本机磁盘可以用 fs_* 工具。', machineRule].join('\n')
+            : '当前未选择文件空间：本轮没有任何文件读写工具，云空间和本地磁盘都不能操作；用户要读写文件时，请先让他选择云空间（可直接使用）或进入一个本地项目。'
           : spaceLabel
-            ? `当前文件空间：${spaceLabel}。本轮只使用云空间文件工具；不要引用本地目录、本地文件或历史会话里的文件；所有文件路径都相对于云空间根目录，不要输出、猜测或编造本地绝对路径。`
+            ? `当前文件空间：${spaceLabel}。本轮只使用云空间文件工具；不要引用本地目录、本地文件或历史会话里的文件；所有文件路径都相对于云空间根目录，不要输出、猜测或编造本地绝对路径。${machineRule ? `\n${machineRule}` : ''}`
             : ''
   const canSearchKb = chatTools.some((tool) => tool.function.name === 'kb_search')
   const effectiveKbMode: KnowledgePromptMode =
@@ -1444,6 +1593,8 @@ function compileSystemPrompt(opts: {
       : '回答要简洁、可执行。涉及公司制度、流程、资料时，只能依据本轮提供的知识库片段，不要编造或拿通用知识冒充公司制度；片段不足就直说“现有资料里没有”。',
     spaceRule,
     desktopBrowserBlock,
+    localToolsBlock,
+    capabilitiesBlock,
     chatTools.some((tool) => tool.function.name === 'agent_spawn') ? agentCapabilities : '',
     chatTools.some((tool) => tool.function.name === 'a2a_delegate') ? remoteAgents : '',
     teamRoster,
@@ -1602,14 +1753,39 @@ function compileSystemPrompt(opts: {
   // 非数据回合也要知道“现在有哪些图表”；数据回合由 dataTurnRules 给完整清单与写法。
   const chartCapabilityBlock = dataTurn ? '' : chartCatalogSummary(channel)
 
+  // 装配按索引取块，索引必须跟上面 promptBlocks 的顺序严格对齐；插入/删除块时这三行要一起改。
+  // identity 0-4；task 6 回答风格、7 文件空间、16 右侧文件、17 意图提示；tools 5 模型切换、
+  // 18 工具清单、19-34 工具级规则、35-37 插件与技能说明；execution 8-12 桌面与能力、13 团队、14-15 多 Agent 与计划。
   const promptSections: PromptSection[] = [
     promptSection('identity', promptBlocks.slice(0, 5)),
     // 本轮口径与上下文：回答风格、文件空间、右侧文件、意图提示、附件说明。
-    promptSection('task', [promptBlocks[6], promptBlocks[7], promptBlocks[13], promptBlocks[14], attachmentBlock, chartCapabilityBlock]),
+    promptSection('task', [
+      promptBlocks[6],
+      promptBlocks[7],
+      promptBlocks[16],
+      promptBlocks[17],
+      attachmentBlock,
+      chartCapabilityBlock,
+    ]),
     // 模型切换、工具清单、工具级规则、插件/技能说明，以及数据回合规则。
-    promptSection('tools', [promptBlocks[5], ...promptBlocks.slice(16, 35), employeePiiRuleBlock, dataTurnBlock]),
+    promptSection('tools', [
+      promptBlocks[5],
+      promptBlocks[18],
+      ...promptBlocks.slice(19, 38),
+      employeePiiRuleBlock,
+      dataTurnBlock,
+    ]),
     // 多 Agent、团队岗位、右侧浏览器与能力清单。
-    promptSection('execution', [promptBlocks[8], promptBlocks[9], promptBlocks[10], promptBlocks[11], promptBlocks[12]]),
+    promptSection('execution', [
+      promptBlocks[8],
+      promptBlocks[9],
+      promptBlocks[10],
+      promptBlocks[11],
+      promptBlocks[12],
+      promptBlocks[13],
+      promptBlocks[14],
+      promptBlocks[15],
+    ]),
     // 结构化画像、长期记忆、会话摘要、历史片段、引用对话与知识库。
     promptSection('memory', [
       profileBlock,
@@ -1873,7 +2049,9 @@ const MAX_ATTACHMENT_INPUT_CHARS = 5_000_000
 const MAX_ATTACHMENT_DATA_URL = 14_000_000
 /** 消息里的图片要送进视觉模型，超过 10 MB 的图片不再自动内联。 */
 const MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024
-const MAX_CHAT_ATTACHMENTS = 4
+// 附件本身已改成「先落工作区、消息只带文件 ID」，单条消息的体积与张数无关；
+// 这里只保留一个防滥用的宽松上限，真撞到会明确报错，不再静默截断。
+const MAX_CHAT_ATTACHMENTS = 40
 const CHAT_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i
 
 /** 会话级常驻引用只保存稳定标识；正文和临时文件仍然由消息附件通道处理。 */
@@ -2228,7 +2406,7 @@ function enrichAttachmentMetaStates(meta: unknown, states: Map<string, Workspace
  * 没有 workspaceFileId 时保持旧协议（文本/dataUrl 直接随消息上传）。
  */
 
-async function resolveChatAttachments(
+export async function resolveChatAttachments(
   deps: ServerDeps,
   actor: RequestActor,
   rawAttachments: readonly unknown[],
@@ -2250,7 +2428,10 @@ async function resolveChatAttachments(
         return parsed.text
       }
     : undefined
-  for (const raw of rawAttachments.slice(0, MAX_CHAT_ATTACHMENTS)) {
+  if (rawAttachments.length > MAX_CHAT_ATTACHMENTS) {
+    throw new EabError(EC.VALIDATION, `单条消息最多 ${MAX_CHAT_ATTACHMENTS} 个附件`)
+  }
+  for (const raw of rawAttachments) {
     if (!raw || typeof raw !== 'object') throw new EabError(EC.VALIDATION, '附件参数不合法')
     const item = raw as Record<string, unknown>
     const conversationId = String(item.conversationId ?? '').trim().slice(0, 120)
@@ -2298,7 +2479,9 @@ async function resolveChatAttachments(
       continue
     }
     const workspaceFileId = String(item.workspaceFileId ?? '').trim().slice(0, 120)
-    if (workspaceFileId && spaceKind === 'cloud') {
+    // 附件统一走「先落工作区、消息只带 ID」：任何空间的会话都按 actor 权限把文件读回来，
+    // 再决定内联成正文、图片 dataUrl，这样消息体大小与附件数量无关。
+    if (workspaceFileId) {
       let file: { id: string; name: string; mime: string | null; relPath: string; buffer: Buffer; updatedAt?: number }
       try {
         file = await readChatAttachmentFile(deps, actor, workspaceFileId)
@@ -2598,6 +2781,19 @@ export interface AgentToolBrowserView {
   } | null
 }
 
+export interface AgentToolComputerView {
+  kind: 'computer'
+  /** click / type / launch / screenshot … */
+  action: string
+  /** 界面一句话：窗口标题或屏幕尺寸；没有就给空串。 */
+  label: string
+  screenshot: {
+    fileId: string
+    name: string
+    relPath: string
+  } | null
+}
+
 export interface AgentToolTerminalView {
   kind: 'terminal'
   /** 只保留尾部输出，避免把整段终端历史塞进界面 DOM。 */
@@ -2607,12 +2803,35 @@ export interface AgentToolTerminalView {
   timedOut: boolean
 }
 
+export interface AgentToolFilesView {
+  kind: 'files'
+  /** search=全盘/目录搜索命中；read=读过那个文件；list=列过的目录；move=搬动/复制过 */
+  action: 'search' | 'read' | 'list' | 'move'
+  query: string
+  scope: string
+  count: number
+  total: number
+  scanned: number
+  elapsedMs: number
+  truncated: boolean
+  timeLimitHit: boolean
+  /**
+   * project=项目内相对路径（点击时用当前项目根还原绝对路径）；
+   * machine=本机绝对路径。缺省按 machine 处理，兼容早先只有 fs.search 的旧消息。
+   */
+  origin?: 'project' | 'machine'
+  /** 只给界面展示前 10 条路径；完整结果仍只进模型上下文。 */
+  items: Array<{ path: string; name: string; ext: string; size: number; updatedAt: number; type: 'file' | 'dir' }>
+}
+
 export type AgentToolView =
   | AgentToolReadView
   | AgentToolSearchView
+  | AgentToolFilesView
   | AgentToolPluginView
   | AgentToolSkillView
   | AgentToolBrowserView
+  | AgentToolComputerView
   | AgentToolTerminalView
 
 /**
@@ -2907,6 +3126,22 @@ export function createTurnTimingTracker(startedAt: number, now: () => number = D
  * 文件读取/搜索只给界面接近 DSH 的结构化信息：路径、行段、总行数、命中数和少量预览。
  * 原始结果仍留在 payload 里给模型和右侧文件预览，但工具卡不再直接铺整段 JSON。
  */
+/** 项目内路径按 POSIX 收敛，卡片只存相对路径，绝对路径留到点击时用项目根还原。 */
+function projectFileItem(rawPath: string, size: number, updatedAt: number) {
+  const path = rawPath.replace(/\\/g, '/').replace(/^\/+/, '').trim()
+  const name = path.split('/').pop() || path
+  const dot = name.lastIndexOf('.')
+  const ext = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase().slice(0, 12) : ''
+  return {
+    path,
+    name,
+    ext,
+    size: Math.max(0, size),
+    updatedAt: Math.max(0, updatedAt),
+    type: 'file' as const,
+  }
+}
+
 export function buildWorkspaceToolView(functionName: string, value: unknown): AgentToolView | null {
   if (!value || typeof value !== 'object') return null
   const record = value as Record<string, unknown>
@@ -2988,6 +3223,89 @@ export function buildWorkspaceToolView(functionName: string, value: unknown): Ag
         .filter((item) => item.path),
     }
   }
+  if (functionName === 'fs_search' || functionName === 'fs.search') {
+    if (record.error) return null
+    const items = Array.isArray(record.results) ? record.results : []
+    const roots = Array.isArray(record.roots) ? record.roots : []
+    return {
+      kind: 'files',
+      action: 'search',
+      origin: 'machine',
+      query: String(record.query ?? '').trim(),
+      scope: roots.map((item) => String(item ?? '')).filter(Boolean).join('、').slice(0, 200),
+      count: items.length,
+      total: Math.max(0, Number(record.matched) || items.length),
+      scanned: Math.max(0, Number(record.scanned) || 0),
+      elapsedMs: Math.max(0, Number(record.elapsedMs) || 0),
+      truncated: record.truncated === true,
+      timeLimitHit: record.timeLimitHit === true,
+      items: items.slice(0, 10).map((item) => {
+        const file = (item ?? {}) as Record<string, unknown>
+        return {
+          path: String(file.path ?? ''),
+          name: String(file.name ?? ''),
+          ext: String(file.ext ?? '').slice(0, 12),
+          size: Math.max(0, Number(file.size) || 0),
+          updatedAt: Math.max(0, Number(file.updatedAt) || 0),
+          type: file.type === 'dir' ? ('dir' as const) : ('file' as const),
+        }
+      }).filter((item) => item.path),
+    }
+  }
+  if (functionName === 'project.read' || functionName === 'project_read') {
+    if (record.error) return null
+    const path = String(record.path ?? '').trim()
+    if (!path) return null
+    return {
+      kind: 'files',
+      action: 'read',
+      origin: 'project',
+      query: '',
+      scope: '',
+      count: 1,
+      total: 1,
+      scanned: 0,
+      elapsedMs: 0,
+      truncated: record.truncated === true,
+      timeLimitHit: false,
+      items: [projectFileItem(path, Number(record.size) || 0, 0)],
+    }
+  }
+  if (functionName === 'project.search' || functionName === 'project_search') {
+    if (record.error) return null
+    const query = String(record.query ?? '').trim()
+    if (!query) return null
+    const nameMatches = Array.isArray(record.nameMatches) ? record.nameMatches : []
+    const matches = Array.isArray(record.matches) ? record.matches : []
+    const seen = new Set<string>()
+    const items: AgentToolFilesView['items'] = []
+    const pushPath = (rawPath: unknown) => {
+      const path = String(rawPath ?? '').trim()
+      if (!path) return
+      const key = path.toLowerCase()
+      if (seen.has(key)) return
+      seen.add(key)
+      items.push(projectFileItem(path, 0, 0))
+    }
+    for (const item of nameMatches) pushPath((item as Record<string, unknown>)?.path)
+    for (const item of matches) pushPath((item as Record<string, unknown>)?.path)
+    if (items.length === 0) return null
+    const total = Math.max(0, Number(record.total) || Number(record.count) || items.length)
+    return {
+      kind: 'files',
+      action: 'search',
+      origin: 'project',
+      query,
+      scope: String(record.path ?? '').trim(),
+      count: items.length,
+      total: Math.max(total, items.length),
+      scanned: Math.max(0, Number(record.filesScanned) || 0),
+      elapsedMs: 0,
+      truncated: record.truncated === true,
+      timeLimitHit: record.timeLimitHit === true,
+      items: items.slice(0, 10),
+    }
+  }
   if (functionName === 'plugin_dev' || functionName === 'plugin.dev') {
     const action = String(record.action ?? '').trim()
     if (action !== 'install') return null
@@ -3063,6 +3381,42 @@ export function buildBrowserToolView(functionName: string, value: unknown): Agen
 }
 
 /**
+ * 电脑接管工具卡：只保留操作名、一句话上下文和桌面截图。
+ * 截图由 tools.ts 落成云空间文件（screenshot.fileId），界面拿它渲染图片，不再传 base64。
+ */
+export function buildComputerToolView(functionName: string, value: unknown): AgentToolView | null {
+  if (functionName !== 'computer' || !value || typeof value !== 'object') return null
+  const record = value as Record<string, unknown>
+  const action = String(record.action ?? '').trim()
+  if (!action) return null
+  const screenshotRecord =
+    record.screenshot && typeof record.screenshot === 'object'
+      ? (record.screenshot as Record<string, unknown>)
+      : null
+  const fileId = String(screenshotRecord?.fileId ?? '').trim()
+  const size =
+    record.size && typeof record.size === 'object' ? (record.size as Record<string, unknown>) : null
+  const label = [
+    String(record.title ?? record.window ?? '').trim(),
+    size ? `${Math.round(Number(size.width) || 0)}×${Math.round(Number(size.height) || 0)}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  return {
+    kind: 'computer',
+    action,
+    label,
+    screenshot: fileId
+      ? {
+          fileId,
+          name: String(screenshotRecord?.name ?? '').trim(),
+          relPath: String(screenshotRecord?.relPath ?? '').trim(),
+        }
+      : null,
+  }
+}
+
+/**
  * 终端工具卡：保留尾部输出和退出码，界面不用再解析被 1200 字截断的 JSON 摘要。
  * 命令刚开始时 output 为空，靠 running 显示“执行中”；结束时再补退出码和最后一行输出。
  */
@@ -3110,8 +3464,32 @@ export function summarizeWebToolResult(functionName: string, value: unknown): st
   return null
 }
 
+export function summarizeFsSearchToolResult(functionName: string, value: unknown): string | null {
+  if (functionName !== 'fs_search' && functionName !== 'fs.search') return null
+  if (!value || typeof value !== 'object') return null
+  const record = value as Record<string, unknown>
+  if (record.error) return null
+  const matched = Math.max(0, Number(record.matched) || (Array.isArray(record.results) ? record.results.length : 0))
+  const scanned = Math.max(0, Number(record.scanned) || 0)
+  const seconds = Math.max(0, Number(record.elapsedMs) || 0) / 1000
+  const roots = Array.isArray(record.roots) ? record.roots.map((item) => String(item ?? '')).filter(Boolean) : []
+  const where = roots.length > 1 ? '全部固定磁盘' : roots[0] ?? '本机'
+  const query = String(record.query ?? '').trim()
+  const matchedText = matched > 0 ? `找到 ${matched.toLocaleString('en-US')} 个文件` : '没有找到匹配文件'
+  return `${matchedText}｜${query ? `“${query}”· ` : ''}${where}` +
+    (scanned > 0 ? `，扫描 ${scanned.toLocaleString('en-US')} 个条目` : '') +
+    (seconds >= 0.1 ? `，用时 ${seconds.toFixed(1)}s` : '') +
+    (record.timeLimitHit === true ? '（到时间预算上限，结果可能不全）' : '') +
+    (record.truncated === true ? '（已达到条数上限）' : '')
+}
+
 export function summarizeWorkspaceReadToolResult(functionName: string, value: unknown): string | null {
-  if (functionName !== 'workspace_read' && functionName !== 'workspace.read') return null
+  if (
+    functionName !== 'workspace_read' &&
+    functionName !== 'workspace.read' &&
+    functionName !== 'project.read' &&
+    functionName !== 'project_read'
+  ) return null
   if (!value || typeof value !== 'object') return null
   const record = value as Record<string, unknown>
   if (record.error) return null
@@ -3218,7 +3596,23 @@ export function summarizeBatchToolResult(functionName: string, value: unknown): 
 export function summarizeWorkspaceFileToolResult(functionName: string, value: unknown): string | null {
   if (!value || typeof value !== 'object') return null
   const record = value as Record<string, unknown>
-  if (functionName === 'workspace_search' || functionName === 'workspace.search') {
+  if (functionName === 'project.list' || functionName === 'project_list') {
+    if (record.error) return null
+    const entries = Array.isArray(record.entries) ? record.entries : []
+    const dirs = entries.filter((item) => (item as Record<string, unknown>)?.type === 'dir').length
+    const files = entries.length - dirs
+    const total = Math.max(0, Number(record.total) || entries.length)
+    const scope = String(record.path ?? '').trim() || '项目根'
+    const truncated = record.truncated === true || total > entries.length
+    return `列出 ${scope}｜${files} 个文件${dirs > 0 ? `、${dirs} 个目录` : ''}` +
+      (truncated ? `（显示 ${entries.length} / 共 ${total} 项）` : '')
+  }
+  if (
+    functionName === 'workspace_search' ||
+    functionName === 'workspace.search' ||
+    functionName === 'project.search' ||
+    functionName === 'project_search'
+  ) {
     const query = String(record.query ?? '').trim()
     if (!query || record.error) return null
     const count = Math.max(0, Number(record.count) || 0)
@@ -10946,13 +11340,14 @@ export async function runAgentTurn(opts: {
           typeof switchMessage === 'string' && switchMessage.trim()
             ? switchMessage.trim().slice(0, 1_200)
             : summarizeBatchToolResult(functionName, payload) ??
+              summarizeFsSearchToolResult(functionName, payload) ??
               summarizeWorkspaceReadToolResult(functionName, payload) ??
               summarizeWorkspaceFileToolResult(functionName, payload) ??
               summarizeWebToolResult(functionName, payload) ??
               summarizeAgentPlanResult(functionName, payload) ??
               summarizeToolResult(payload)
         if (toolId === 'kb.search') trace.kbCitations = kbCitationsFromToolResult(payload)
-        trace.view = buildWorkspaceToolView(functionName, payload) ?? buildBrowserToolView(functionName, payload) ?? buildTerminalToolView(functionName, payload) ?? undefined
+        trace.view = buildWorkspaceToolView(functionName, payload) ?? buildBrowserToolView(functionName, payload) ?? buildComputerToolView(functionName, payload) ?? buildTerminalToolView(functionName, payload) ?? undefined
       } catch (error) {
         trace.status = 'error'
         trace.summary = error instanceof EabError ? error.message : (error as Error)?.message ?? '工具执行失败'
@@ -13369,18 +13764,28 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     '/api/chat/sessions/:id/export',
     async (req, reply) => {
       const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
-      if (!scopeAllows(actor.subject.scopes, SC.CHAT_EXPORT)) {
-        throw new EabError(EC.SCOPE_DENIED, '当前身份没有导出会话的权限（chat:export）')
+      // 导出只覆盖「本人的会话」（下面的 SQL 已按 user_id 命中），所以普通员工也能导出自己的对话，
+      // 与豆包/DSH 一致；chat:export 留给将来「管理员导出他人会话」这类跨人场景。
+      if (!scopeAllows(actor.subject.scopes, SC.CHAT_USE)) {
+        throw new EabError(EC.SCOPE_DENIED, '当前身份没有对话权限（chat:use）')
       }
       const session = deps.db
         .prepare(
-          'SELECT id, title FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
+          `SELECT id, title, source, space_kind, project_mode, environment, model_id,
+                  created_at, last_message_at
+             FROM chat_sessions
+            WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
         )
-        .get(req.params.id, actor.subject.companyId, actor.person.id) as { id: string; title: string } | undefined
+        .get(req.params.id, actor.subject.companyId, actor.person.id) as unknown as ExportSessionRow | undefined
       if (!session) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
       const rows = deps.db
-        .prepare('SELECT role, text, created_at AS createdAt FROM chat_messages WHERE session_id = ? ORDER BY created_at ASC')
-        .all(session.id) as unknown as Array<{ role: string; text: string; createdAt: number }>
+        .prepare(
+          `SELECT id, role, text, model_id, model_name, meta_json, created_at
+             FROM chat_messages
+            WHERE session_id = ? AND company_id = ?
+            ORDER BY created_at ASC`,
+        )
+        .all(session.id, actor.subject.companyId) as unknown as ExportMessageRow[]
       appendAudit(deps.db, {
         companyId: actor.subject.companyId,
         actorUserId: actor.person.id,
@@ -13392,16 +13797,126 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         channel: 'web',
       })
       if (req.query.format === 'json') {
+        const name = exportFileName(session, 'json')
         reply.type('application/json; charset=utf-8')
-        reply.header('content-disposition', `attachment; filename="${session.id}.json"`)
-        return reply.send(JSON.stringify({ title: session.title, messages: rows }, null, 2))
+        reply.header('content-disposition', contentDisposition(name))
+        reply.header('cache-control', 'no-store')
+        return reply.send(JSON.stringify(buildSessionJson(session, rows), null, 2))
       }
-      const markdown = [`# ${session.title}`, '', ...rows.map((row) => `## ${row.role}\n\n${row.text}\n`)].join('\n')
+      const name = exportFileName(session, 'md')
       reply.type('text/markdown; charset=utf-8')
-      reply.header('content-disposition', `attachment; filename="${session.id}.md"`)
-      return reply.send(markdown)
+      reply.header('content-disposition', contentDisposition(name))
+      reply.header('cache-control', 'no-store')
+      return reply.send(buildSessionMarkdown(session, rows))
     },
   )
+
+  /* ---------------- 手机接力（D16）：二维码交接当前会话 ---------------- */
+
+  /**
+   * 电脑端签发交接码。
+   *
+   * 只有「会话主人本人 + chat:use」能签，签出来的码只对这一条会话有效；
+   * 二维码里放的是 `relayEndpoint()` 推导出的局域网地址，而不是电脑上的 127.0.0.1。
+   */
+  app.post<{ Params: { id: string } }>(
+    '/api/chat/sessions/:id/relay',
+    async (req, reply) => {
+      const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
+      if (!scopeAllows(actor.subject.scopes, SC.CHAT_USE)) {
+        throw new EabError(EC.SCOPE_DENIED, '当前身份没有对话权限（chat:use）')
+      }
+      const session = deps.db
+        .prepare(
+          `SELECT id, title FROM chat_sessions
+            WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL`,
+        )
+        .get(req.params.id, actor.subject.companyId, actor.person.id) as unknown as
+        | { id: string; title: string | null }
+        | undefined
+      if (!session) throw new EabError(EC.NOT_FOUND, '会话不存在或已删除')
+
+      const ticket = issueRelayTicket({
+        companyId: actor.subject.companyId,
+        userId: actor.person.id,
+        sessionId: session.id,
+        sessionTitle: String(session.title ?? ''),
+      })
+      const endpoint = relayEndpoint(req, deps.config.port)
+      const url = relayEntryUrl(endpoint, ticket.code)
+      let qr = ''
+      try {
+        qr = await relayQrDataUrl(url)
+      } catch {
+        throw new EabError(EC.INTERNAL, '二维码生成失败，请稍后重试')
+      }
+      appendAudit(deps.db, {
+        companyId: actor.subject.companyId,
+        actorUserId: actor.person.id,
+        action: 'chat.session.relay',
+        resourceType: 'chat_session',
+        resourceId: session.id,
+        result: 'success',
+        ip: req.ip,
+        channel: 'web',
+        detail: { code: formatRelayCode(ticket.code), host: endpoint.host, reach: endpoint.reach },
+      })
+      reply.header('cache-control', 'no-store')
+      return ok({
+        code: formatRelayCode(ticket.code),
+        url,
+        qr,
+        host: endpoint.host,
+        reach: endpoint.reach,
+        sessionTitle: String(session.title ?? ''),
+        expiresAt: ticket.expiresAt,
+        ttlMs: RELAY_TICKET_TTL_MS,
+      })
+    },
+  )
+
+  /**
+   * 手机侧探活：扫码先看这张票还在不在，再决定是「正在接入」还是「已过期」。
+   * 故意只回状态，不回会话标题/人名——码被谁看到都不该顺带看到内容。
+   */
+  app.get<{ Params: { code: string } }>('/api/chat/relay/:code', async (req, reply) => {
+    const { state, ticket } = inspectRelayTicket(req.params.code)
+    reply.header('cache-control', 'no-store')
+    return ok({
+      state,
+      ttlMs: RELAY_TICKET_TTL_MS,
+      expiresInMs: ticket ? Math.max(0, ticket.expiresAt - Date.now()) : 0,
+    })
+  })
+
+  /**
+   * 手机侧换 cookie：码对了就在这台手机上种一份属于同一个人的员工会话。
+   *
+   * 这一步是整条链路唯一的安全边界，所以：票一次性（claim 即焚）、失败计配额（防猜码）、
+   * 种下的 cookie 与登录完全同构（HttpOnly + SameSite=Lax，7 天）。
+   */
+  app.post<{ Body: { code?: string } }>('/api/chat/relay/claim', async (req, reply) => {
+    const ticket = claimRelayTicket(req.body?.code, String(req.ip ?? '-'))
+    const session = createEmployeeSession(deps.db, ticket.userId, req)
+    reply.header('set-cookie', sessionCookieHeader(req, session.cookie, 7 * 86400))
+    reply.header('cache-control', 'no-store')
+    appendAudit(deps.db, {
+      companyId: ticket.companyId,
+      actorUserId: ticket.userId,
+      action: 'chat.session.relay.claim',
+      resourceType: 'chat_session',
+      resourceId: ticket.sessionId,
+      result: 'success',
+      ip: req.ip,
+      channel: 'mobile',
+    })
+    return ok({
+      sessionId: ticket.sessionId,
+      sessionTitle: ticket.sessionTitle,
+      url: `/chat?session=${encodeURIComponent(ticket.sessionId)}&relay=1`,
+      expiresAt: session.expiresAt,
+    })
+  })
 
   app.post<{
     Body: {
@@ -14150,7 +14665,20 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         actor.person.id,
         String((req.headers as Record<string, unknown>)['x-eab-desktop-device'] ?? '').trim() || null,
         sessionId,
-      ) ?? null,      intentHint: intentHintOf(intent),
+      ) ?? null,
+      // 本机内置工具：只有桌面端派发的回合才有值，网页端查不到设备就是空。
+      localTools: deps.desktopBridge?.toolsFor(
+        actor.subject.companyId,
+        actor.person.id,
+        String((req.headers as Record<string, unknown>)['x-eab-desktop-device'] ?? '').trim() || null,
+      ) ?? [],
+      // 本机已装能力包：同样只有桌面端派发的回合才有值，网页端拿到空数组。
+      localCapabilities: deps.desktopBridge?.capabilitiesFor(
+        actor.subject.companyId,
+        actor.person.id,
+        String((req.headers as Record<string, unknown>)['x-eab-desktop-device'] ?? '').trim() || null,
+      ) ?? [],
+      intentHint: intentHintOf(intent),
       activeFile,
       // 会话里还可能留着上一轮注册的子 Agent：列出它们，父 Agent 可以直接继续派活。
       teamRoster: teamRosterWithTasks(chatTeam),

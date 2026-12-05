@@ -20,7 +20,7 @@ import {
   clearSessionCookie,
   createSession,
   isConsoleRequest,
-  isLoopback,
+  isDirectLoopback,
   memberSessionFromRequest,
   sessionCookie,
   sessionFromRequest,
@@ -241,13 +241,13 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
   app.post<{ Body: { account?: string; username?: string; password?: string } }>(
     '/api/console/unified-login',
     async (req, reply) => {
-      const payload = readSecurePayload<{ account?: unknown; username?: unknown; password?: unknown }>(req)
+      const payload = await readSecurePayload<{ account?: unknown; username?: unknown; password?: unknown }>(req)
       const account = String(payload.account ?? payload.username ?? '').trim()
       const password = String(payload.password ?? '')
       if (!account || !password) throw new EabError(EC.VALIDATION, '请输入账号和密码')
 
       if (verifyAdminCredentials(deps.config, account, password)) {
-        if (!effectiveNetwork(deps.config).allowRemoteConsole && !isLoopback(req.ip)) {
+        if (!effectiveNetwork(deps.config).allowRemoteConsole && !isDirectLoopback(req)) {
           throw new EabError(EC.FORBIDDEN, '平台管理员只允许在服务器本机登录', {
             hint: '公司成员请使用工号、邮箱、手机号或身份证号登录；如需远程管理，请配置 EAB_CONSOLE_ALLOW_REMOTE=1 并配合内网或隧道。',
           })
@@ -271,7 +271,7 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
   app.post<{ Body: { account?: string; password?: string; company?: string } }>(
     '/api/console/member/login',
     async (req, reply) => {
-      const payload = readSecurePayload<{ account?: unknown; password?: unknown }>(req)
+      const payload = await readSecurePayload<{ account?: unknown; password?: unknown }>(req)
       const account = String(payload.account ?? '').trim()
       const password = String(payload.password ?? '')
       return loginMemberByPassword(deps, req, reply, account, password, 'web')
@@ -452,7 +452,12 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
   /**
    * 概览聚合：只给概览权限的成员不需要再读 roles/providers/models/channels/plugins 明细。
    */
-  app.get('/api/console/overview', async (_req) => {
+  app.get('/api/console/overview', async (req) => {
+    // 概览里有公司名、成员/部门/模型数、渠道租户名和最近审计动作，不能再匿名返回；
+    // 平台超管与服务令牌放行，成员会话由 console-guard 再按 overview 页面权限拦截。
+    if (!isConsoleRequest(req, deps.config)) {
+      throw new EabError(EC.AUTH_REQUIRED, '请先登录管理后台')
+    }
     const count = (sql: string, ...params: unknown[]): number => {
       try {
         const row = deps.db.prepare(sql).get(...(params as never[])) as { n?: number } | undefined

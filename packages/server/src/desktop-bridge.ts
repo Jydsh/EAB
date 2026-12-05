@@ -15,6 +15,8 @@ import { EC, EabError } from '@eab/domain'
 import type { CacheBackend } from './backends/cache.js'
 import { acquireCoordinationLock, coordinationShared } from './backends/coordination.js'
 import { getBackendRuntime } from './backends/runtime.js'
+import { capabilitiesForJobKind } from './capability-lease.js'
+import type { CapabilityLease, CapabilityLeaseIssuer } from './capability-lease.js'
 
 export type DesktopFileOp =
   | 'describeRoot'
@@ -24,19 +26,31 @@ export type DesktopFileOp =
   | 'write'
   | 'edit'
   | 'delete'
+  /** 机器级文件能力：不绑定项目，路径限定在本机固定磁盘（排除系统目录）。 */
+  | 'fsDrives'
+  | 'fsStat'
+  | 'fsMkdir'
+  | 'fsCopy'
+  | 'fsMove'
+  | 'fsSearch'
 
-export type DesktopJobOp = DesktopFileOp | 'browser' | 'terminal' | 'computer'
+export type DesktopJobOp = DesktopFileOp | 'browser' | 'terminal' | 'computer' | 'capability'
+
+/** 桌面端任务类别；kind 决定租约范围、超时文案和桌面端的执行分支。 */
+export type DesktopJobKind = 'file' | 'browser' | 'terminal' | 'computer' | 'capability'
 
 export interface DesktopFileJob {
   id: string
-  /** file=本地项目文件；browser=桌面右侧浏览器；terminal=桌面本机终端；computer=电脑接管 */
-  kind?: 'file' | 'browser' | 'terminal' | 'computer'
+  /** file=本地项目文件；browser=桌面右侧浏览器；terminal=桌面本机终端；computer=电脑接管；capability=已装能力包 */
+  kind?: DesktopJobKind
   op: DesktopJobOp
   projectId: string
   args: Record<string, unknown>
   createdAt: number
   /** 统一超时时间；桌面端取任务时跳过已过期任务。 */
   expiresAt?: number
+  /** D10：服务端签发的任务级能力租约，桌面端只用于审计与自校验，不参与鉴权决策。 */
+  lease?: CapabilityLease
 }
 
 export interface DesktopBrowserTabInfo {
@@ -60,10 +74,124 @@ export interface DesktopJobErrorPayload {
   hint?: string
 }
 
+/**
+ * 桌面端上报的本机工具（随安装包自带，装完即可用）。
+ * 服务端只做「告诉模型有什么、在哪、怎么用」这一件事，不代理执行。
+ * `usage` 是客户端给的命令范式，直接进提示词——用户通常只说想要的效果，
+ * 模型要能自己落到具体命令上。
+ */
+export interface DesktopLocalTool {
+  id: string
+  name: string
+  summary?: string
+  version?: string
+  path: string
+  bytes?: number
+  origin?: string
+  usage?: string[]
+  companions?: { name: string; role?: string }[]
+}
+
+/** 上报内容来自客户端，路上可能被改或被旧版本发成奇怪形状，进内存前先收干净。 */
+export function normalizeLocalTools(input: unknown): DesktopLocalTool[] {
+  if (!Array.isArray(input)) return []
+  const items: DesktopLocalTool[] = []
+  for (const raw of input.slice(0, 24)) {
+    if (!raw || typeof raw !== 'object') continue
+    const tool = raw as Record<string, unknown>
+    const id = String(tool.id ?? '').trim().slice(0, 40)
+    const toolPath = String(tool.path ?? '').trim().slice(0, 400)
+    if (!id || !toolPath) continue
+    if (items.some((item) => item.id === id)) continue
+    const usage = Array.isArray(tool.usage)
+      ? tool.usage
+          .filter((line): line is string => typeof line === 'string')
+          .map((line) => line.trim().slice(0, 200))
+          .filter(Boolean)
+          .slice(0, 6)
+      : []
+    const companions = Array.isArray(tool.companions)
+      ? tool.companions
+          .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+          .map((item) => ({
+            name: String(item.name ?? '').trim().slice(0, 40),
+            role: String(item.role ?? '').trim().slice(0, 80),
+          }))
+          .filter((item) => item.name)
+          .slice(0, 8)
+      : []
+    items.push({
+      id,
+      name: String(tool.name ?? id).trim().slice(0, 60) || id,
+      summary: String(tool.summary ?? '').trim().slice(0, 160),
+      version: String(tool.version ?? '').trim().slice(0, 80),
+      path: toolPath,
+      bytes: Number.isFinite(Number(tool.bytes)) ? Number(tool.bytes) : 0,
+      origin: String(tool.origin ?? 'bundled').trim().slice(0, 20) || 'bundled',
+      usage,
+      companions,
+    })
+  }
+  return items
+}
+
 export interface DesktopJobResult {
   ok: boolean
   result?: unknown
   error?: DesktopJobErrorPayload
+}
+
+/**
+ * 桌面端上报的已装能力包（D14 安装层装进 `<userData>\capabilities` 的那些）。
+ * 和 `DesktopLocalTool` 的区别：工具是随包自带的只读 bin，能力包是用户/管理员后装的、
+ * 有版本与权限声明的扩展；服务端据此让模型知道“这台机器上多能干哪类活”，
+ * 真正的执行仍回到桌面端沙箱里跑。
+ */
+export interface DesktopCapabilityPackage {
+  id: string
+  name: string
+  publisher?: string
+  description?: string
+  version: string
+  /** 目录还在不在；不在了说明用户手删了目录，调用会失败，提示词里不该提它。 */
+  present: boolean
+  timeoutMs?: number
+  permissions?: { fs?: string[]; net?: string[]; allowChildren?: boolean }
+  signatureKeyLabel?: string
+}
+
+/** 上报内容同样来自客户端，进内存前先收干净；`present=false` 的包保留在列表里，但提示词会过滤。 */
+export function normalizeCapabilities(input: unknown): DesktopCapabilityPackage[] {
+  if (!Array.isArray(input)) return []
+  const items: DesktopCapabilityPackage[] = []
+  for (const raw of input.slice(0, 32)) {
+    if (!raw || typeof raw !== 'object') continue
+    const item = raw as Record<string, unknown>
+    const id = String(item.id ?? '').trim().slice(0, 64)
+    if (!id) continue
+    if (items.some((existing) => existing.id === id)) continue
+    const permissions = (item.permissions && typeof item.permissions === 'object' ? item.permissions : {}) as Record<string, unknown>
+    const list = (value: unknown) =>
+      Array.isArray(value)
+        ? value.filter((entry): entry is string => typeof entry === 'string').map((entry) => entry.trim().slice(0, 200)).filter(Boolean).slice(0, 8)
+        : []
+    items.push({
+      id,
+      name: String(item.name ?? id).trim().slice(0, 80) || id,
+      publisher: String(item.publisher ?? '').trim().slice(0, 80),
+      description: String(item.description ?? '').trim().slice(0, 240),
+      version: String(item.activeVersion ?? item.version ?? '').trim().slice(0, 40),
+      present: item.present !== false,
+      timeoutMs: Number.isFinite(Number(item.timeoutMs)) ? Number(item.timeoutMs) : 120_000,
+      permissions: {
+        fs: list(permissions.fs),
+        net: list(permissions.net),
+        allowChildren: permissions.allowChildren === true,
+      },
+      signatureKeyLabel: String(item.signatureKeyLabel ?? '').trim().slice(0, 80),
+    })
+  }
+  return items
 }
 
 interface DeviceState {
@@ -74,6 +202,10 @@ interface DeviceState {
   name: string
   platform: string
   lastSeenAt: number
+  /** 桌面端注册时上报的本机工具清单；旧客户端不发就是空数组。 */
+  tools: DesktopLocalTool[]
+  /** 已装能力包；旧客户端不发就是空数组。 */
+  capabilities: DesktopCapabilityPackage[]
   browserTabsBySession: Map<string, DesktopBrowserTabsSnapshot>
   pending: DesktopFileJob[]
   waiter: ((job: DesktopFileJob | null) => void) | null
@@ -104,6 +236,8 @@ interface SharedDesktopDevice {
   readonly name: string
   readonly platform: string
   readonly lastSeenAt: number
+  readonly tools?: DesktopLocalTool[]
+  readonly capabilities?: DesktopCapabilityPackage[]
 }
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000
@@ -133,6 +267,12 @@ function normalizeDeviceId(raw: unknown): string {
 export class DesktopBridgeHub {
   private readonly devices = new Map<string, DeviceState>()
   private readonly inflight = new Map<string, InflightJob>()
+  /** D10：给每个任务附带一张窄租约，桌面端据此记录本次本地动作的 leaseId */
+  private leaseIssuer?: CapabilityLeaseIssuer
+
+  attachLeaseIssuer(issuer: CapabilityLeaseIssuer): void {
+    this.leaseIssuer = issuer
+  }
 
   private sharedCache(): CacheBackend | undefined {
     if (!coordinationShared()) return undefined
@@ -150,6 +290,8 @@ export class DesktopBridgeHub {
       name: device.name,
       platform: device.platform,
       lastSeenAt: device.lastSeenAt,
+      tools: device.tools,
+      capabilities: device.capabilities,
     }
     try {
       await cache.set(`desktop:device:${device.key}`, payload, SHARED_DEVICE_TTL_SEC)
@@ -185,6 +327,10 @@ export class DesktopBridgeHub {
     const previous = this.devices.get(input.key)
     if (previous) {
       previous.lastSeenAt = Math.max(previous.lastSeenAt, input.lastSeenAt)
+      const tools = normalizeLocalTools((input as { tools?: unknown }).tools)
+      if (tools.length > 0) previous.tools = tools
+      const capabilities = normalizeCapabilities((input as { capabilities?: unknown }).capabilities)
+      if (capabilities.length > 0) previous.capabilities = capabilities
       return previous
     }
     const device: DeviceState = {
@@ -195,6 +341,8 @@ export class DesktopBridgeHub {
       name: input.name,
       platform: input.platform,
       lastSeenAt: input.lastSeenAt,
+      tools: normalizeLocalTools((input as { tools?: unknown }).tools),
+      capabilities: normalizeCapabilities((input as { capabilities?: unknown }).capabilities),
       browserTabsBySession: new Map(),
       pending: [],
       waiter: null,
@@ -289,11 +437,11 @@ export class DesktopBridgeHub {
     }
   }
 
-  /** 桌面端启动时调用；同一设备重复注册只刷新时间。 */
+  /** 桌面端启动时调用；同一设备重复注册只刷新时间与工具清单。 */
   register(
     companyId: string,
     userId: string,
-    input: { deviceId: string; name?: string; platform?: string },
+    input: { deviceId: string; name?: string; platform?: string; tools?: unknown; capabilities?: unknown },
   ): { deviceId: string; name: string; online: boolean } {
     const deviceId = normalizeDeviceId(input.deviceId)
     const key = bridgeKey(companyId, userId, deviceId)
@@ -306,6 +454,8 @@ export class DesktopBridgeHub {
       name: '',
       platform: '',
       lastSeenAt: 0,
+      tools: [],
+      capabilities: [],
       browserTabsBySession: new Map(),
       pending: [],
       waiter: null,
@@ -313,6 +463,10 @@ export class DesktopBridgeHub {
     }
     device.name = String(input.name ?? '').trim().slice(0, 80) || device.name || '本机桌面端'
     device.platform = String(input.platform ?? '').trim().slice(0, 20) || device.platform || 'unknown'
+    // 工具清单每次注册都覆盖：升级/裁剪安装包后要能反映真实情况；旧客户端不发就保持原值。
+    if (input.tools !== undefined) device.tools = normalizeLocalTools(input.tools)
+    // 能力包会装了又卸，覆盖时允许为空数组——这是「当前真实装了哪些」的答案。
+    if (input.capabilities !== undefined) device.capabilities = normalizeCapabilities(input.capabilities)
     device.lastSeenAt = Date.now()
     this.devices.set(key, device)
     void this.writeSharedDevice(device)
@@ -336,6 +490,51 @@ export class DesktopBridgeHub {
       platform: device?.platform ?? '',
       lastSeenAt: device?.lastSeenAt ?? 0,
     }
+  }
+
+  /**
+   * 取这台机器上报的本机工具清单（给提示词用）。
+   * 带了 deviceId 就精确查；没带就取该员工最近心跳的那台，且必须还在在线窗口内——
+   * 宁可什么都不注入，也不能把 A 电脑上的路径贴到 B 电脑的提示词里。
+   */
+  toolsFor(companyId: string, userId: string, deviceId?: string | null): DesktopLocalTool[] {
+    const id = String(deviceId ?? '').trim()
+    if (id) {
+      const device = this.devices.get(bridgeKey(companyId, userId, normalizeDeviceId(id)))
+      if (!device) return []
+      if (Date.now() - device.lastSeenAt >= DEVICE_ONLINE_WINDOW_MS) return []
+      return device.tools ?? []
+    }
+    let latest: DeviceState | undefined
+    for (const device of this.devices.values()) {
+      if (device.companyId !== companyId || device.userId !== userId) continue
+      if (!latest || device.lastSeenAt > latest.lastSeenAt) latest = device
+    }
+    if (!latest) return []
+    if (Date.now() - latest.lastSeenAt >= DEVICE_ONLINE_WINDOW_MS) return []
+    return latest.tools ?? []
+  }
+
+  /**
+   * 取这台机器上已装的能力包（给工具白名单和提示词用）。
+   * 判定口径同 `toolsFor`：带 deviceId 精确查，否则取最近心跳且仍在在线窗口内的那台。
+   */
+  capabilitiesFor(companyId: string, userId: string, deviceId?: string | null): DesktopCapabilityPackage[] {
+    const id = String(deviceId ?? '').trim()
+    if (id) {
+      const device = this.devices.get(bridgeKey(companyId, userId, normalizeDeviceId(id)))
+      if (!device) return []
+      if (Date.now() - device.lastSeenAt >= DEVICE_ONLINE_WINDOW_MS) return []
+      return device.capabilities ?? []
+    }
+    let latest: DeviceState | undefined
+    for (const device of this.devices.values()) {
+      if (device.companyId !== companyId || device.userId !== userId) continue
+      if (!latest || device.lastSeenAt > latest.lastSeenAt) latest = device
+    }
+    if (!latest) return []
+    if (Date.now() - latest.lastSeenAt >= DEVICE_ONLINE_WINDOW_MS) return []
+    return latest.capabilities ?? []
   }
 
   /**
@@ -617,8 +816,8 @@ export class DesktopBridgeHub {
     projectId: string,
     args: Record<string, unknown>,
     timeoutMs = DEFAULT_JOB_TIMEOUT_MS,
-    kind: 'file' | 'browser' | 'terminal' | 'computer' =
-      op === 'browser' ? 'browser' : op === 'terminal' ? 'terminal' : op === 'computer' ? 'computer' : 'file',
+    kind: DesktopJobKind =
+      op === 'browser' ? 'browser' : op === 'terminal' ? 'terminal' : op === 'computer' ? 'computer' : op === 'capability' ? 'capability' : 'file',
   ): Promise<T> {
     const key = bridgeKey(companyId, userId, normalizeDeviceId(deviceId))
     if (!this.isOnline(companyId, userId, deviceId)) {
@@ -632,7 +831,9 @@ export class DesktopBridgeHub {
               ? '桌面端终端服务未连接，请保持安装 EAB 桌面端的电脑开机并打开应用'
               : kind === 'computer'
                 ? '桌面端电脑接管服务未连接，请保持安装 EAB 桌面端的电脑开机并打开应用'
-                : '桌面端文件服务未连接，请保持安装 EAB 桌面端的电脑开机并打开应用',
+                : kind === 'capability'
+                  ? '桌面端能力包服务未连接，请保持安装 EAB 桌面端的电脑开机并打开应用'
+                  : '桌面端文件服务未连接，请保持安装 EAB 桌面端的电脑开机并打开应用',
           {
             hint: kind === 'browser'
               ? '右侧浏览器运行在桌面客户端电脑上；桌面端连接后重试。'
@@ -640,7 +841,9 @@ export class DesktopBridgeHub {
                 ? 'Agent 终端运行在桌面客户端电脑上；桌面端连接后重试。'
                 : kind === 'computer'
                   ? '电脑接管运行在桌面客户端电脑上；桌面端连接后重试。'
-                  : '项目的本地路径在桌面客户端电脑上，服务端无法直接访问；桌面端连接后重试。',
+                  : kind === 'capability'
+                    ? '能力包装在桌面客户端电脑上，也只能在那台机器上跑；桌面端连接后重试。'
+                    : '项目的本地路径在桌面客户端电脑上，服务端无法直接访问；桌面端连接后重试。',
           },
         )
       }
@@ -654,6 +857,13 @@ export class DesktopBridgeHub {
       args,
       createdAt: Date.now(),
       expiresAt: Date.now() + Math.max(5000, timeoutMs),
+      lease: this.leaseIssuer?.issue({
+        companyId,
+        userId,
+        sessionId: '',
+        requested: capabilitiesForJobKind(kind),
+        ttlMs: Math.max(5000, timeoutMs),
+      }),
     }
     if (this.sharedCache()) {
       const queued = await this.enqueueSharedJob(key, job, job.expiresAt!)
@@ -698,7 +908,7 @@ export class DesktopBridgeHub {
     if (index >= 0) device.pending.splice(index, 1)
   }
 
-  private jobTimeoutError(kind: 'file' | 'browser' | 'terminal' | 'computer'): EabError {
+  private jobTimeoutError(kind: DesktopJobKind): EabError {
     return new EabError(
       EC.CONFLICT,
       kind === 'browser'
@@ -707,7 +917,9 @@ export class DesktopBridgeHub {
           ? '桌面端终端操作超时，请确认命令没有等待输入且 EAB 仍在运行'
           : kind === 'computer'
             ? '桌面端电脑接管操作超时，请确认 EAB 仍在运行且电脑没有休眠'
-            : '桌面端执行文件操作超时，请确认电脑没有休眠且 EAB 仍在运行',
+            : kind === 'capability'
+              ? '能力包执行超时，请确认它没有等待输入且 EAB 仍在运行'
+              : '桌面端执行文件操作超时，请确认电脑没有休眠且 EAB 仍在运行',
     )
   }
 
@@ -804,6 +1016,21 @@ export class DesktopBridgeHub {
     timeoutMs = 30_000,
   ): Promise<T> {
     return this.call<T>(companyId, userId, deviceId, 'computer', '', args, timeoutMs, 'computer')
+  }
+
+  /**
+   * 能力包工具专用入口：任务落到桌面端沙箱里跑（`capability-run.mjs`），
+   * 服务端既不下载包也不执行，只负责把“跑哪个包、传什么参数”递过去。
+   * 超时按能力包自己声明的 timeoutMs 走，最长 10 分钟。
+   */
+  capabilityCall<T = unknown>(
+    companyId: string,
+    userId: string,
+    deviceId: string,
+    args: Record<string, unknown>,
+    timeoutMs = 130_000,
+  ): Promise<T> {
+    return this.call<T>(companyId, userId, deviceId, 'capability', '', args, Math.min(600_000, timeoutMs), 'capability')
   }
 
 

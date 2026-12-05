@@ -1571,7 +1571,11 @@ export function validateSkillToolArguments(
   if (toolId === 'workspace.delete' || toolId === 'workspace.rename' || toolId === 'workspace.send_dingtalk') {
     const hasFileId = typeof args.fileId === 'string' && args.fileId.trim() !== ''
     const hasPath = typeof args.path === 'string' && args.path.trim() !== ''
-    if (!hasFileId && !hasPath) return { ok: false, reason: 'fileId 和 path 至少填一个' }
+    // 批量删除的 paths 也按逐条路径校验，不能因为给了数组就跳过穿越/绝对路径检查。
+    const batchPaths = toolId === 'workspace.delete' && Array.isArray(args.paths)
+      ? args.paths.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+      : []
+    if (!hasFileId && !hasPath && batchPaths.length === 0) return { ok: false, reason: 'fileId 和 path 至少填一个' }
     if (hasFileId && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(String(args.fileId))) {
       return { ok: false, reason: 'fileId 格式非法' }
     }
@@ -1579,6 +1583,11 @@ export function validateSkillToolArguments(
       const checked = validateRelativeSkillPath(String(args.path), 'path')
       if (!checked.ok) return checked
       if (String(args.path).length > 512) return { ok: false, reason: 'path 超过 512 字' }
+    }
+    for (const [index, item] of batchPaths.entries()) {
+      const checked = validateRelativeSkillPath(item, `paths[${index}]`)
+      if (!checked.ok) return checked
+      if (item.length > 512) return { ok: false, reason: `paths[${index}] 超过 512 字` }
     }
     if (toolId === 'workspace.rename') {
       const checked = validateRelativeSkillPath(String(args.newName ?? ''), 'newName')

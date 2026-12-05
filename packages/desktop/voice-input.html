@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>EAB 语音输入</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --fg: #1b1d22;
+    --fg-dim: #7b8290;
+    --line: rgba(20, 22, 28, 0.09);
+    --accent: #2f6bff;
+    --ok: #12a150;
+    --err: #e5484d;
+    --wave: rgba(47, 107, 255, 0.55);
+    --shadow: 0 14px 38px rgba(16, 20, 30, 0.2), 0 2px 6px rgba(16, 20, 30, 0.08);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1d1f24;
+      --fg: #eef1f6;
+      --fg-dim: #98a0ae;
+      --line: rgba(255, 255, 255, 0.09);
+      --accent: #6d97ff;
+      --ok: #3ddc84;
+      --err: #ff6b70;
+      --wave: rgba(109, 151, 255, 0.6);
+      --shadow: 0 14px 38px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: transparent; overflow: hidden; }
+  body {
+    font: 13px/1.45 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    color: var(--fg);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    cursor: default;
+  }
+  .hud {
+    height: 100%;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 16px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    box-shadow: var(--shadow);
+    -webkit-app-region: drag;
+  }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--accent);
+    flex: none;
+    position: relative;
+  }
+  .dot::after {
+    content: "";
+    position: absolute; inset: -5px;
+    border-radius: 50%;
+    border: 1px solid var(--accent);
+    opacity: 0;
+  }
+  .hud[data-state="recording"] .dot { animation: breathe 1.6s ease-in-out infinite; }
+  .hud[data-state="recording"] .dot::after { animation: ripple 1.6s ease-out infinite; }
+  .hud[data-state="done"] .dot { background: var(--ok); }
+  .hud[data-state="error"] .dot { background: var(--err); }
+  .hud[data-state="thinking"] .dot { animation: breathe 1s ease-in-out infinite; }
+  @keyframes breathe { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.86); } }
+  @keyframes ripple { 0% { opacity: .45; transform: scale(.7); } 100% { opacity: 0; transform: scale(1.5); } }
+  .body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+  .line1 { display: flex; align-items: baseline; gap: 8px; }
+  .title { font-size: 13px; font-weight: 600; letter-spacing: .1px; white-space: nowrap; }
+  .timer {
+    font: 12px/1 ui-monospace, "Cascadia Mono", Consolas, monospace;
+    color: var(--fg-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  .sub {
+    font-size: 11.5px;
+    color: var(--fg-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hud[data-state="error"] .sub { color: var(--err); }
+  .hud:not([data-state="recording"]) .timer { display: none; }
+  .wave { display: flex; align-items: center; gap: 2.5px; height: 22px; flex: none; }
+  .wave i {
+    width: 3px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--wave);
+    transition: height .09s linear;
+  }
+  .hud[data-state="thinking"] .wave i,
+  .hud[data-state="done"] .wave i,
+  .hud[data-state="error"] .wave i { height: 4px; opacity: .3; transition: height .2s ease, opacity .2s ease; }
+  .hud[data-state="done"] .wave { display: none; }
+  .hud[data-state="error"] .wave { display: none; }
+</style>
+</head>
+<body>
+  <div class="hud" id="hud" data-state="idle">
+    <span class="dot" aria-hidden="true"></span>
+    <div class="body">
+      <div class="line1">
+        <span class="title" id="title">听你说…</span>
+        <span class="timer" id="timer">0.0s</span>
+      </div>
+      <div class="sub" id="sub">再按一次快捷键结束并写入当前输入框</div>
+    </div>
+    <div class="wave" id="wave" aria-hidden="true">
+      <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+    </div>
+  </div>
+  <script src="./voice-input.js"></script>
+</body>
+</html>

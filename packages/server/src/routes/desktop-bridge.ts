@@ -21,7 +21,7 @@ export function registerDesktopBridgeRoutes(app: FastifyInstance, deps: ServerDe
   if (!bridge) return
 
   app.post<{
-    Body: { deviceId?: string; name?: string; platform?: string }
+    Body: { deviceId?: string; name?: string; platform?: string; tools?: unknown; capabilities?: unknown }
   }>('/api/desktop/bridge/register', async (req) => {
     assertDesktopOrigin(req.headers as Record<string, unknown>)
     const { actor, companyId, userId } = ownerOf(deps, req)
@@ -30,6 +30,10 @@ export function registerDesktopBridgeRoutes(app: FastifyInstance, deps: ServerDe
       deviceId: String(req.body?.deviceId ?? ''),
       name: req.body?.name,
       platform: req.body?.platform,
+      // 本机内置工具（ffmpeg 这类）；旧客户端不带这个字段，服务端保持原值。
+      tools: req.body?.tools,
+      // 已装能力包（D14）；空数组是合法值，表示“确实一个都没装”。
+      capabilities: req.body?.capabilities,
     })
     return ok({ device: data })
   })

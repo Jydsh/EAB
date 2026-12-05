@@ -139,13 +139,25 @@ FunctionEnd
 
 Section "EAB Desktop" SecMain
   ; 升级安装时先关闭正在运行的客户端，避免 Electron 文件被占用。
+  ; D8：先请求 EAB 优雅退出（停终端宿主、落盘标签页与登录态），最多等 8 秒，
+  ; 进程还在才兜底强杀。硬杀会让用户的终端和未落盘的标签页直接丢失。
   ; 不要用 taskkill /T：自动更新的安装脚本是 EAB 的子进程，/T 会把安装器自己一起结束，
   ; 表现为点击“立即重启并安装”后 EAB 关闭、版本没变、也没有重新打开。
   ; 所有 Electron 渲染/GPU 子进程的映像名同样是 EAB.exe，/IM 已经能覆盖它们。
-  nsExec::ExecToLog 'taskkill /IM EAB.exe /F'
-  Sleep 1000
-  nsExec::ExecToLog 'taskkill /IM EAB.exe /F'
-  Sleep 500
+  nsExec::ExecToLog '"$INSTDIR\EAB.exe" --eab-installer-quit'
+  StrCpy $R0 0
+  eab-wait-exit:
+    IntOp $R0 $R0 + 1
+    Sleep 800
+    nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq EAB.exe" /NH /FO CSV | findstr /I /C:"EAB.exe"'
+    Pop $R1
+    Pop $R2
+    ; findstr 返回 1 表示已经查不到进程，直接进入安装。
+    StrCmp $R1 "1" eab-wait-done
+    IntCmp $R0 10 eab-wait-done eab-wait-exit eab-wait-done
+  eab-wait-done:
+    nsExec::ExecToLog 'taskkill /IM EAB.exe /F'
+    Sleep 500
 
   ; 安装器自身下载来源可能是浏览器写入的 Zone.Identifier：
   ; 读取 HostUrl/ReferrerUrl，推导出对应的 EAB 服务器 origin，并写入应用默认配置。

@@ -223,6 +223,117 @@
       font-family: var(--mono);
       font-size: 11.5px;
     }
+    /* 多连接：一列可切换的环境；当前环境高亮，切换会重启一次客户端 */
+    .profiles {
+      margin: 0 0 18px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #fbfdfb;
+      overflow: hidden;
+    }
+    .profiles[hidden] { display: none; }
+    .profiles-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+      background: #f7faf7;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .profiles-head em {
+      color: var(--soft);
+      font-size: 10.5px;
+      font-style: normal;
+      font-weight: 500;
+    }
+    .profiles-list { display: grid; }
+    .profile-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      padding: 9px 12px;
+      border: 0;
+      border-bottom: 1px solid #eef3ef;
+      background: transparent;
+      color: var(--ink);
+      text-align: left;
+      font: inherit;
+      cursor: pointer;
+      transition: background .14s ease;
+    }
+    .profile-row:hover { background: #f3f8f5; }
+    .profile-row:last-child { border-bottom: 0; }
+    .profile-row.is-active { cursor: default; background: #f4faf6; }
+    .profile-dot {
+      flex: 0 0 auto;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #c6d2cb;
+    }
+    .profile-row.is-active .profile-dot { background: var(--brand); }
+    .profile-copy {
+      min-width: 0;
+      flex: 1 1 auto;
+      display: grid;
+      gap: 2px;
+    }
+    .profile-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12.5px;
+      font-weight: 650;
+    }
+    .profile-url {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--soft);
+      font-family: var(--mono);
+      font-size: 10.5px;
+    }
+    .profile-tag {
+      flex: 0 0 auto;
+      color: var(--brand);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: .4px;
+    }
+    .profile-del {
+      flex: 0 0 auto;
+      width: 24px;
+      height: 24px;
+      display: grid;
+      place-items: center;
+      padding: 0;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: #98a49e;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .profile-del:hover { background: #f7ecec; color: var(--danger); }
+    .profiles-new {
+      width: 100%;
+      padding: 9px 12px;
+      border: 0;
+      border-top: 1px solid var(--line);
+      background: #f7faf7;
+      color: var(--brand);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 650;
+      cursor: pointer;
+    }
+    .profiles-new:hover { background: #eef6f0; }
+    .profile-name-field { margin-bottom: 16px; }
+    .profile-name-field[hidden] { display: none; }
     .form { position: relative; }
     label {
       display: flex;
@@ -468,7 +579,26 @@
         <code id="current-url"></code>
       </div>
 
+      <div class="profiles" id="profile-block" hidden>
+        <div class="profiles-head">
+          <span>已保存的连接</span>
+          <em>各环境登录态、标签、窗口尺寸互不串</em>
+        </div>
+        <div class="profiles-list" id="profile-list"></div>
+        <button class="profiles-new" id="profile-new" type="button">+ 新增连接</button>
+      </div>
+
       <form class="form" id="server-form" novalidate>
+        <div class="profile-name-field" id="profile-name-field" hidden>
+          <label for="profile-name">
+            <span>连接名称</span>
+            <em>仅本机显示</em>
+          </label>
+          <div class="field">
+            <input id="profile-name" name="profile-name" type="text" maxlength="40" spellcheck="false"
+              autocomplete="off" placeholder="例如 公司 A / 测试环境" />
+          </div>
+        </div>
         <label for="server-url">
           <span>EAB 服务地址</span>
           <em>HTTP / HTTPS</em>
@@ -558,6 +688,11 @@
       version: document.getElementById('app-version'),
       platform: document.getElementById('app-platform'),
       tip: document.getElementById('page-tip'),
+      profileBlock: document.getElementById('profile-block'),
+      profileList: document.getElementById('profile-list'),
+      profileNew: document.getElementById('profile-new'),
+      nameField: document.getElementById('profile-name-field'),
+      nameInput: document.getElementById('profile-name'),
     }
 
     const state = {
@@ -570,6 +705,8 @@
       busy: false,
       forceAllowed: false,
       trustAllowed: false,
+      creating: false,
+      profiles: [],
     }
 
     function normalizeInputValue(value) {
@@ -617,9 +754,147 @@
     }
 
     function resetPrimaryLabel() {
-      if (state.mode === MODE_SETTINGS) nodes.submitLabel.textContent = '保存并重新连接'
+      if (state.creating) nodes.submitLabel.textContent = '保存并切换'
+      else if (state.mode === MODE_SETTINGS) nodes.submitLabel.textContent = '保存并重新连接'
       else if (state.mode === MODE_ERROR) nodes.submitLabel.textContent = state.reason === 'wrong-entry' ? '改地址并重新连接' : '重新连接'
       else nodes.submitLabel.textContent = '连接并进入'
+    }
+
+    function profileAddress(item) {
+      try {
+        const parsed = new URL(String(item.serverUrl || ''))
+        const base = `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`
+        // 同主机不同租户时只靠地址看不出区别，补上 company；其它查询参数可能带凭据，不展示。
+        const company = parsed.searchParams.get('company')
+        return company ? `${base} · ${company}` : base
+      } catch {
+        return String(item.serverUrl || '')
+      }
+    }
+
+    /** 列表只读主进程的真值：谁在 active、有哪些环境，都由主进程说了算。 */
+    function renderProfiles() {
+      if (!nodes.profileList) return
+      nodes.profileList.textContent = ''
+      for (const item of state.profiles) {
+        const row = document.createElement('button')
+        row.type = 'button'
+        row.className = `profile-row${item.active ? ' is-active' : ''}`
+        row.dataset.profileId = item.id
+        const dot = document.createElement('span')
+        dot.className = 'profile-dot'
+        const copy = document.createElement('span')
+        copy.className = 'profile-copy'
+        const name = document.createElement('span')
+        name.className = 'profile-name'
+        name.textContent = item.name || item.id
+        const url = document.createElement('span')
+        url.className = 'profile-url'
+        url.textContent = profileAddress(item)
+        copy.append(name, url)
+        const tag = document.createElement('span')
+        tag.className = 'profile-tag'
+        tag.textContent = item.active ? '当前' : '切换'
+        row.append(dot, copy, tag)
+        if (!item.active) {
+          const del = document.createElement('span')
+          del.className = 'profile-del'
+          del.setAttribute('role', 'button')
+          del.tabIndex = 0
+          del.title = '删除这个连接（连同它的登录态）'
+          del.textContent = '×'
+          del.addEventListener('click', (event) => {
+            event.stopPropagation()
+            void deleteProfile(item)
+          })
+          row.append(del)
+        }
+        row.addEventListener('click', () => {
+          if (item.active) return
+          void switchProfile(item)
+        })
+        nodes.profileList.append(row)
+      }
+    }
+
+    async function loadProfiles() {
+      if (!bridge || !nodes.profileList) return
+      try {
+        const payload = await bridge.listProfiles()
+        state.profiles = Array.isArray(payload?.profiles) ? payload.profiles : []
+      } catch {
+        state.profiles = []
+      }
+      renderProfiles()
+    }
+
+    async function switchProfile(item) {
+      if (state.busy) return
+      setBusy(true, '正在切换…')
+      setStatus('testing', '正在切换')
+      try {
+        const result = await bridge.switchProfile(item.id)
+        if (result && result.restarting) {
+          nodes.submitLabel.textContent = '正在重启客户端…'
+          nodes.tip.textContent = `正在切换到「${item.name || item.id}」，客户端会重启一次并打开它自己的工作台。`
+          return
+        }
+        setBusy(false)
+        resetPrimaryLabel()
+        await loadProfiles()
+      } catch (error) {
+        setBusy(false)
+        resetPrimaryLabel()
+        setStatus('warn', '切换失败')
+        showError('切换失败', error && error.message ? error.message : '请重启客户端后再试。')
+      }
+    }
+
+    async function deleteProfile(item) {
+      if (state.busy) return
+      const ok = window.confirm(`删除「${item.name || item.id}」？\n它的登录态、网页标签和窗口记忆会一起清掉。`)
+      if (!ok) return
+      try {
+        const payload = await bridge.deleteProfile(item.id)
+        state.profiles = Array.isArray(payload?.profiles) ? payload.profiles : []
+        renderProfiles()
+      } catch (error) {
+        showError('删除失败', error && error.message ? error.message : '请重启客户端后再试。')
+      }
+    }
+
+    async function createProfile() {
+      const url = currentInput()
+      const name = normalizeInputValue(nodes.nameInput?.value || '')
+      if (!url) {
+        showError('请填写 EAB 服务地址', '地址不能为空，例如 http://192.168.1.13:8787/chat。')
+        nodes.input.focus()
+        return false
+      }
+      clearError()
+      hideProbe()
+      setBusy(true, '正在保存…')
+      try {
+        const result = await bridge.createProfile({ name, serverUrl: url })
+        if (result && result.restarting) {
+          setStatus('testing', '正在切换')
+          nodes.submitLabel.textContent = '正在重启客户端…'
+          nodes.tip.textContent = '新连接已保存，客户端会重启一次并直接进入这个环境。'
+          return true
+        }
+        setBusy(false)
+        resetPrimaryLabel()
+        state.creating = false
+        nodes.nameField.hidden = true
+        await loadProfiles()
+        return true
+      } catch (error) {
+        setBusy(false)
+        resetPrimaryLabel()
+        setStatus('warn', '保存失败')
+        showError('保存失败', error && error.message ? error.message : '请检查地址后再试。')
+        return false
+      }
     }
 
     function applyMode() {
@@ -632,11 +907,15 @@
 
       if (state.mode === MODE_SETTINGS) {
         nodes.kicker.textContent = '服务连接'
-        nodes.title.textContent = '管理桌面端连接'
-        nodes.sub.textContent = '修改当前桌面版使用的 EAB 服务地址。保存后窗口会重新加载，登录状态和本地项目绑定都会保留。'
-        nodes.hint.textContent = '修改地址会清空本机保存的网页标签；服务地址与项目目录绑定不受影响。'
+        nodes.title.textContent = state.creating ? '新增一个连接' : '管理桌面端连接'
+        nodes.sub.textContent = state.creating
+          ? '为另一个环境新增一条连接。保存后客户端会重启并切到新环境，原来的环境保持原样。'
+          : '切换或修改桌面版使用的 EAB 服务。每个环境各自保存登录态、网页标签和窗口尺寸。'
+        nodes.hint.textContent = state.creating
+          ? '新连接是独立分区，不会带上当前环境的 Cookie 和标签。'
+          : '修改地址会清空当前环境的网页标签；切到别的环境不会影响当前环境的登录态。'
         nodes.tip.textContent = '如果只是服务暂时未启动，可以先启动服务，再回到这里点“重新连接”。'
-        nodes.submitLabel.textContent = '保存并重新连接'
+        nodes.submitLabel.textContent = state.creating ? '保存并切换' : '保存并重新连接'
         setStatus('neutral', state.initialTarget ? '等待检测' : '未配置')
       } else if (state.mode === MODE_ERROR) {
         if (state.reason === 'certificate') {
@@ -689,6 +968,8 @@
         nodes.submitLabel.textContent = '连接并进入'
         setStatus('neutral', '未配置')
       }
+      nodes.profileBlock.hidden = !(bridge && state.mode === MODE_SETTINGS)
+      nodes.nameField.hidden = !(bridge && state.mode === MODE_SETTINGS && state.creating)
     }
 
     function currentInput() {
@@ -824,7 +1105,26 @@
       if (state.busy) return
       const probe = await testAddress()
       if (!probe || !probe.ok) return
+      if (state.creating) {
+        await createProfile()
+        return
+      }
       await saveAddress()
+    })
+
+    nodes.profileNew.addEventListener('click', () => {
+      if (state.busy) return
+      state.creating = true
+      nodes.input.value = ''
+      if (nodes.nameInput) nodes.nameInput.value = ''
+      clearError()
+      hideProbe()
+      state.forceAllowed = false
+      state.trustAllowed = false
+      nodes.force.hidden = true
+      nodes.trust.hidden = true
+      applyMode()
+      nodes.nameInput?.focus()
     })
 
     nodes.force.addEventListener('click', async () => {
@@ -908,8 +1208,9 @@
         } catch {
           nodes.version.textContent = '-'
         }
-        if (state.mode === MODE_SETTINGS && currentInput()) {
-          await testAddress()
+        if (state.mode === MODE_SETTINGS) {
+          await loadProfiles()
+          if (currentInput()) await testAddress()
         }
       } else {
         nodes.version.textContent = '-'

@@ -8,7 +8,7 @@ import {
   getChannelTurn,
   listRecoverableChannelTurns,
 } from '../src/channel-turns.js'
-import { recoverInterruptedDingTalkTurns } from '../src/dingtalk-bot.js'
+import { recoverInterruptedDingTalkTurns, mergeResumeAnswer } from '../src/dingtalk-bot.js'
 
 function seedDb() {
   const db = openDatabase({ path: ':memory:' })
@@ -67,6 +67,35 @@ function addTurn(db: ReturnType<typeof seedDb>) {
 }
 
 describe('钉钉中断回合启动恢复', () => {
+  it('恢复时把中断前的正文快照一起交给同一轮', async () => {
+    const db = seedDb()
+    addTurn(db)
+    db.prepare('UPDATE channel_turns SET progress_json = ? WHERE id = ?').run(
+      JSON.stringify({ tools: [], draft: '## 结论\n\n第一段已经写出来了。' }),
+      'turn-1',
+    )
+    const calls: Array<Record<string, unknown>> = []
+    await recoverInterruptedDingTalkTurns(depsOf(db), async (_deps, _payload, options) => {
+      calls.push(options?.resume as Record<string, unknown>)
+      finishChannelTurn(db, 'turn-1', 'completed')
+      return { handled: true, text: null, sessionId: 's1', reason: 'ok' }
+    })
+    expect(calls[0]?.priorAnswer).toBe('## 结论\n\n第一段已经写出来了。')
+  })
+
+  it('续写命中前缀时增量渲染，整段重写时等成型再替换', () => {
+    const draft = '## 结论\n\n第一段已经写出来了。'
+    // 接着往下写：新正文以旧正文开头，直接显示新正文。
+    expect(mergeResumeAnswer(draft, `${draft}\n\n第二段。`)).toBe(`${draft}\n\n第二段。`)
+    // 模型还在很短的重写阶段：先把旧正文留在卡上，不清空。
+    expect(mergeResumeAnswer(draft, '这是重写')).toBe(draft)
+    // 重写内容已经成型：整段换成新内容。
+    const rewritten = `重写后的正文${'补'.repeat(300)}`
+    expect(mergeResumeAnswer(draft, rewritten)).toBe(rewritten)
+    // 没有快照时保持原样。
+    expect(mergeResumeAnswer('', '新内容')).toBe('新内容')
+  })
+
   it('复用原消息 id、卡片和工具幂等键重新跑同一轮', async () => {
     const db = seedDb()
     addTurn(db)

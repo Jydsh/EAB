@@ -45,6 +45,9 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       globalShortcut: typeof patch?.globalShortcut === 'boolean' ? patch.globalShortcut : undefined,
       taskNotifications: typeof patch?.taskNotifications === 'boolean' ? patch.taskNotifications : undefined,
       notificationSound: typeof patch?.notificationSound === 'boolean' ? patch.notificationSound : undefined,
+      terminalInheritEnv:
+        typeof patch?.terminalInheritEnv === 'boolean' ? patch.terminalInheritEnv : undefined,
+      voiceInput: typeof patch?.voiceInput === 'boolean' ? patch.voiceInput : undefined,
       notificationCategories: Object.keys(categories).length ? categories : undefined,
       quietHours: Object.keys(quietHours).length ? quietHours : undefined,
     })
@@ -78,6 +81,14 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   testServer: (url) => ipcRenderer.invoke('eab:test-server', String(url || '')),
   trustServer: (url) => ipcRenderer.invoke('eab:trust-server', String(url || '')),
   getServer: () => ipcRenderer.invoke('eab:get-server'),
+  listProfiles: () => ipcRenderer.invoke('eab:profiles-list'),
+  createProfile: (payload) =>
+    ipcRenderer.invoke('eab:profile-create', {
+      name: String(payload?.name || ''),
+      serverUrl: String(payload?.serverUrl || ''),
+    }),
+  switchProfile: (id) => ipcRenderer.invoke('eab:profile-switch', { id: String(id || '') }),
+  deleteProfile: (id) => ipcRenderer.invoke('eab:profile-delete', { id: String(id || '') }),
   returnToChat: () => ipcRenderer.invoke('eab:return-to-chat'),
   getDesktopInfo: () => ipcRenderer.invoke('eab:desktop-info'),
   bindProject: (projectId, rootPath) =>
@@ -97,6 +108,43 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   openPath: (targetPath) => ipcRenderer.invoke('eab:open-path', String(targetPath || '')),
   revealPath: (targetPath) => ipcRenderer.invoke('eab:reveal-path', String(targetPath || '')),
   open: (url) => ipcRenderer.invoke('eab:open', String(url || '')),
+  // 仅开发自检：直接跑一条 Agent 浏览器任务（打包版主进程不注册该通道）。
+  devAgentBrowser: (args) => ipcRenderer.invoke('eab:dev-agent-browser', args || {}),
+  // 仅开发自检：直接跑一条电脑接管任务（同样只在 dev 主进程注册）。
+  devComputerJob: (args) => ipcRenderer.invoke('eab:dev-computer-job', args || {}),
+  // 仅开发自检：语音输入的录制/转写/写入探针（dev 主进程才注册该通道）。
+  devVoice: (args) => ipcRenderer.invoke('eab:dev-voice', args || {}),
+  // D18 端侧离线语音：模型查询 / 下载 / 删除，打包版可用。
+  voiceModelStatus: () => ipcRenderer.invoke('eab:voice-model-status'),
+  voiceModelDownload: () => ipcRenderer.invoke('eab:voice-model-download'),
+  voiceModelRemove: () => ipcRenderer.invoke('eab:voice-model-remove'),
+  onVoiceModelProgress: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = (_event, payload) => handler(payload || {})
+    ipcRenderer.on('eab:voice-model-progress', listener)
+    return () => ipcRenderer.removeListener('eab:voice-model-progress', listener)
+  },
+  // 随包自带的本机工具（ffmpeg 这类）：只读清单，没有安装/卸载口子。
+  localTools: () => ipcRenderer.invoke('eab:local-tools'),
+  // D14 本地能力包：列表 / 安装 / 卸载 / 信任根 / 试跑。安装一律先验签，前端没有绕过口子。
+  capabilityList: () => ipcRenderer.invoke('eab:capability-list'),
+  capabilityInstall: (args) => ipcRenderer.invoke('eab:capability-install', args || {}),
+  capabilityRemove: (id) => ipcRenderer.invoke('eab:capability-remove', { id: String(id || '') }),
+  capabilityTrustList: () => ipcRenderer.invoke('eab:capability-trust-list'),
+  capabilityTrustAdd: (args) => ipcRenderer.invoke('eab:capability-trust-add', args || {}),
+  capabilityTrustRemove: (id) => ipcRenderer.invoke('eab:capability-trust-remove', { id: String(id || '') }),
+  capabilityRun: (args) => ipcRenderer.invoke('eab:capability-run', args || {}),
+  onCapabilityEvent: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = (_event, payload) => handler(payload || {})
+    ipcRenderer.on('eab:capability-event', listener)
+    return () => ipcRenderer.removeListener('eab:capability-event', listener)
+  },
+  // 仅开发自检：在某个原生页里执行脚本，用来构造测试页面状态。
+  devPageEval: (pageId, script) => ipcRenderer.invoke('eab:dev-page-eval', {
+    pageId: String(pageId || ''),
+    script: String(script || ''),
+  }),
   openConsole: (href) => ipcRenderer.invoke('eab:open-console', String(href || '')),
   openLocalPreview: (projectId, relPath, sessionId) =>
     ipcRenderer.invoke('eab:open-local-preview', {
@@ -104,8 +152,81 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       relPath: String(relPath || ''),
       sessionId: String(sessionId || ''),
     }),
+  // 本机任意位置的网页文件（fs.search 找到的那种）直接开一个标签页预览。
+  previewFilePath: (absPath, sessionId) =>
+    ipcRenderer.invoke('eab:preview-local-file', {
+      absPath: String(absPath || ''),
+      sessionId: String(sessionId || ''),
+    }),
+  // 文件卡上的内容摘要：只读前面一小段，用来在卡片里显示预览片段/缩略图。
+  filePeek: (absPath) => ipcRenderer.invoke('eab:file-peek', { absPath: String(absPath || '') }),
+  // 聊天页内联播放本机视频/音频：主进程换成带 token 的 127.0.0.1 地址，支持 Range。
+  localMediaUrl: (absPath) => ipcRenderer.invoke('eab:local-media-url', { absPath: String(absPath || '') }),
+  // 产物按钮：系统默认应用打开、在资源管理器里选中。
+  openFile: (absPath) => ipcRenderer.invoke('eab:open-file', { absPath: String(absPath || '') }),
+  revealFile: (absPath) => ipcRenderer.invoke('eab:reveal-file', { absPath: String(absPath || '') }),
+  // D4 文件桥：项目根/产物目录里的文件才能另存为或拖出；下载一律落到产物目录。
+  saveFile: (options) => ipcRenderer.invoke('eab:file-save', {
+    absPath: String(options?.absPath || ''),
+    toPath: String(options?.toPath || ''),
+  }),
+  dragFile: (absPath) => ipcRenderer.send('eab:file-drag', { absPath: String(absPath || '') }),
+  downloadFile: (url, name) => ipcRenderer.invoke('eab:file-download', {
+    url: String(url || ''),
+    name: String(name || ''),
+  }),
+  fileBridgeInfo: () => ipcRenderer.invoke('eab:file-bridge-info'),
+  openArtifacts: () => ipcRenderer.invoke('eab:file-open-artifacts'),
+  onFileDragError: (callback) => {
+    if (typeof callback !== 'function') return () => {}
+    const handler = (_event, message) => callback(String(message || ''))
+    ipcRenderer.on('eab:file-drag-error', handler)
+    return () => ipcRenderer.removeListener('eab:file-drag-error', handler)
+  },
   navigate: (pageId, action, url) => ipcRenderer.invoke('eab:navigate', String(pageId || ''), String(action || ''), url),
+  // D12：当前网页的上下文（标题 / 网址 / 选区 / 前 10 个可点元素）
+  getBrowserContext: (options) => ipcRenderer.invoke('eab:browser-context', {
+    pageId: String(options?.pageId || ''),
+    selectionOnly: options?.selectionOnly === true,
+  }),
   close: (pageId) => ipcRenderer.invoke('eab:close', String(pageId || '')),
+  // D13 浏览器录制为技能：录制 / review / 试运行 / 发布
+  recordStart: (options) => ipcRenderer.invoke('eab:record-start', {
+    pageId: String(options?.pageId || ''),
+    name: String(options?.name || ''),
+  }),
+  recordPoll: (pageId) => ipcRenderer.invoke('eab:record-poll', { pageId: String(pageId || '') }),
+  recordStop: (options) => ipcRenderer.invoke('eab:record-stop', {
+    pageId: String(options?.pageId || ''),
+    name: String(options?.name || ''),
+  }),
+  recordStatus: (pageId) => ipcRenderer.invoke('eab:record-status', { pageId: String(pageId || '') }),
+  recordList: () => ipcRenderer.invoke('eab:record-list'),
+  recordGet: (id) => ipcRenderer.invoke('eab:record-get', String(id || '')),
+  recordUpdate: (payload) => ipcRenderer.invoke('eab:record-update', {
+    id: String(payload?.id || ''),
+    name: payload?.name == null ? undefined : String(payload.name),
+    description: payload?.description == null ? undefined : String(payload.description),
+    steps: Array.isArray(payload?.steps) ? payload.steps : undefined,
+  }),
+  recordDelete: (id) => ipcRenderer.invoke('eab:record-delete', String(id || '')),
+  recordDryRun: (options) => ipcRenderer.invoke('eab:record-dry-run', {
+    id: String(options?.id || ''),
+    pageId: String(options?.pageId || ''),
+    allowSubmit: options?.allowSubmit === true,
+  }),
+  recordExport: (options) => ipcRenderer.invoke('eab:record-export', {
+    id: String(options?.id || ''),
+    name: String(options?.name || ''),
+    description: String(options?.description || ''),
+    skillId: String(options?.skillId || ''),
+  }),
+  recordPublish: (options) => ipcRenderer.invoke('eab:record-publish', {
+    id: String(options?.id || ''),
+    name: String(options?.name || ''),
+    description: String(options?.description || ''),
+    overwrite: options?.overwrite === true,
+  }),
   setBounds: (pageId, rect) =>
     ipcRenderer.send('eab:bounds', {
       pageId: String(pageId || ''),
@@ -134,6 +255,35 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   diagnostics: () => ipcRenderer.invoke('eab:diagnostics'),
   openLogsDirectory: () => ipcRenderer.invoke('eab:diagnostics-open-logs'),
   exportDiagnostics: () => ipcRenderer.invoke('eab:diagnostics-export'),
+  // D7：一键体检。sampleMs 只影响内存采样时长（1s–30s），打包版同样可用。
+  runDoctor: (options) =>
+    ipcRenderer.invoke('eab:doctor-run', {
+      sampleMs: Number(options?.sampleMs) || undefined,
+      checks: Array.isArray(options?.checks) ? options.checks.map(String) : undefined,
+    }),
+  // 仅开发自检：跳过保存对话框，把诊断包写到指定路径。
+  devDoctorExport: (filePath) => ipcRenderer.invoke('eab:dev-doctor-export', String(filePath || '')),
+  // 恢复页专用：重载工作台（保留标签页与终端）/ 真正退出进程。
+  recoverWorkspace: () => ipcRenderer.invoke('eab:renderer-recover'),
+  quitApp: () => ipcRenderer.invoke('eab:quit'),
+  // D10：能力租约状态（设置页展示 + 排障）
+  getLeaseState: () => ipcRenderer.invoke('eab:lease-state'),
+  issueLease: (payload) =>
+    ipcRenderer.invoke('eab:lease-issue', {
+      sessionId: String(payload?.sessionId || ''),
+      requested: Array.isArray(payload?.requested) ? payload.requested.map(String) : undefined,
+      ttlMs: Number(payload?.ttlMs) || undefined,
+      force: payload?.force === true,
+    }),
+  // D9：启动器提交过来的内容（正文 + 选中文字 + 截图 + 最近文件）
+  onLauncherSubmit: (callback) => {
+    if (typeof callback !== 'function') return () => undefined
+    const handler = (_event, payload) => callback(payload)
+    ipcRenderer.on('eab:launcher-submit', handler)
+    return () => ipcRenderer.removeListener('eab:launcher-submit', handler)
+  },
+  openLauncher: () => ipcRenderer.invoke('eab:launcher-show'),
+  getLauncherState: () => ipcRenderer.invoke('eab:launcher-state'),
   terminalShells: () => ipcRenderer.invoke('eab:terminal-shells'),
   terminalCreate: (options) =>
     ipcRenderer.invoke('eab:terminal-create', {
@@ -218,4 +368,33 @@ contextBridge.exposeInMainWorld('eabDesktop', {
     ipcRenderer.on('eab:update-state', handler)
     return () => ipcRenderer.removeListener('eab:update-state', handler)
   },
+  // 小窗里点「在主窗口打开 / 新建标签页」时，主窗口会在同一会话上接着开
+  onOpenSession: (callback) => {
+    if (typeof callback !== 'function') return () => undefined
+    const handler = (_event, payload) => callback(payload)
+    ipcRenderer.on('eab:open-session', handler)
+    return () => ipcRenderer.removeListener('eab:open-session', handler)
+  },
+})
+
+// D9：AI 小窗（启动器）专用通道。页面自己就是聊天页，这里只补"收上下文 / 关窗 / 置顶"几件主进程才能做的事。
+contextBridge.exposeInMainWorld('eabLauncher', {
+  onContext: (callback) => {
+    if (typeof callback !== 'function') return () => undefined
+    const handler = (_event, payload) => callback(payload)
+    ipcRenderer.on('eab:launcher-context', handler)
+    return () => ipcRenderer.removeListener('eab:launcher-context', handler)
+  },
+  // 截图比窗口慢：窗口先出来能打字，截图好了再补一个引用
+  onContextPatch: (callback) => {
+    if (typeof callback !== 'function') return () => undefined
+    const handler = (_event, patch) => callback(patch)
+    ipcRenderer.on('eab:launcher-context-patch', handler)
+    return () => ipcRenderer.removeListener('eab:launcher-context-patch', handler)
+  },
+  close: () => ipcRenderer.send('eab:launcher-close'),
+  togglePin: () => ipcRenderer.invoke('eab:launcher-pin'),
+  // 把当前会话接到主窗口：newTab=true 时顺带在主窗口新开一个网页标签页
+  openInMain: (payload) => ipcRenderer.invoke('eab:launcher-open-main', payload || {}),
+  getState: () => ipcRenderer.invoke('eab:launcher-state'),
 })

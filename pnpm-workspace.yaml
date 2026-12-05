@@ -11,3 +11,5 @@ allowBuilds:
   protobufjs: true
   # 本机终端使用 ConPTY，node-pty 安装脚本负责下载/校验平台预编译二进制
   node-pty: true
+  # D14 能力包沙箱用 koffi 调 CreateJobObjectW 做内核级收口，安装脚本负责编译/取平台二进制
+  koffi: true

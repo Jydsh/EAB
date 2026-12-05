@@ -17,7 +17,8 @@ import {
 } from 'node:crypto'
 import { EC, EabError } from '@eab/domain'
 import type { FastifyRequest } from 'fastify'
-import { isLoopback } from './console-auth.js'
+import { isDirectLoopback } from './console-auth.js'
+import { claimOnce } from './backends/coordination.js'
 
 const KEY_TTL_MS = 10 * 60 * 1000
 const MAX_CLOCK_SKEW_MS = 2 * 60 * 1000
@@ -72,13 +73,16 @@ interface EncryptedEnvelope {
 /**
  * 只允许两类请求进入：
  * - `__enc=v1` 的密文信封；
- * - 本机回环地址的明文（给 CLI、脚本和服务器本机运维保留的兼容入口）。
- * 非回环地址发明文会直接拒绝，避免“前端忘改一处就裸奔”。
+ * - 本机直连的明文（给 CLI、脚本和服务器本机运维保留的兼容入口）。
+ * 非本机直连发明文会直接拒绝，避免“前端忘改一处就裸奔”。
+ *
+ * 注意判断的是「本机直连」而不是 `req.ip`：反代后面的外部请求 IP 也是 127.0.0.1，
+ * 只看 IP 会让这道闸门对外网失效（详见 isDirectLoopback）。
  */
-export function readSecurePayload<T extends Record<string, unknown>>(req: FastifyRequest): T {
+export async function readSecurePayload<T extends Record<string, unknown>>(req: FastifyRequest): Promise<T> {
   const body = (req.body ?? {}) as EncryptedEnvelope
   if (body.__enc !== 'v1') {
-    if (!isLoopback(req.ip)) {
+    if (!isDirectLoopback(req)) {
       throw new EabError(EC.AUTH_REQUIRED, '登录请求必须使用加密传输，请刷新页面后重试', {
         hint: '当前客户端版本过旧或页面被缓存；刷新页面即可获取新的加密公钥。',
       })
@@ -142,6 +146,13 @@ export function readSecurePayload<T extends Record<string, unknown>>(req: Fastif
     throw new EabError(EC.AUTH_REQUIRED, '登录请求已经被使用过，请重试')
   }
   seenNonces.set(nonce, now + MAX_CLOCK_SKEW_MS)
+  // 进程内表只能挡住同一节点：多实例部署时同一份密文可以被重放到另一个节点。
+  // 接了 Redis 的话这里用 SET NX 做跨实例一次性声明；缓存不可用时返回 true 放行，
+  // 此时仍有进程内表兜底，宁可让人重试一次，也不要因为缓存抖动把人挡在门外。
+  const firstUse = await claimOnce(`login-nonce:${nonce}`, Math.ceil(MAX_CLOCK_SKEW_MS / 1000) + 60)
+  if (!firstUse) {
+    throw new EabError(EC.AUTH_REQUIRED, '登录请求已经被使用过，请重试')
+  }
   delete payload.__ts
   delete payload.__nonce
   return payload as T

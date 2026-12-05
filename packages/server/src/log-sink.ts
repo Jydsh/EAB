@@ -24,6 +24,8 @@ export interface RotatingLogOptions {
   maxBytes?: number
   retentionDays?: number
   mirrorStdout?: boolean
+  /** 终端镜像的最低级别（数值，warn=40）；不填等同于只镜像全部级别 */
+  mirrorMinLevel?: number
   now?: () => Date
   /** 每条日志同步 append 到文件，进程被强杀时已写入的行不丢；默认 false。 */
   sync?: boolean
@@ -42,6 +44,26 @@ interface SinkState {
 
 const DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 const DEFAULT_RETENTION_DAYS = 14
+
+/** pino / console bridge 的结构化级别数值 */
+const LOG_LEVEL_NUMBERS: Record<string, number> = {
+  trace: 10,
+  debug: 20,
+  info: 30,
+  warn: 40,
+  error: 50,
+  fatal: 60,
+  off: Number.POSITIVE_INFINITY,
+}
+
+/**
+ * 终端只镜像该级别及以上的日志：默认 warn。
+ * 日志文件始终全量，终端静默不影响排障；EAB_LOG_MIRROR_LEVEL=info/debug 可临时放开。
+ */
+export function resolveMirrorMinLevel(config: { logMirrorLevel?: string }): number {
+  const raw = String(config.logMirrorLevel ?? 'warn').trim().toLowerCase()
+  return LOG_LEVEL_NUMBERS[raw] ?? LOG_LEVEL_NUMBERS.warn
+}
 
 function dayKey(date: Date): string {
   const y = date.getFullYear()
@@ -93,6 +115,7 @@ export class RotatingFileLogSink implements LogSink {
   readonly maxBytes: number
   readonly retentionDays: number
   readonly mirrorStdout: boolean
+  readonly mirrorMinLevel: number
   readonly sync: boolean
   private readonly now: () => Date
   private readonly archiveUploader?: (file: string, key: string) => Promise<void>
@@ -111,6 +134,7 @@ export class RotatingFileLogSink implements LogSink {
     this.maxBytes = options.maxBytes === undefined ? DEFAULT_MAX_BYTES : options.maxBytes
     this.retentionDays = options.retentionDays === undefined ? DEFAULT_RETENTION_DAYS : options.retentionDays
     this.mirrorStdout = options.mirrorStdout !== false
+    this.mirrorMinLevel = options.mirrorMinLevel ?? Number.NEGATIVE_INFINITY
     this.sync = options.sync === true
     this.now = options.now ?? (() => new Date())
     this.archiveUploader = options.archiveUploader
@@ -130,19 +154,29 @@ export class RotatingFileLogSink implements LogSink {
 
   writeLine(line: string, options?: { mirror?: boolean }): Promise<void> {
     const text = line.endsWith('\n') ? line : `${line}\n`
+    const mirror = options?.mirror !== false && this.mirrorAllowed(text)
     if (this.sync) {
-      this.writeNowSync(text, options?.mirror !== false)
+      this.writeNowSync(text, mirror)
       return Promise.resolve()
     }
     const item = { text }
     this.pending.add(item)
     this.queue = this.queue
-      .then(() => this.writeNow(item, options?.mirror !== false))
+      .then(() => this.writeNow(item, mirror))
       .catch((error) => this.fail(error))
       .finally(() => {
         this.pending.delete(item)
       })
     return this.queue
+  }
+
+  /** 按行内 level 决定是否上终端；非 JSON 的裸文本（崩溃栈等）默认保留。 */
+  private mirrorAllowed(text: string): boolean {
+    if (this.mirrorMinLevel === Number.POSITIVE_INFINITY) return false
+    if (this.mirrorMinLevel === Number.NEGATIVE_INFINITY) return true
+    const matched = /"level":(\d+)/.exec(text)
+    if (!matched) return true
+    return Number(matched[1]) >= this.mirrorMinLevel
   }
 
   flush(): Promise<void> {
@@ -430,6 +464,33 @@ export class LogSinkStream extends Writable {
 }
 
 const processSinks = new Map<string, RotatingFileLogSink>()
+/** 最近一次解析出的进程 sink；供只落盘、不上终端的调用方（如插件 info）使用。 */
+let activeSink: RotatingFileLogSink | null = null
+
+/**
+ * 只写日志文件、不写 stdout 的结构化记录。
+ * 插件自己的 info/debug 走这里：控制台插件的日志环形缓冲和 JSONL 都保留，终端不刷屏。
+ */
+export function appendLogLine(level: number, levelName: string, msg: string, logger = 'plugin'): void {
+  const sink = activeSink
+  if (!sink) return
+  try {
+    const line = JSON.stringify({
+      level,
+      levelName,
+      time: new Date().toISOString(),
+      msg,
+      instance: resolveInstanceId(),
+      role: 'server',
+      logger,
+      pid: process.pid,
+      hostname: hostname(),
+    })
+    void sink.writeLine(line, { mirror: false })
+  } catch {
+    /* 结构化补写失败不影响插件本身 */
+  }
+}
 
 /** 同一进程内（chat + console 两个 Fastify 实例）共用一个轮转 sink。 */
 export function getProcessLogSink(config: ServerConfig): RotatingFileLogSink {
@@ -444,10 +505,12 @@ export function getProcessLogSink(config: ServerConfig): RotatingFileLogSink {
       maxBytes: config.logMaxFileBytes,
       retentionDays: config.logRetentionDays,
       mirrorStdout: config.logMirrorStdout !== false,
+      mirrorMinLevel: resolveMirrorMinLevel(config),
       sync: config.logSync !== false,
       archiveUploader: createLogArchiveUploader(config),
     })
     processSinks.set(key, sink)
+    activeSink = sink
     // SIGINT/SIGTERM 由 main.shutdown 异步 flush；这里兜底进程 exit（含异常退出）。
     process.once('exit', () => sink?.flushSync())
   }
@@ -490,6 +553,8 @@ export function installConsoleLogBridge(config: ServerConfig, role = 'server'): 
   if (config.logConsoleBridge === false || consoleBridge) return
   const sink = getProcessLogSink(config)
   const instance = resolveInstanceId(config)
+  // 与文件镜像同一门槛：终端只留 warn/error，info/debug 仍完整进 JSONL。
+  const stdoutMin = resolveMirrorMinLevel(config)
   const original: Record<string, (...args: unknown[]) => void> = {}
   for (const method of CONSOLE_METHODS) {
     const current = console[method].bind(console) as (...args: unknown[]) => void
@@ -497,7 +562,7 @@ export function installConsoleLogBridge(config: ServerConfig, role = 'server'): 
     const levelName = method === 'log' ? 'info' : method
     const level = CONSOLE_LEVELS[levelName] ?? 30
     console[method] = (...args: unknown[]) => {
-      current(...args)
+      if (level >= stdoutMin) current(...args)
       try {
         const msg = format(...args)
         const time = new Date().toISOString()

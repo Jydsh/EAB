@@ -8,15 +8,23 @@
 import {
   accessSync,
   constants,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { createReadStream, createWriteStream } from 'node:fs'
+import { readdir as readdirAsync, stat as statAsync } from 'node:fs/promises'
+import { createInterface } from 'node:readline'
+import { once } from 'node:events'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 
 const MAX_PATH_LENGTH = 500
@@ -499,6 +507,656 @@ export function editText(rootRealPath, rawPath, edits, options = {}) {
   }
 }
 
+/* ── 本机跨盘文件能力 ─────────────────────────────────────────────────
+   上面所有操作都锁在「项目根」内；这一段是给整台电脑用的文件原语：
+   按文件名搜索、新建目录、复制、移动。范围限定为 Windows 固定磁盘，
+   系统目录与用户 AppData 一律拒绝，避免模型误伤系统文件和凭据。 */
+const MAX_MACHINE_RESULTS = 1000
+const MACHINE_SEARCH_CONCURRENCY = 8
+const MACHINE_SEARCH_DEFAULT_BUDGET_MS = 8000
+const MACHINE_SEARCH_MAX_BUDGET_MS = 30000
+const MACHINE_COPY_MAX_ENTRIES = 20000
+const MACHINE_BLOCKED_SEGMENTS = new Set([
+  'windows', 'program files', 'program files (x86)', 'programdata', 'recovery', 'boot',
+  'system volume information', '$recycle.bin', 'perflogs', 'config.msi', '$windows.~bt',
+  '$windows.~ws', 'windows.old', 'appdata', 'application data', 'local settings',
+  'default user', 'all users', 'documents and settings',
+])
+const MACHINE_BLOCKED_FILES = new Set([
+  'pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'ntuser.dat', 'ntuser.ini',
+])
+const MACHINE_SKIP_DIRS = new Set([...HEAVY_DIRS, '.cache', 'cache', 'temp', 'tmp', 'windowsapps'])
+
+let fixedDriveCache = { at: 0, drives: [] }
+
+/** 本机固定磁盘（DriveType=3）。取不到时退回盘符探测，并缓存 60 秒。 */
+export function listFixedDrives() {
+  const now = Date.now()
+  if (now - fixedDriveCache.at < 60_000 && fixedDriveCache.drives.length > 0) return fixedDriveCache.drives.slice()
+  let drives = []
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -eq 3 } | Select-Object -ExpandProperty DeviceID',
+        ],
+        { encoding: 'utf8', timeout: 8000, windowsHide: true },
+      )
+      const found = String(out ?? '')
+        .split(/\r?\n/)
+        .map((line) => line.trim().toUpperCase())
+        .filter((line) => /^[A-Z]:$/.test(line))
+      drives = [...new Set(found)].map((letter) => `${letter}\\`)
+    } catch {
+      drives = []
+    }
+    if (drives.length === 0) {
+      for (const letter of 'CDEFGHIJKLMNOPQRSTUVWXYZ') {
+        try {
+          if (statSync(`${letter}:\\`).isDirectory()) drives.push(`${letter}:\\`)
+        } catch {
+          // 该盘符没有挂载，跳过
+        }
+      }
+    }
+  }
+  fixedDriveCache = { at: now, drives }
+  return drives.slice()
+}
+
+/** 返回拒绝原因；返回空串表示这个绝对路径允许操作。 */
+function machineDeniedReason(absPath) {
+  const drive = listFixedDrives().find((root) => pathInside(root, absPath))
+  if (!drive) return '只能操作本机固定磁盘上的路径'
+  const rel = relative(drive, absPath).replace(/\\/g, '/').toLowerCase()
+  const segments = rel.split('/').filter(Boolean)
+  const name = segments.at(-1) ?? ''
+  if (MACHINE_BLOCKED_FILES.has(name)) return `系统文件不允许操作：${name}`
+  for (const segment of segments) {
+    if (MACHINE_BLOCKED_SEGMENTS.has(segment)) return `系统目录不允许访问：${segment}`
+  }
+  return ''
+}
+
+/** 校验并规范化一个机器级绝对路径；软链接按真实路径再查一次，防止绕过。 */
+export function assertMachinePath(rawPath, options = {}) {
+  const value = String(rawPath ?? '').trim()
+  if (!value) fail('validation', 'path 不能为空')
+  if (value.length > MAX_PATH_LENGTH) fail('validation', '路径过长')
+  if (!isAbsolute(value)) fail('validation', '必须传绝对路径，例如 D:\\下载')
+  const target = resolve(value)
+  const denied = machineDeniedReason(target)
+  if (denied) fail('forbidden', denied)
+  const real = safeRealpath(target)
+  if (real) {
+    const realDenied = machineDeniedReason(real)
+    if (realDenied) fail('forbidden', realDenied)
+  }
+  if (options.mustExist && !existsSync(target)) fail('not_found', `路径不存在：${target}`)
+  return { target: real ?? target }
+}
+
+export function statMachinePath(rawPath) {
+  const { target } = assertMachinePath(rawPath, { mustExist: true })
+  const info = statSync(target)
+  return {
+    path: target,
+    name: basename(target),
+    type: info.isDirectory() ? 'dir' : 'file',
+    size: info.size,
+    updatedAt: info.mtimeMs,
+    createdAt: info.birthtimeMs || info.mtimeMs,
+  }
+}
+
+export function makeMachineDir(rawPath) {
+  const { target } = assertMachinePath(rawPath)
+  if (existsSync(target)) {
+    if (!statSync(target).isDirectory()) fail('validation', '目标已存在且不是文件夹')
+    return { path: target, created: false, existed: true }
+  }
+  mkdirSync(target, { recursive: true })
+  return { path: target, created: true, existed: false }
+}
+
+function copyTargetFor(source, target, overwrite) {
+  let finalTarget = target
+  if (existsSync(finalTarget) && !overwrite) fail('conflict', `目标已存在：${finalTarget}`, '需要覆盖请传 overwrite=true')
+  if (existsSync(finalTarget) && overwrite) unlinkSync(finalTarget)
+  mkdirSync(dirname(finalTarget), { recursive: true })
+  return finalTarget
+}
+
+export function copyMachinePath(fromRaw, toRaw, options = {}) {
+  const overwrite = options.overwrite === true
+  const { target: source } = assertMachinePath(fromRaw, { mustExist: true })
+  let { target } = assertMachinePath(toRaw)
+  if (pathInside(source, target)) fail('validation', '不能把文件夹复制到它自己的子目录里')
+  const info = statSync(source)
+  if (info.isDirectory()) {
+    // 目标是已存在的目录时，复制成它下面的同名子目录
+    if (existsSync(target) && statSync(target).isDirectory()) target = join(target, basename(source))
+    mkdirSync(target, { recursive: true })
+    let entries = 0
+    const walk = (from, to) => {
+      for (const item of readdirSync(from, { withFileTypes: true })) {
+        if (item.isSymbolicLink()) continue
+        if (MACHINE_BLOCKED_SEGMENTS.has(item.name.toLowerCase())) continue
+        const src = join(from, item.name)
+        const dst = join(to, item.name)
+        entries += 1
+        if (entries > MACHINE_COPY_MAX_ENTRIES) fail('validation', `单次最多复制 ${MACHINE_COPY_MAX_ENTRIES} 个条目，请分批`)
+        if (item.isDirectory()) {
+          if (MACHINE_SKIP_DIRS.has(item.name.toLowerCase())) continue
+          mkdirSync(dst, { recursive: true })
+          walk(src, dst)
+        } else if (item.isFile()) {
+          copyFileSync(src, dst)
+        }
+      }
+    }
+    walk(source, target)
+    return { from: source, to: target, type: 'dir', entries, copied: true }
+  }
+  const finalTarget = copyTargetFor(source, target, overwrite)
+  copyFileSync(source, finalTarget)
+  return { from: source, to: finalTarget, type: 'file', size: info.size, copied: true }
+}
+
+export function moveMachinePath(fromRaw, toRaw, options = {}) {
+  const overwrite = options.overwrite === true
+  const { target: source } = assertMachinePath(fromRaw, { mustExist: true })
+  let { target } = assertMachinePath(toRaw)
+  if (source === target) fail('validation', '源和目标相同，没有需要移动的内容')
+  if (pathInside(source, target)) fail('validation', '不能把文件夹移动到它自己的子目录里')
+  const info = statSync(source)
+  const sameDrive = dirname(source).slice(0, 2).toLowerCase() === target.slice(0, 2).toLowerCase()
+  if (existsSync(target)) {
+    const targetInfo = statSync(target)
+    if (targetInfo.isDirectory() && info.isFile()) target = join(target, basename(source))
+    else if (!overwrite) fail('conflict', `目标已存在：${target}`, '需要覆盖请传 overwrite=true')
+    else if (targetInfo.isFile()) unlinkSync(target)
+  }
+  mkdirSync(dirname(target), { recursive: true })
+  if (sameDrive) {
+    try {
+      renameSync(source, target)
+      return { from: source, to: target, type: info.isDirectory() ? 'dir' : 'file', moved: true, mode: 'rename' }
+    } catch (error) {
+      if (error?.code !== 'EXDEV' && error?.code !== 'EPERM') throw error
+    }
+  }
+  // 跨盘或占用中：先复制再删源
+  copyMachinePath(source, target, { overwrite: true })
+  if (info.isDirectory()) rmSync(source, { recursive: true, force: true })
+  else unlinkSync(source)
+  return { from: source, to: target, type: info.isDirectory() ? 'dir' : 'file', moved: true, mode: 'copy' }
+}
+
+function nameMatcher(query) {
+  const raw = String(query ?? '').trim()
+  if (!raw) return () => true
+  if (!/[*?]/.test(raw)) {
+    const needle = raw.toLowerCase()
+    return (name) => name.toLowerCase().includes(needle)
+  }
+  const source = raw
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.')
+  const pattern = new RegExp(`^${source}$`, 'i')
+  return (name) => pattern.test(name)
+}
+
+/**
+ * 按文件名在本机固定磁盘里找文件。默认扫描全部固定磁盘，可用 path 缩小到某个目录。
+ * 目录遍历用并发 worker 池，比顺序扫快一个数量级。
+ */
+async function scanMachineByName(options = {}, rootsOverride = null) {
+  const query = String(options.query ?? '').trim()
+  // 空字符串不能走 replace(/^\.?/)，否则会被补成一个 "." 把所有结果都过滤掉。
+  const extRaw = String(options.ext ?? '').trim().toLowerCase()
+  const ext = extRaw ? `.${extRaw.replace(/^\./, '')}` : ''
+  const matches = nameMatcher(query)
+  const limit = Math.min(MAX_MACHINE_RESULTS, Math.max(1, Math.trunc(Number(options.limit ?? 200)) || 200))
+  const rawDepth = Number(options.maxDepth)
+  const maxDepth = Number.isFinite(rawDepth) && rawDepth > 0 ? Math.min(32, Math.trunc(rawDepth)) : 12
+  const budget = Math.min(
+    MACHINE_SEARCH_MAX_BUDGET_MS,
+    Math.max(500, Math.trunc(Number(options.timeBudgetMs ?? MACHINE_SEARCH_DEFAULT_BUDGET_MS)) || MACHINE_SEARCH_DEFAULT_BUDGET_MS),
+  )
+  const includeDirs = options.includeDirs === true
+  const minSize = Number.isFinite(Number(options.minSize)) ? Number(options.minSize) : 0
+  const maxSize = Number.isFinite(Number(options.maxSize)) ? Number(options.maxSize) : 0
+  const modifiedAfter = Number.isFinite(Number(options.modifiedAfter)) ? Number(options.modifiedAfter) : 0
+  const startedAt = Date.now()
+  const deadline = startedAt + budget
+
+  const roots = []
+  if (Array.isArray(rootsOverride) && rootsOverride.length > 0) {
+    for (const item of rootsOverride) roots.push(item)
+  } else if (String(options.path ?? '').trim()) {
+    const { target } = assertMachinePath(options.path, { mustExist: true })
+    roots.push(target)
+  } else {
+    for (const drive of listFixedDrives()) roots.push(drive)
+  }
+
+  const results = []
+  // 用共享队列 + 游标 + 并发 worker：目录 I/O 并行能比单线程顺序扫快一个数量级，
+  // 又不会像 Promise.all 那样一次压出几十万个句柄。
+  const queue = roots.map((dir) => ({ dir, depth: 0 }))
+  let head = 0
+  let active = 0
+  let scanned = 0
+  let stopped = false
+  let timeLimitHit = false
+  let truncated = false
+
+  const visit = async ({ dir, depth }) => {
+    let list
+    try {
+      list = await readdirAsync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const item of list) {
+      if (stopped) return
+      scanned += 1
+      if (item.isSymbolicLink()) continue
+      const lower = item.name.toLowerCase()
+      const abs = join(dir, item.name)
+      if (item.isDirectory()) {
+        if (MACHINE_BLOCKED_SEGMENTS.has(lower) || MACHINE_SKIP_DIRS.has(lower)) continue
+        if (includeDirs && matches(item.name)) {
+          results.push({ path: abs, name: item.name, ext: '', type: 'dir', size: 0, updatedAt: 0 })
+          if (results.length >= limit) {
+            truncated = true
+            stopped = true
+            return
+          }
+        }
+        if (depth < maxDepth) queue.push({ dir: abs, depth: depth + 1 })
+        continue
+      }
+      if (!item.isFile()) continue
+      if (MACHINE_BLOCKED_FILES.has(lower)) continue
+      if (!matches(item.name)) continue
+      if (ext && extname(item.name).toLowerCase() !== ext) continue
+      let size = 0
+      let updatedAt = 0
+      try {
+        const info = await statAsync(abs)
+        size = info.size
+        updatedAt = info.mtimeMs
+      } catch {
+        continue
+      }
+      if (minSize > 0 && size < minSize) continue
+      if (maxSize > 0 && size > maxSize) continue
+      if (modifiedAfter > 0 && updatedAt < modifiedAfter) continue
+      results.push({ path: abs, name: item.name, ext: extname(item.name).toLowerCase(), type: 'file', size, updatedAt })
+      if (results.length >= limit) {
+        truncated = true
+        stopped = true
+        return
+      }
+    }
+  }
+
+  await new Promise((resolveAll) => {
+    const settle = () => {
+      active -= 1
+      if (active === 0 && (stopped || head >= queue.length)) {
+        resolveAll()
+        return
+      }
+      if (!stopped) pump()
+      else if (active === 0) resolveAll()
+    }
+    const pump = () => {
+      while (!stopped && active < MACHINE_SEARCH_CONCURRENCY && head < queue.length) {
+        if (Date.now() > deadline) {
+          timeLimitHit = true
+          stopped = true
+          break
+        }
+        const item = queue[head]
+        head += 1
+        active += 1
+        visit(item).then(settle, settle)
+      }
+      if (active === 0 && (stopped || head >= queue.length)) resolveAll()
+    }
+    pump()
+  })
+  results.sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0))
+  return {
+    query,
+    ext,
+    roots,
+    drives: listFixedDrives(),
+    scanned,
+    matched: results.length,
+    truncated,
+    timeLimitHit,
+    elapsedMs: Date.now() - startedAt,
+    source: 'scan',
+    indexState: machineIndexStatus(),
+    results,
+  }
+}
+
+/* ── 全盘文件名索引 ───────────────────────────────────────────────────
+   逐层扫描只能到十几万条目/秒，文件多的机器会被时间预算截断。这里维护一份
+   TSV 索引（路径\tsize\tmtime），首次在后台建，之后按时效增量重建；
+   查询按行流式过滤，不把整份索引读进内存。
+   索引只负责「老文件」；桌面/下载/文档这些热点目录每次再轻扫一遍，
+   保证刚下载、刚拖上桌面的文件不用等重建也能立刻找到。 */
+const MACHINE_INDEX_VERSION = 1
+const MACHINE_INDEX_META = 'file-index.json'
+const MACHINE_INDEX_BODY = 'file-index.tsv'
+const MACHINE_INDEX_MAX_AGE_MS = 30 * 60 * 1000
+const MACHINE_INDEX_MAX_ENTRIES = 1_500_000
+const MACHINE_INDEX_MAX_DEPTH = 40
+const MACHINE_HOT_DEPTH = 2
+
+const indexRuntime = { dir: '', building: false, meta: null, loadedAt: 0, error: '', progress: 0 }
+
+function machineIndexStatus() {
+  const meta = indexRuntime.meta
+  return {
+    dir: indexRuntime.dir || '',
+    building: indexRuntime.building,
+    entries: meta ? Math.max(0, Number(meta.count) || 0) : 0,
+    builtAt: meta ? Math.max(0, Number(meta.builtAt) || 0) : 0,
+    stale: meta ? Date.now() - Number(meta.builtAt || 0) > MACHINE_INDEX_MAX_AGE_MS : true,
+    error: indexRuntime.error,
+  }
+}
+
+function indexDirFor(rawDir) {
+  const dir = String(rawDir ?? '').trim()
+  if (!dir) return ''
+  try {
+    mkdirSync(dir, { recursive: true })
+    return dir
+  } catch {
+    return ''
+  }
+}
+
+function readIndexMeta(dir) {
+  try {
+    const raw = JSON.parse(readFileSync(join(dir, MACHINE_INDEX_META), 'utf8'))
+    if (Number(raw?.version) !== MACHINE_INDEX_VERSION) return null
+    if (!Number.isFinite(Number(raw?.builtAt))) return null
+    return raw
+  } catch {
+    return null
+  }
+}
+
+/** 桌面、下载、文档这些目录变动最频繁，每次查询都轻扫一遍。 */
+function hotSearchRoots() {
+  const home = process.env.USERPROFILE || process.env.HOME || ''
+  const roots = []
+  if (home) {
+    for (const name of ['Desktop', 'Downloads', 'Documents', '桌面', '下载', '文档']) {
+      const candidate = join(home, name)
+      try {
+        if (statSync(candidate).isDirectory()) roots.push(candidate)
+      } catch {
+        // 该目录不存在，跳过
+      }
+    }
+  }
+  for (const drive of listFixedDrives()) roots.push(drive)
+  return [...new Set(roots)]
+}
+
+async function queryMachineIndex(dir, options) {
+  const meta = indexRuntime.meta ?? readIndexMeta(dir)
+  if (!meta) return null
+  const bodyPath = join(dir, MACHINE_INDEX_BODY)
+  if (!existsSync(bodyPath)) return null
+  const matches = nameMatcher(options.query)
+  const extRaw = String(options.ext ?? '').trim().toLowerCase()
+  const ext = extRaw ? `.${extRaw.replace(/^\./, '')}` : ''
+  const limit = Math.min(MAX_MACHINE_RESULTS, Math.max(1, Math.trunc(Number(options.limit ?? 200)) || 200))
+  const candidateCap = Math.min(4000, Math.max(limit * 4, 400))
+  const minSize = Number.isFinite(Number(options.minSize)) ? Number(options.minSize) : 0
+  const maxSize = Number.isFinite(Number(options.maxSize)) ? Number(options.maxSize) : 0
+  const modifiedAfter = Number.isFinite(Number(options.modifiedAfter)) ? Number(options.modifiedAfter) : 0
+  // 索引只存路径：先按文件名粗筛，命中后再 stat 取大小/时间。
+  // 这样建索引时每个文件都不用额外一次系统调用，命中路径上的 stat 也只有几十到几百次。
+  const candidates = []
+  let scanned = 0
+  let capped = false
+  const stream = createReadStream(bodyPath, { encoding: 'utf8' })
+  const lines = createInterface({ input: stream, crlfDelay: Infinity })
+  try {
+    for await (const line of lines) {
+      if (!line) continue
+      scanned += 1
+      const name = line.slice(Math.max(line.lastIndexOf('\\'), line.lastIndexOf('/')) + 1)
+      if (!matches(name)) continue
+      if (ext && extname(name).toLowerCase() !== ext) continue
+      candidates.push(line)
+      if (candidates.length >= candidateCap) {
+        capped = true
+        break
+      }
+    }
+  } finally {
+    lines.close()
+    stream.destroy()
+  }
+  const results = []
+  for (let start = 0; start < candidates.length; start += 16) {
+    const batch = candidates.slice(start, start + 16)
+    const infos = await Promise.all(batch.map(async (path) => {
+      try {
+        const info = await statAsync(path)
+        return { path, size: info.size, updatedAt: info.mtimeMs }
+      } catch {
+        return null
+      }
+    }))
+    for (const info of infos) {
+      if (!info) continue
+      if (minSize > 0 && info.size < minSize) continue
+      if (maxSize > 0 && info.size > maxSize) continue
+      if (modifiedAfter > 0 && info.updatedAt < modifiedAfter) continue
+      results.push({
+        path: info.path,
+        name: info.path.slice(Math.max(info.path.lastIndexOf('\\'), info.path.lastIndexOf('/')) + 1),
+        ext: extname(info.path).toLowerCase(),
+        type: 'file',
+        size: info.size,
+        updatedAt: info.updatedAt,
+      })
+      if (results.length >= limit) break
+    }
+    if (results.length >= limit) break
+  }
+  return { scanned, truncated: capped || results.length >= limit, results, entries: Math.max(0, Number(meta.count) || 0) }
+}
+
+/**
+ * 后台建索引：全量扫一遍固定磁盘写成 TSV。用临时文件写完再改名，
+ * 中途失败或被关掉都不会留下半份索引。同一时间只允许一个建索引任务。
+ */
+async function buildMachineIndex(rawDir, options = {}) {
+  const dir = indexDirFor(rawDir)
+  if (!dir || indexRuntime.building) return false
+  indexRuntime.building = true
+  indexRuntime.dir = dir
+  indexRuntime.error = ''
+  indexRuntime.progress = 0
+  const roots = Array.isArray(options.roots) && options.roots.length > 0 ? options.roots : listFixedDrives()
+  const bodyTmp = join(dir, `${MACHINE_INDEX_BODY}.tmp`)
+  const startedAt = Date.now()
+  let count = 0
+  let stopped = false
+  const out = createWriteStream(bodyTmp, { flags: 'w' })
+  const queue = roots.map((item) => ({ dir: item, depth: 0 }))
+  let head = 0
+  let active = 0
+  let dirsDone = 0
+  const visit = async ({ dir: current, depth }) => {
+    let list
+    try {
+      list = await readdirAsync(current, { withFileTypes: true })
+    } catch {
+      return
+    }
+    dirsDone += 1
+    indexRuntime.progress = dirsDone
+    for (const item of list) {
+      if (stopped) return
+      if (item.isSymbolicLink()) continue
+      const lower = item.name.toLowerCase()
+      const abs = join(current, item.name)
+      if (item.isDirectory()) {
+        if (MACHINE_BLOCKED_SEGMENTS.has(lower) || MACHINE_SKIP_DIRS.has(lower)) continue
+        if (depth < MACHINE_INDEX_MAX_DEPTH) queue.push({ dir: abs, depth: depth + 1 })
+        continue
+      }
+      if (!item.isFile()) continue
+      if (MACHINE_BLOCKED_FILES.has(lower)) continue
+      count += 1
+      if (count > MACHINE_INDEX_MAX_ENTRIES) {
+        stopped = true
+        return
+      }
+      // 只写路径：建索引时不再逐个 stat，文件越多这一步省得越多。
+      if (!out.write(`${abs}\n`)) await once(out, 'drain')
+    }
+  }
+  try {
+    await new Promise((resolveAll) => {
+      const settle = () => {
+        active -= 1
+        if (active === 0 && (stopped || head >= queue.length)) {
+          resolveAll()
+          return
+        }
+        if (!stopped) pump()
+        else if (active === 0) resolveAll()
+      }
+      const pump = () => {
+        while (!stopped && active < MACHINE_SEARCH_CONCURRENCY && head < queue.length) {
+          const item = queue[head]
+          head += 1
+          active += 1
+          visit(item).then(settle, settle)
+        }
+        if (active === 0 && (stopped || head >= queue.length)) resolveAll()
+      }
+      pump()
+    })
+    await new Promise((resolveEnd) => out.end(resolveEnd))
+    renameSync(bodyTmp, join(dir, MACHINE_INDEX_BODY))
+    const meta = {
+      version: MACHINE_INDEX_VERSION,
+      builtAt: Date.now(),
+      drives: roots,
+      count,
+      elapsedMs: Date.now() - startedAt,
+      truncated: stopped,
+    }
+    writeFileSync(join(dir, MACHINE_INDEX_META), JSON.stringify(meta))
+    indexRuntime.meta = meta
+    return true
+  } catch (error) {
+    indexRuntime.error = String(error?.message || error)
+    try {
+      out.destroy()
+      rmSync(bodyTmp, { force: true })
+    } catch {
+      // 清理失败不影响查询回退到实时扫描
+    }
+    return false
+  } finally {
+    indexRuntime.building = false
+  }
+}
+
+let indexBuildScheduled = false
+
+function maybeRefreshIndex(rawDir) {
+  const dir = indexDirFor(rawDir)
+  if (!dir || indexRuntime.building) return
+  if (!indexRuntime.meta || Date.now() - Number(indexRuntime.meta.builtAt || 0) > MACHINE_INDEX_MAX_AGE_MS) {
+    indexRuntime.meta = indexRuntime.meta ?? readIndexMeta(dir)
+  }
+  const meta = indexRuntime.meta
+  const fresh = meta && Date.now() - Number(meta.builtAt || 0) <= MACHINE_INDEX_MAX_AGE_MS
+  if (fresh || indexBuildScheduled) return
+  // 延后一点再建：让这次查询先跑完，不和它抢磁盘 IO。
+  indexBuildScheduled = true
+  const timer = setTimeout(() => {
+    indexBuildScheduled = false
+    void buildMachineIndex(dir).catch(() => {})
+  }, 2500)
+  timer.unref?.()
+}
+
+/**
+ * 对外入口：能读索引就走索引，再叠加一次热点目录轻扫（覆盖刚下载的文件），
+ * 索引不可用或指定了 path 时退回实时扫描。
+ */
+export async function searchMachineByName(options = {}) {
+  const startedAt = Date.now()
+  const query = String(options.query ?? '').trim()
+  const wantsDirs = options.includeDirs === true
+  const scopePath = String(options.path ?? '').trim()
+  const indexDir = indexDirFor(options.indexDir)
+  if (!query && !String(options.ext ?? '').trim()) {
+    // 纯条件筛选也要能跑，但索引流式过滤代价相同，继续往下走。
+  }
+
+  if (!scopePath && indexDir && !wantsDirs) {
+    maybeRefreshIndex(indexDir)
+    const indexed = await queryMachineIndex(indexDir, options)
+    if (indexed) {
+      const limit = Math.min(MAX_MACHINE_RESULTS, Math.max(1, Math.trunc(Number(options.limit ?? 200)) || 200))
+      const hot = await scanMachineByName({ ...options, limit, timeBudgetMs: Math.min(2500, Number(options.timeBudgetMs) || 2500) }, hotSearchRoots())
+      const merged = new Map()
+      for (const item of [...indexed.results, ...hot.results]) {
+        const key = item.path.toLowerCase()
+        const existing = merged.get(key)
+        if (!existing || (item.updatedAt || 0) > (existing.updatedAt || 0)) merged.set(key, item)
+      }
+      const results = [...merged.values()]
+        .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0))
+        .slice(0, limit)
+      return {
+        query,
+        roots: ['全部固定磁盘'],
+        drives: listFixedDrives(),
+        scanned: indexed.scanned + hot.scanned,
+        matched: results.length,
+        truncated: indexed.truncated || results.length >= limit,
+        timeLimitHit: hot.timeLimitHit,
+        elapsedMs: Date.now() - startedAt,
+        source: 'index',
+        indexState: machineIndexStatus(),
+        results,
+      }
+    }
+  }
+
+  const scanned = await scanMachineByName(options)
+  if (!scopePath) maybeRefreshIndex(indexDir)
+  return { ...scanned, elapsedMs: Date.now() - startedAt, indexState: machineIndexStatus() }
+}
+
 /**
  * 桌面桥执行入口。bindings 以 projectId 为键，值必须是本机真实目录；
  * 服务端任务不带根路径，因此无法借任务越权读取项目外的文件。
@@ -507,6 +1165,8 @@ export class DesktopLocalProjects {
   constructor(options = {}) {
     this.bindings = { ...(options.bindings ?? {}) }
     this.onChange = typeof options.onChange === 'function' ? options.onChange : null
+    // 全盘索引落在桌面端数据目录；不传时退化成每次实时扫描。
+    this.indexDir = String(options.indexDir ?? '').trim()
   }
 
   bind(projectId, rawPath) {
@@ -555,16 +1215,33 @@ export class DesktopLocalProjects {
     return { filePath: target, relPath: toRel(realRoot, target), rootRealPath: realRoot, size: stat.size }
   }
 
-  execute(job) {
+  async execute(job) {
     try {
       const projectId = String(job?.projectId ?? '')
+      const args = job?.args && typeof job.args === 'object' ? job.args : {}
+      // 机器级文件操作不依赖项目绑定，路径由 assertMachinePath 统一限定在固定磁盘内。
+      switch (job?.op) {
+        case 'fsDrives':
+          return { ok: true, result: { drives: listFixedDrives(), platform: process.platform } }
+        case 'fsStat':
+          return { ok: true, result: statMachinePath(args.path) }
+        case 'fsMkdir':
+          return { ok: true, result: makeMachineDir(args.path) }
+        case 'fsCopy':
+          return { ok: true, result: copyMachinePath(args.from, args.to, { overwrite: args.overwrite === true }) }
+        case 'fsMove':
+          return { ok: true, result: moveMachinePath(args.from, args.to, { overwrite: args.overwrite === true }) }
+        case 'fsSearch':
+          return { ok: true, result: await searchMachineByName({ ...args, indexDir: this.indexDir }) }
+        default:
+          break
+      }
       if (job?.op === 'describeRoot') return { ok: true, result: describeRoot(job?.args?.path) }
       const root = this.bindings[projectId]
       if (!root) {
         fail('conflict', '这个项目还没有在这台电脑上绑定工作目录，请重新创建项目并选择文件夹')
       }
       if (!existsSync(root)) fail('not_found', '项目目录不存在或已被移动，请重新创建项目并选择文件夹')
-      const args = job?.args && typeof job.args === 'object' ? job.args : {}
       const common = { mode: String(args.mode ?? 'read_write'), allowSensitive: Boolean(args.allowSensitive) }
       let result
       switch (job?.op) {

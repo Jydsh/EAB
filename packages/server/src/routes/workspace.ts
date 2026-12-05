@@ -61,6 +61,11 @@ import {
 } from '../onlyoffice.js'
 import { resolveOnlyOffice } from '../onlyoffice-runtime.js'
 import {
+  NATIVE_OFFICE_MAX_BYTES,
+  buildNativeOfficePreview,
+  isNativeOfficeFile,
+} from '../office-native-preview.js'
+import {
   DEFAULT_COMPANY_QUOTA,
   resolveUserWorkspaceQuota,
   workspaceCapacity,
@@ -1917,7 +1922,7 @@ function onlyOfficeReady(deps: ServerDeps): boolean {
   return officeRuntime(deps).enabled
 }
 
-type PreviewKind = 'office' | 'text' | 'image' | 'pdf' | 'none'
+type PreviewKind = 'office' | 'native' | 'text' | 'image' | 'pdf' | 'none'
 
 interface PreviewCapability {
   kind: PreviewKind
@@ -2083,7 +2088,23 @@ export function previewCapabilityOf(row: FileRow, canEdit: boolean, officeReady:
   }
   if (officeDocumentType(row.name, row.mime)) {
     if (!officeReady) {
-      return { kind: 'none', mode: 'view', agentOps: [], reason: 'OnlyOffice 文档服务未配置，暂不能在线预览' }
+      // 没配文档服务时不再一句"暂不支持"收场：OOXML 包能自己拆开只读展示。
+      if (isNativeOfficeFile(row.name)) {
+        return {
+          kind: 'native',
+          mode: 'view',
+          agentOps: ['read'],
+          reason: '未配置文档服务，这里只读预览；要编辑请在服务端配置 OnlyOffice',
+        }
+      }
+      // 老式 doc/xls/ppt、rtf、odf 不是 OOXML 包，自己拆不开；把「换格式」和「配服务」两条路都说清楚。
+      const label = ext ? ext.replace('.', '').toUpperCase() : '这种'
+      return {
+        kind: 'none',
+        mode: 'view',
+        agentOps: [],
+        reason: `${label} 格式本地读不了；只读预览只覆盖 docx / xlsx / pptx，配好 OnlyOffice 可在线打开`,
+      }
     }
     return {
       kind: 'office',
@@ -2701,11 +2722,23 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
       )
       .all(actor.subject.companyId, actor.subject.userId, ...deptIds) as unknown as FileRow[]
     const seen = new Set<string>()
+    // 内容可能被工作区外的操作清掉，只剩数据库记录；这类行标成 exists:false，由前端不再展示。
+    const hasRemoteCopy = Boolean(workspaceStorageCacheFor(deps)?.enabled)
     const items = []
     for (const row of [...own, ...sharedRows]) {
       if (seen.has(row.id)) continue
       seen.add(row.id)
-      items.push({ ...publicFile(row), shared: row.owner_user_id !== actor.subject.userId })
+      let onDisk = false
+      try {
+        onDisk = existsSync(diskPathOf(deps, row))
+      } catch {
+        onDisk = false
+      }
+      items.push({
+        ...publicFile(row),
+        shared: row.owner_user_id !== actor.subject.userId,
+        exists: onDisk || hasRemoteCopy,
+      })
     }
     return ok({ items, root: scopeDir(deps, actor.subject.companyId, 'user', actor.subject.userId) })
   })
@@ -2803,6 +2836,56 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
         name: row.name,
         size: row.size,
         ...previewCapabilityOf(row, owner, onlyOfficeReady(deps)),
+      })
+    },
+  )
+
+  /**
+   * 原生只读 Office 预览：不依赖 OnlyOffice / LibreOffice，用 EAB 自己的 OOXML 解析
+   * 把 docx / xlsx / pptx 摊成结构化块交给前端画。只读，不产出、不改动任何文件。
+   */
+  app.get<{ Params: { id: string } }>(
+    '/api/workspace/files/:id/native-preview',
+    async (req, reply) => {
+      const actor = resolveActor(deps.db, deps.config, req)
+      requireEnabled(actor)
+      requireScope(actor.subject, SC.WORKSPACE_READ)
+      const row = officeRowOf(deps, actor.subject.companyId, req.params.id)
+      if (!row) throw new EabError(EC.NOT_FOUND, '文件不存在')
+      if (row.owner_user_id !== actor.subject.userId && !isShared(deps, row, actor)) {
+        throw new EabError(EC.FORBIDDEN, '没有该文件的访问权限')
+      }
+      if (!isNativeOfficeFile(row.name)) {
+        throw new EabError(EC.VALIDATION, '这个文件不支持原生预览', {
+          hint: '只支持 docx / xlsx / pptx 这几种 OOXML 文件',
+        })
+      }
+      if (Number(row.size) > NATIVE_OFFICE_MAX_BYTES) {
+        throw new EabError(EC.VALIDATION, '文件太大，暂时不在线展开', {
+          hint: `超过 ${Math.round(NATIVE_OFFICE_MAX_BYTES / 1024 / 1024)}MB 的 Office 文件请下载后用本地应用打开`,
+        })
+      }
+      const path = diskPathOf(deps, row)
+      await workspaceStorageCacheFor(deps)?.ensurePath(path)
+      if (!existsSync(path)) throw new EabError(EC.NOT_FOUND, '文件内容已不在磁盘（可能被清理）')
+      const buffer = await readFile(path)
+      let preview: ReturnType<typeof buildNativeOfficePreview>
+      try {
+        preview = buildNativeOfficePreview(row.name, buffer)
+      } catch (err) {
+        throw new EabError(EC.VALIDATION, `这个 Office 文件读不出来：${(err as Error).message}`, {
+          hint: '可能是加密文档或文件已损坏，下载后用本地 Office 打开',
+        })
+      }
+      if (!preview) throw new EabError(EC.VALIDATION, '这个文件不支持原生预览')
+      // 文件内容随时可能变，别让浏览器拿旧预览。
+      reply.header('cache-control', 'no-store')
+      return ok({
+        fileId: row.id,
+        name: row.name,
+        size: row.size,
+        updatedAt: row.updated_at,
+        ...preview,
       })
     },
   )

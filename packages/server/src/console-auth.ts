@@ -176,6 +176,22 @@ export function isLoopback(ip: string | undefined): boolean {
   return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1'
 }
 
+/**
+ * 是否真的是本机直连。
+ *
+ * 只看 `req.ip` 不够：服务放在 Nginx/网关后面时，所有外部请求的 socket 地址都是 127.0.0.1，
+ * 于是「只允许本机登录」「本机可发明文」这两道闸门会对全网失效。
+ * 真本机直连不会带任何转发头，所以出现转发头就一律按远端处理。
+ */
+export function isDirectLoopback(req: FastifyRequest): boolean {
+  const headers = req.headers as Record<string, unknown>
+  for (const name of ['x-forwarded-for', 'x-real-ip', 'forwarded', 'x-client-ip', 'cf-connecting-ip']) {
+    const value = headers[name]
+    if (Array.isArray(value) ? value.length > 0 : value !== undefined && String(value).trim() !== '') return false
+  }
+  return isLoopback(req.ip)
+}
+
 /** 常量时间比较，避免按响应时间猜密码 */
 export function safeEqual(a: string, b: string): boolean {
   const left = Buffer.from(a, 'utf8')

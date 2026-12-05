@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>手机接力 · EAB</title>
+    <style>
+      :root {
+        --bg: #f7f8f9;
+        --card: #ffffff;
+        --text: #1b1d21;
+        --text-2: #6b7280;
+        --line: #e8eaed;
+        --accent: #2f6bff;
+        --accent-soft: #eef3ff;
+        --ok: #16a34a;
+        --bad: #d64545;
+        --shadow: 0 12px 32px rgba(17, 24, 39, 0.08), 0 2px 6px rgba(17, 24, 39, 0.04);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #16181c;
+          --card: #1e2126;
+          --text: #eef0f3;
+          --text-2: #9aa1ab;
+          --line: #2c3038;
+          --accent: #6f9bff;
+          --accent-soft: #232a38;
+          --ok: #4ade80;
+          --bad: #ff8080;
+          --shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 15px/1.6 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+          'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+        -webkit-font-smoothing: antialiased;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px 18px calc(24px + env(safe-area-inset-bottom));
+      }
+      .card {
+        width: 100%;
+        max-width: 380px;
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 18px;
+        box-shadow: var(--shadow);
+        padding: 26px 22px 22px;
+        text-align: center;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 13px;
+        letter-spacing: 0.08em;
+        color: var(--text-2);
+        text-transform: uppercase;
+        margin-bottom: 18px;
+      }
+      .brand-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--accent);
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+      .sub {
+        margin: 0 0 20px;
+        font-size: 13px;
+        color: var(--text-2);
+        min-height: 21px;
+      }
+      .code {
+        font: 600 26px/1.2 ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, monospace;
+        letter-spacing: 0.14em;
+        padding: 14px 10px;
+        margin: 0 0 18px;
+        border-radius: 12px;
+        background: var(--accent-soft);
+        color: var(--text);
+        user-select: all;
+      }
+      .code[hidden] {
+        display: none;
+      }
+      .spinner {
+        width: 34px;
+        height: 34px;
+        margin: 4px auto 16px;
+        border-radius: 50%;
+        border: 2.5px solid var(--line);
+        border-top-color: var(--accent);
+        animation: spin 0.9s linear infinite;
+      }
+      .spinner[hidden] {
+        display: none;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      .status {
+        font-size: 13px;
+        color: var(--text-2);
+        min-height: 20px;
+        margin-bottom: 6px;
+      }
+      .status.bad {
+        color: var(--bad);
+      }
+      .status.ok {
+        color: var(--ok);
+      }
+      form {
+        margin-top: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      form[hidden] {
+        display: none;
+      }
+      input {
+        width: 100%;
+        height: 44px;
+        text-align: center;
+        font: 600 18px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: var(--text);
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 11px;
+        outline: none;
+        transition: border-color 0.16s ease;
+      }
+      input:focus {
+        border-color: var(--accent);
+      }
+      button {
+        height: 44px;
+        border: 0;
+        border-radius: 11px;
+        background: var(--accent);
+        color: #fff;
+        font-size: 15px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: opacity 0.16s ease;
+      }
+      button[disabled] {
+        opacity: 0.5;
+        cursor: default;
+      }
+      button.ghost {
+        background: transparent;
+        color: var(--text-2);
+        border: 1px solid var(--line);
+      }
+      /* 手动输码页与失败页的按钮要跟输入框同宽，不让「重试」缩成一个小方块 */
+      #retry {
+        width: 100%;
+      }
+      .foot {
+        margin: 18px 0 0;
+        font-size: 12px;
+        color: var(--text-2);
+        line-height: 1.7;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="brand"><span class="brand-dot"></span>EAB</div>
+      <h1 id="title">正在接力…</h1>
+      <p class="sub" id="sub">正在把这台手机接到电脑上的对话</p>
+      <div class="code" id="code" hidden></div>
+      <div class="spinner" id="spinner"></div>
+      <div class="status" id="status" role="status" aria-live="polite"></div>
+      <form id="manual" hidden>
+        <input
+          id="code-input"
+          type="text"
+          inputmode="latin"
+          autocomplete="off"
+          autocapitalize="characters"
+          spellcheck="false"
+          maxlength="9"
+          placeholder="ABCD-EFGH"
+          aria-label="接力码"
+        />
+        <button type="submit" id="submit">接力</button>
+      </form>
+      <button class="ghost" id="retry" type="button" hidden>重试</button>
+      <p class="foot">接力码 3 分钟内有效、只能用一次。手机需要和电脑在同一个 Wi-Fi。</p>
+    </main>
+    <script>
+      ;(() => {
+        const $ = (id) => document.getElementById(id)
+        const title = $('title')
+        const sub = $('sub')
+        const codeBox = $('code')
+        const spinner = $('spinner')
+        const status = $('status')
+        const manual = $('manual')
+        const codeInput = $('code-input')
+        const submit = $('submit')
+        const retry = $('retry')
+
+        const params = new URLSearchParams(location.search)
+        let code = (params.get('code') || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase()
+        let busy = false
+
+        const pretty = (raw) => (raw.length > 4 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : raw)
+
+        function setStatus(text, tone) {
+          status.textContent = text || ''
+          status.className = `status${tone ? ` ${tone}` : ''}`
+        }
+
+        function settle({ heading, hint, showCode, showManual, showRetry, statusText, statusTone }) {
+          title.textContent = heading
+          sub.textContent = hint || ''
+          sub.hidden = !hint
+          codeBox.hidden = !showCode
+          if (showCode) codeBox.textContent = pretty(code)
+          spinner.hidden = true
+          manual.hidden = !showManual
+          retry.hidden = !showRetry
+          if (showManual) codeInput.focus({ preventScroll: true })
+          setStatus(statusText || '', statusTone || '')
+        }
+
+        async function claim(value) {
+          if (busy) return
+          busy = true
+          submit.disabled = true
+          retry.disabled = true
+          codeBox.hidden = false
+          codeBox.textContent = pretty(value)
+          spinner.hidden = false
+          manual.hidden = true
+          retry.hidden = true
+          title.textContent = '正在接力…'
+          sub.textContent = '正在把这台手机接到电脑上的对话'
+          sub.hidden = false
+          setStatus('')
+          try {
+            const response = await fetch('/api/chat/relay/claim', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              credentials: 'same-origin',
+              cache: 'no-store',
+              body: JSON.stringify({ code: value }),
+            })
+            const data = await response.json().catch(() => null)
+            if (!response.ok || !data || data.ok === false) {
+              const message = (data && (data.message || data.error)) || '接力失败，请在电脑上重新生成'
+              settle({
+                heading: '这次没接上',
+                hint: '回到电脑上点一次「手机接力」，重新扫一张二维码最快。',
+                showCode: true,
+                showRetry: true,
+                statusText: message,
+                statusTone: 'bad',
+              })
+              return
+            }
+            spinner.hidden = true
+            title.textContent = '接通了'
+            sub.textContent = '正在打开你的对话…'
+            setStatus('已在这台手机上登录，随后可直接用这个浏览器继续聊', 'ok')
+            const target = String(data.url || '/chat')
+            // 留一帧让「接通了」被看见，再跳转；用 replace 避免回退又回到扫码页。
+            window.setTimeout(() => location.replace(target), 240)
+          } catch {
+            settle({
+              heading: '网络没通',
+              hint: '确认手机和电脑在同一个 Wi-Fi，再试一次。',
+              showCode: true,
+              showRetry: true,
+              statusText: '连不上电脑上的 EAB 服务',
+              statusTone: 'bad',
+            })
+          } finally {
+            busy = false
+            submit.disabled = false
+            retry.disabled = false
+          }
+        }
+
+        manual.addEventListener('submit', (event) => {
+          event.preventDefault()
+          const typed = codeInput.value.replace(/[^0-9A-Za-z]/g, '').toUpperCase()
+          if (typed.length !== 8) {
+            setStatus('接力码是 8 位，例如 ABCD-EFGH', 'bad')
+            return
+          }
+          code = typed
+          void claim(code)
+        })
+
+        codeInput.addEventListener('input', () => {
+          const typed = codeInput.value.replace(/[^0-9A-Za-z]/g, '').toUpperCase().slice(0, 8)
+          codeInput.value = pretty(typed)
+        })
+
+        retry.addEventListener('click', () => {
+          if (code.length === 8) void claim(code)
+          else settle({ heading: '没有接力码', hint: '', showManual: true, showRetry: false })
+        })
+
+        if (code.length === 8) {
+          void claim(code)
+        } else {
+          settle({
+            heading: '需要一串接力码',
+            hint: '在电脑上的对话里点「手机接力」，扫那张二维码；也可以手动输入 8 位码。',
+            showManual: true,
+            showRetry: false,
+          })
+        }
+      })()
+    </script>
+  </body>
+</html>

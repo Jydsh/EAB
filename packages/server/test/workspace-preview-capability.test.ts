@@ -14,11 +14,21 @@ describe('工作区预览能力矩阵', () => {
     })
   })
 
-  it('OnlyOffice 未配置时 Office 文档不创建空预览面板', () => {
+  it('OnlyOffice 未配置时 OOXML 退到原生只读预览，而不是一句「暂不支持」', () => {
     expect(previewCapabilityOf(row('安全制度.docx'), true, false)).toMatchObject({
+      kind: 'native',
+      mode: 'view',
+      agentOps: ['read'],
+      reason: expect.stringContaining('只读预览'),
+    })
+  })
+
+  it('OnlyOffice 未配置且不是 OOXML 的老式 Office 文件仍返回 none，并把换格式/配服务都说清', () => {
+    expect(previewCapabilityOf(row('老制度.doc'), true, false)).toMatchObject({
       kind: 'none',
       reason: expect.stringContaining('OnlyOffice'),
     })
+    expect(previewCapabilityOf(row('老制度.doc'), true, false).reason).toContain('DOC')
   })
 
   it('txt/csv/html 优先走文本降级预览，即使 OnlyOffice 也支持这些扩展名', () => {

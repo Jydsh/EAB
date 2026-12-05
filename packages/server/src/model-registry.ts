@@ -431,10 +431,9 @@ function purposeMatches(model: ModelCapabilityRecord, purpose: string): boolean 
     case 'chat.vision':
       return (capability.includes('vision') || capability.includes('multimodal')) && model.endpointKind === 'chat'
     case 'router.intent':
-      return (
-        (capability.includes('decision') || capability.includes('reasoning') || capability.includes('chat')) &&
-        model.endpointKind === 'chat'
-      )
+      // 意图判定是一次短分类调用，走普通 chat completions；
+      // 只接受显式标了决策 / 推理能力的对话模型，避免闲聊模型误判走向。
+      return (capability.includes('decision') || capability.includes('reasoning')) && model.endpointKind === 'chat'
     case 'agent.model_choice':
       return (
         (capability.includes('decision') || capability.includes('reasoning') || capability.includes('chat')) &&

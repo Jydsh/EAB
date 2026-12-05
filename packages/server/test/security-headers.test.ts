@@ -24,6 +24,14 @@ describe('安全响应头', () => {
     expect(csp).toContain("'unsafe-inline'")
   })
 
+  it('media-src 放行本机回环，桌面端才播得了本机视频', () => {
+    // 桌面端把本机视频换成 http://127.0.0.1:<随机端口>/media?...；少了这条，
+    // Chromium 会以 URL safety check 拒播，且报错文案与 scheme 未注册完全一样。
+    const csp = buildSecurityHeaders({ secure: false })['content-security-policy']
+    expect(csp).toContain('http://127.0.0.1:*')
+    expect(csp).toContain('http://localhost:*')
+  })
+
   it('从请求头/协议判断 HTTPS（反代声明也算）', () => {
     expect(requestIsSecure({}, 'https')).toBe(true)
     expect(requestIsSecure({ 'x-forwarded-proto': 'https' }, 'http')).toBe(true)

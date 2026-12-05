@@ -75,6 +75,59 @@ function closeSession(id, notify = true) {
   if (notify) send({ event: 'closed', id })
 }
 
+/**
+ * 终端默认继承本机环境，但剥掉明显的凭据类变量：
+ * 变量名按非字母数字拆开后，只要有一段命中 KEY/TOKEN/SECRET/PASSWORD 之类就不传给子进程。
+ * 只记录被剥掉的变量名，任何时候都不记录变量的值。
+ */
+const TERMINAL_SECRET_SEGMENTS = new Set([
+  'KEY',
+  'KEYS',
+  'TOKEN',
+  'TOKENS',
+  'SECRET',
+  'SECRETS',
+  'PASSWORD',
+  'PASSWORDS',
+  'PASSWD',
+  'CREDENTIAL',
+  'CREDENTIALS',
+  'COOKIE',
+  'COOKIES',
+  'APIKEY',
+  'AUTHTOKEN',
+  'SIGNATURE',
+])
+
+function isSensitiveEnvName(name) {
+  const segments = String(name || '')
+    .toUpperCase()
+    .split(/[^A-Z0-9]+/)
+  return segments.some((segment) => segment && TERMINAL_SECRET_SEGMENTS.has(segment))
+}
+
+function buildTerminalEnv(request) {
+  const env = { ...process.env }
+  const stripped = []
+  if (request?.inheritEnv !== true) {
+    for (const name of Object.keys(env)) {
+      if (!isSensitiveEnvName(name)) continue
+      delete env[name]
+      stripped.push(name)
+    }
+  }
+  // shell 规格自带的变量（例如 bash 的 PS1）在剥离之后再覆盖，保证提示符一定生效。
+  Object.assign(env, request?.env && typeof request.env === 'object' ? request.env : {})
+  Object.assign(env, {
+    TERM: 'xterm-256color',
+    COLORTERM: 'truecolor',
+    TERM_PROGRAM: 'EAB',
+    EAB_TERMINAL: '1',
+  })
+  delete env.ELECTRON_RUN_AS_NODE
+  return { env, stripped }
+}
+
 function createSession(request) {
   seq += 1
   const id = String(request.id || `term_${Date.now().toString(36)}_${seq}`)
@@ -83,14 +136,7 @@ function createSession(request) {
   const cwd = String(request.cwd || process.env.USERPROFILE || 'C:\\')
   const file = String(request.file || '')
   const args = Array.isArray(request.args) ? request.args.map((value) => String(value)) : []
-  const env = {
-    ...process.env,
-    TERM: 'xterm-256color',
-    COLORTERM: 'truecolor',
-    TERM_PROGRAM: 'EAB',
-    EAB_TERMINAL: '1',
-  }
-  delete env.ELECTRON_RUN_AS_NODE
+  const { env, stripped } = buildTerminalEnv(request)
   let spawned
   try {
     spawned = spawnPty(file, args, {
@@ -123,8 +169,11 @@ function createSession(request) {
     cwd,
     cols,
     rows,
+    // 只回传数量，便于诊断“为什么终端里看不到某个变量”，不回传变量名以外的任何信息。
+    envStripped: stripped.length,
   }
   send(payload)
+  if (stripped.length) log(`session ${id} env stripped ${stripped.length}: ${stripped.join(', ')}`)
   term.onData((data) => {
     if (!sessions.has(id)) return
     send({ event: 'data', id, data: String(data) })

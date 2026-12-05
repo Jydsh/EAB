@@ -26,11 +26,30 @@
     <script src="/brand.js?v=20261115c" defer></script>
     <link rel="stylesheet" href="/vendor/xterm/xterm.css?v=20261128term1" />
     <link rel="stylesheet" href="/app.css?v=20261125uiP29E" />
-    <link rel="stylesheet" href="/chat.css?v=20261204dsh21" />
+    <link rel="stylesheet" href="/chat.css?v=20261205ctx1r58" />
     <link rel="stylesheet" href="/theme.css?v=20261204dark1" />
     <link rel="stylesheet" href="/ui-motion.css?v=20261124motionE" />
     <link rel="stylesheet" href="/ui-overlay.css?v=20261125uiP28A" />
     <link rel="stylesheet" href="/boot-splash.css?v=20261115i" />
+    <script>
+      // D9 小窗形态：同一个页面，?embed=launcher 时切成 520×680 的对话小窗
+      (function () {
+        try {
+          if (new URLSearchParams(location.search).get('embed') !== 'launcher') return
+          document.documentElement.classList.add('eab-embed-launcher')
+          var link = document.createElement('link')
+          link.rel = 'stylesheet'
+          link.href = '/launcher-embed.css?v=20261204lch25'
+          document.head.appendChild(link)
+          var script = document.createElement('script')
+          script.src = '/launcher-embed.js?v=20261204lch21'
+          script.defer = true
+          document.head.appendChild(script)
+        } catch (error) {
+          /* 参数解析失败就按普通聊天页跑 */
+        }
+      })()
+    </script>
   </head>
   <body class="chat-body">
     <div class="desktop-titlebar" id="desktop-titlebar" role="banner" aria-label="EAB 窗口标题栏" hidden>
@@ -216,6 +235,10 @@
           <span class="side-more-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 4v12M4 10h12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></span>
           <span>新建项目</span>
         </button>
+        <button type="button" role="menuitem" id="side-more-team">
+          <span class="side-more-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="5.1" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="4.9" cy="14.4" r="2.1" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="15.1" cy="14.4" r="2.1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8.9 7.1 6 12.4M11.1 7.1 14 12.4M7 14.4h6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></span>
+          <span>打开 Agent 团队</span>
+        </button>
         <button type="button" role="menuitem" id="side-more-cloud">
           <span class="side-more-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M4.2 5.3h3.4l1.3 1.7h6.9a1.3 1.3 0 0 1 1.3 1.3v6.2a1.3 1.3 0 0 1-1.3 1.3H4.2a1.3 1.3 0 0 1-1.3-1.3V6.6a1.3 1.3 0 0 1 1.3-1.3Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M2.9 7h14.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></span>
           <span>打开云空间</span>
@@ -357,6 +380,11 @@
           </div>
         </section>
 
+        <nav class="thread-rail" id="thread-rail" aria-label="对话消息导航" aria-hidden="true">
+          <div class="thread-rail-track" id="thread-rail-track"></div>
+          <div class="thread-rail-tip" id="thread-rail-tip" hidden></div>
+        </nav>
+
         <div class="file-split-resizer" id="file-split-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整对话与右侧栏的宽度" tabindex="0" hidden></div>
 
         <div class="workbench-rail" id="workbench-rail" hidden>
@@ -411,6 +439,9 @@
                   <span id="task-pane-status"></span>
                 </div>
                 <div class="task-pane-head-actions">
+                  <button class="task-pane-action" id="task-pane-pause" type="button" hidden>暂停</button>
+                  <button class="task-pane-action is-primary" id="task-pane-resume" type="button" hidden>继续</button>
+                  <button class="task-pane-action is-danger" id="task-pane-cancel" type="button" hidden>取消</button>
                   <button class="task-pane-close" id="task-pane-close" type="button" aria-label="关闭任务详情" title="关闭">×</button>
                 </div>
               </div>
@@ -441,6 +472,9 @@
                   <span class="web-pane-status" id="web-pane-status" role="status" aria-live="polite">就绪</span>
                 </div>
                 <div class="web-browser-actions">
+                  <button class="web-browser-icon web-record-toggle" id="web-record-toggle" type="button" title="录制为技能" aria-label="录制为技能" aria-pressed="false" hidden>
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="5.2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle class="web-record-toggle-dot" cx="10" cy="10" r="2.6" fill="currentColor"/></svg>
+                  </button>
                   <button class="web-browser-icon" id="web-cred-open" type="button" title="本站登录信息" aria-label="本站登录信息" aria-expanded="false">
                     <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="7.4" cy="12.6" r="3.1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M9.7 10.3 15.4 4.6M12.5 7.5l1.6 1.6M14.1 5.9l1.5 1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
                   </button>
@@ -453,6 +487,15 @@
                   </button>
                 </div>
               </div>
+              <div class="web-context-bar" id="web-context-bar" hidden aria-label="网页上下文">
+                <span class="web-context-dot" id="web-context-dot" aria-hidden="true"></span>
+                <span class="web-context-title" id="web-context-title"></span>
+                <span class="web-context-host" id="web-context-host"></span>
+                <button class="web-context-chip" id="web-context-elements" type="button" hidden aria-label="当前页面可点元素"></button>
+                <span class="web-context-spacer" aria-hidden="true"></span>
+                <span class="web-context-selection" id="web-context-selection" hidden></span>
+                <button class="web-context-insert" id="web-context-insert" type="button" hidden>加入对话</button>
+              </div>
               <div class="web-frame-shell" id="web-frame-shell">
                 <div class="web-empty" id="web-empty">
                   <div class="web-newtab-actions" role="group" aria-label="新标签页快捷入口">
@@ -460,36 +503,54 @@
                       <span class="web-newtab-icon" aria-hidden="true">
                         <svg viewBox="0 0 18 18"><circle cx="8" cy="8" r="4.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M14.2 14.2 16.6 16.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
                       </span>
-                      <input id="web-newtab-input" type="text" inputmode="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="搜索或输入网址，回车打开" aria-label="搜索或输入网址，回车打开">
+                      <input id="web-newtab-input" type="text" inputmode="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="搜索或输入网址" aria-label="搜索或输入网址，回车打开" aria-expanded="false" aria-controls="web-newtab-suggest" role="combobox">
+                      <button class="web-newtab-go" id="web-newtab-go" type="submit" title="打开（Enter）" aria-label="打开" hidden>
+                        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 15.4V5.2M5.6 9.6 10 5.2l4.4 4.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                      </button>
+                      <div class="web-newtab-suggest" id="web-newtab-suggest" role="listbox" aria-label="搜索建议" hidden></div>
                     </form>
                     <button class="web-newtab-action" type="button" data-web-draft-action="team">
                       <span class="web-newtab-icon" aria-hidden="true">
                         <svg viewBox="0 0 18 18"><circle cx="9" cy="4.6" r="2" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="4.4" cy="13" r="1.9" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="13.6" cy="13" r="1.9" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 6.4 5.4 11.2M10 6.4l2.6 4.8M6.3 13h5.4" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
                       </span>
-                      <span>打开 Agent 团队</span>
+                      <span class="web-newtab-text">
+                        <span class="web-newtab-title">打开 Agent 团队</span>
+                        <span class="web-newtab-desc">查看本次任务的智能体协作</span>
+                      </span>
                     </button>
                     <button class="web-newtab-action" type="button" data-web-draft-action="perm">
                       <span class="web-newtab-icon" aria-hidden="true">
                         <svg viewBox="0 0 18 18"><path d="M9 2.6 14.4 4.6v3.8c0 3.4-2.3 6.2-5.4 7.2C5.9 14.6 3.6 11.8 3.6 8.4V4.6L9 2.6Z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="m6.6 9 1.7 1.7 3.2-3.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
                       </span>
-                      <span>打开审批</span>
+                      <span class="web-newtab-text">
+                        <span class="web-newtab-title">打开审批</span>
+                        <span class="web-newtab-desc">处理待办审批与授权</span>
+                      </span>
                     </button>
                     <button class="web-newtab-action" type="button" data-web-draft-action="cloud">
                       <span class="web-newtab-icon" aria-hidden="true">
                         <svg viewBox="0 0 18 18"><path d="M3.4 5.2h4l1.4 1.8h5.8v6.4a1.4 1.4 0 0 1-1.4 1.4H4.8a1.4 1.4 0 0 1-1.4-1.4V5.2Z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3.4 5.2V4.1A1.2 1.2 0 0 1 4.6 2.9h3.1l1.3 1.7h3.5A1.2 1.2 0 0 1 13.8 5.8v1.2" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
                       </span>
-                      <span>打开云空间</span>
+                      <span class="web-newtab-text">
+                        <span class="web-newtab-title">打开云空间</span>
+                        <span class="web-newtab-desc">浏览全部云端文件</span>
+                      </span>
                     </button>
-                    <div class="web-newtab-terminal" id="web-terminal-draft" hidden>
-                      <button class="web-newtab-action" id="web-draft-terminal" type="button" data-web-draft-action="terminal">
-                        <span class="web-newtab-icon" aria-hidden="true">
-                          <svg viewBox="0 0 18 18"><rect x="2.6" y="3.2" width="12.8" height="11.6" rx="3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="m5.6 7.4 2.3 2.2-2.3 2.2M9.6 11.8h3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <div class="web-newtab-action web-newtab-terminal" id="web-terminal-draft" hidden>
+                      <button class="web-newtab-main" id="web-draft-terminal" type="button" data-web-draft-action="terminal" aria-label="新建终端 在会话工作区运行命令"></button>
+                      <span class="web-newtab-icon" aria-hidden="true">
+                        <svg viewBox="0 0 18 18"><rect x="2.6" y="3.2" width="12.8" height="11.6" rx="3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="m5.6 7.4 2.3 2.2-2.3 2.2M9.6 11.8h3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                      </span>
+                      <span class="web-newtab-text">
+                        <span class="web-newtab-title-row">
+                          <span class="web-newtab-title">新建终端</span>
+                          <button class="web-terminal-menu-toggle" id="web-draft-terminal-toggle" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="选择 Shell">
+                            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.4 4.6 6 8.2l3.6-3.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                          </button>
                         </span>
-                        <span>新建终端</span>
-                      </button>
-                      <button class="web-terminal-menu-toggle" id="web-draft-terminal-toggle" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="选择终端类型">
-                        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.4 4.6 6 8.2l3.6-3.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
-                      </button>
+                        <span class="web-newtab-desc">在会话工作区运行命令</span>
+                      </span>
+                      <span class="web-newtab-shortcut" aria-hidden="true">Ctrl + `</span>
                       <div class="web-terminal-shell-menu" id="web-terminal-shell-menu" role="menu" aria-label="终端类型" hidden></div>
                     </div>
                   </div>
@@ -498,6 +559,36 @@
                 </div>
                 <img class="web-frame" id="web-frame" alt="网页实时画面" draggable="false" hidden onclick="window.eabFrameClick && window.eabFrameClick(event)">
               </div>
+              <section class="web-record-panel" id="web-record-panel" hidden aria-label="浏览器录制">
+                <div class="web-record-head">
+                  <span class="web-record-dot" id="web-record-dot" aria-hidden="true"></span>
+                  <strong class="web-record-title" id="web-record-title">录制中</strong>
+                  <span class="web-record-count" id="web-record-count">0 步</span>
+                  <span class="web-record-spacer" aria-hidden="true"></span>
+                  <button class="web-record-icon" id="web-record-saved-open" type="button" title="已录制的流程" aria-label="已录制的流程" aria-pressed="false">
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.4h10M3 8h10M3 11.6h6.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                  </button>
+                  <button class="web-record-icon" id="web-record-close" type="button" title="收起面板" aria-label="收起面板">
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.4 4.4 11.6 11.6M11.6 4.4 4.4 11.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                  </button>
+                </div>
+                <div class="web-record-body">
+                  <label class="web-record-name" id="web-record-name-row" hidden>
+                    <span>技能名称</span>
+                    <input id="web-record-name" type="text" maxlength="40" autocomplete="off" spellcheck="false" placeholder="例如：查询 Bing 搜索结果">
+                  </label>
+                  <ol class="web-record-steps" id="web-record-steps"></ol>
+                  <div class="web-record-empty" id="web-record-empty">在页面上点击或输入，动作会按顺序记成步骤</div>
+                  <div class="web-record-saved" id="web-record-saved" hidden></div>
+                </div>
+                <div class="web-record-foot">
+                  <span class="web-record-note" id="web-record-note"></span>
+                  <button class="btn ghost sm" id="web-record-stop" type="button">停止录制</button>
+                  <button class="btn ghost sm" id="web-record-export" type="button" hidden>导出</button>
+                  <button class="btn ghost sm" id="web-record-dry" type="button">试运行</button>
+                  <button class="btn primary sm" id="web-record-publish" type="button">发布为技能</button>
+                </div>
+              </section>
               <div class="web-pane-foot" id="web-pane-foot" hidden>
                 <div class="web-cred-panel" id="web-cred-panel" hidden>
                   <div class="web-cred-head">
@@ -555,6 +646,22 @@
                 <span class="terminal-status" id="terminal-status">正在启动 PowerShell…</span>
                 <span class="terminal-shortcuts">Tab 补全 · ↑↓ 历史 · Ctrl+C 中断 · Ctrl+V 粘贴</span>
               </div>
+            </section>
+
+            <section class="changes-pane" id="changes-pane" hidden aria-label="本轮改动">
+              <div class="changes-pane-head">
+                <div class="changes-pane-head-main">
+                  <span class="changes-pane-kicker">TURN CHANGES</span>
+                  <div class="changes-pane-title-row">
+                    <h2 id="changes-pane-title">本轮改动</h2>
+                    <span class="changes-pane-stat" id="changes-pane-stat"></span>
+                  </div>
+                </div>
+                <div class="changes-pane-actions">
+                  <button class="changes-pane-close" id="changes-pane-close" type="button" title="关闭本轮改动" aria-label="关闭本轮改动">关闭</button>
+                </div>
+              </div>
+              <div class="changes-pane-body" id="changes-pane-body"></div>
             </section>
 
             <section class="cloud-pane" id="cloud-pane" hidden aria-label="云空间">
@@ -1267,6 +1374,10 @@
               <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.2" y="5.2" width="15.6" height="10.8" rx="1.6" /><path d="M8.4 19.1h7.2M12 16v3.1" /></svg>
               <span>客户端</span>
             </button>
+            <button class="settings-nav-item" type="button" data-settings-tab="local" data-desktop-only>
+              <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.6 4.9 7.4v9.2L12 20.4l7.1-3.8V7.4z" /><path d="M4.9 7.4 12 11.2l7.1-3.8M12 11.2v9.2" /></svg>
+              <span>本地能力</span>
+            </button>
             <button class="settings-nav-item" type="button" data-settings-tab="diagnostics" data-desktop-only>
               <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.8 12h3.1l2-4.6 3.1 9.2 2.5-6.1 1.7 3.4h4" /></svg>
               <span>诊断</span>
@@ -1335,6 +1446,26 @@
               <div class="settings-segment" id="settings-wake-segment" role="radiogroup" aria-label="语音唤醒">
                 <button type="button" data-wake-enabled="true" role="radio" aria-checked="false">开启</button>
                 <button type="button" data-wake-enabled="false" role="radio" aria-checked="true">关闭</button>
+              </div>
+            </div>
+            <div class="settings-row is-static" id="settings-desktop-voice" data-desktop-row hidden>
+              <span class="settings-row-text">
+                <strong>跨应用语音输入</strong>
+                <em id="settings-desktop-voice-hint">按下 Ctrl+Alt+M 说话，说完再按一次，文字直接写进当前输入框</em>
+              </span>
+              <div class="settings-segment" data-desktop-pref="voiceInput" role="group" aria-label="跨应用语音输入">
+                <button type="button" data-desktop-value="false">关闭</button>
+                <button type="button" data-desktop-value="true">开启</button>
+              </div>
+            </div>
+            <div class="settings-row is-static" id="settings-desktop-asr" data-desktop-row hidden>
+              <span class="settings-row-text">
+                <strong>离线语音模型</strong>
+                <em id="settings-desktop-asr-hint">装好中文识别模型后，没联网也能用 Ctrl+Alt+M 说话</em>
+              </span>
+              <div class="settings-segment" data-desktop-action="asr-model" role="group" aria-label="离线语音模型">
+                <button type="button" data-asr-model-action="download">下载</button>
+                <button type="button" data-asr-model-action="remove">删除</button>
               </div>
             </div>
             <button class="settings-row" id="settings-voice" type="button">
@@ -1442,6 +1573,16 @@
                 <button type="button" data-desktop-value="true">开启</button>
               </div>
             </div>
+            <div class="settings-row is-static" id="settings-desktop-terminal-env">
+              <span class="settings-row-text">
+                <strong>完整继承环境变量</strong>
+                <em id="settings-desktop-terminal-env-hint">终端默认剥离 *_KEY、*_TOKEN、*_SECRET、*_PASSWORD 等凭据变量</em>
+              </span>
+              <div class="settings-segment" data-desktop-pref="terminalInheritEnv" role="group" aria-label="完整继承环境变量">
+                <button type="button" data-desktop-value="false">剥离</button>
+                <button type="button" data-desktop-value="true">全继承</button>
+              </div>
+            </div>
             <div class="settings-row is-static" id="settings-desktop-computer">
               <span class="settings-row-text">
                 <strong>电脑接管</strong>
@@ -1465,8 +1606,68 @@
             </div>
           </div>
 
+          <div class="settings-group" id="settings-capability-group" data-settings-tab="local" data-desktop-only hidden>
+            <div class="settings-group-title">随客户端自带</div>
+            <div class="settings-row is-static">
+              <span class="settings-row-text">
+                <em>装完就能用：已经在 PATH 里，Agent 直接拿它们处理本机文件，不用导入也不会卸载</em>
+              </span>
+            </div>
+            <div id="cap-bundled-list" hidden></div>
+            <div class="settings-group-title">能力包</div>
+            <div class="settings-row is-static cap-intro">
+              <span class="settings-row-text">
+                <strong id="cap-headline">本机还没装能力包</strong>
+                <em id="cap-hint">装上签名过的本地工具，EAB 就能在这台机器上多干一类活；装之前逐文件比 SHA256，签名对不上就不装</em>
+              </span>
+              <span class="cap-pill" id="cap-pill" data-state="empty">未装</span>
+            </div>
+            <button class="settings-row" id="cap-install" type="button">
+              <span class="settings-row-text">
+                <strong>导入能力包</strong>
+                <em>选一个签名过的 .tar.gz：验签、逐文件比对 SHA256，都过了才装</em>
+              </span>
+            </button>
+            <button class="settings-row" id="cap-trust" type="button">
+              <span class="settings-row-text">
+                <strong>导入企业公钥</strong>
+                <em>让企业自签的包也能装；官方签发的包不用导</em>
+              </span>
+            </button>
+            <div class="cap-list" id="cap-list"></div>
+            <div class="cap-empty" id="cap-empty">还没有装任何能力包。导入一个 .tar.gz 就会开始验签。</div>
+            <details class="cap-log-wrap" id="cap-log-wrap" hidden>
+              <summary class="cap-log-summary">
+                <span>最近一次运行</span>
+                <em id="cap-log-state"></em>
+              </summary>
+              <pre class="cap-log" id="cap-log"></pre>
+            </details>
+            <div class="cap-foot">
+              <span id="cap-runtime">收口方式：-</span>
+              <span id="cap-root">目录：-</span>
+            </div>
+          </div>
+
           <div class="settings-group" data-settings-tab="diagnostics" data-desktop-only hidden>
-            <div class="settings-group-title">诊断</div>
+            <div class="settings-group-title">桌面体检</div>
+            <div class="doctor" id="doctor">
+              <div class="doctor-head">
+                <span class="doctor-badge" id="doctor-badge" data-status="idle">未体检</span>
+                <div class="doctor-head-text">
+                  <strong id="doctor-title">一键检查这条链路是否正常</strong>
+                  <em id="doctor-summary">服务、桌面桥、浏览器、终端、Office、代理，六项逐条给结论</em>
+                </div>
+                <button class="doctor-action" id="doctor-run" type="button">开始体检</button>
+              </div>
+              <ul class="doctor-checks" id="doctor-checks" hidden></ul>
+              <div class="doctor-foot">
+                <button class="doctor-link" id="doctor-deep" type="button">深度采样（30 秒内存）</button>
+                <button class="doctor-link" id="doctor-copy" type="button" disabled>复制结论</button>
+              </div>
+            </div>
+
+            <div class="settings-group-title">日志与导出</div>
             <button class="settings-row" id="settings-diagnostics-open" type="button">
               <span class="settings-row-text">
                 <strong>打开日志目录</strong>
@@ -1476,7 +1677,7 @@
             <button class="settings-row" id="settings-diagnostics-export" type="button">
               <span class="settings-row-text">
                 <strong>导出诊断包</strong>
-                <em>导出版本、连接状态、最近日志和崩溃记录；不会上传</em>
+                <em>导出版本、连接状态、最近一次体检结论、日志和崩溃记录；不会上传</em>
               </span>
             </button>
           </div>
@@ -1721,8 +1922,8 @@
     <script src="/ui-overlay.js?v=20261125uiP27G" defer></script>
     <script src="/vendor/xterm/xterm.js?v=20261128term1" defer></script>
     <script src="/vendor/xterm/addon-fit.js?v=20261128term1" defer></script>
-    <script src="/chat.js?v=20261204dsh23" defer></script>
-    <script src="/task-workspace.js?v=20261201ui126" defer></script>
+    <script src="/chat.js?v=20261205ctx1r60" defer></script>
+    <script src="/task-workspace.js?v=20261204taskdock2" defer></script>
   </body>
 </html>
 

@@ -24,7 +24,9 @@ export function buildSecurityHeaders(input: SecurityHeaderInput): Record<string,
     `script-src 'self' 'unsafe-inline' ${DINGTALK_LOGIN_ORIGIN}`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob: https:",
-    "media-src 'self' data: blob:",
+    // 桌面端内联播放本机视频/音频：主进程起一个只绑 127.0.0.1 的小服务按 Range 回字节，
+    // 页面源不是它，media-src 必须显式放行本机回环，否则 Chromium 报 URL safety check。
+    "media-src 'self' data: blob: http://127.0.0.1:* http://localhost:*",
     "font-src 'self' data:",
     "connect-src 'self' ws: wss:",
     "worker-src 'self' blob:",

@@ -31,6 +31,7 @@ import {
   type PluginRecord,
 } from './plugins.js'
 import { dshCompatRoot, dshImCredentials, prepareDshImCompat, type DshImOptions } from './dsh-im-compat.js'
+import { appendLogLine } from './log-sink.js'
 import { clearPluginContributions, registerPluginPrompt, registerPluginTool, unregisterPluginTool } from './plugin-tools.js'
 import type { PluginToolSandboxSpec } from './plugin-sandbox.js'
 import { pluginSandboxWorkerStats, pluginSandboxOsMode, pluginSandboxPoolStats, schedulePluginSandboxInstanceStateCleanup } from './plugin-sandbox.js'
@@ -342,12 +343,27 @@ function formatLogArg(arg: unknown): string {
   }
 }
 
+/**
+ * 插件自己打的 info/debug 属于明细：默认不进终端，只留在插件日志环形缓冲和 JSONL 里。
+ * 终端门槛跟随 EAB_LOG_LEVEL（默认 warn），出问题时设 info/debug 可原样恢复。
+ */
+const PLUGIN_LOG_LEVELS: Record<string, number> = { trace: 10, debug: 20, info: 30, warn: 40, error: 50 }
+const PLUGIN_CONSOLE_MIN_LEVEL = (() => {
+  const raw = String(process.env.EAB_LOG_LEVEL ?? 'warn').trim().toLowerCase()
+  return PLUGIN_LOG_LEVELS[raw] ?? PLUGIN_LOG_LEVELS.warn
+})()
+
 function makeLogger(instance: HostInstance, scope = 'dsh-plugin'): Record<string, (...args: unknown[]) => void> {
   const emit = (level: string) =>
     (...args: unknown[]): void => {
       const message = args.map(formatLogArg).join(' ')
       instance.logs.push(`[${new Date().toISOString()}] ${level} ${scope}: ${message}`)
       if (instance.logs.length > 200) instance.logs.splice(0, instance.logs.length - 200)
+      if ((PLUGIN_LOG_LEVELS[level] ?? 30) < PLUGIN_CONSOLE_MIN_LEVEL) {
+        // 明细级：终端不打，但仍写进 JSONL，排查时不必重启服务。
+        appendLogLine(PLUGIN_LOG_LEVELS[level] ?? 30, level, `[plugin:${instance.id}] ${message}`, 'plugin')
+        return
+      }
       const target = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log
       target(`${new Date().toISOString()} [plugin:${instance.id}] ${level} ${message}`)
     }

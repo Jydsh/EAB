@@ -1,6 +1,6 @@
 {
   "name": "eab",
-  "version": "2026.12.04.01",
+  "version": "2026.12.05",
   "private": true,
   "type": "module",
   "description": "EAB 企业智能体基座（Enterprise Agent Base）",
@@ -25,7 +25,7 @@
     "test:auth-redirect": "node scripts/auth-redirect.e2e.mjs",
     "perf": "node scripts/perf.mjs",
     "perf:enforce": "node scripts/perf.mjs --enforce",
-    "dev": "pnpm --filter @eab/server dev",
+    "dev": "pnpm --silent --filter @eab/server dev",
     "desktop": "pnpm --filter @eab/desktop start",
     "desktop:build": "pnpm --filter @eab/desktop build:win",
     "desktop:installer": "pnpm --filter @eab/desktop build:installer",

@@ -60,8 +60,35 @@ function assertAppNotRunning() {
     windowsHide: true,
   })
   if (!result.stdout) return
-  if (/^"EAB\.exe"/im.test(result.stdout)) {
-    throw new Error('检测到 EAB.exe 正在运行，请先退出客户端再构建安装包')
+  if (!/^"EAB\.exe"/im.test(result.stdout)) return
+  // 只有跑在本次构建目录里的 EAB.exe 会锁住要覆盖的 resources，才必须退出；
+  // 装在 Program Files 的旧客户端与构建目录互不干扰，允许它继续运行（用户可能正在用）。
+  const appDir = path.join(packageRoot, 'release', 'EAB-Windows-x64-app')
+  let runningPaths = []
+  try {
+    const query = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        "(Get-CimInstance Win32_Process -Filter \"Name='EAB.exe'\" | Select-Object -ExpandProperty ExecutablePath) -join \"`n\"",
+      ],
+      { encoding: 'utf8', windowsHide: true },
+    )
+    runningPaths = String(query.stdout || '')
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+  } catch {
+    runningPaths = []
+  }
+  const blocking = runningPaths.filter((item) => item.toLowerCase().startsWith(appDir.toLowerCase()))
+  if (blocking.length > 0) {
+    throw new Error(`构建目录里的 EAB.exe 正在运行，请先退出：${blocking[0]}`)
+  }
+  if (runningPaths.length > 0) {
+    console.log('[eab-installer] 检测到已安装的 EAB.exe 在运行（不在构建目录），继续打包')
   }
 }
 

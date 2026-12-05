@@ -881,6 +881,45 @@ function isActiveFlowStatus(status: string): boolean {
   return status === A2UI_STATUS.processing || status === A2UI_STATUS.inputting
 }
 
+/**
+ * 进程内仍在活跃态的 A2UI 卡：创建/续用成功时登记，收口后移除。
+ *
+ * 真机验证（2026-12-05）：卡片一旦被 FINISH/FAILED 收口，之后所有 INPUTTING
+ * 更新都会被 400 param.invalid 拒绝，卡片永久停在那一刻。所以“顺手发一帧”
+ * 的动作（面板切换、退出告示）都必须先看相位：活跃态用 INPUTTING，终态才用 FINISH。
+ */
+const liveA2UICards = new Map<string, DingTalkAICardStream>()
+/** 本进程内已收口的卡：只有确定收口过才敢发 FINISH，未知一律按活跃处理（发 FINISH 会锁死卡）。 */
+const closedA2UICards = new Set<string>()
+
+function registerLiveA2UICard(id: string, card: DingTalkAICardStream): void {
+  if (!id) return
+  liveA2UICards.set(id, card)
+  closedA2UICards.delete(id)
+}
+
+function unregisterLiveA2UICard(id: string): void {
+  if (!id) return
+  liveA2UICards.delete(id)
+  closedA2UICards.add(id)
+}
+
+/**
+ * 进程正常退出前，给仍在活跃的卡发一帧“服务正在重启”。
+ * 只改正文、仍是 INPUTTING，重启后可以在同一张卡里继续写。
+ */
+export async function pingLiveDingTalkCards(text: string): Promise<number> {
+  let pinged = 0
+  for (const card of liveA2UICards.values()) {
+    try {
+      if (await card.pingActive(text)) pinged += 1
+    } catch {
+      // 退出路径上任何失败都不该影响进程收尾。
+    }
+  }
+  return pinged
+}
+
 // 钉钉一次 A2UI update 最多接受 100 条 a2uiMessages，超出统一报 param.invalid。
 const A2UI_MAX_MESSAGES = 95
 // 官方限制总请求体不超过 256 KiB；留出协议字段与重试余量，单条消息再单独设上限。
@@ -2703,7 +2742,8 @@ export class DingTalkAICardStream {
       },
     })
     if (updated.result === false) throw new Error('钉钉卡片场域信息未更新（result=false）')
-    console.info('[eab] 钉钉 A2UI 外层摘要已更新：', summary)
+    // 摘要正文是用户私人内容：不写终端、不写日志，只留长度便于判断是否更新成功。
+    console.info(`[eab] 钉钉 A2UI 外层摘要已更新 len=${summary.length}`)
   }
 
   /**
@@ -2847,6 +2887,7 @@ export class DingTalkAICardStream {
       this.retryAt = 0
       this.skipComponentUpdates = false
       this.compactUpdates = false
+      registerLiveA2UICard(outTrackId, this)
       console.info('[eab] 钉钉 A2UI 新卡已创建：', outTrackId, 'initial=PROCESSING')
       return true
     } catch (error) {
@@ -2887,7 +2928,10 @@ export class DingTalkAICardStream {
           body: {
             outTrackId: id,
             outUpdateId: randomUUID(),
-            flowStatus: A2UI_STATUS.finished,
+            // 面板切换只是改一处数据，卡片该继续活跃还是已经收口要按相位决定：
+            // 只有确定收口过的卡才发 FINISH；未知一律按活跃处理——错发 FINISH 会把整卡锁死，
+            // 而错发 INPUTTING 最多被 400 拒绝一次，不影响用户看到的内容。
+            flowStatus: closedA2UICards.has(id) ? A2UI_STATUS.finished : A2UI_STATUS.inputting,
             a2uiMessages: [
               a2uiMessage({
                 updateDataModel: {
@@ -2941,10 +2985,12 @@ export class DingTalkAICardStream {
       this.retryAt = 0
       this.skipComponentUpdates = false
       this.compactUpdates = false
+      registerLiveA2UICard(id, this)
       console.info('[eab] 钉钉 A2UI 卡片已续用：', id)
       return true
     } catch (error) {
       this.phase = 'failed'
+      unregisterLiveA2UICard(id)
       this.logger.warn?.('[eab] 钉钉 A2UI 卡片续用失败：', (error as Error).message)
       return false
     }
@@ -3009,6 +3055,62 @@ export class DingTalkAICardStream {
       return await this.fail(text)
     } catch (error) {
       this.logger.warn('[eab] 钉钉 A2UI 旧卡收口失败：', (error as Error).message)
+      return false
+    }
+  }
+
+  /**
+   * 把一张已经收口的卡改写成“这一轮被打断”的说明。
+   *
+   * 真机验证（2026-12-05）：FINISH 的卡接受 FINISH 更新（正文能改），
+   * INPUTTING 一律 400。所以只能覆盖一次，不能把终态卡拉回流式。
+   */
+  async overwriteAnswer(outTrackId: string, text: string): Promise<boolean> {
+    const id = String(outTrackId ?? '').trim()
+    if (!id.startsWith('eab_a2ui_')) return false
+    this.cardInstanceId = id
+    this.surfaceId = `${A2UI_SURFACE_PREFIX}${id.slice('eab_a2ui_'.length)}`
+    try {
+      const token = await this.token()
+      await this.cardRequest('/v1.0/card/ai/instances/update', {
+        method: 'PUT',
+        token,
+        body: {
+          outTrackId: id,
+          outUpdateId: randomUUID(),
+          flowStatus: A2UI_STATUS.finished,
+          a2uiMessages: [
+            a2uiMessage({
+              updateDataModel: { surfaceId: this.surfaceId, path: '/answer', value: text },
+            }),
+          ],
+        },
+      })
+      console.info('[eab] 已收口的钉钉 A2UI 卡片已改写成中断说明：', id)
+      return true
+    } catch (error) {
+      this.logger.warn?.('[eab] 钉钉 A2UI 旧卡改写失败：', (error as Error).message)
+      return false
+    }
+  }
+
+  /** 退出前给活跃卡发一帧说明，保持 INPUTTING，重启后可继续在同一张卡里续写。 */
+  async pingActive(text: string): Promise<boolean> {
+    if (this.phase !== 'active' || !this.cardInstanceId) return false
+    const base = cloneRichState(
+      this.lastSentState ?? {
+        answer: '',
+        reasoning: '',
+        tools: [],
+        thinkingDone: false,
+        toolDetails: [],
+        sessionId: '',
+      },
+    )
+    try {
+      await this.putUpdate({ ...base, answer: text }, A2UI_STATUS.inputting, true, null)
+      return true
+    } catch {
       return false
     }
   }
@@ -3157,9 +3259,11 @@ export class DingTalkAICardStream {
           }
         }
         this.phase = 'finished'
+        unregisterLiveA2UICard(this.cardInstanceId)
         return true
       } catch (error) {
         this.phase = 'failed'
+        unregisterLiveA2UICard(this.cardInstanceId)
         this.logger.warn?.('[eab] 钉钉 A2UI 卡片收口失败：', (error as Error).message)
         return false
       }
@@ -3177,6 +3281,7 @@ export class DingTalkAICardStream {
       this.scheduled = null
     }
     if (this.worker) await this.worker.catch(() => undefined)
+    unregisterLiveA2UICard(this.cardInstanceId)
     const results = await Promise.allSettled([
       this.putFinalStatus({ answer: text, reasoning: '', tools: [] }, [A2UI_STATUS.failed, 'ERROR']),
     ])

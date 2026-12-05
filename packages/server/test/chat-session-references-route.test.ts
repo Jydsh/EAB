@@ -158,7 +158,7 @@ describe('chat session references', () => {
     expect(JSON.parse(row.references_json)).toEqual([])
   })
 
-  it('新建会话时可以带常驻引用，并限制最多 4 个', async () => {
+  it('新建会话时可以带常驻引用，超过 40 个才拒绝', async () => {
     const { app } = makeApp()
     await app.ready()
     const create = await app.inject({
@@ -176,11 +176,25 @@ describe('chat session references', () => {
     expect(session.references).toHaveLength(1)
     expect(session.references[0]).toMatchObject({ name: 'workspace', persistent: true })
 
-    const tooMany = await app.inject({
+    // 5 个引用在放开上限后应当被接受
+    const five = await app.inject({
       method: 'PUT',
       url: `/api/chat/sessions/${session.id}/references?as=u1`,
       payload: {
         references: [1, 2, 3, 4, 5].map((index) => ({
+          name: `folder${index}`,
+          workspaceKind: 'folder',
+          workspaceFolderPath: `folder${index}`,
+        })),
+      },
+    })
+    expect(five.statusCode).toBe(200)
+
+    const tooMany = await app.inject({
+      method: 'PUT',
+      url: `/api/chat/sessions/${session.id}/references?as=u1`,
+      payload: {
+        references: Array.from({ length: 41 }, (_, index) => ({
           name: `folder${index}`,
           workspaceKind: 'folder',
           workspaceFolderPath: `folder${index}`,

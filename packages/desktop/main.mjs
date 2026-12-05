@@ -1,5 +1,5 @@
 import { app, BrowserWindow, WebContentsView, ipcMain, session, shell, Menu, clipboard, dialog, Tray, nativeImage, Notification, globalShortcut, screen, powerSaveBlocker, crashReporter, protocol, desktopCapturer } from 'electron'
-import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync, readdirSync } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync, readdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import readline from 'node:readline'
@@ -7,18 +7,67 @@ import { finished } from 'node:stream/promises'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { fileURLToPath } from 'node:url'
+import http from 'node:http'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DesktopLocalProjects } from './local-files.mjs'
+import { FileBridgeError, copyFileVerified, downloadToArtifact, resolveSourceFile } from './file-bridge.mjs'
+import { createLeaseGuard, scopeForChannel } from './lease-guard.mjs'
+import { runDoctor, formatDoctorReport } from './doctor.mjs'
+import {
+  ASR_MODEL_BYTES,
+  ASR_MODEL_LABEL,
+  asrModelDir,
+  asrModelStatus,
+  ensureAsrModel,
+  removeAsrModel,
+} from './asr-model.mjs'
+// D14：本地能力包沙箱（安装层 + 运行层）
+import {
+  CapabilityError,
+  addTrustKey,
+  capabilitiesRoot,
+  cleanupCapabilityLeftovers,
+  installCapability,
+  listCapabilities,
+  removeCapability,
+  removeTrustKey,
+  trustKeysOf,
+} from './capability-sandbox.mjs'
+import { capabilityRuntimeInfo, runCapability } from './capability-run.mjs'
+// 内置本机工具（随安装包自带，装完即可用）：ffmpeg 这类
+import { installBundledToolsPath, listLocalTools } from './local-tools.mjs'
+import {
+  RECORDER_VERSION,
+  assertScript,
+  buildSkillFiles,
+  createFlow,
+  eventToStep,
+  flowStepSummary,
+  locatorFindScript,
+  normalizeFlow,
+  recorderScript,
+  skillIdFor,
+  stepLabel,
+  summarizeDryRun,
+} from './recorder.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_COMPANY = 'c1'
 const PROBE = process.argv.includes('--probe')
 const TERMINAL_PROBE = process.argv.includes('--terminal-probe')
+// D1 自检：真窗口打崩渲染进程，验证自动恢复且终端不丢。
+const RENDERER_PROBE = process.argv.includes('--renderer-recovery-probe')
+// D10 自检：租约签发 / 收窄越权 / 过期拒绝。
+const LEASE_PROBE = process.argv.includes('--lease-probe')
+// D9 自检：唤起耗时、上下文采集、提交落到输入框。
+const LAUNCHER_PROBE = process.argv.includes('--launcher-probe')
 const APP_ICON = path.join(here, 'assets', 'eab.ico')
 
 // 开发态从源码启动时也复用安装版的用户目录与登录配置，避免出现两套账号/标签数据。
 // 本机项目 HTML 预览使用独立的 eab-preview 协议：右侧标签页能加载项目内
 // 相对 CSS/JS/图片，同时协议处理器只放行已绑定项目目录，不暴露任意 file://。
+// 本机媒体（图片/视频/音频）不走自定义 scheme：Chromium 会以 URL 安全检查为由
+// 拒掉 <video>，改由 startLocalMediaServer() 起一个只绑 127.0.0.1 的小服务。
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'eab-preview',
@@ -30,6 +79,9 @@ app.setName('EAB')
 
 const DESKTOP_LOG_DIR = path.join(app.getPath('userData'), 'logs')
 const DESKTOP_LOG_FILE = path.join(DESKTOP_LOG_DIR, 'main.log')
+// D4：Agent/用户产物落到桌面端数据目录下的 artifacts，按天分文件夹；
+// 另存为与拖出只放行「已绑定项目根 + 这个目录」，别处文件一律不外送。
+const ARTIFACT_DIR = path.join(app.getPath('userData'), 'artifacts')
 const DESKTOP_CRASH_DIR = path.join(app.getPath('userData'), 'CrashDumps')
 const DESKTOP_LOG_MAX_BYTES = 5 * 1024 * 1024
 
@@ -129,6 +181,11 @@ const instanceLock = app.requestSingleInstanceLock()
 if (!instanceLock) app.quit()
 else {
   app.on('second-instance', (_event, argv) => {
+    // D8：安装器在覆盖安装前用该参数请求优雅退出，不再直接 taskkill。
+    if (Array.isArray(argv) && argv.includes(INSTALLER_QUIT_FLAG)) {
+      requestInstallerQuit()
+      return
+    }
     // 第二次启动可能是普通双击，也可能是 eab:// 深链；深链要落到具体会话。
     const link = desktopLinkArgs(argv)
     if (link && handleDesktopDeepLink(link)) return
@@ -147,8 +204,89 @@ let shutdownStarted = false
 let chatUrl = ''
 const browserViews = new Map()
 const START_IN_BACKGROUND = process.argv.includes('--background')
+// D8：安装器会用该参数请求 EAB 收尾退出（不是用户手动退出），避免安装时硬杀进程。
+const INSTALLER_QUIT_FLAG = '--eab-installer-quit'
+const INSTALLER_QUIT_REQUEST = process.argv.includes(INSTALLER_QUIT_FLAG)
 const WAKE_SHORTCUT = 'CommandOrControl+Alt+E'
 const WAKE_SHORTCUT_LABEL = 'Ctrl+Alt+E'
+// D9：AI 启动器热键。首选 Ctrl+Alt+Space（中文输入法常占用 Ctrl+Space，避开它），
+// 被占用时依次回退，结果写进桌面日志与设置页。
+const LAUNCHER_SHORTCUTS = [
+  { accelerator: 'CommandOrControl+Alt+Space', label: 'Ctrl+Alt+Space' },
+  { accelerator: 'CommandOrControl+Shift+Space', label: 'Ctrl+Shift+Space' },
+  { accelerator: 'CommandOrControl+Alt+K', label: 'Ctrl+Alt+K' },
+]
+let launcherShortcut = null
+let launcherWindow = null
+/** 最近一次唤起时间与"是否真正拿到过焦点"，用于区分"用户点走"和"系统没给焦点" */
+let launcherShownAt = 0
+let launcherFocused = false
+// D10：能力租约守卫。request 复用桌面端已有的带登录态请求（bridgeRequest）。
+const desktopLease = createLeaseGuard({
+  request: (pathname, options) => bridgeRequest(pathname, options),
+  log: (level, message, extra) => writeDesktopLog(level, ['[lease]', message, extra]),
+})
+let leaseSessionId = ''
+
+/** 从 IPC 参数里捞当前对话 id，只用于租约审计，不影响权限判定 */
+function leaseSessionFromArgs(args = []) {
+  for (const item of args) {
+    if (item && typeof item === 'object') {
+      const candidate = item.conversationId || item.sessionId
+      if (candidate) return String(candidate)
+    }
+  }
+  return ''
+}
+
+/**
+ * D10：能力型 IPC 统一加租约前置校验。
+ *
+ * 用覆盖 ipcMain.handle / ipcMain.on 的方式而不是逐个改 handler：
+ * 全仓四十多个通道，逐个加一定漏，漏的那个就是绕过路径。
+ * 没登记在 lease-guard 的 LEASE_SCOPE 里的通道（窗口、偏好、更新等）原样放行。
+ */
+function installLeaseIpcGuard() {
+  const rawHandle = ipcMain.handle.bind(ipcMain)
+  const rawOn = ipcMain.on.bind(ipcMain)
+  const denied = (channel, verdict) => ({
+    ok: false,
+    code: 'EAB_LEASE_DENIED',
+    channel,
+    scope: verdict.scope,
+    leaseId: verdict.leaseId,
+    reason: verdict.reason || '',
+    message: verdict.message || '当前租约不允许该操作',
+  })
+  ipcMain.handle = (channel, listener) => {
+    if (!scopeForChannel(channel)) return rawHandle(channel, listener)
+    return rawHandle(channel, async (event, ...args) => {
+      const verdict = await desktopLease.assert(channel, { sessionId: leaseSessionFromArgs(args) || leaseSessionId })
+      if (!verdict.ok) {
+        writeDesktopLog('warn', ['[lease] denied', channel, verdict.reason, verdict.message])
+        return denied(channel, verdict)
+      }
+      return listener(event, ...args)
+    })
+  }
+  ipcMain.on = (channel, listener) => {
+    if (!scopeForChannel(channel)) return rawOn(channel, listener)
+    return rawOn(channel, (event, ...args) => {
+      // 已持有有效租约时走同步路径：终端输入这种高频事件不能被异步校验打乱时序。
+      if (desktopLease.peek(channel)) return listener(event, ...args)
+      void desktopLease
+        .assert(channel, { sessionId: leaseSessionFromArgs(args) || leaseSessionId })
+        .then((verdict) => {
+          if (!verdict.ok) {
+            writeDesktopLog('warn', ['[lease] denied', channel, verdict.reason, verdict.message])
+            return
+          }
+          listener(event, ...args)
+        })
+    })
+  }
+}
+installLeaseIpcGuard()
 let shortcutRegistered = false
 let pendingNotificationOpen = null
 let desktopTargetReady = false
@@ -220,6 +358,149 @@ function writeLocalConfig(patch) {
   mkdirSync(path.dirname(file), { recursive: true })
   writeFileSync(file, JSON.stringify(next, null, 2), 'utf8')
   return next
+}
+
+/* ----------------------------------------------------------------------
+   多连接 Profile（D2）
+   一个 Profile = 一套 serverUrl + 独立网页分区 + 独立窗口态 + 独立网页标签。
+   老配置只有单个 serverUrl，迁移成 id=default 的 Profile，分区名仍是
+   persist:eab-web-default，所以升级后不会要求重新登录。
+   ---------------------------------------------------------------------- */
+
+const PROFILE_DEFAULT_ID = 'default'
+
+function sanitizeProfileId(raw) {
+  const id = String(raw || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '')
+  return id ? id.slice(0, 40) : ''
+}
+
+/** 默认 Profile 的分区后缀兼容早先 `EAB_DESKTOP_OWNER` 并行多实例的命名。 */
+function profilePartitionSuffix(profileId) {
+  if (profileId === PROFILE_DEFAULT_ID) {
+    const owner = String(process.env.EAB_DESKTOP_OWNER || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_')
+    if (owner) return owner
+  }
+  return sanitizeProfileId(profileId) || PROFILE_DEFAULT_ID
+}
+
+function profileHostName(rawUrl) {
+  try {
+    return new URL(String(rawUrl || '')).host
+  } catch {
+    return ''
+  }
+}
+
+function normalizeProfileEntry(raw, fallbackId = '') {
+  if (!raw || typeof raw !== 'object') return null
+  const id = sanitizeProfileId(raw.id) || sanitizeProfileId(fallbackId)
+  if (!id) return null
+  let serverUrl = ''
+  try {
+    serverUrl = normalizeChatUrl(raw.serverUrl)
+  } catch {
+    serverUrl = ''
+  }
+  const host = profileHostName(serverUrl)
+  const name = String(raw.name || '').trim().slice(0, 40) || host || id
+  const createdAt = String(raw.createdAt || '').trim().slice(0, 40)
+  return {
+    id,
+    name,
+    serverUrl,
+    createdAt: createdAt || new Date().toISOString(),
+    lastUsedAt: String(raw.lastUsedAt || '').trim().slice(0, 40),
+  }
+}
+
+function readProfilesState() {
+  const config = readLocalConfig()
+  const rawList = Array.isArray(config.profiles) ? config.profiles : []
+  const profiles = []
+  for (const entry of rawList) {
+    const normalized = normalizeProfileEntry(entry)
+    if (!normalized || profiles.some((item) => item.id === normalized.id)) continue
+    profiles.push(normalized)
+  }
+  if (!profiles.length) {
+    // 老配置只有单个 serverUrl：迁移成默认 Profile，分区与登录态原样沿用。
+    let legacyUrl = ''
+    try {
+      legacyUrl = normalizeChatUrl(config.serverUrl)
+    } catch {
+      legacyUrl = ''
+    }
+    if (legacyUrl) {
+      profiles.push({
+        id: PROFILE_DEFAULT_ID,
+        name: '默认环境',
+        serverUrl: legacyUrl,
+        createdAt: String(config.updatedAt || '').slice(0, 40) || new Date().toISOString(),
+        lastUsedAt: String(config.updatedAt || '').slice(0, 40),
+      })
+    }
+  }
+  const wanted = sanitizeProfileId(config.activeProfile)
+  const activeId = profiles.some((item) => item.id === wanted)
+    ? wanted
+    : (profiles.find((item) => item.id === PROFILE_DEFAULT_ID)?.id || profiles[0]?.id || '')
+  return { profiles, activeId }
+}
+
+function activeProfile() {
+  const state = readProfilesState()
+  return state.profiles.find((item) => item.id === state.activeId) || null
+}
+
+function activeProfileId() {
+  return readProfilesState().activeId || PROFILE_DEFAULT_ID
+}
+
+/** 写入 Profile 列表时同步 `serverUrl`，旧版读取逻辑和降级安装仍能工作。 */
+function persistProfiles(profiles, activeId) {
+  const active = profiles.find((item) => item.id === activeId) || profiles[0] || null
+  return writeLocalConfig({
+    profiles,
+    activeProfile: active ? active.id : '',
+    serverUrl: active ? active.serverUrl : '',
+  })
+}
+
+/** 老配置（只有 serverUrl）在启动时落成 default Profile，之后的读写都走 profiles[]。 */
+function migrateProfilesIfNeeded() {
+  const config = readLocalConfig()
+  if (Array.isArray(config.profiles) && config.profiles.length) return false
+  const state = readProfilesState()
+  if (!state.profiles.length) return false
+  persistProfiles(state.profiles, state.activeId)
+  return true
+}
+
+function profileIdFromUrl(rawUrl) {
+  const host = profileHostName(rawUrl).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  const base = sanitizeProfileId(host) || 'env'
+  const { profiles } = readProfilesState()
+  if (!profiles.some((item) => item.id === base)) return base
+  for (let i = 2; i < 100; i += 1) {
+    const candidate = sanitizeProfileId(`${base}-${i}`)
+    if (candidate && !profiles.some((item) => item.id === candidate)) return candidate
+  }
+  return sanitizeProfileId(`${base}-${Date.now().toString(36)}`) || 'env'
+}
+
+function profilesPayload() {
+  const { profiles, activeId } = readProfilesState()
+  return {
+    ok: true,
+    activeId,
+    profiles: profiles.map((item) => ({
+      id: item.id,
+      name: item.name,
+      serverUrl: item.serverUrl,
+      host: profileHostName(item.serverUrl),
+      active: item.id === activeId,
+    })),
+  }
 }
 
 /**
@@ -338,8 +619,20 @@ function desktopPreferenceConfig() {
     globalShortcut: value.globalShortcut !== false,
     taskNotifications: value.taskNotifications !== false,
     notificationSound: value.notificationSound !== false,
+    // D6：默认关闭“完整继承环境变量”，终端里拿不到 *_KEY/*_TOKEN 这类凭据。
+    terminalInheritEnv: value.terminalInheritEnv === true,
+    // D15：跨应用语音输入默认开启，热键固定 Ctrl+Alt+M（避开 Office 的 Ctrl+Alt+V 选择性粘贴、Ctrl+Alt+E 是唤回）。
+    voiceInput: value.voiceInput !== false,
     notificationCategories: notificationCategoryConfig(value.notificationCategories),
     quietHours: quietHoursConfig(value.quietHours),
+  }
+}
+
+function terminalEnvInheritEnabled() {
+  try {
+    return desktopPreferenceConfig().terminalInheritEnv === true
+  } catch {
+    return false
   }
 }
 
@@ -351,6 +644,9 @@ function desktopPreferences() {
     globalShortcutRegistered: shortcutRegistered,
     shortcut: WAKE_SHORTCUT_LABEL,
     closeToTray: true,
+    // D15：设置页要显示语音热键的开启状态与占用情况
+    voiceHotkey: VOICE_HOTKEY_LABEL,
+    voiceHotkeyRegistered: voiceHotkeyRegistered,
   }
 }
 
@@ -399,8 +695,19 @@ function setDesktopPreferences(patch = {}) {
   const next = { ...previous }
   if (typeof patch.launchAtLogin === 'boolean') next.launchAtLogin = patch.launchAtLogin
   if (typeof patch.globalShortcut === 'boolean') next.globalShortcut = patch.globalShortcut
+  if (typeof patch.voiceInput === 'boolean' && next.voiceInput !== patch.voiceInput) {
+    next.voiceInput = patch.voiceInput
+    // 关掉时要顺手收掉正在录音的悬浮窗，否则麦克风指示灯还亮着
+    applyVoiceHotkey(patch.voiceInput)
+  }
   if (typeof patch.taskNotifications === 'boolean') next.taskNotifications = patch.taskNotifications
   if (typeof patch.notificationSound === 'boolean') next.notificationSound = patch.notificationSound
+  if (typeof patch.terminalInheritEnv === 'boolean') {
+    const changed = next.terminalInheritEnv !== patch.terminalInheritEnv
+    next.terminalInheritEnv = patch.terminalInheritEnv
+    // 已经开着的终端不会因为改设置而重建，只能对之后新建的会话生效。
+    if (changed) terminalHostDiagnostic(`terminal env inherit ${patch.terminalInheritEnv ? 'on' : 'off'}`)
+  }
   if (patch.notificationCategories && typeof patch.notificationCategories === 'object') {
     next.notificationCategories = {
       ...previous.notificationCategories,
@@ -478,8 +785,16 @@ function showTaskNotification(payload = {}) {
     mainWindow.isFocused() &&
     !mainWindow.isMinimized()
   )
+  // 小窗就在用户眼前展开时同样算"正在看"，不再弹系统通知/不闪主窗口
+  const launcherWatching = Boolean(
+    launcherWindow &&
+    !launcherWindow.isDestroyed() &&
+    launcherWindow.isVisible() &&
+    !launcherWindow.isMinimized() &&
+    launcherWindow.isFocused()
+  )
   // 用户正在看当前界面时不再弹系统通知；其他会话或窗口在后台时才提醒。
-  if (focused && payload.force !== true) return { shown: false }
+  if ((focused || launcherWatching) && payload.force !== true) return { shown: false }
   const title = String(payload.title || 'EAB 任务已完成').slice(0, 80)
   const body = String(payload.body || '回复已生成').replace(/\s+/g, ' ').trim().slice(0, 140)
   try {
@@ -517,8 +832,29 @@ function showTaskNotification(payload = {}) {
 
 let windowStateTimer = null
 
+/** 窗口尺寸按 Profile 分开存，切环境不会把上一个环境的窗口几何带过去。 */
+function readStoredWindowState() {
+  const config = readLocalConfig()
+  const key = profilePartitionSuffix(activeProfileId())
+  const map = config.windowStateByProfile
+  if (map && typeof map === 'object' && map[key]) return map[key]
+  // default 之前只写过 windowState，保持兼容。
+  if (activeProfileId() === PROFILE_DEFAULT_ID) return config.windowState
+  return null
+}
+
+function writeStoredWindowState(value) {
+  const config = readLocalConfig()
+  const key = profilePartitionSuffix(activeProfileId())
+  const map = { ...(config.windowStateByProfile && typeof config.windowStateByProfile === 'object' ? config.windowStateByProfile : {}) }
+  map[key] = value
+  const patch = { windowStateByProfile: map }
+  if (activeProfileId() === PROFILE_DEFAULT_ID) patch.windowState = value
+  writeLocalConfig(patch)
+}
+
 function restoredWindowState() {
-  const raw = readLocalConfig().windowState
+  const raw = readStoredWindowState()
   const valid = raw &&
     Number.isFinite(raw.x) && Number.isFinite(raw.y) &&
     Number.isFinite(raw.width) && Number.isFinite(raw.height) &&
@@ -554,14 +890,12 @@ function persistWindowStateNow() {
   if (!mainWindow || mainWindow.isDestroyed()) return
   try {
     const bounds = mainWindow.getNormalBounds()
-    writeLocalConfig({
-      windowState: {
-        x: Math.round(bounds.x),
-        y: Math.round(bounds.y),
-        width: Math.round(bounds.width),
-        height: Math.round(bounds.height),
-        maximized: mainWindow.isMaximized(),
-      },
+    writeStoredWindowState({
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.round(bounds.width),
+      height: Math.round(bounds.height),
+      maximized: mainWindow.isMaximized(),
     })
   } catch (error) {
     console.warn('[eab-desktop] persist window state failed', error)
@@ -872,8 +1206,368 @@ function createConsoleWindow(rawUrl) {
   return { ok: true, reused: false }
 }
 
-function notifyResidentMode() {
-  const message = 'EAB 已收起窗口，后台任务继续运行。点击托盘图标即可恢复。'
+/* ------------------------------------------------------------------ *
+ * D9 AI 启动器
+ *
+ * 热键唤起一个 640 宽的小窗，自带三类上下文：当前选中文字、屏幕截图、最近文件。
+ * 上下文在窗口出现之前就采好（窗口一拿到焦点，前台控件的选区就没了）。
+ * ------------------------------------------------------------------ */
+// 豆包同款形态：小窗内就是真实会话，所以尺寸按竖版聊天窗给（可用鼠标拖拽改大小）
+const LAUNCHER_SIZE = { width: 520, height: 680 }
+/** 启动器里加载的就是主窗口那套聊天页，加这个参数让页面切成紧凑形态 */
+const LAUNCHER_EMBED_QUERY = 'embed=launcher'
+let launcherLoadedUrl = ''
+/** 只摆一次位置：用户拖过窗口之后再唤起就沿用他自己的位置和尺寸 */
+let launcherPlaced = false
+/** 自检脚本（EAB_LAUNCHER_EVAL）只跑一次，正常启动和 HOLD 模式共用 */
+const launcherEvalState = { started: false }
+const LAUNCHER_SELECTION_TIMEOUT_MS = 600
+let launcherHelper = null
+let launcherHelperWait = null
+let launcherHelperBuffer = ''
+
+function launcherHelperArgs() {
+  const script = path.join(here, 'launcher-context.ps1')
+  return { script, isWin: process.platform === 'win32' && existsSync(script) }
+}
+
+/** 常驻一个 PowerShell 读选区：热键时只需一次 IPC + UIA 读取，省掉 500ms 冷启动 */
+function ensureLauncherHelper() {
+  const { script, isWin } = launcherHelperArgs()
+  if (!isWin) return null
+  if (launcherHelper && !launcherHelper.killed && launcherHelper.exitCode === null) return launcherHelper
+  const command = process.env.ComSpec || 'cmd.exe'
+  const child = spawn(
+    command,
+    ['/D', '/S', '/C', `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${script}" -Serve`],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] },
+  )
+  launcherHelperBuffer = ''
+  child.stdout?.on('data', (chunk) => {
+    launcherHelperBuffer += String(chunk)
+    const lines = launcherHelperBuffer.split(/\r?\n/)
+    launcherHelperBuffer = lines.pop() || ''
+    for (const line of lines) {
+      if (!line.trim() || !launcherHelperWait) continue
+      const resolve = launcherHelperWait
+      launcherHelperWait = null
+      try {
+        const parsed = JSON.parse(line)
+        resolve({ selection: String(parsed?.selection || ''), source: String(parsed?.source || '') })
+      } catch {
+        resolve({ selection: '', source: '' })
+      }
+    }
+  })
+  const clear = () => {
+    if (launcherHelper === child) launcherHelper = null
+    if (launcherHelperWait) {
+      const resolve = launcherHelperWait
+      launcherHelperWait = null
+      resolve({ selection: '', source: '' })
+    }
+  }
+  child.on('exit', clear)
+  child.on('error', clear)
+  launcherHelper = child
+  return child
+}
+
+function launcherSelection() {
+  const helper = ensureLauncherHelper()
+  if (!helper) return Promise.resolve({ selection: '', source: '' })
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      if (launcherHelperWait === onReady) launcherHelperWait = null
+      resolve(value)
+    }
+    const onReady = () => {
+      try {
+        helper.stdin?.write('sel\n')
+      } catch {
+        finish({ selection: '', source: '' })
+      }
+    }
+    launcherHelperWait = finish
+    onReady()
+    setTimeout(() => finish({ selection: '', source: '' }), LAUNCHER_SELECTION_TIMEOUT_MS)
+  })
+}
+
+/** 最近文件：桌面 / 下载 / 文档 里按修改时间取最新的几个；只要文档类，快捷方式和安装包不收 */
+const LAUNCHER_FILE_EXTENSIONS = new Set([
+  'md', 'txt', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'pdf', 'ppt', 'pptx', 'json', 'html', 'htm', 'rtf',
+])
+function launcherRecentFiles(limit = 6) {
+  const folders = ['Desktop', 'Downloads', 'Documents']
+  const found = []
+  for (const name of folders) {
+    const dir = path.join(app.getPath('home'), name)
+    try {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile() || entry.name.startsWith('.')) continue
+        const ext = path.extname(entry.name).slice(1).toLowerCase()
+        if (!LAUNCHER_FILE_EXTENSIONS.has(ext)) continue
+        const full = path.join(dir, entry.name)
+        try {
+          const info = statSync(full)
+          if (!info.size) continue
+          found.push({ name: entry.name, path: full, mtime: info.mtimeMs, size: info.size })
+        } catch {
+          /* 单个文件读不到跳过 */
+        }
+      }
+    } catch {
+      /* 目录不存在跳过 */
+    }
+  }
+  return found.sort((a, b) => b.mtime - a.mtime).slice(0, limit)
+}
+
+/**
+ * 抓一张整屏缩略图。
+ * 注意：小窗唤起时不再自动调用——豆包的小窗不会替你截屏，自动塞一张截图只会污染输入区。
+ * 这段保留给以后可能的手动「截屏」入口用。
+ */
+async function launcherScreenshot() {
+  try {
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width: 1280, height: 720 },
+    })
+    const source = sources.find((item) => item.id.startsWith('screen:')) || sources[0]
+    if (!source || source.thumbnail.isEmpty()) return null
+    const size = source.thumbnail.getSize()
+    return {
+      dataUrl: `data:image/png;base64,${source.thumbnail.toPNG().toString('base64')}`,
+      width: size.width,
+      height: size.height,
+      name: `屏幕截图-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.png`,
+    }
+  } catch (error) {
+    writeDesktopLog('warn', ['[launcher] screenshot failed', String(error?.message || error)])
+    return null
+  }
+}
+
+/** 把主窗口的聊天地址改写成启动器形态；没有服务器地址时给一个可读的兜底提示 */
+function launcherPageUrl() {
+  if (!chatUrl) {
+    return `data:text/html;charset=utf-8,${encodeURIComponent(
+      '<body style="margin:0;display:grid;place-items:center;height:100vh;font:14px/1.6 Microsoft YaHei UI,sans-serif;color:#7b8290;background:#fff">还没有配置 EAB 服务器地址，先在主窗口完成连接。</body>',
+    )}`
+  }
+  return `${chatUrl}${chatUrl.includes('?') ? '&' : '?'}${LAUNCHER_EMBED_QUERY}`
+}
+
+function createLauncherWindow() {
+  if (launcherWindow && !launcherWindow.isDestroyed()) return launcherWindow
+  const win = new BrowserWindow({
+    ...LAUNCHER_SIZE,
+    show: false,
+    frame: false,
+    // 内嵌真实聊天页后要能拖拽改大小、能在任务栏里找回，和豆包的小窗一致
+    resizable: true,
+    minWidth: 420,
+    minHeight: 480,
+    movable: true,
+    minimizable: true,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: false,
+    hasShadow: true,
+    alwaysOnTop: true,
+    title: 'EAB 小窗',
+    webPreferences: {
+      // 复用主窗口的 preload：页面里就是聊天页，需要同一套桌面桥（同时额外暴露 eabLauncher）
+      preload: path.join(here, 'preload.cjs'),
+      // 必须和主窗口同一个会话分区，否则小窗里是"未登录"，只会看到一个登录页
+      partition: browserPartition(),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      // 启动器要"立刻能打字"，不能被后台节流拖慢首帧
+      backgroundThrottling: false,
+    },
+  })
+  launcherWindow = win
+  win.setMenuBarVisibility(false)
+  win.setAlwaysOnTop(true, 'floating')
+  win.on('focus', () => {
+    launcherFocused = true
+  })
+  // 小窗是要能连续对话的：点别处不再自动收起，只按 Esc / 热键 / 关闭按钮才收
+  win.on('closed', () => {
+    if (launcherWindow === win) launcherWindow = null
+  })
+  win.webContents.on('render-process-gone', (_event, details) => {
+    writeDesktopLog('warn', ['[launcher] renderer gone', details?.reason || ''])
+    if (launcherWindow === win) launcherWindow = null
+    try {
+      win.destroy()
+    } catch {
+      /* 已销毁 */
+    }
+  })
+  // 小窗里装的是真实聊天页；服务器地址改过之后要换一页，否则还会连旧服务
+  const target = launcherPageUrl()
+  if (target !== launcherLoadedUrl) {
+    launcherLoadedUrl = target
+    void win.loadURL(target).catch((error) => {
+      writeDesktopLog('warn', ['[launcher] load failed', String(error?.message || error)])
+    })
+  }
+  // 正常启动时也能用小窗自检脚本（EAB_LAUNCHER_EVAL），方便验收标题栏按钮
+  if (process.env.EAB_LAUNCHER_EVAL && !launcherEvalState.started) {
+    launcherEvalState.started = true
+    setTimeout(() => {
+      if (!launcherWindow || launcherWindow.isDestroyed()) return
+      void launcherWindow.webContents
+        .executeJavaScript(process.env.EAB_LAUNCHER_EVAL)
+        .then((r) => writeDesktopLog('info', ['[launcher] eval', JSON.stringify(r ?? null)]))
+        .catch((error) => writeDesktopLog('warn', ['[launcher] eval failed', String(error?.message || error)]))
+    }, Number(process.env.EAB_LAUNCHER_EVAL_DELAY || 3500))
+  }
+  return win
+}
+
+async function showLauncher() {
+  const startedAt = Date.now()
+  // 窗口先建（隐藏，不抢焦点），页面加载和选区读取并行，谁慢等谁
+  const win = createLauncherWindow()
+  if (win.isDestroyed()) return
+  // 选区必须在窗口抢焦点之前读；截图慢，放到窗口出来以后再补
+  const selection = await launcherSelection()
+  const selectionMs = Date.now() - startedAt
+  const recentFiles = launcherRecentFiles(4)
+  // 唤起时不读剪贴板：豆包小窗不会把上一次复制的东西自动塞进来，
+  // 只有用户真的选中了文字才带引用条；没选中就是空输入框。
+  const focusedText = selection.selection || ''
+  const warn = false
+  if (win.webContents.isLoading()) {
+    await new Promise((resolve) => win.webContents.once('did-finish-load', resolve))
+  }
+  const loadMs = Date.now() - startedAt
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+  const area = display.workArea
+  // 已经由用户拖过位置/改过大小的窗口，再唤起时不要重置它的几何
+  if (!launcherPlaced) {
+    launcherPlaced = true
+    win.setBounds({
+      x: Math.round(area.x + (area.width - LAUNCHER_SIZE.width) / 2),
+      y: Math.round(area.y + Math.min(140, area.height * 0.16)),
+      width: LAUNCHER_SIZE.width,
+      height: LAUNCHER_SIZE.height,
+    })
+  }
+  win.show()
+  win.focus()
+  launcherShownAt = Date.now()
+  launcherFocused = win.isFocused()
+  // 前台锁可能让第一次 focus 落空：稍后再抢两次，避免"窗口在那儿但打不了字"
+  const reclaimFocus = (delay) => {
+    setTimeout(() => {
+      if (!launcherWindow || launcherWindow.isDestroyed() || !launcherWindow.isVisible()) return
+      if (launcherWindow.isFocused()) return
+      launcherWindow.focus()
+      launcherWindow.webContents.focus()
+    }, delay)
+  }
+  if (!launcherFocused) {
+    reclaimFocus(60)
+    reclaimFocus(400)
+  }
+  writeDesktopLog('info', ['[launcher] bounds', win.getBounds()])
+  win.webContents.send('eab:launcher-context', {
+    selection: focusedText,
+    screenshot: null,
+    recentFiles: recentFiles.map((item) => ({ name: item.name, path: item.path })),
+    status: '就绪',
+    warn,
+  })
+  const readyMs = Date.now() - startedAt
+  writeDesktopLog('info', [
+    '[launcher] shown',
+    {
+      readyMs,
+      selectionMs,
+      loadMs,
+      selectionChars: focusedText.length,
+      selectionSource: selection.selection ? 'uia' : '',
+      recentFiles: recentFiles.length,
+    },
+  ])
+  // 不自动截图：豆包小窗唤起后不会替你截屏，这里只在用户主动发图/粘贴时才有附件
+}
+
+function hideLauncher() {
+  if (launcherWindow && !launcherWindow.isDestroyed() && launcherWindow.isVisible()) launcherWindow.hide()
+}
+
+/** 启动器把内容交给工作台：显示主窗 → 把上下文投回页面 → 关闭自己 */
+function submitLauncher(payload = {}) {
+  hideLauncher()
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  showMainWindow()
+  mainWindow.webContents.send('eab:launcher-submit', {
+    text: String(payload?.text || ''),
+    selection: String(payload?.selection || ''),
+    screenshot: payload?.screenshot || null,
+    recentFiles: Array.isArray(payload?.recentFiles) ? payload.recentFiles : [],
+  })
+  writeDesktopLog('info', [
+    '[launcher] submit',
+    {
+      textChars: String(payload?.text || '').length,
+      selectionChars: String(payload?.selection || '').length,
+      screenshot: Boolean(payload?.screenshot),
+      recentFiles: Array.isArray(payload?.recentFiles) ? payload.recentFiles.length : 0,
+    },
+  ])
+}
+
+/** 逐个尝试候选热键，注册成功即止；都失败就只记日志，不影响其它功能 */
+function registerLauncherShortcut() {
+  if (launcherShortcut) {
+    try {
+      globalShortcut.unregister(launcherShortcut.accelerator)
+    } catch {
+      /* 已失效 */
+    }
+    launcherShortcut = null
+  }
+  for (const candidate of LAUNCHER_SHORTCUTS) {
+    let registered = false
+    try {
+      registered = globalShortcut.register(candidate.accelerator, () => {
+        // 先落一行：万一后面窗口没出来，也能分清是"键没送到"还是"窗口出不来"
+        writeDesktopLog('info', ['[launcher] hotkey', candidate.label])
+        // 和豆包一致：已经开着就再按一次收起，不在前台唤起时换成"唤到前面来"
+        if (launcherWindow && !launcherWindow.isDestroyed() && launcherWindow.isVisible() && launcherWindow.isFocused()) {
+          hideLauncher()
+          return
+        }
+        void showLauncher().catch((error) => {
+          writeDesktopLog('warn', ['[launcher] show failed', String(error?.message || error)])
+        })
+      })
+    } catch {
+      registered = false
+    }
+    if (registered) {
+      launcherShortcut = { ...candidate, registered: true }
+      writeDesktopLog('info', ['[launcher] shortcut registered', candidate.label])
+      return candidate.label
+    }
+  }
+  writeDesktopLog('warn', ['[launcher] shortcut unavailable', LAUNCHER_SHORTCUTS.map((item) => item.label).join(' / ')])
+  return ''
+}
+
+function notifyResidentMode() {  const message = 'EAB 已收起窗口，后台任务继续运行。点击托盘图标即可恢复。'
   try {
     if (tray && process.platform === 'win32' && typeof tray.displayBalloon === 'function') {
       tray.displayBalloon({ title: 'EAB 仍在后台运行', content: message, iconType: 'info' })
@@ -905,6 +1599,14 @@ function refreshTrayStatus() {
     template.push({ type: 'separator' })
   }
   template.push({ label: '打开 EAB', click: () => showMainWindow() })
+  template.push({
+    label: 'AI 启动器',
+    click: () => {
+      void showLauncher().catch((error) => {
+        writeDesktopLog('warn', ['[launcher] show failed', String(error?.message || error)])
+      })
+    },
+  })
   template.push({ type: 'separator' })
   template.push({
     label: '检查更新',
@@ -995,6 +1697,21 @@ function createTray() {
   tray.on('double-click', () => showMainWindow())
 }
 
+/**
+ * D8：安装器请求退出。走正常 before-quit → shutdownDesktop 收尾：
+ * 停终端宿主、落盘标签页与窗口状态、flush 登录态，然后进程退出。
+ * 安装器侧会先发这个参数、等进程消失，最后才兜底 taskkill。
+ */
+function requestInstallerQuit() {
+  try {
+    console.log('[eab-desktop] installer quit requested')
+  } catch {
+    // 忽略日志失败。
+  }
+  isQuitting = true
+  setTimeout(() => app.quit(), 80)
+}
+
 function shutdownDesktop() {
   if (shutdownStarted) return
   shutdownStarted = true
@@ -1004,6 +1721,19 @@ function shutdownDesktop() {
   }
   persistWindowStateNow()
   releasePowerSaveBlocker()
+  // D9：启动器与常驻选区助手一起收掉，避免残留 powershell 进程。
+  try {
+    if (launcherWindow && !launcherWindow.isDestroyed()) launcherWindow.destroy()
+  } catch {
+    /* 已销毁 */
+  }
+  try {
+    launcherHelper?.stdin?.write('quit\n')
+    launcherHelper?.kill()
+  } catch {
+    /* 助手已退出 */
+  }
+  launcherHelper = null
   // 桌面端登录态保存在 Chromium 默认持久会话里；退出前主动落盘，
   // 避免干净退出后下一次启动又回登录页。
   try {
@@ -1078,6 +1808,7 @@ function ensureLocalProjectFs() {
       ? config.localProjectRoots
       : {},
     onChange: (bindings) => writeLocalConfig({ localProjectRoots: bindings }),
+    indexDir: path.join(DESKTOP_LOG_DIR, '..', 'file-index'),
   })
   return localProjectFs
 }
@@ -1178,6 +1909,132 @@ function localPreviewPageUrl(projectId, relPath) {
   return `eab-preview://project/${encodeURIComponent(id)}/${encoded}`
 }
 
+/**
+ * 聊天页里的本机媒体（图片/视频/音频）走 eab-media://local/?p=<绝对路径>。
+ * 聊天页本身在 http://127.0.0.1:8787，`<video src="file:///D:/…">` 会被同源策略拦，
+ * 读成 data URL 又会把整段视频塞进渲染进程内存；这里按 Range 分片返回字节，
+ * 播放器能 seek，几十 MB 的视频也不用整段常驻。
+ */
+const LOCAL_MEDIA_MIME = {
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  ogv: 'video/ogg',
+  mkv: 'video/x-matroska',
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
+}
+
+/** 能力包产物落在 userData\capabilities 下；正式安装后这是 AppData，得单独放行。 */
+function isUnderCapabilityRoot(absPath) {
+  try {
+    const base = path.resolve(capabilitiesRoot(app.getPath('userData'))).toLowerCase()
+    const target = path.resolve(absPath).toLowerCase()
+    return target === base || target.startsWith(`${base}${path.sep}`)
+  } catch {
+    return false
+  }
+}
+
+function assertLocalMediaPath(raw) {
+  const info = assertLocalPreviewPath(raw)
+  if (!LOCAL_MEDIA_MIME[info.ext]) throw new Error(`不是可预览的媒体文件：${info.ext || '未知类型'}`)
+  return info
+}
+
+/**
+ * 本机媒体服务：只绑 127.0.0.1 的临时 HTTP 口，路径必须过 assertLocalMediaPath，
+ * URL 带本次进程的随机 token。
+ *
+ * 为什么不用自定义 scheme：Chromium 对 <video>/<audio> 从 http 页面加载自定义 scheme
+ * 有 URL 安全检查，直接给 "Media load rejected by URL safety check"（code 4）；
+ * 走回环 http 既没有这条限制，Range 也能正常分片。
+ */
+let localMediaServer = null
+let localMediaReady = null
+let localMediaToken = ''
+
+function startLocalMediaServer() {
+  if (localMediaReady) return localMediaReady
+  localMediaToken = crypto.randomBytes(16).toString('hex')
+  const server = http.createServer((req, res) => {
+    const fail = (status, message) => {
+      res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end(message)
+    }
+    try {
+      const parsed = new URL(String(req.url || '/'), 'http://127.0.0.1')
+      if (parsed.pathname !== '/media') return fail(404, 'not found')
+      if (String(parsed.searchParams.get('k') || '') !== localMediaToken) return fail(403, 'forbidden')
+      const info = assertLocalMediaPath(String(parsed.searchParams.get('p') || ''))
+      const total = info.stat.size
+      const base = {
+        'content-type': LOCAL_MEDIA_MIME[info.ext],
+        'accept-ranges': 'bytes',
+        'cache-control': 'no-store',
+      }
+      const range = String(req.headers.range || '').trim()
+      const matched = /^bytes=(\d*)-(\d*)$/.exec(range)
+      if (matched && (matched[1] || matched[2])) {
+        const start = matched[1] ? Number(matched[1]) : Math.max(0, total - Number(matched[2] || 0))
+        let end = matched[1] && matched[2] ? Number(matched[2]) : total - 1
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+          res.writeHead(416, { ...base, 'content-range': `bytes */${total}` })
+          res.end()
+          return
+        }
+        end = Math.min(end, total - 1)
+        res.writeHead(206, {
+          ...base,
+          'content-length': String(end - start + 1),
+          'content-range': `bytes ${start}-${end}/${total}`,
+        })
+        createReadStream(info.absPath, { start, end }).pipe(res)
+        return
+      }
+      res.writeHead(200, { ...base, 'content-length': String(total) })
+      createReadStream(info.absPath).pipe(res)
+    } catch (error) {
+      const message = String(error?.message || '本机媒体读取失败')
+      fail(/不允许|不存在|无法访问|不是文件/.test(message) ? 403 : 500, message)
+    }
+  })
+  localMediaReady = new Promise((resolve, reject) => {
+    server.once('error', (error) => {
+      localMediaServer = null
+      localMediaReady = null
+      reject(error)
+    })
+    server.listen(0, '127.0.0.1', () => {
+      localMediaServer = server
+      const address = server.address()
+      const base = `http://127.0.0.1:${address.port}`
+      console.log(`[eab-desktop] local media server on ${base}`)
+      resolve(base)
+    })
+  })
+  return localMediaReady
+}
+
+/** 给渲染进程的视频/音频地址；路径先校验，拿不到就抛给前端显示失败提示。 */
+async function localMediaUrl(absPath) {
+  const info = assertLocalMediaPath(absPath)
+  const base = await startLocalMediaServer()
+  return `${base}/media?k=${localMediaToken}&p=${encodeURIComponent(info.absPath)}`
+}
+
 /* -------------------------------------------------------------------------- */
 /* 电脑接管：Agent 通过桌面桥请求鼠标、键盘、窗口和应用操作。                  */
 /* 默认关闭；只在用户明确开启当前对话或始终允许后执行。                         */
@@ -1257,6 +2114,8 @@ function logComputerAction(sessionId, args, outcome) {
       key: args?.key ? String(args.key).slice(0, 80) : null,
       target: args?.target ? String(args.target).slice(0, 300) : null,
       window: args?.window ? String(args.window).slice(0, 200) : null,
+      ref: args?.ref ? String(args.ref).slice(0, 20) : null,
+      option: args?.option ? String(args.option).slice(0, 80) : null,
       displayId: args?.displayId ?? null,
       observe: args?.observe === true,
       textChars: typeof args?.text === 'string' ? args.text.length : null,
@@ -1271,7 +2130,7 @@ function logComputerAction(sessionId, args, outcome) {
   }
 }
 
-function runComputerHelper(payload) {
+function runComputerHelper(payload, timeoutMs = 20_000) {
   return new Promise((resolve, reject) => {
     const helper = path.join(here, 'computer-control.ps1')
     if (!existsSync(helper)) {
@@ -1294,7 +2153,7 @@ function runComputerHelper(payload) {
       finished = true
       try { child.kill() } catch { /* 已退出 */ }
       reject(new Error('电脑操作超时'))
-    }, 20_000)
+    }, timeoutMs)
     child.stdout.on('data', (chunk) => { stdout += String(chunk || '') })
     child.stderr.on('data', (chunk) => { stderr += String(chunk || '') })
     child.on('error', (error) => {
@@ -1532,7 +2391,8 @@ async function executeComputerBridgeJob(job) {
       } else if (action === 'scroll' && args.x !== undefined && args.y !== undefined) {
         mapComputerPoint(args, 'x', 'y')
       }
-      outcome = await runComputerHelper({ ...args, sessionId })
+      // D11：UIA 快照要遍历整棵控件树，比普通动作慢，单独放宽到 30s。
+      outcome = await runComputerHelper({ ...args, sessionId }, action === 'axSnapshot' ? 30_000 : 20_000)
       if (outcome?.ok === true && args.observe === true) {
         await new Promise((resolve) => setTimeout(resolve, 260))
         const observation = await captureDesktopScreenshot({ displayId: args.displayId, maxDimension: args.maxDimension })
@@ -2125,7 +2985,12 @@ async function createTerminalSession(options = {}) {
     }
     closeTerminalSession(existingForConversation.id)
   }
-  terminalProbeStage('create-start', { cwd: options.cwd, cols: options.cols, rows: options.rows })
+  terminalProbeStage('create-start', {
+    cwd: options.cwd,
+    cols: options.cols,
+    rows: options.rows,
+    requestedShellId,
+  })
   const shell = terminalShellSpec(requestedShellId || TERMINAL_SHELL_DEFAULT)
   terminalProbeStage('shell-resolved', { shell })
   if (!shell.ok) return { ok: false, error: shell.error }
@@ -2140,6 +3005,8 @@ async function createTerminalSession(options = {}) {
       file: shell.file,
       args: shell.args,
       env: shell.env || {},
+      // D6：默认让终端宿主剥掉凭据类环境变量；用户在设置里明确要求完整继承时才放行。
+      inheritEnv: terminalEnvInheritEnabled(),
       cwd,
       cols: size.cols,
       rows: size.rows,
@@ -2429,6 +3296,8 @@ async function openTerminalForConversation(options = {}) {
     conversationId: created.conversationId,
     shell: created.shell,
     cwd: created.cwd,
+    // agent 触发的终端在后台执行：前端只接会话，不抢版面把终端推出来。
+    agent: options.agent === true,
   })
   return created
 }
@@ -2582,6 +3451,12 @@ async function runDesktopBridgeLoop() {
             deviceId: info.deviceId,
             name: info.deviceName,
             platform: info.platform,
+            // 内置工具清单：服务端据此在提示词里告诉模型「这台电脑上有什么、在哪」，
+            // 模型才会直接用本机 ffmpeg 处理本机大文件，而不是让用户先上传。
+            tools: listLocalTools(),
+            // 已装能力包：服务端据此决定 capability_run 能认哪些 id、提示词里写什么。
+            // 清单读取失败不能拖垮注册，退回空数组（= 这台机器当作没装包）。
+            capabilities: await listCapabilities(app.getPath('userData')).catch(() => []),
           },
         })
         bridgeRegisteredBase = base
@@ -2594,12 +3469,23 @@ async function runDesktopBridgeLoop() {
       const job = jobData?.job ?? jobData
       if (!bridgeRunning) break
       if (!job?.id) continue
+      // D10：服务端派下来的任务自带窄租约，这里登记 leaseId（审计用），不放行决策。
+      desktopLease.assertJob(job)
       if (job.kind === 'terminal') {
         // 终端命令可能跑几十秒，不能占住浏览器/文件任务的轮询；单独并发执行并异步回传。
         void executeTerminalBridgeJob(job)
           .then((result) => postDesktopJobResult(job, result))
           .catch((error) => {
             console.warn('[terminal-job] result failed', error?.message || error)
+          })
+        continue
+      }
+      if (job.kind === 'capability') {
+        // 能力包最长可跑十分钟，和终端一样单独并发执行，不占住文件/浏览器任务轮询。
+        void executeCapabilityBridgeJob(job)
+          .then((result) => postDesktopJobResult(job, result))
+          .catch((error) => {
+            console.warn('[capability-job] result failed', error?.message || error)
           })
         continue
       }
@@ -2614,7 +3500,7 @@ async function runDesktopBridgeLoop() {
       }
       const result = job.kind === 'browser'
         ? await executeNativeBrowserJob(job)
-        : ensureLocalProjectFs().execute(job)
+        : await ensureLocalProjectFs().execute(job)
       await postDesktopJobResult(job, result)
     } catch (error) {
       if (!bridgeRunning) break
@@ -2863,6 +3749,12 @@ function readConfiguredChatUrl() {
     if (!existsSync(file)) continue
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8'))
+      if (file === configPath()) {
+        // 先认当前 Profile；没有 profiles[] 的老配置退回 serverUrl（迁移时也就落成 default）。
+        const active = activeProfile()
+        const url = normalizeChatUrl(active?.serverUrl || parsed?.serverUrl)
+        return url
+      }
       const url = normalizeChatUrl(parsed?.serverUrl)
       return url
     } catch {
@@ -2898,15 +3790,35 @@ if (startupInsecureOrigin) {
 }
 
 function saveConfiguredChatUrl(url) {
-  writeLocalConfig({ serverUrl: url })
+  const normalized = normalizeChatUrl(url)
+  const state = readProfilesState()
+  const activeId = state.activeId || PROFILE_DEFAULT_ID
+  const profiles = state.profiles.map((item) => (
+    item.id === activeId
+      ? { ...item, serverUrl: normalized, lastUsedAt: new Date().toISOString() }
+      : item
+  ))
+  if (!profiles.some((item) => item.id === activeId)) {
+    profiles.push({
+      id: activeId,
+      name: profileHostName(normalized) || '默认环境',
+      serverUrl: normalized,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: new Date().toISOString(),
+    })
+  }
+  if (profiles.length === 1 && !profiles[0].name) profiles[0].name = '默认环境'
+  persistProfiles(profiles, activeId)
 }
 
 let sharedBrowserSession = null
-let certificateTrustConfigured = false
+let agentBrowserSession = null
+// 每个会话各自注册一次证书例外，用户会话与 Agent 会话都要能连内网自签证书。
+const certificateTrustSessions = new WeakSet()
 
 function configureCertificateTrust(targetSession) {
-  if (!targetSession || certificateTrustConfigured) return
-  certificateTrustConfigured = true
+  if (!targetSession || certificateTrustSessions.has(targetSession)) return
+  certificateTrustSessions.add(targetSession)
   targetSession.setCertificateVerifyProc((request, callback) => {
     const cert = certificateRequestInfo(request)
     if (cert) lastCertificateRequests.set(cert.hostname, cert)
@@ -2921,8 +3833,8 @@ function configureCertificateTrust(targetSession) {
 }
 
 function browserPartition() {
-  const owner = String(process.env.EAB_DESKTOP_OWNER || 'default').replace(/[^a-zA-Z0-9_-]/g, '_')
-  return `persist:eab-web-${owner}`
+  // 每个 Profile 一套分区：Cookie、登录态、缓存互不可见；default 保持旧名字不重登。
+  return `persist:eab-web-${profilePartitionSuffix(activeProfileId())}`
 }
 
 
@@ -2957,6 +3869,171 @@ function webSession() {
     })
   }
   return sharedBrowserSession
+}
+
+/* -------------------------------------------------------------------------- */
+/* D3：Agent 浏览器隔离                                                        */
+/* 用户标签沿用 persist:eab-web-<profile>（SSO 不变）；Agent 标签另起一套        */
+/* 内存分区，并拦掉 EAB 宿主 origin 与下载，保证 Agent 拿不到任何登录态。        */
+/* -------------------------------------------------------------------------- */
+
+const AGENT_BROWSER_KIND = 'agent'
+
+function agentBrowserPartition() {
+  // 没有 persist: 前缀 = 内存分区；应用退出即清空，不会把 Cookie 落到磁盘。
+  return `eab-agent-${profilePartitionSuffix(activeProfileId())}`
+}
+
+/** Agent 标签禁止访问的地址：EAB 宿主自身、本地预览协议与 file://。 */
+function agentRequestBlocked(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''))
+    if (parsed.protocol === 'file:' || parsed.protocol.startsWith('eab-preview')) return true
+    const base = serverBaseUrl()
+    if (!base) return false
+    return parsed.origin === new URL(base).origin
+  } catch {
+    // 非标准 URL（data:、blob: 之外的异常串）一律不放行。
+    return true
+  }
+}
+
+function agentWebSession() {
+  if (agentBrowserSession) return agentBrowserSession
+  const target = session.fromPartition(agentBrowserPartition())
+  configureCertificateTrust(target)
+  target.webRequest.onBeforeRequest({ urls: ['*://*/*'] }, (details, callback) => {
+    if (agentRequestBlocked(details.url)) {
+      console.warn('[browser-agent] blocked', details.url)
+      callback({ cancel: true })
+      return
+    }
+    callback({})
+  })
+  // Agent 标签不落盘下载，也不弹系统保存框。
+  target.on('will-download', (event) => {
+    event.preventDefault()
+  })
+  // 定位、摄像头、剪贴板等敏感权限一律拒绝，Agent 只能用页面本身。
+  target.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
+  agentBrowserSession = target
+  return agentBrowserSession
+}
+
+/**
+ * 本机任意位置的网页文件预览：只放行固定盘上的 .html/.htm，
+ * 系统目录一律拒绝，避免网页侧借标签页读 file:// 下的敏感目录。
+ */
+const LOCAL_PREVIEW_BLOCKED = [
+  'windows',
+  'program files',
+  'program files (x86)',
+  'programdata',
+  'recovery',
+  'boot',
+  'system volume information',
+  '$recycle.bin',
+  'perflogs',
+  'appdata',
+  'windows.old',
+]
+
+/** 预览页能自己排版的文本类扩展名（D17：文件卡点开先看内容，而不是源码墙）。 */
+const LOCAL_PREVIEW_TEXT_EXT = new Set([
+  'txt', 'text', 'md', 'markdown', 'mdx', 'json', 'jsonc', 'jsonl', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx',
+  'css', 'scss', 'less', 'xml', 'yml', 'yaml', 'toml', 'ini', 'conf', 'cfg', 'env', 'csv', 'tsv', 'log',
+  'sql', 'sh', 'bash', 'zsh', 'bat', 'cmd', 'ps1', 'py', 'java', 'kt', 'c', 'h', 'cpp', 'hpp', 'cs', 'go',
+  'rs', 'rb', 'php', 'lua', 'swift', 'vue', 'svelte', 'gitignore', 'editorconfig', 'properties', 'lock',
+])
+/** 图片直接按原图渲染。svg 走 <img>，不执行脚本。 */
+const LOCAL_PREVIEW_IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'svg', 'ico'])
+const LOCAL_PREVIEW_MAX_BYTES = 1024 * 1024
+/** 预览页 token → 绝对路径；TTL 10 分钟，只允许主窗口发起的预览页读取。 */
+const localPreviewTickets = new Map()
+
+function localPreviewKind(ext) {
+  if (ext === 'html' || ext === 'htm') return 'page'
+  if (LOCAL_PREVIEW_TEXT_EXT.has(ext)) return 'text'
+  if (LOCAL_PREVIEW_IMAGE_EXT.has(ext)) return 'image'
+  return 'external'
+}
+
+function assertLocalPreviewPath(raw) {
+  const text = String(raw || '').trim()
+  if (!text) throw new Error('文件路径不能为空')
+  if (!/^[a-zA-Z]:[\\/]/.test(text)) throw new Error('只支持本机绝对路径')
+  const ext = path.extname(text).slice(1).toLowerCase()
+  let stat
+  try {
+    stat = statSync(text)
+  } catch {
+    throw new Error('文件不存在或无法访问')
+  }
+  if (!stat.isFile()) throw new Error('目标不是文件')
+  const segments = text.replace(/\\/g, '/').split('/').slice(1).map((part) => part.toLowerCase())
+  const blocked = segments.find((seg) => LOCAL_PREVIEW_BLOCKED.includes(seg))
+  // 能力包装在 userData\capabilities 下，正式安装后正好落在 AppData——那是我们自己
+  // 装的包产出的文件，单独放行；其余 AppData 内容仍然拒绝。
+  if (blocked && !isUnderCapabilityRoot(text)) throw new Error(`系统目录不允许预览：${blocked}`)
+  return { absPath: text, ext, stat, kind: localPreviewKind(ext) }
+}
+
+function issueLocalPreviewTicket(absPath) {
+  const now = Date.now()
+  for (const [key, value] of localPreviewTickets) {
+    if (value.expiresAt <= now) localPreviewTickets.delete(key)
+  }
+  const ticket = crypto.randomBytes(18).toString('hex')
+  localPreviewTickets.set(ticket, { absPath, expiresAt: now + 10 * 60 * 1000 })
+  return ticket
+}
+
+function localPreviewTicketUrl(absPath) {
+  const ticket = issueLocalPreviewTicket(absPath)
+  const page = path.join(here, 'local-preview.html')
+  return `${pathToFileURL(page).href}?t=${encodeURIComponent(ticket)}`
+}
+
+/** 文本/图片预览只认本机自带的 local-preview.html，且必须带有效 ticket。 */
+function validPreviewWrapperUrl(raw) {
+  const text = String(raw || '').trim()
+  let parsed
+  try {
+    parsed = new URL(text)
+  } catch {
+    throw new Error('预览地址不正确')
+  }
+  if (parsed.protocol !== 'file:') throw new Error('预览地址不正确')
+  let targetPath = ''
+  try {
+    targetPath = path.resolve(decodeURIComponent(parsed.pathname).replace(/^[/\\]/, ''))
+  } catch {
+    throw new Error('预览地址不正确')
+  }
+  const expected = path.resolve(path.join(here, 'local-preview.html'))
+  if (targetPath.toLowerCase() !== expected.toLowerCase()) throw new Error('预览地址不正确')
+  const ticket = String(parsed.searchParams.get('t') || '')
+  if (!ticket || !localPreviewTickets.has(ticket)) throw new Error('预览已过期，请重新点击文件')
+  return parsed.href
+}
+
+function validLocalHtmlUrl(raw) {
+  const { absPath, ext } = assertLocalPreviewPath(raw)
+  if (ext !== 'html' && ext !== 'htm') throw new Error('只有网页文件可以在标签页里预览')
+  return pathToFileURL(absPath).href
+}
+
+/** 文本预览防源码墙：过大文件不读，二进制直接拒绝。 */
+function readPreviewFile(absPath) {
+  const stat = statSync(absPath)
+  if (!stat.isFile()) throw new Error('目标不是文件')
+  if (stat.size > LOCAL_PREVIEW_MAX_BYTES) {
+    throw new Error(`文件超过 ${Math.round(LOCAL_PREVIEW_MAX_BYTES / 1024)} KB，请用默认应用打开`)
+  }
+  const buffer = readFileSync(absPath)
+  if (buffer.includes(0)) throw new Error('这是二进制文件，请用默认应用打开')
+  const text = buffer.toString('utf8')
+  return { text: text.replace(/^\uFEFF/, ''), size: stat.size, mtimeMs: stat.mtimeMs }
 }
 
 function validPageUrl(raw, options = {}) {
@@ -3014,6 +4091,7 @@ function currentState(pageId, extra = {}) {
   return {
     native: true,
     pageId,
+    kind: entry.kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : 'user',
     sessionId: String(entry.sessionId || ''),
     url: wc.getURL(),
     title: wc.getTitle(),
@@ -3052,6 +4130,7 @@ function browserTabsPayload(sessionId = activeChatSessionId) {
   const tabs = entries.map((entry) => ({
     pageId: entry.pageId,
     sessionId: target,
+    kind: entry.kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : 'user',
     title: entry.view.webContents.getTitle() || '',
     url: entry.view.webContents.getURL() || '',
     favicon: entry.favicon || '',
@@ -3063,6 +4142,28 @@ function browserTabsPayload(sessionId = activeChatSessionId) {
     : entries[0]?.pageId || ''
   for (const tab of tabs) tab.active = tab.pageId === activePageId
   return { sessionId: target, activePageId, tabs }
+}
+
+/** Agent 视角的标签列表：只返回隔离分区里的 Agent 标签，用户标签一概不可见。 */
+function agentTabsPayload(sessionId = activeChatSessionId) {
+  const payload = browserTabsPayload(sessionId)
+  const tabs = payload.tabs.filter((tab) => tab.kind === AGENT_BROWSER_KIND)
+  const activePageId = tabs.some((tab) => tab.pageId === payload.activePageId)
+    ? payload.activePageId
+    : tabs[0]?.pageId || ''
+  for (const tab of tabs) tab.active = tab.pageId === activePageId
+  return { sessionId: payload.sessionId, activePageId, tabs }
+}
+
+/** 上报给服务端的标签摘要只算用户自己的标签；Agent 的隔离标签不进上下文。 */
+function userTabsPayload(sessionId = activeChatSessionId) {
+  const payload = browserTabsPayload(sessionId)
+  const tabs = payload.tabs.filter((tab) => tab.kind !== AGENT_BROWSER_KIND)
+  const activePageId = tabs.some((tab) => tab.pageId === payload.activePageId)
+    ? payload.activePageId
+    : tabs[0]?.pageId || ''
+  for (const tab of tabs) tab.active = tab.pageId === activePageId
+  return { sessionId: payload.sessionId, activePageId, tabs }
 }
 
 /** 切换对话时只显示该对话自己的原生标签，并立即隐藏其它对话的网页视图。 */
@@ -3082,6 +4183,8 @@ function setActiveChatSession(sessionId) {
 function browserTabsConfigPayload() {
   const sessions = {}
   for (const entry of browserViews.values()) {
+    // Agent 标签跑在内存分区里，重启后登录态已经不在，没必要（也不该）存盘恢复。
+    if (entry.kind === AGENT_BROWSER_KIND) continue
     const sessionId = String(entry.sessionId || '')
     if (!sessionId || !/^[A-Za-z0-9_-]{1,120}$/.test(sessionId)) continue
     const group = sessions[sessionId] || { activePageId: '', tabs: [] }
@@ -3107,7 +4210,7 @@ function reportBrowserTabsSoon() {
   if (browserTabsReportTimer) clearTimeout(browserTabsReportTimer)
   browserTabsReportTimer = setTimeout(() => {
     browserTabsReportTimer = null
-    const payload = browserTabsPayload()
+    const payload = userTabsPayload()
     void bridgeRequest('api/desktop/bridge/tabs', {
       method: 'POST',
       timeoutMs: 10_000,
@@ -3118,12 +4221,32 @@ function reportBrowserTabsSoon() {
   }, 500)
 }
 
+/** 网页标签按 Profile 分开存，切环境不会把另一个环境的标签带过来。 */
+function readStoredBrowserTabs() {
+  const config = readLocalConfig()
+  const key = profilePartitionSuffix(activeProfileId())
+  const map = config.browserTabsByProfile
+  if (map && typeof map === 'object' && map[key]) return map[key]
+  if (activeProfileId() === PROFILE_DEFAULT_ID) return config.browserTabs
+  return null
+}
+
+function storeBrowserTabs(value) {
+  const config = readLocalConfig()
+  const key = profilePartitionSuffix(activeProfileId())
+  const map = { ...(config.browserTabsByProfile && typeof config.browserTabsByProfile === 'object' ? config.browserTabsByProfile : {}) }
+  map[key] = value
+  const patch = { browserTabsByProfile: map }
+  if (activeProfileId() === PROFILE_DEFAULT_ID) patch.browserTabs = value
+  writeLocalConfig(patch)
+}
+
 function persistBrowserTabsSoon() {
   if (browserTabsRestoring) return
   if (browserTabsPersistTimer) clearTimeout(browserTabsPersistTimer)
   browserTabsPersistTimer = setTimeout(() => {
     browserTabsPersistTimer = null
-    writeLocalConfig({ browserTabs: browserTabsConfigPayload() })
+    storeBrowserTabs(browserTabsConfigPayload())
     reportBrowserTabsSoon()
   }, 300)
 }
@@ -3133,7 +4256,7 @@ function persistBrowserTabsNow() {
     clearTimeout(browserTabsPersistTimer)
     browserTabsPersistTimer = null
   }
-  writeLocalConfig({ browserTabs: browserTabsConfigPayload() })
+  storeBrowserTabs(browserTabsConfigPayload())
   reportBrowserTabsSoon()
 }
 
@@ -3161,13 +4284,11 @@ function resetBrowserTabsForOwner(ownerUserId) {
   activeBrowserPageId = ''
   activeChatSessionId = ''
   browserTabsOwnerUserId = String(ownerUserId || '')
-  writeLocalConfig({
-    browserTabs: {
-      version: 2,
-      ownerUserId: browserTabsOwnerUserId,
-      activeSessionId: '',
-      sessions: {},
-    },
+  storeBrowserTabs({
+    version: 2,
+    ownerUserId: browserTabsOwnerUserId,
+    activeSessionId: '',
+    sessions: {},
   })
 }
 
@@ -3192,7 +4313,7 @@ async function restoreBrowserTabsIfNeeded(userId = '', sessionId = '') {
     setActiveChatSession(targetSession)
     return
   }
-  const saved = readLocalConfig().browserTabs
+  const saved = readStoredBrowserTabs()
   if (targetUser && saved?.ownerUserId && String(saved.ownerUserId) !== targetUser) {
     resetBrowserTabsForOwner(targetUser)
     setActiveChatSession(targetSession)
@@ -3249,13 +4370,11 @@ function clearPersistedBrowserTabs() {
   activeBrowserPageId = ''
   activeChatSessionId = ''
   browserTabsOwnerUserId = ''
-  writeLocalConfig({
-    browserTabs: {
-      version: 2,
-      ownerUserId: '',
-      activeSessionId: '',
-      sessions: {},
-    },
+  storeBrowserTabs({
+    version: 2,
+    ownerUserId: '',
+    activeSessionId: '',
+    sessions: {},
   })
 }
 
@@ -3300,6 +4419,8 @@ function openLinkInNewTab(pageId, rawUrl, disposition) {
     allowPreview: fromPreview,
     broadcast: true,
     activate,
+    // 从 Agent 标签里点开的新标签仍是 Agent 标签，不继承用户的登录态。
+    kind: entry?.kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : undefined,
     openerPageId: pageId,
     disposition: String(disposition || 'foreground-tab'),
   })
@@ -3460,12 +4581,17 @@ function wireBrowserView(pageId, view) {
 }
 
 async function openNativePage(rawUrl, options = {}) {
-  const url = validPageUrl(rawUrl, { allowPreview: options.allowPreview === true })
+  const url = options.allowPreviewPage === true
+    ? validPreviewWrapperUrl(rawUrl)
+    : options.allowLocalFile === true
+      ? validLocalHtmlUrl(rawUrl)
+      : validPageUrl(rawUrl, { allowPreview: options.allowPreview === true })
   const requestedPageId = String(options.pageId || '')
   const pageId = /^dp_[A-Za-z0-9_-]{4,80}$/.test(requestedPageId)
     ? requestedPageId
     : `dp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
-  const browserSession = webSession()
+  const kind = options.kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : 'user'
+  const browserSession = kind === AGENT_BROWSER_KIND ? agentWebSession() : webSession()
   const view = new WebContentsView({
     webPreferences: {
       session: browserSession,
@@ -3473,6 +4599,7 @@ async function openNativePage(rawUrl, options = {}) {
       contextIsolation: true,
       nodeIntegration: false,
       spellcheck: false,
+      ...(options.preload ? { preload: options.preload } : {}),
     },
   })
   view.setBackgroundColor('#ffffff')
@@ -3482,6 +4609,7 @@ async function openNativePage(rawUrl, options = {}) {
   const entry = {
     pageId,
     view,
+    kind,
     visible: false,
     favicon: '',
     sessionId: String(options.sessionId || activeChatSessionId || ''),
@@ -3526,6 +4654,8 @@ async function navigateNativePage(pageId, rawAction, rawUrl) {
   if (!entry) throw new Error('页面不存在或已关闭')
   const action = validAction(rawAction)
   const wc = entry.view.webContents
+  // 跳页前先把已录到的动作落进流程，跳完之后再补一条 navigate。
+  await flushRecording(entry)
   if (action === 'navigate') {
     const url = validPageUrl(rawUrl)
     await wc.loadURL(url)
@@ -3546,21 +4676,29 @@ async function navigateNativePage(pageId, rawAction, rawUrl) {
     wc.reload()
     await settled
   }
+  await flushRecording(entry)
   return currentState(pageId)
 }
 
-function browserTargetEntry(rawPageId, sessionId = '') {
+function browserTargetEntry(rawPageId, sessionId = '', kind = '') {
   const scope = String(sessionId || '')
+  const wantKind = kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : ''
+  const entryKind = (item) => (item.kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : 'user')
   const pageId = String(rawPageId || '').trim() || activeBrowserPageId || ''
   let entry = browserViews.get(pageId)
   if (!entry && !rawPageId) {
     entry = [...browserViews.values()].find(
-      (item) => !scope || String(item.sessionId || '') === scope,
+      (item) => (!scope || String(item.sessionId || '') === scope)
+        && (!wantKind || entryKind(item) === wantKind),
     )
   }
   if (!entry) throw Object.assign(new Error('右侧没有可操作的浏览器标签页'), { code: 'not_found' })
   if (scope && String(entry.sessionId || '') !== scope) {
     throw Object.assign(new Error('该标签页不属于当前对话'), { code: 'not_found' })
+  }
+  // Agent 只能操作自己那套无登录态的标签，用户标签始终由用户自己掌控。
+  if (wantKind && entryKind(entry) !== wantKind) {
+    throw Object.assign(new Error('这个标签属于用户自己的浏览器，Agent 不能操作'), { code: 'forbidden' })
   }
   return entry
 }
@@ -3638,8 +4776,16 @@ async function snapshotNativePage(pageId, action, extra = {}) {
 async function clickNativeRef(entry, ref) {
   const targetRef = String(ref || '').trim()
   if (!/^e[0-9]{1,4}$/.test(targetRef)) throw Object.assign(new Error('元素引用无效，请重新 snapshot'), { code: 'validation' })
+  return clickNativeSelector(entry, `[data-eab-ref="${targetRef}"]`)
+}
+
+/** 按任意 CSS 选择器点击；ref 点击与 D13 试运行共用同一套表单保护。 */
+async function clickNativeSelector(entry, selector) {
+  const sel = String(selector || '').trim()
+  if (!sel) throw Object.assign(new Error('缺少元素选择器'), { code: 'validation' })
+  const armed = await armRecording(entry, { kind: 'click', selector: sel })
   const check = await entry.view.webContents.executeJavaScript(`(() => {
-    const node = document.querySelector('[data-eab-ref="${targetRef}"]')
+    const node = document.querySelector(${JSON.stringify(sel)})
     if (!node) return { ok: false, code: 'not_found', message: '页面元素已变化，请重新 snapshot' }
     const tag = String(node.tagName || '').toLowerCase()
     const type = String(node.type || node.getAttribute('type') || '').toLowerCase()
@@ -3698,16 +4844,25 @@ async function clickNativeRef(entry, ref) {
     return { ok: true }
   })()`, true)
   if (!check?.ok) throw Object.assign(new Error(String(check?.message || '点击失败')), { code: check?.code || 'validation' })
+  commitArmedStep(entry, armed)
+  await flushRecording(entry)
 }
 
 async function typeNativeRef(entry, ref, text) {
   const targetRef = String(ref || '').trim()
   if (!/^e[0-9]{1,4}$/.test(targetRef)) throw Object.assign(new Error('元素引用无效，请重新 snapshot'), { code: 'validation' })
+  return typeNativeSelector(entry, `[data-eab-ref="${targetRef}"]`, text)
+}
+
+async function typeNativeSelector(entry, selector, text) {
+  const sel = String(selector || '').trim()
+  if (!sel) throw Object.assign(new Error('缺少元素选择器'), { code: 'validation' })
   const value = String(text || '')
   if (!value.trim()) throw Object.assign(new Error('输入内容不能为空'), { code: 'validation' })
   if (value.length > 500) throw Object.assign(new Error('输入内容过长（最多 500 字）'), { code: 'validation' })
+  const armed = await armRecording(entry, { kind: 'fill', selector: sel, value })
   const check = await entry.view.webContents.executeJavaScript(`(() => {
-    const node = document.querySelector('[data-eab-ref="${targetRef}"]')
+    const node = document.querySelector(${JSON.stringify(sel)})
     if (!node) return { ok: false, code: 'not_found', message: '页面元素已变化，请重新 snapshot' }
     const tag = String(node.tagName || '').toLowerCase()
     const type = String(node.type || node.getAttribute('type') || '').toLowerCase()
@@ -3730,6 +4885,8 @@ async function typeNativeRef(entry, ref, text) {
     return { ok: node.value === expected, code: node.value === expected ? null : 'validation', message: node.value === expected ? null : '页面未接受输入内容', value: node.value }
   })()`, true)
   if (!check?.ok) throw Object.assign(new Error(String(check?.message || '输入失败')), { code: check?.code || 'validation' })
+  commitArmedStep(entry, armed)
+  await flushRecording(entry)
 }
 
 async function scrollNativePage(entry, direction) {
@@ -3738,6 +4895,12 @@ async function scrollNativePage(entry, direction) {
 }
 
 async function pressNativeKey(entry, ref, key) {
+  const targetRef = String(ref || '').trim()
+  if (targetRef && !/^e[0-9]{1,4}$/.test(targetRef)) throw Object.assign(new Error('元素引用无效，请重新 snapshot'), { code: 'validation' })
+  return pressNativeSelector(entry, targetRef ? `[data-eab-ref="${targetRef}"]` : '', key)
+}
+
+async function pressNativeSelector(entry, selector, key) {
   const allowed = new Set([
     'Enter',
     'Tab',
@@ -3755,11 +4918,11 @@ async function pressNativeKey(entry, ref, key) {
   ])
   const value = String(key || '').trim()
   if (!allowed.has(value)) throw Object.assign(new Error('该按键不在白名单内'), { code: 'validation' })
-  const targetRef = String(ref || '').trim()
-  if (targetRef) {
-    if (!/^e[0-9]{1,4}$/.test(targetRef)) throw Object.assign(new Error('元素引用无效，请重新 snapshot'), { code: 'validation' })
+  const sel = String(selector || '').trim()
+  const armed = await armRecording(entry, { kind: 'press', selector: sel, key: value })
+  if (sel) {
     const focused = await entry.view.webContents.executeJavaScript(`(() => {
-      const node = document.querySelector('[data-eab-ref="${targetRef}"]')
+      const node = document.querySelector(${JSON.stringify(sel)})
       if (!node) return false
       node.scrollIntoView({ block: 'center' })
       node.focus()
@@ -3792,6 +4955,8 @@ async function pressNativeKey(entry, ref, key) {
   wc.sendInputEvent({ type: 'keyUp', keyCode: value })
   await new Promise((resolve) => setTimeout(resolve, 180))
   if (wc.isLoading()) await waitForWebContentsLoad(wc, 8_000)
+  commitArmedStep(entry, armed)
+  await flushRecording(entry)
 }
 
 async function captureNativePageImage(entry) {
@@ -3842,7 +5007,7 @@ async function executeNativeBrowserJob(job) {
   const sessionId = String(args.sessionId || activeChatSessionId || '')
   try {
     if (action === 'list') {
-      const payload = browserTabsPayload(sessionId)
+      const payload = agentTabsPayload(sessionId)
       const active = payload.tabs.find((tab) => tab.pageId === payload.activePageId)
       return {
         ok: true,
@@ -3852,14 +5017,15 @@ async function executeNativeBrowserJob(job) {
           title: active?.title || '',
           url: active?.url || '',
           text: payload.tabs.length === 0
-            ? '右侧浏览器当前没有标签页。'
-            : `右侧浏览器共有 ${payload.tabs.length} 个标签页：${payload.tabs.map((tab, index) => `${index + 1}. ${tab.active ? '[当前] ' : ''}${tab.title || '未命名页面'} ${tab.url}`).join('；')}`,
+            ? 'Agent 浏览器当前没有标签页（用户自己的标签不在这里）。'
+            : `Agent 浏览器共有 ${payload.tabs.length} 个标签页：${payload.tabs.map((tab, index) => `${index + 1}. ${tab.active ? '[当前] ' : ''}${tab.title || '未命名页面'} ${tab.url}`).join('；')}`,
           elements: [],
           screenshot: null,
           truncated: false,
           closed: false,
           hint: null,
           native: true,
+          isolated: true,
           activePageId: payload.activePageId,
           tabs: payload.tabs,
         },
@@ -3868,16 +5034,23 @@ async function executeNativeBrowserJob(job) {
     if (action === 'open') {
       const rawUrl = String(args.url || '').trim()
       if (!rawUrl) throw Object.assign(new Error('打开网页需要 url'), { code: 'validation' })
+      if (agentRequestBlocked(rawUrl)) {
+        throw Object.assign(new Error('Agent 浏览器不能访问 EAB 自身地址或本地文件'), {
+          code: 'forbidden',
+          hint: '换成公开网页地址；EAB 宿主与本地 file:// 只允许用户自己在标签里打开',
+        })
+      }
       const state = await openNativePage(rawUrl, {
         broadcast: true,
         activate: true,
         sessionId,
+        kind: AGENT_BROWSER_KIND,
       })
       const entry = browserViews.get(state.pageId)
       await waitForWebContentsLoad(entry.view.webContents)
       return { ok: true, result: await snapshotNativePage(state.pageId, 'open') }
     }
-    const entry = browserTargetEntry(args.pageId, sessionId)
+    const entry = browserTargetEntry(args.pageId, sessionId, AGENT_BROWSER_KIND)
     if (action === 'activate') {
       const payload = browserTabsPayload(sessionId)
       setActiveBrowserPage(entry.pageId)
@@ -3969,12 +5142,12 @@ async function executeTerminalBridgeJob(job) {
       throw Object.assign(new Error('缺少当前对话标识，终端不能跨对话执行'), { code: 'validation' })
     }
     if (action === 'open' || action === 'ensure') {
-      const opened = await openTerminalForConversation({ conversationId, cwd, cols, rows })
+      const opened = await openTerminalForConversation({ conversationId, cwd, cols, rows, agent: true })
       if (!opened?.ok) throw Object.assign(new Error(String(opened?.error || '终端启动失败')), { code: 'internal' })
       return { ok: true, result: opened }
     }
     if (action === 'run' || action === 'exec') {
-      await openTerminalForConversation({ conversationId, cwd, cols, rows })
+      await openTerminalForConversation({ conversationId, cwd, cols, rows, agent: true })
       const ran = await runTerminalCommand({
         conversationId,
         command: String(args.command || ''),
@@ -4017,13 +5190,64 @@ async function executeTerminalBridgeJob(job) {
       const session = terminalSessionForConversation(conversationId)
       const previousCwd = session?.cwd || cwd
       if (session) closeTerminalSession(session.id)
-      const opened = await openTerminalForConversation({ conversationId, cwd: previousCwd, cols, rows })
+      const opened = await openTerminalForConversation({ conversationId, cwd: previousCwd, cols, rows, agent: true })
       if (!opened?.ok) throw Object.assign(new Error(String(opened?.error || '终端重启失败')), { code: 'internal' })
       return { ok: true, result: opened }
     }
     throw Object.assign(new Error(`不支持的终端操作：${action}`), { code: 'validation' })
   } catch (error) {
     return terminalJobError(error, '确认 EAB 桌面端在线，并允许 Agent 操作当前对话的终端。')
+  }
+}
+
+/**
+ * 服务端 capability_run 工具派下来的任务：在桌面端沙箱里跑一个已装能力包。
+ * 服务端只传 id 和参数，包在哪、怎么起、超时怎么收口全在这边决定；
+ * 返回给模型的只留它需要的东西（结果值 + 尾部日志），不把几千条事件塞进上下文。
+ */
+async function executeCapabilityBridgeJob(job) {
+  const args = job?.args && typeof job.args === 'object' ? job.args : {}
+  const id = String(args.id || '').trim()
+  try {
+    if (!id) throw Object.assign(new Error('缺少能力包 id'), { code: 'validation' })
+    const run = await runCapability(app.getPath('userData'), id, {
+      args: Array.isArray(args.args) ? args.args.map(String) : [],
+      timeoutMs: Number(args.timeoutMs) || undefined,
+    })
+    const logs = Array.isArray(run.events)
+      ? run.events
+          .filter((event) => event && (event.type === 'log' || event.type === 'error'))
+          .map((event) => String(event.text ?? event.message ?? '').trim())
+          .filter(Boolean)
+          .slice(-40)
+      : []
+    const result = {
+      ok: run.ok,
+      id: run.id,
+      version: run.version,
+      exitCode: run.code,
+      durationMs: run.durationMs,
+      result: run.result === undefined ? null : run.result,
+      logs,
+      stderr: String(run.stderr || '').slice(-2000),
+      workdir: run.workdir,
+      timedOut: run.timedOut,
+      error: run.error || '',
+    }
+    if (!run.ok) {
+      return {
+        ok: false,
+        result,
+        error: {
+          status: run.timedOut ? 'conflict' : 'internal',
+          message: String(run.error || `能力包 ${id} 执行失败`),
+          hint: '看 stderr 与 logs 定位；参数不对就按包声明的用法重试一次。',
+        },
+      }
+    }
+    return { ok: true, result }
+  } catch (error) {
+    return terminalJobError(error, '确认这个能力包还装着（设置 → 本地能力），签名与目录都要在。')
   }
 }
 
@@ -4714,6 +5938,120 @@ async function loadChatPage() {
   }
 }
 
+/* ── D1：主窗口渲染进程自恢复 ──────────────────────────────────────────
+ * 渲染进程崩掉时，右侧原生标签（WebContentsView）和终端 PTY 的宿主其实都还活在主进程里。
+ * 旧实现直接 destroyAllViews + destroyAllTerminals，用户视角就是"页面一崩，标签和终端全没了"。
+ * 现在的策略：保留它们，按 0/1/3 秒三次重载主页面；页面回来后自己调 eab:browser-tabs
+ * 重新绑定标签、按 resumeId 重新接管终端。三次都失败才进恢复页（recovery.html）。
+ */
+const RENDER_RECOVERY_DELAYS = [0, 1000, 3000]
+const RENDER_RECOVERY_HEALTH_TIMEOUT = 30000
+let renderRecoveryAttempts = 0
+let renderRecoveryTimer = null
+let renderRecoveryHealthTimer = null
+let renderSafeMode = false
+let renderSafeModeReason = ''
+
+function clearRenderRecoveryTimers() {
+  if (renderRecoveryTimer) {
+    clearTimeout(renderRecoveryTimer)
+    renderRecoveryTimer = null
+  }
+  if (renderRecoveryHealthTimer) {
+    clearTimeout(renderRecoveryHealthTimer)
+    renderRecoveryHealthTimer = null
+  }
+}
+
+function renderRecoveryLog(stage, detail = {}) {
+  try {
+    console.log('[eab-desktop] renderer recovery', { stage, ...detail })
+  } catch {
+    // 日志失败不影响恢复流程。
+  }
+}
+
+function armRenderRecoveryHealthCheck() {
+  if (renderRecoveryHealthTimer) clearTimeout(renderRecoveryHealthTimer)
+  renderRecoveryHealthTimer = setTimeout(() => {
+    renderRecoveryHealthTimer = null
+    if (renderSafeMode || isQuitting || shutdownStarted) return
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    // 已经加载完就没必要再判超时，交给 did-finish-load 收尾。
+    if (!mainWindow.webContents.isLoadingMainFrame()) return
+    enterRenderSafeMode('页面 30 秒内没有完成加载')
+  }, RENDER_RECOVERY_HEALTH_TIMEOUT)
+}
+
+function scheduleMainRendererRecovery(reason) {
+  if (isQuitting || shutdownStarted || renderSafeMode) return
+  const delay = RENDER_RECOVERY_DELAYS[renderRecoveryAttempts]
+  if (delay === undefined) {
+    enterRenderSafeMode(`连续 ${RENDER_RECOVERY_DELAYS.length} 次重载失败（${reason}）`)
+    return
+  }
+  renderRecoveryAttempts += 1
+  renderRecoveryLog('reload-scheduled', { attempt: renderRecoveryAttempts, delay, reason })
+  renderRecoveryTimer = setTimeout(() => {
+    renderRecoveryTimer = null
+    if (isQuitting || shutdownStarted || renderSafeMode) return
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    // 先藏标签，避免新页面还没布局时旧标签叠在错误位置。
+    hideAllViews()
+    armRenderRecoveryHealthCheck()
+    try {
+      mainWindow.webContents.reload()
+    } catch (error) {
+      renderRecoveryLog('reload-failed', { error: String(error?.message || error) })
+      scheduleMainRendererRecovery(reason)
+    }
+  }, delay)
+}
+
+function markRenderRecoverySucceeded(url = '') {
+  if (renderSafeMode) return
+  // 恢复页 / 连接页也是 did-finish-load，只有回到工作台才算恢复成功。
+  if (/^file:/i.test(String(url || ''))) return
+  if (!renderRecoveryAttempts) return
+  renderRecoveryLog('recovered', { attempts: renderRecoveryAttempts })
+  renderRecoveryAttempts = 0
+  clearRenderRecoveryTimers()
+}
+
+function enterRenderSafeMode(reason) {
+  if (renderSafeMode || isQuitting || shutdownStarted) return
+  renderSafeMode = true
+  renderSafeModeReason = String(reason || '')
+  clearRenderRecoveryTimers()
+  renderRecoveryLog('safe-mode', { reason: renderSafeModeReason })
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  hideAllViews()
+  const page = path.join(here, 'recovery.html')
+  if (!existsSync(page)) return
+  mainWindow.loadFile(page, { query: { reason: renderSafeModeReason } }).catch((error) => {
+    renderRecoveryLog('safe-mode-page-failed', { error: String(error?.message || error) })
+  })
+}
+
+async function reloadWorkspaceFromRecovery() {
+  renderSafeMode = false
+  renderSafeModeReason = ''
+  renderRecoveryAttempts = 0
+  clearRenderRecoveryTimers()
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, error: '窗口已关闭' }
+  if (!chatUrl) {
+    await loadChatPage()
+    return { ok: true }
+  }
+  try {
+    // 不走 loadChatPage：它会 destroyAllViews，把恢复期间保住的标签页一起清掉。
+    await mainWindow.loadURL(chatUrl)
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error: describeConnectionFailure(error) }
+  }
+}
+
 async function createWindow() {
   desktopTargetReady = false
   chatUrl = readConfiguredChatUrl()
@@ -4816,6 +6154,7 @@ async function createWindow() {
   mainWindow.webContents.on('did-finish-load', () => {
     flushPendingNotificationOpen()
     sendWindowChromeState()
+    markRenderRecoverySucceeded(mainWindow?.webContents.getURL() || '')
   })
   // 主页面刷新时不要销毁右侧标签页和终端：标签页本体在 Electron 主进程里，
   // 刷新只重建聊天页面。这里先隐藏，等新页面通过 eab:browser-tabs 取回并重新绑定。
@@ -4825,11 +6164,22 @@ async function createWindow() {
       // 终端 PTY 保留在宿主进程里，刷新后按对话快照 resume，不杀进程。
     }
   })
-  mainWindow.webContents.on('render-process-gone', () => {
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    renderRecoveryLog('gone', { reason: details?.reason || '', exitCode: details?.exitCode })
+    // D1：这里只落盘、不销毁。标签页宿主和终端 PTY 都在主进程，
+    // 页面重载后会用 eab:browser-tabs / terminal-adopt 重新接回去。
     if (browserViews.size > 0) persistBrowserTabsNow()
-    destroyAllViews()
-    destroyAllTerminals()
-    browserTabsRestored = false
+    hideAllViews()
+    scheduleMainRendererRecovery(details?.reason || 'crashed')
+  })
+  // 恢复重载期间如果主框架加载失败（服务暂时不可达），继续按退避重试，而不是停在空白页。
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, _url, isMainFrame) => {
+    if (!isMainFrame || renderSafeMode) return
+    // -3 是主动取消（新导航打断旧导航），不算失败。
+    if (errorCode === -3) return
+    if (!renderRecoveryAttempts) return
+    renderRecoveryLog('load-failed', { errorCode, errorDescription })
+    scheduleMainRendererRecovery(errorDescription || `load ${errorCode}`)
   })
   // 地址栏 / 新标签输入框在主窗口渲染进程里，原生页的 before-input-event 接不到；
   // 主窗口也补一份快捷键，chat.js 用 scope=shell 判断网页工作台是否在前台。
@@ -4859,6 +6209,10 @@ ipcMain.handle('eab:server-info', () => ({
   version: app.getVersion(),
   platform: process.platform,
   arch: process.arch,
+  profile: (() => {
+    const active = activeProfile()
+    return active ? { id: active.id, name: active.name } : null
+  })(),
 }))
 
 ipcMain.handle('eab:desktop-preferences-get', () => desktopPreferences())
@@ -4970,6 +6324,96 @@ ipcMain.handle('eab:trust-server', (event, rawUrl) => {
 })
 
 ipcMain.handle('eab:get-server', () => ({ serverUrl: chatUrl, returnable: Boolean(chatUrl) }))
+
+/**
+ * 切换 Profile 必须重启：主窗口分区在进程启动时确定，
+ * 同进程换分区会让 Cookie 与已登录页面串到新环境里。
+ */
+function relaunchDesktopApp(delay = 150) {
+  setTimeout(() => {
+    isQuitting = true
+    shutdownDesktop()
+    app.relaunch()
+    app.quit()
+  }, delay)
+}
+
+ipcMain.handle('eab:profiles-list', () => profilesPayload())
+
+ipcMain.handle('eab:profile-create', (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 连接设置页可以新增连接')
+  }
+  const url = normalizeChatUrl(payload?.serverUrl)
+  const state = readProfilesState()
+  if (state.profiles.some((item) => item.serverUrl === url)) {
+    throw new Error('这个地址已经在连接列表里了，直接点那一行切换即可')
+  }
+  const id = profileIdFromUrl(url)
+  const entry = normalizeProfileEntry({
+    id,
+    name: payload?.name,
+    serverUrl: url,
+    createdAt: new Date().toISOString(),
+    lastUsedAt: new Date().toISOString(),
+  })
+  if (!entry) throw new Error('连接信息不完整')
+  persistProfiles([...state.profiles, entry], entry.id)
+  relaunchDesktopApp()
+  return { ok: true, restarting: true, id: entry.id }
+})
+
+ipcMain.handle('eab:profile-delete', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 连接设置页可以删除连接')
+  }
+  const id = sanitizeProfileId(payload?.id)
+  const state = readProfilesState()
+  if (!state.profiles.some((item) => item.id === id)) throw new Error('没有这个连接')
+  if (id === state.activeId) throw new Error('当前正在使用的连接不能删除；先切到别的连接再删')
+  if (state.profiles.length <= 1) throw new Error('至少要保留一个连接')
+  const next = state.profiles.filter((item) => item.id !== id)
+  persistProfiles(next, state.activeId)
+  // 连同该环境的登录态、缓存与窗口/标签记忆一起清掉。
+  try {
+    await session.fromPartition(`persist:eab-web-${profilePartitionSuffix(id)}`).clearStorageData()
+  } catch {
+    // 分区尚未创建或已被占用时忽略，下次启动仍按新 Profile 走。
+  }
+  const key = profilePartitionSuffix(id)
+  const config = readLocalConfig()
+  const patch = {}
+  if (config.windowStateByProfile && typeof config.windowStateByProfile === 'object') {
+    const map = { ...config.windowStateByProfile }
+    delete map[key]
+    patch.windowStateByProfile = map
+  }
+  if (config.browserTabsByProfile && typeof config.browserTabsByProfile === 'object') {
+    const map = { ...config.browserTabsByProfile }
+    delete map[key]
+    patch.browserTabsByProfile = map
+  }
+  if (Object.keys(patch).length) writeLocalConfig(patch)
+  return profilesPayload()
+})
+
+ipcMain.handle('eab:profile-switch', (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 连接设置页可以切换连接')
+  }
+  const id = sanitizeProfileId(payload?.id)
+  const state = readProfilesState()
+  if (!state.profiles.some((item) => item.id === id)) throw new Error('没有这个连接')
+  if (id === state.activeId) return { ok: true, restarting: false, ...profilesPayload() }
+  persistProfiles(
+    state.profiles.map((item) => (
+      item.id === id ? { ...item, lastUsedAt: new Date().toISOString() } : item
+    )),
+    id,
+  )
+  relaunchDesktopApp()
+  return { ok: true, restarting: true, id }
+})
 
 /**
  * 本地项目目录选择：文件夹选择框在桌面客户端所在机器弹出，
@@ -5144,10 +6588,325 @@ ipcMain.handle('eab:open-local-preview', async (event, payload) => {
     sessionId,
   })
 })
+/**
+ * D17 文件卡预览入口：按扩展名分流。
+ * - 网页：仍然按 §5.19 直接跑真页面；
+ * - 文本/图片：打开本机预览页（local-preview.html），由它自己排版；
+ * - 其余（Office/PDF/压缩包/未知）：交系统默认应用，返回 external 让前端提示。
+ */
+ipcMain.handle('eab:preview-local-file', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以打开本机文件预览')
+  }
+  const absPath = String(payload?.absPath || '').trim()
+  const sessionId = String(payload?.sessionId || activeChatSessionId || '')
+  const target = assertLocalPreviewPath(absPath)
+  if (target.kind === 'page') {
+    return openNativePage(target.absPath, { allowLocalFile: true, broadcast: true, sessionId })
+  }
+  if (target.kind === 'text' || target.kind === 'image') {
+    return openNativePage(localPreviewTicketUrl(target.absPath), {
+      allowPreviewPage: true,
+      broadcast: true,
+      sessionId,
+      preload: path.join(here, 'local-preview-preload.cjs'),
+    })
+  }
+  const failure = await shell.openPath(target.absPath)
+  if (failure) return { ok: false, external: true, error: failure, path: target.absPath }
+  return { ok: true, external: true, path: target.absPath }
+})
+
+/** 卡片摘要：只读前 256 KB，绝不为了一张卡把整份大文件读进内存。 */
+const LOCAL_PEEK_MAX_BYTES = 256 * 1024
+ipcMain.handle('eab:file-peek', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以读取文件摘要')
+  }
+  let info
+  try {
+    info = assertLocalPreviewPath(String(payload?.absPath || ''))
+  } catch (err) {
+    return { ok: false, error: String(err?.message || '无法读取') }
+  }
+  const name = path.basename(info.absPath)
+  if (info.kind === 'image') {
+    if (info.stat.size > 4 * 1024 * 1024) return { ok: false, error: '图片过大' }
+    const mime = info.ext === 'svg' ? 'image/svg+xml' : `image/${info.ext === 'jpg' ? 'jpeg' : info.ext}`
+    return { ok: true, kind: 'image', name, dataUrl: `data:${mime};base64,${readFileSync(info.absPath).toString('base64')}` }
+  }
+  const buffer = readFileSync(info.absPath).subarray(0, LOCAL_PEEK_MAX_BYTES)
+  if (buffer.includes(0)) return { ok: false, error: 'binary' }
+  return {
+    ok: true,
+    kind: 'text',
+    name,
+    ext: info.ext,
+    text: buffer.toString('utf8').replace(/^\uFEFF/, ''),
+  }
+})
+
+/** 预览页取内容：ticket 换路径，只认本进程登记过的标签页，过期即拒。 */
+ipcMain.handle('eab:local-preview-read', async (event, ticket) => {
+  const id = String(ticket || '')
+  const record = localPreviewTickets.get(id)
+  if (!record) throw new Error('预览已过期，请重新点击文件')
+  if (Date.now() > record.expiresAt) {
+    localPreviewTickets.delete(id)
+    throw new Error('预览已过期，请重新点击文件')
+  }
+  const fromTab = [...browserViews.values()].some(
+    (item) => item?.view?.webContents?.id === event.sender.id,
+  )
+  if (!fromTab) throw new Error('只有预览标签页可以读取文件')
+  const info = assertLocalPreviewPath(record.absPath)
+  const name = path.basename(info.absPath)
+  const base = { name, path: info.absPath, ext: info.ext, size: info.stat.size, mtimeMs: info.stat.mtimeMs }
+  if (info.kind === 'image') {
+    if (info.stat.size > 12 * 1024 * 1024) throw new Error('图片超过 12 MB，请用默认应用打开')
+    const mime = info.ext === 'svg' ? 'image/svg+xml' : `image/${info.ext === 'jpg' ? 'jpeg' : info.ext}`
+    return { ...base, kind: 'image', dataUrl: `data:${mime};base64,${readFileSync(info.absPath).toString('base64')}` }
+  }
+  const read = readPreviewFile(info.absPath)
+  return { ...base, kind: 'text', text: read.text }
+})
+
+/** 聊天页要播本机视频/音频时来换一个带 token 的回环地址。 */
+ipcMain.handle('eab:local-media-url', async (_event, payload) => {
+  try {
+    const absPath = String(payload?.absPath || '').trim()
+    if (!absPath) return { ok: false, error: '缺少文件路径' }
+    return { ok: true, url: await localMediaUrl(absPath) }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || '本机媒体读取失败') }
+  }
+})
+
+/** 产物那两颗按钮：用系统默认应用打开、在资源管理器里选中。只认过校验的本机文件。 */
+ipcMain.handle('eab:open-file', async (_event, payload) => {
+  try {
+    const info = assertLocalPreviewPath(String(payload?.absPath || '').trim())
+    const error = await shell.openPath(info.absPath)
+    return error ? { ok: false, error } : { ok: true }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || '打不开这个文件') }
+  }
+})
+
+ipcMain.handle('eab:reveal-file', async (_event, payload) => {
+  try {
+    const info = assertLocalPreviewPath(String(payload?.absPath || '').trim())
+    shell.showItemInFolder(info.absPath)
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || '定位不到这个文件') }
+  }
+})
+
+/* -------------------------------------------------------------------------- */
+/* D4 原生文件桥：受控另存为 / 拖出到资源管理器 / 下载到产物目录。               */
+/* 只放行「已绑定项目根 + 产物目录」里的文件，写盘走 .part + SHA256 校验。        */
+/* -------------------------------------------------------------------------- */
+function fileBridgeRoots() {
+  const fs = ensureLocalProjectFs()
+  return Object.values(fs?.bindings || {})
+    .map((item) => String(item || '').trim())
+    .filter(Boolean)
+}
+
+function assertMainWindowSender(event) {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以操作本机文件')
+  }
+}
+
+function fileBridgeFailure(error) {
+  const code = error instanceof FileBridgeError ? error.code : 'internal'
+  const message = String(error?.message || '文件操作失败')
+  if (code === 'internal') console.warn('[file-bridge] failed', error)
+  return { ok: false, code, error: message }
+}
+
+/** 拖拽要一张真实图片；开发态图标在 installer/assets，打包后在 assets。 */
+function fileDragIcon() {
+  const candidates = [path.join(here, 'assets', 'eab.png'), path.join(here, 'installer', 'assets', 'eab.png')]
+  for (const file of candidates) {
+    if (!existsSync(file)) continue
+    const image = nativeImage.createFromPath(file)
+    if (!image.isEmpty()) return image
+  }
+  return nativeImage.createEmpty()
+}
+
+ipcMain.handle('eab:file-bridge-info', (event) => {
+  assertMainWindowSender(event)
+  return { ok: true, artifactDir: ARTIFACT_DIR, roots: fileBridgeRoots(), maxBytes: 200 * 1024 * 1024 }
+})
+
+ipcMain.handle('eab:file-save', async (event, payload) => {
+  assertMainWindowSender(event)
+  try {
+    const source = resolveSourceFile(String(payload?.absPath || ''), {
+      roots: fileBridgeRoots(),
+      artifactDir: ARTIFACT_DIR,
+    })
+    // 打包版只走系统另存为对话框；dev 自检才允许直接指定目标，方便脚本复跑。
+    let target = app.isPackaged ? '' : String(payload?.toPath || '').trim()
+    if (!target) {
+      const downloads = (() => {
+        try {
+          return app.getPath('downloads')
+        } catch {
+          return ''
+        }
+      })()
+      const ext = path.extname(source.name).slice(1)
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: '另存为',
+        buttonLabel: '保存',
+        defaultPath: path.join(downloads || path.dirname(source.absPath), source.name),
+        filters: ext ? [{ name: `${ext.toUpperCase()} 文件`, extensions: [ext] }, { name: '所有文件', extensions: ['*'] }] : [],
+      })
+      if (result.canceled || !result.filePath) return { ok: false, canceled: true }
+      target = result.filePath
+    }
+    const saved = await copyFileVerified(source.absPath, target)
+    console.log('[file-bridge] saved', { from: source.absPath, to: saved.path, size: saved.size })
+    return { ...saved, name: path.basename(saved.path), sourceName: source.name }
+  } catch (error) {
+    return fileBridgeFailure(error)
+  }
+})
+
+ipcMain.on('eab:file-drag', (event, payload) => {
+  try {
+    assertMainWindowSender(event)
+    const source = resolveSourceFile(String(payload?.absPath || ''), {
+      roots: fileBridgeRoots(),
+      artifactDir: ARTIFACT_DIR,
+    })
+    event.sender.startDrag({ file: source.absPath, icon: fileDragIcon() })
+  } catch (error) {
+    // 拖拽是单向 send，失败只能回一条事件让前端提示，不能 throw。
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('eab:file-drag-error', String(error?.message || '拖拽失败'))
+    }
+  }
+})
+
+ipcMain.handle('eab:file-download', async (event, payload) => {
+  assertMainWindowSender(event)
+  try {
+    const saved = await downloadToArtifact(String(payload?.url || ''), ARTIFACT_DIR, {
+      name: String(payload?.name || '') || undefined,
+    })
+    console.log('[file-bridge] downloaded', { url: String(payload?.url || '').slice(0, 120), to: saved.path })
+    return saved
+  } catch (error) {
+    return fileBridgeFailure(error)
+  }
+})
+
+ipcMain.handle('eab:file-open-artifacts', async (event) => {
+  assertMainWindowSender(event)
+  mkdirSync(ARTIFACT_DIR, { recursive: true })
+  const failure = await shell.openPath(ARTIFACT_DIR)
+  return failure ? { ok: false, error: failure } : { ok: true, path: ARTIFACT_DIR }
+})
+
 ipcMain.handle('eab:navigate', (_event, pageId, action, url) => navigateNativePage(String(pageId || ''), action, url))
+
+// D12 浏览器上下文：把原生标签当前页面交给工作台（标题 / 网址 / 选区 / 前 10 个可点元素）。
+// 只读页面自身状态，不改 DOM、不点任何东西；selectionOnly 走轻查询，供上下文条轮询选区。
+function browserContextScript(selectionOnly) {
+  return `(function () {
+    var out = {
+      title: String(document.title || ''),
+      url: String(location.href || ''),
+      scrollY: Math.round(window.scrollY || 0)
+    };
+    var sel = window.getSelection ? window.getSelection() : null;
+    var text = sel ? String(sel.toString() || '').replace(/\\s+/g, ' ').trim() : '';
+    out.selection = { text: text.slice(0, 2000), length: text.length, truncated: text.length > 2000 };
+    if (${selectionOnly ? 'true' : 'false'}) return out;
+    function visible(el) {
+      var rect = el.getBoundingClientRect();
+      if (!rect || rect.width < 2 || rect.height < 2) return false;
+      if (rect.bottom < 0 || rect.right < 0 || rect.top > window.innerHeight || rect.left > window.innerWidth) return false;
+      var style = window.getComputedStyle(el);
+      if (!style || style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) return false;
+      return true;
+    }
+    function labelOf(el) {
+      var raw = el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.value || el.getAttribute('name') || el.getAttribute('title') || '';
+      return String(raw || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+    }
+    var nodes = document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"]');
+    var items = [];
+    for (var i = 0; i < nodes.length && items.length < 10; i++) {
+      var el = nodes[i];
+      if (!visible(el)) continue;
+      var rect = el.getBoundingClientRect();
+      items.push({
+        index: items.length + 1,
+        tag: String(el.tagName || '').toLowerCase(),
+        type: String(el.getAttribute('type') || ''),
+        label: labelOf(el),
+        href: el.tagName === 'A' ? String(el.href || '').slice(0, 120) : '',
+        rect: {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height)
+        }
+      });
+    }
+    out.elements = items;
+    out.viewport = { width: window.innerWidth, height: window.innerHeight };
+    return out;
+  })()`;
+}
+
+async function readBrowserContext(pageId, options = {}) {
+  const entry = browserViews.get(String(pageId || ''))
+  if (!entry) return { ok: false, reason: 'gone' }
+  const wc = entry.view?.webContents
+  if (!wc || wc.isDestroyed()) return { ok: false, reason: 'destroyed' }
+  try {
+    const payload = await Promise.race([
+      wc.executeJavaScript(browserContextScript(options.selectionOnly === true), true),
+      new Promise((resolve) => setTimeout(() => resolve(null), 2500)),
+    ])
+    if (!payload || typeof payload !== 'object') return { ok: false, reason: 'timeout' }
+    return {
+      ok: true,
+      pageId: entry.pageId,
+      kind: entry.kind,
+      title: String(payload.title || ''),
+      url: String(payload.url || ''),
+      selection: payload.selection || { text: '', length: 0, truncated: false },
+      elements: Array.isArray(payload.elements) ? payload.elements : [],
+      viewport: payload.viewport || null,
+      capturedAt: Date.now(),
+    }
+  } catch (error) {
+    return { ok: false, reason: 'error', error: String(error?.message || error || '') }
+  }
+}
+
+ipcMain.handle('eab:browser-context', async (event, options) => {
+  assertMainWindowSender(event)
+  const requested = String(options?.pageId || '')
+  const pageId = requested || activeBrowserPageId
+  if (!pageId) return { ok: false, reason: 'no-page' }
+  return readBrowserContext(pageId, { selectionOnly: options?.selectionOnly === true })
+})
 ipcMain.handle('eab:close', (_event, pageId) => {
   const entry = browserViews.get(String(pageId || ''))
   if (!entry) return { closed: true }
+  // 正在录制这条标签时，关页等于结束录制：先把已采集的步骤落盘，避免丢流程。
+  const recording = recordingSessions.get(entry.pageId)
+  if (recording) stopRecordingSession(recording, { persist: true })
   browserViews.delete(entry.pageId)
   try {
     entry.view.webContents.close()
@@ -5265,15 +7024,1500 @@ ipcMain.on('eab:focus-page', (_event, pageId) => {
   entry.view.webContents.focus()
 })
 
-// 仅开发态可用的自检口：返回窗口内容区与每个原生页的实时 bounds/可见性。
-// 打包后的正式应用不暴露内部视图结构。
-ipcMain.handle('eab:diagnostics', () => {
-  if (app.isPackaged) return { ok: false, reason: 'packaged' }
+/* -------------------------------------------------------------------------- */
+/* D13 浏览器录制为技能                                                         */
+/* -------------------------------------------------------------------------- */
+
+// 一句话说清边界：只录 Agent 标签页的语义动作，不录屏、不录用户自己的标签。
+const RECORDING_POLL_MS = 400
+const RECORDING_ID_RE = /^[a-z0-9][a-z0-9-]{3,60}$/
+
+/** 正在录制的页面：pageId -> { id, pageId, steps, lastUrl, lastAt, timer, busy, startedAt } */
+const recordingSessions = new Map()
+
+function recordingsRoot() {
+  return path.join(app.getPath('userData'), 'recordings')
+}
+
+function recordingsExportRoot() {
+  return path.join(recordingsRoot(), 'exports')
+}
+
+function recordingFilePath(id) {
+  const safe = String(id || '').trim()
+  if (!RECORDING_ID_RE.test(safe)) throw Object.assign(new Error('录制 id 不合法'), { code: 'validation' })
+  return path.join(recordingsRoot(), `${safe}.json`)
+}
+
+function makeRecordingId() {
+  return `rec-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`
+}
+
+function listRecordings() {
+  const dir = recordingsRoot()
+  if (!existsSync(dir)) return []
+  const items = []
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith('.json')) continue
+    const id = name.slice(0, -5)
+    if (!RECORDING_ID_RE.test(id)) continue
+    try {
+      const raw = JSON.parse(readFileSync(path.join(dir, name), 'utf8'))
+      const flow = normalizeFlow(raw, { id })
+      const summary = flowStepSummary(flow)
+      items.push({
+        id: flow.id || id,
+        name: flow.name,
+        startUrl: flow.startUrl,
+        pageTitle: flow.pageTitle,
+        createdAt: flow.createdAt,
+        updatedAt: flow.updatedAt,
+        redacted: flow.redacted,
+        total: summary.total,
+        summary: summary.summary,
+        lastDryRun: flow.lastDryRun || null,
+      })
+    } catch {
+      // 坏文件跳过，不让一条脏数据把整个列表打挂
+    }
+  }
+  return items.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
+}
+
+function readRecording(id) {
+  const file = recordingFilePath(id)
+  if (!existsSync(file)) throw Object.assign(new Error('这条录制不存在或已被删除'), { code: 'not_found' })
+  const raw = JSON.parse(readFileSync(file, 'utf8'))
+  return normalizeFlow(raw, { id: String(id) })
+}
+
+function writeRecording(flow) {
+  const dir = recordingsRoot()
+  mkdirSync(dir, { recursive: true })
+  const file = recordingFilePath(flow.id)
+  writeFileSync(file, `${JSON.stringify(flow, null, 2)}\n`, 'utf8')
+  return file
+}
+
+function recordingPageEntry(pageId) {
+  const target = String(pageId || '')
+  if (!target) throw Object.assign(new Error('请先在 Agent 标签页打开网页'), { code: 'not_found' })
+  return browserTargetEntry(target, activeChatSessionId, AGENT_BROWSER_KIND)
+}
+
+async function injectPageRecorder(entry) {
+  try {
+    const value = await entry.view.webContents.executeJavaScript(recorderScript(), true)
+    return value && typeof value === 'object' ? value : null
+  } catch {
+    return null
+  }
+}
+
+function appendRecordedStep(session, step, at) {
+  const stamp = Number(at) || Date.now()
+  const last = session.steps[session.steps.length - 1]
+  if (step.action === 'navigate') {
+    if (!/^https?:/i.test(step.url)) return
+    if (last && last.action === 'navigate' && last.url === step.url) return
+    session.steps.push(step)
+    session.lastAt = stamp
+    return
+  }
+  // 去重先看“上一条真实动作”（跳过自动插入的 wait 和跳页产生的 navigate），
+  // 否则工具兜底和页面回显、以及跳页后补回的旧队列，会把同一次点击记两遍。
+  const gap = session.lastAt ? stamp - session.lastAt : 0
+  let inspected = 0
+  for (let i = session.steps.length - 1; i >= 0 && inspected < 3; i -= 1) {
+    const prev = session.steps[i]
+    if (!prev || prev.action === 'wait' || prev.action === 'navigate') continue
+    inspected += 1
+    if (prev.action === step.action && JSON.stringify(prev.target) === JSON.stringify(step.target)) {
+      if (step.action === 'type' && prev.value === step.value) return
+      if (step.action === 'click' && gap < 3000) return
+      if (step.action === 'press' && prev.key === step.key && gap < 3000) return
+    }
+  }
+  if (last && gap > 1500 && step.action !== 'wait') {
+    session.steps.push({ action: 'wait', ms: Math.min(4000, Math.max(500, Math.round(gap / 100) * 100)) })
+  }
+  session.steps.push(step)
+  session.lastAt = stamp
+}
+
+function recordingSessionOf(entry) {
+  return entry ? recordingSessions.get(entry.pageId) || null : null
+}
+
+/** 动作前：让页面立刻算出目标元素的语义 locator，作为“页面事件丢失”时的兜底。 */
+async function armRecording(entry, spec) {
+  const session = recordingSessionOf(entry)
+  if (!session) return null
+  let armed = null
+  try {
+    armed = await entry.view.webContents.executeJavaScript(
+      `window.__eabRecorder && window.__eabRecorder.arm ? window.__eabRecorder.arm(${JSON.stringify(spec)}) : null`,
+      true,
+    )
+  } catch {
+    armed = null
+  }
+  await drainPageRecording(session)
+  return armed || null
+}
+
+function commitArmedStep(entry, armed) {
+  if (!armed) return
+  const session = recordingSessionOf(entry)
+  if (!session) return
+  const step = eventToStep({ ...armed, at: Date.now() })
+  if (step) appendRecordedStep(session, step, Date.now())
+}
+
+async function flushRecording(entry) {
+  const session = recordingSessionOf(entry)
+  if (!session) return
+  await drainPageRecording(session)
+}
+
+async function drainPageRecording(session) {
+  if (!session || session.busy) return session
+  session.busy = true
+  try {
+    const entry = browserViews.get(session.pageId)
+    if (!entry) {
+      stopRecordingSession(session, { persist: false })
+      return session
+    }
+    const wc = entry.view.webContents
+    let payload = null
+    try {
+      payload = await wc.executeJavaScript(
+        'window.__eabRecorder && window.__eabRecorder.drain ? window.__eabRecorder.drain() : null',
+        true,
+      )
+    } catch {
+      payload = null
+    }
+    // 页面跳转/刷新会把注入脚本冲掉：重新注入，并把新网址补成一步导航。
+    if (!payload || payload.ok !== true) {
+      await injectPageRecorder(entry)
+      const url = wc.getURL()
+      if (url && url !== session.lastUrl) {
+        appendRecordedStep(session, { action: 'navigate', url }, Date.now())
+        session.lastUrl = url
+      }
+      return session
+    }
+    const url = String(payload.url || wc.getURL() || '')
+    const title = String(payload.title || wc.getTitle() || '')
+    if (title) session.title = title
+    if (url && url !== session.lastUrl) {
+      appendRecordedStep(session, { action: 'navigate', url }, Date.now())
+      session.lastUrl = url
+    }
+    for (const event of Array.isArray(payload.events) ? payload.events : []) {
+      const step = eventToStep(event)
+      if (!step) continue
+      appendRecordedStep(session, step, event.at)
+    }
+    return session
+  } finally {
+    session.busy = false
+  }
+}
+
+function stopRecordingSession(session, options = {}) {
+  if (!session) return null
+  if (session.timer) clearInterval(session.timer)
+  session.timer = 0
+  recordingSessions.delete(session.pageId)
+  const entry = browserViews.get(session.pageId)
+  if (entry) {
+    entry.view.webContents
+      .executeJavaScript('window.__eabRecorder && window.__eabRecorder.detach ? window.__eabRecorder.detach() : null', true)
+      .catch(() => {})
+  }
+  if (options.persist === false) return null
+  const flow = normalizeFlow({
+    id: session.id,
+    name: session.name || session.title || '网页流程',
+    description: '',
+    startUrl: session.startUrl,
+    pageTitle: session.title || '',
+    createdAt: session.startedAt,
+    updatedAt: Date.now(),
+    steps: session.steps,
+  }, { id: session.id })
+  writeRecording(flow)
+  return flow
+}
+
+async function startPageRecording(input = {}) {
+  const entry = recordingPageEntry(input.pageId)
+  const existing = recordingSessions.get(entry.pageId)
+  if (existing) stopRecordingSession(existing, { persist: true })
+  const injected = await injectPageRecorder(entry)
+  if (!injected) {
+    throw Object.assign(new Error('这个页面拒绝注入录制脚本（可能是内建页或受限页）'), {
+      code: 'forbidden',
+      hint: '换一个普通 https 网页标签再录',
+    })
+  }
+  const url = entry.view.webContents.getURL()
+  const session = {
+    id: makeRecordingId(),
+    pageId: entry.pageId,
+    name: String(input.name || '').slice(0, 60) || String(entry.view.webContents.getTitle() || '').slice(0, 60) || '网页流程',
+    startUrl: /^https?:/i.test(url) ? url : '',
+    title: String(entry.view.webContents.getTitle() || ''),
+    steps: [],
+    lastUrl: url,
+    lastAt: 0,
+    busy: false,
+    startedAt: Date.now(),
+    timer: 0,
+  }
+  if (session.startUrl) session.steps.push({ action: 'navigate', url: session.startUrl, note: '起点' })
+  session.timer = setInterval(() => {
+    void drainPageRecording(session)
+  }, RECORDING_POLL_MS)
+  recordingSessions.set(entry.pageId, session)
+  return session
+}
+
+function recordingSnapshot(session) {
+  const flow = normalizeFlow({ steps: session.steps, startUrl: session.startUrl })
+  const summary = flowStepSummary(flow)
   return {
     ok: true,
+    id: session.id,
+    pageId: session.pageId,
+    name: session.name,
+    startUrl: session.startUrl,
+    title: session.title,
+    total: summary.total,
+    summary: summary.summary,
+    steps: flow.steps,
+    startedAt: session.startedAt,
+  }
+}
+
+async function resolveLocatorOnPage(entry, target) {
+  const value = await entry.view.webContents.executeJavaScript(locatorFindScript(target), true)
+  return value && typeof value === 'object' ? value : { ok: false, code: 'error', message: '定位脚本没有返回结果' }
+}
+
+async function withTimeout(promise, ms, message) {
+  let timer = 0
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error(message), { code: 'timeout' })), ms)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+async function selectOptionOnPage(entry, value) {
+  const result = await entry.view.webContents.executeJavaScript(`(() => {
+    const node = document.querySelector('[data-eab-hit="1"]')
+    if (!node) return { ok: false, code: 'not_found', message: '页面元素已变化' }
+    const tag = String(node.tagName || '').toLowerCase()
+    if (tag !== 'select') return { ok: false, code: 'validation', message: '目标不是下拉框' }
+    const wanted = ${JSON.stringify(String(value || ''))}
+    const options = Array.from(node.options || []).map((item) => ({ value: item.value, text: String(item.textContent || '').trim() }))
+    const hit = options.find((item) => item.value === wanted) || options.find((item) => item.text === wanted)
+    if (!hit) return { ok: false, code: 'not_found', message: '下拉框里没有这个选项：' + wanted, options: options.slice(0, 12) }
+    node.focus()
+    node.value = hit.value
+    node.dispatchEvent(new Event('input', { bubbles: true }))
+    node.dispatchEvent(new Event('change', { bubbles: true }))
+    return { ok: true, value: hit.value }
+  })()`, true)
+  if (!result?.ok) throw Object.assign(new Error(String(result?.message || '选择失败')), { code: result?.code || 'validation' })
+}
+
+/**
+ * 试运行：按 locator 真回放，但点提交类按钮/敏感输入会被拦住。
+ * 失败即停，返回「第 N 步 + 原因」，不做静默跳过。
+ */
+async function dryRunFlow(flow, input = {}) {
+  const steps = Array.isArray(flow.steps) ? flow.steps : []
+  if (!steps.length) throw Object.assign(new Error('这条流程还没有步骤'), { code: 'validation' })
+  const results = []
+  let pageId = String(input.pageId || '').trim()
+  let entry = null
+  let createdPage = false
+  if (pageId && browserViews.has(pageId)) {
+    entry = recordingPageEntry(pageId)
+  } else {
+    if (!flow.startUrl) throw Object.assign(new Error('流程没有起始网址，无法试运行'), { code: 'validation' })
+    const state = await openNativePage(flow.startUrl, {
+      broadcast: true,
+      activate: true,
+      sessionId: activeChatSessionId,
+      kind: AGENT_BROWSER_KIND,
+    })
+    pageId = state.pageId
+    entry = browserViews.get(pageId)
+    createdPage = true
+    await waitForWebContentsLoad(entry.view.webContents)
+  }
+  setActiveBrowserPage(pageId)
+  sendBrowserEvent('eab:browser-activate', { pageId, tabs: browserTabsPayload(activeChatSessionId).tabs })
+
+  const finish = async (status, index, detail) => {
+    const result = {
+      ok: status !== 'failed',
+      pageId,
+      createdPage,
+      total: steps.length,
+      steps: results,
+      stoppedAt: index,
+      detail: detail || '',
+      at: Date.now(),
+    }
+    const summary = summarizeDryRun(result)
+    flow.lastDryRun = { at: result.at, total: summary.total, okCount: summary.okCount, failedAt: summary.failedAt, text: summary.text }
+    try {
+      writeRecording(flow)
+    } catch {
+      // 流程文件写不进去不影响试运行结论
+    }
+    return { ...result, summary }
+  }
+
+  for (let index = 0; index < steps.length; index += 1) {
+    const step = steps[index]
+    const item = {
+      index: index + 1,
+      action: step.action,
+      label: stepLabel(step),
+      status: 'ok',
+      detail: '',
+      matchedBy: '',
+    }
+    results.push(item)
+    try {
+      if (step.action === 'navigate') {
+        setActiveBrowserPage(pageId)
+        await withTimeout(navigateNativePage(pageId, 'navigate', step.url), 30_000, '打开页面超时')
+        item.detail = step.url
+        continue
+      }
+      if (step.action === 'wait') {
+        await new Promise((resolve) => setTimeout(resolve, step.ms || 800))
+        continue
+      }
+      if (step.action === 'assert') {
+        const value = await entry.view.webContents.executeJavaScript(assertScript({ kind: step.kind, value: step.value }), true)
+        if (!value?.ok) {
+          item.status = 'failed'
+          item.detail = String(value?.message || '断言不成立')
+          return finish('failed', index + 1, item.detail)
+        }
+        item.detail = '断言成立'
+        continue
+      }
+      const found = await withTimeout(
+        resolveLocatorOnPage(entry, step.target),
+        8_000,
+        '定位超时（页面可能还在加载）',
+      )
+      if (!found.ok) {
+        item.status = 'failed'
+        item.detail = String(found.message || '定位不到元素')
+        item.matchedBy = ''
+        return finish('failed', index + 1, item.detail)
+      }
+      item.matchedBy = `${found.kind}${found.ambiguous ? `（${found.matchCount} 个候选，取第一个）` : ''}`
+      // 用录制时的名字回报，别用页面此刻的文案（会被热词/推荐位带偏）。
+      item.detail = `定位到「${step.label || (step.target && step.target.text) || found.tag}」`
+      if (step.action === 'click') {
+        if (found.submitLike && input.allowSubmit !== true) {
+          item.status = 'blocked'
+          item.detail = '提交类按钮：试运行不点击，等你本人确认'
+          return finish('blocked', index + 1, item.detail)
+        }
+        try {
+          await clickNativeSelector(entry, '[data-eab-hit="1"]')
+        } catch (error) {
+          if (String(error?.message || '').includes('不允许提交表单')) {
+            item.status = 'blocked'
+            item.detail = String(error.message)
+            return finish('blocked', index + 1, item.detail)
+          }
+          throw error
+        }
+        await new Promise((resolve) => setTimeout(resolve, 350))
+        continue
+      }
+      if (step.action === 'type') {
+        if (step.redacted) {
+          item.status = 'skipped'
+          item.detail = '输入值已脱敏，试运行不填'
+          continue
+        }
+        await typeNativeSelector(entry, '[data-eab-hit="1"]', step.value)
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        continue
+      }
+      if (step.action === 'select') {
+        await selectOptionOnPage(entry, step.value)
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        continue
+      }
+      if (step.action === 'press') {
+        await pressNativeSelector(entry, '[data-eab-hit="1"]', step.key || 'Enter')
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        continue
+      }
+      item.status = 'skipped'
+      item.detail = '未知动作'
+    } catch (error) {
+      item.status = 'failed'
+      item.detail = String(error?.message || error || '执行失败')
+      return finish('failed', index + 1, item.detail)
+    }
+  }
+  return finish('ok', 0, '')
+}
+
+function exportRecordingPackage(flow, meta = {}) {
+  const built = buildSkillFiles(flow, { ...meta, version: meta.version || app.getVersion() })
+  const dir = path.join(recordingsExportRoot(), built.manifest.id)
+  mkdirSync(dir, { recursive: true })
+  for (const file of built.files) writeFileSync(path.join(dir, file.path), file.text, 'utf8')
+  return { ok: true, dir, manifest: built.manifest, files: built.files.map((file) => file.path) }
+}
+
+/** 发布到员工个人技能：走 /api/my/skills/install 的浏览器目录上传通道。 */
+async function publishRecordingPackage(flow, meta = {}) {
+  const base = serverBaseUrl()
+  if (!base) throw Object.assign(new Error('还没配置 EAB 服务器地址'), { code: 'validation' })
+  const exported = exportRecordingPackage(flow, meta)
+  const url = new URL('api/my/skills/install', base).href
+  const files = exported.files.map((name) => ({
+    path: name,
+    data: Buffer.from(readFileSync(path.join(exported.dir, name)), 'utf8').toString('base64'),
+  }))
+  let response
+  try {
+    response = await webSession().fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source: 'browser-dir', files, overwrite: meta.overwrite === true }),
+    })
+  } catch (error) {
+    throw Object.assign(new Error(`连不上服务器：${String(error?.message || error)}`), { code: 'upstream' })
+  }
+  const text = await response.text()
+  let payload = null
+  try {
+    payload = JSON.parse(text)
+  } catch {
+    payload = null
+  }
+  if (!response.ok || !payload || payload.ok === false) {
+    const message = payload?.error?.message || payload?.message || text.slice(0, 200) || `服务器返回 ${response.status}`
+    return {
+      ok: false,
+      dir: exported.dir,
+      skillId: exported.manifest.id,
+      status: response.status,
+      code: payload?.error?.code || '',
+      message,
+      details: payload?.error?.details || null,
+    }
+  }
+  return {
+    ok: true,
+    dir: exported.dir,
+    skillId: exported.manifest.id,
+    skill: payload.data?.skill || null,
+    replaced: Boolean(payload.data?.replaced),
+    approvalId: payload.data?.approvalId || null,
+  }
+}
+
+ipcMain.handle('eab:record-start', async (event, options) => {
+  assertMainWindowSender(event)
+  try {
+    const session = await startPageRecording(options || {})
+    return recordingSnapshot(session)
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error), code: error?.code || 'error' }
+  }
+})
+
+ipcMain.handle('eab:record-poll', async (event, options) => {
+  assertMainWindowSender(event)
+  const pageId = String(options?.pageId || '')
+  const session = recordingSessions.get(pageId)
+  if (!session) return { ok: false, error: '这条标签没有在录制', code: 'not_found' }
+  await drainPageRecording(session)
+  return recordingSnapshot(session)
+})
+
+ipcMain.handle('eab:record-stop', async (event, options) => {
+  assertMainWindowSender(event)
+  const pageId = String(options?.pageId || '')
+  const session = recordingSessions.get(pageId)
+  if (!session) return { ok: false, error: '这条标签没有在录制', code: 'not_found' }
+  await drainPageRecording(session)
+  if (options?.name) session.name = String(options.name).slice(0, 60)
+  const flow = stopRecordingSession(session, { persist: true })
+  return { ok: true, flow, summary: flowStepSummary(flow) }
+})
+
+ipcMain.handle('eab:record-status', (event, options) => {
+  assertMainWindowSender(event)
+  const pageId = String(options?.pageId || '')
+  const session = recordingSessions.get(pageId)
+  if (!session) return { ok: false, recording: false }
+  return { ok: true, recording: true, ...recordingSnapshot(session) }
+})
+
+ipcMain.handle('eab:record-list', (event) => {
+  assertMainWindowSender(event)
+  return { ok: true, items: listRecordings(), root: recordingsRoot(), version: RECORDER_VERSION }
+})
+
+ipcMain.handle('eab:record-get', (event, id) => {
+  assertMainWindowSender(event)
+  try {
+    return { ok: true, flow: readRecording(String(id || '')) }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error), code: error?.code || 'error' }
+  }
+})
+
+ipcMain.handle('eab:record-update', (event, payload) => {
+  assertMainWindowSender(event)
+  try {
+    const current = readRecording(String(payload?.id || ''))
+    const next = normalizeFlow({
+      ...current,
+      name: payload?.name != null ? payload.name : current.name,
+      description: payload?.description != null ? payload.description : current.description,
+      steps: Array.isArray(payload?.steps) ? payload.steps : current.steps,
+      updatedAt: Date.now(),
+    }, { id: current.id })
+    writeRecording(next)
+    return { ok: true, flow: next, summary: flowStepSummary(next) }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error), code: error?.code || 'error' }
+  }
+})
+
+ipcMain.handle('eab:record-delete', (event, id) => {
+  assertMainWindowSender(event)
+  try {
+    const file = recordingFilePath(String(id || ''))
+    if (existsSync(file)) rmSync(file, { force: true })
+    return { ok: true, id: String(id || '') }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error), code: error?.code || 'error' }
+  }
+})
+
+ipcMain.handle('eab:record-dry-run', async (event, options) => {
+  assertMainWindowSender(event)
+  try {
+    const flow = readRecording(String(options?.id || ''))
+    return await dryRunFlow(flow, { pageId: options?.pageId, allowSubmit: options?.allowSubmit === true })
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error), code: error?.code || 'error' }
+  }
+})
+
+ipcMain.handle('eab:record-export', (event, options) => {
+  assertMainWindowSender(event)
+  try {
+    const flow = readRecording(String(options?.id || ''))
+    return exportRecordingPackage(flow, {
+      name: options?.name,
+      description: options?.description,
+      skillId: options?.skillId,
+      version: app.getVersion(),
+    })
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error), code: error?.code || 'error' }
+  }
+})
+
+ipcMain.handle('eab:record-publish', async (event, options) => {
+  assertMainWindowSender(event)
+  try {
+    const flow = readRecording(String(options?.id || ''))
+    const result = await publishRecordingPackage(flow, {
+      name: options?.name,
+      description: options?.description,
+      skillId: skillIdFor(options?.name || flow.name, flow.id),
+      overwrite: options?.overwrite === true,
+      version: app.getVersion(),
+    })
+    return result
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error), code: error?.code || 'error' }
+  }
+})
+
+/* ------------------------------------------------------------------ *
+ * D15 跨应用语音输入
+ *
+ * 用法：任意应用里把光标放进输入框 → 按 Ctrl+Alt+M → 说话 → 再按一次。
+ * 三段链路：悬浮窗采音（渲染进程）→ 服务端 /api/chat/transcribe 转写（主进程，
+ * 带登录态）→ computer-control 的 type 通道把文字粘进当前焦点输入框。
+ *
+ * 三条硬约束：
+ * 1) 悬浮窗永远不抢焦点（focusable:false + showInactive），否则粘进的是自己；
+ * 2) 音频只在内存里走一遍，不落盘、不写日志，日志里只留字数；
+ * 3) 麦克风权限只给这个专用分区，别的页面（含 Agent 标签）照旧拒绝。
+ * ------------------------------------------------------------------ */
+const VOICE_HOTKEY = 'CommandOrControl+Alt+M'
+const VOICE_HOTKEY_LABEL = 'Ctrl+Alt+M'
+const VOICE_WINDOW_SIZE = { width: 344, height: 84 }
+const VOICE_PARTITION = 'persist:eab-voice'
+// 录音超过 90 秒自动收口：单次语音输入不该比这更长，也避免忘按第二次。
+const VOICE_MAX_MS = 90_000
+
+let voiceWindow = null
+let voiceHotkeyRegistered = false
+let voicePhase = 'idle'
+let voiceStartedAt = 0
+let voiceHideTimer = null
+let voiceMaxTimer = null
+let voiceLastResult = null
+let voiceSessionConfigured = false
+
+function voiceInputEnabled() {
+  try {
+    return desktopPreferenceConfig().voiceInput !== false
+  } catch {
+    return true
+  }
+}
+
+function voiceSession() {
+  const target = session.fromPartition(VOICE_PARTITION)
+  if (!voiceSessionConfigured) {
+    voiceSessionConfigured = true
+    // 这个分区只装语音悬浮窗：只放行麦克风，其余权限一律拒绝。
+    target.setPermissionRequestHandler((_wc, permission, callback) => {
+      callback(permission === 'media' || permission === 'audioCapture')
+    })
+    target.setPermissionCheckHandler((_wc, permission) => (
+      permission === 'media' || permission === 'audioCapture'
+    ))
+  }
+  return target
+}
+
+function clearVoiceTimers() {
+  if (voiceHideTimer) clearTimeout(voiceHideTimer)
+  if (voiceMaxTimer) clearTimeout(voiceMaxTimer)
+  voiceHideTimer = null
+  voiceMaxTimer = null
+}
+
+function pushVoiceCommand(command) {
+  if (!voiceWindow || voiceWindow.isDestroyed()) return
+  try {
+    voiceWindow.webContents.send('eab:voice-command', command)
+  } catch {
+    // 悬浮窗正在销毁时忽略
+  }
+}
+
+function voiceHudBounds() {
+  const point = screen.getCursorScreenPoint()
+  const display = screen.getDisplayNearestPoint(point)
+  const area = display.workArea
+  return {
+    x: Math.round(area.x + (area.width - VOICE_WINDOW_SIZE.width) / 2),
+    y: Math.round(area.y + area.height - VOICE_WINDOW_SIZE.height - 72),
+    width: VOICE_WINDOW_SIZE.width,
+    height: VOICE_WINDOW_SIZE.height,
+  }
+}
+
+function createVoiceWindow() {
+  if (voiceWindow && !voiceWindow.isDestroyed()) return voiceWindow
+  const win = new BrowserWindow({
+    ...VOICE_WINDOW_SIZE,
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    // focusable:false 是关键：悬浮窗一抢焦点，ctrl+v 就粘到自己身上了。
+    focusable: false,
+    acceptFirstMouse: true,
+    alwaysOnTop: true,
+    title: 'EAB 语音输入',
+    webPreferences: {
+      preload: path.join(here, 'voice-input-preload.cjs'),
+      partition: VOICE_PARTITION,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      // 悬浮窗只在说话的几秒里存在，不能被后台节流冻住定时器
+      backgroundThrottling: false,
+    },
+  })
+  voiceWindow = win
+  win.setMenuBarVisibility(false)
+  win.setAlwaysOnTop(true, 'screen-saver')
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  win.on('closed', () => {
+    if (voiceWindow === win) voiceWindow = null
+  })
+  win.webContents.on('render-process-gone', (_event, details) => {
+    writeDesktopLog('warn', ['[voice] renderer gone', details?.reason || ''])
+    if (voiceWindow === win) voiceWindow = null
+  })
+  void win.loadFile(path.join(here, 'voice-input.html')).catch((error) => {
+    writeDesktopLog('warn', ['[voice] load failed', String(error?.message || error)])
+  })
+  return win
+}
+
+async function showVoiceHud() {
+  const win = createVoiceWindow()
+  if (win.isDestroyed()) return null
+  voiceSession()
+  if (win.webContents.isLoading()) {
+    await new Promise((resolve) => {
+      const done = () => resolve()
+      win.webContents.once('did-finish-load', done)
+      setTimeout(done, 1200)
+    })
+  }
+  if (win.isDestroyed()) return null
+  win.setBounds(voiceHudBounds())
+  // showInactive：悬浮窗可见但不激活，前台应用焦点保持不变
+  win.showInactive()
+  return win
+}
+
+function voiceSettle(state, title, sub, options = {}) {
+  voicePhase = state
+  pushVoiceCommand({ type: 'state', state, title, sub })
+  if (options.hideAfter === false) return
+  clearVoiceTimers()
+  voiceHideTimer = setTimeout(() => {
+    voiceHideTimer = null
+    if (voicePhase === 'recording') return
+    const win = voiceWindow
+    if (!win || win.isDestroyed()) return
+    win.hide()
+    voicePhase = 'idle'
+  }, options.hideAfter ?? 1400)
+}
+
+async function startVoiceInput() {
+  if (voicePhase === 'recording' || voicePhase === 'thinking') return { ok: false, error: '已经在录音' }
+  clearVoiceTimers()
+  voicePhase = 'recording'
+  voiceStartedAt = Date.now()
+  voiceLastResult = null
+  const win = await showVoiceHud()
+  if (!win) return { ok: false, error: '语音悬浮窗不可用' }
+  // D18：装着离线模型就采 PCM 走本地；没装就照旧录 webm 交给服务端
+  const mode = voiceLocalModel.present ? 'local' : 'server'
+  pushVoiceCommand({ type: 'start', mode })
+  clearTimeout(voiceMaxTimer)
+  voiceMaxTimer = setTimeout(() => {
+    if (voicePhase !== 'recording') return
+    stopVoiceInput()
+  }, VOICE_MAX_MS)
+  writeDesktopLog('info', ['[voice] start', `asr ${mode}`])
+  return { ok: true, phase: voicePhase, mode }
+}
+
+function stopVoiceInput() {
+  if (voicePhase !== 'recording') return { ok: false, error: '当前没有在录音', phase: voicePhase }
+  voicePhase = 'thinking'
+  if (voiceMaxTimer) clearTimeout(voiceMaxTimer)
+  voiceMaxTimer = null
+  pushVoiceCommand({ type: 'stop' })
+  pushVoiceCommand({ type: 'state', state: 'thinking', title: '识别中…', sub: '正在转成文字' })
+  return { ok: true, phase: voicePhase }
+}
+
+function cancelVoiceInput() {
+  clearVoiceTimers()
+  voicePhase = 'idle'
+  pushVoiceCommand({ type: 'cancel' })
+  if (voiceWindow && !voiceWindow.isDestroyed()) voiceWindow.hide()
+  return { ok: true }
+}
+
+function toggleVoiceInput() {
+  if (voicePhase === 'recording') return stopVoiceInput()
+  if (voicePhase === 'thinking') return { ok: false, error: '上一句还在识别' }
+  return startVoiceInput()
+}
+
+async function transcribeVoiceAudio(dataUrl) {
+  const base = serverBaseUrl()
+  if (!base) throw Object.assign(new Error('还没配置 EAB 服务器地址'), { code: 'validation' })
+  const url = new URL('api/chat/transcribe', base).href
+  let response
+  try {
+    response = await webSession().fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dataUrl }),
+    })
+  } catch (error) {
+    throw Object.assign(new Error(`连不上服务器：${String(error?.message || error)}`), { code: 'upstream' })
+  }
+  const raw = await response.text()
+  let payload = null
+  try {
+    payload = JSON.parse(raw)
+  } catch {
+    payload = null
+  }
+  if (!response.ok || !payload || payload.ok === false) {
+    const message = payload?.error?.message || payload?.message || raw.slice(0, 200) || `服务器返回 ${response.status}`
+    const hint = payload?.error?.details?.hint || ''
+    throw Object.assign(new Error(hint ? `${message}（${hint}）` : message), { code: 'upstream' })
+  }
+  return String(payload?.data?.text || payload?.text || '').trim()
+}
+
+/* ------------------------------------------------------------------
+ * D18 端侧离线语音
+ *
+ * 参照物：DSH 内置 sherpa-onnx（包自述 without internet connection）、豆包端侧模型。
+ * 链路：模型按需下载并校验（asr-model.mjs）→ 识别宿主子进程（asr-host.mjs）
+ *       → 悬浮窗改采 16k PCM 直接送本地，音不出机器。
+ *
+ * 三条硬约束：
+ * 1) 没有可用模型就绝不假装本地可用，直接回到服务端 webm 通道；
+ * 2) 识别宿主是独立进程，崩溃或超时只影响这一次转写，不带崩主进程；
+ * 3) 音频仍是 16k 单声道裸采样、只在内存过一遍，不落盘、不写日志，日志只留字数与耗时。
+ * ------------------------------------------------------------------ */
+const ASR_HOST_IDLE_MS = 5 * 60_000
+const ASR_LOCAL_TIMEOUT_MS = 20_000
+
+let asrHostProcess = null
+let asrHostBuffer = ''
+let asrHostBoot = null
+let asrHostSeq = 0
+const asrHostPending = new Map()
+let voiceLocalModel = { present: false, sizeBytes: 0, dir: '' }
+let asrDownloadState = null
+
+function asrHostScript() {
+  return path.join(here, 'asr-host.mjs')
+}
+
+async function refreshVoiceLocalModel() {
+  try {
+    const status = await asrModelStatus(app.getPath('userData'))
+    voiceLocalModel = { present: status.present, sizeBytes: status.sizeBytes, dir: status.dir }
+  } catch {
+    voiceLocalModel = { present: false, sizeBytes: 0, dir: '' }
+  }
+  return voiceLocalModel
+}
+
+function stopAsrHost(reason) {
+  const child = asrHostProcess
+  asrHostProcess = null
+  asrHostBuffer = ''
+  if (asrHostBoot) {
+    asrHostBoot.reject(new Error('本地识别进程已停止'))
+    asrHostBoot = null
+  }
+  if (child) {
+    try { child.kill() } catch { /* 已退出 */ }
+    if (reason) writeDesktopLog('info', ['[asr] host stopped', reason])
+  }
+  for (const [, entry] of asrHostPending) {
+    clearTimeout(entry.timer)
+    entry.reject(new Error('本地识别被中断'))
+  }
+  asrHostPending.clear()
+}
+
+function consumeAsrLine(line) {
+  let message = null
+  try {
+    message = JSON.parse(line)
+  } catch {
+    return
+  }
+  const id = String(message?.id ?? '')
+  if (id === 'boot') {
+    const boot = asrHostBoot
+    asrHostBoot = null
+    if (message?.ok && boot) boot.resolve(message)
+    else if (boot) boot.reject(new Error(String(message?.error || '本地识别进程启动失败')))
+    return
+  }
+  const entry = asrHostPending.get(id)
+  if (!entry) return
+  asrHostPending.delete(id)
+  clearTimeout(entry.timer)
+  if (message?.error) entry.reject(new Error(String(message.error)))
+  else entry.resolve(String(message?.text || ''))
+}
+
+async function ensureAsrHost() {
+  if (asrHostProcess && asrHostProcess.exitCode === null) {
+    if (asrHostBoot) await asrHostBoot.promise
+    return asrHostProcess
+  }
+  const status = await asrModelStatus(app.getPath('userData'))
+  if (!status.present) throw Object.assign(new Error('还没下载离线语音模型'), { code: 'no_model' })
+  voiceLocalModel = { present: true, sizeBytes: status.sizeBytes, dir: status.dir }
+  const child = spawn(
+    process.execPath,
+    [asrHostScript(), '--model', status.model, '--tokens', status.tokens, '--idle-ms', String(ASR_HOST_IDLE_MS)],
+    {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  )
+  asrHostProcess = child
+  asrHostBuffer = ''
+  let bootResolve = null
+  let bootReject = null
+  let bootTimer = null
+  const bootPromise = new Promise((resolve, reject) => {
+    bootResolve = resolve
+    bootReject = reject
+    bootTimer = setTimeout(() => reject(new Error('本地识别进程启动超时')), ASR_LOCAL_TIMEOUT_MS)
+  })
+  asrHostBoot = {
+    promise: bootPromise,
+    resolve: (value) => { if (bootTimer) clearTimeout(bootTimer); bootResolve?.(value) },
+    reject: (error) => { if (bootTimer) clearTimeout(bootTimer); bootReject?.(error) },
+  }
+  bootPromise.catch((error) => {
+    writeDesktopLog('warn', ['[asr] host boot failed', String(error?.message || error).slice(0, 160)])
+  })
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => {
+    asrHostBuffer += chunk
+    let index = asrHostBuffer.indexOf('\n')
+    while (index >= 0) {
+      const line = asrHostBuffer.slice(0, index).trim()
+      asrHostBuffer = asrHostBuffer.slice(index + 1)
+      index = asrHostBuffer.indexOf('\n')
+      if (line) consumeAsrLine(line)
+    }
+  })
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', (chunk) => {
+    const text = String(chunk).trim()
+    if (text) writeDesktopLog('warn', ['[asr] host stderr', text.slice(0, 200)])
+  })
+  child.on('error', (error) => {
+    writeDesktopLog('warn', ['[asr] host spawn failed', String(error?.message || error)])
+    stopAsrHost('spawn-error')
+  })
+  child.on('exit', () => {
+    stopAsrHost('exit')
+  })
+  await asrHostBoot.promise
+  writeDesktopLog('info', ['[asr] host ready', `model ${status.model}`])
+  return child
+}
+
+async function transcribeVoiceLocal(pcmBase64) {
+  const child = await ensureAsrHost()
+  const id = String(++asrHostSeq)
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      asrHostPending.delete(id)
+      reject(new Error('本地识别超时'))
+    }, ASR_LOCAL_TIMEOUT_MS)
+    asrHostPending.set(id, { resolve, reject, timer })
+    try {
+      child.stdin.write(`${JSON.stringify({ id, pcm: pcmBase64 })}\n`)
+    } catch (error) {
+      clearTimeout(timer)
+      asrHostPending.delete(id)
+      reject(new Error(`本地识别进程不可写：${String(error?.message || error)}`))
+    }
+  })
+}
+
+function voiceModelStatus() {
+  return {
+    label: ASR_MODEL_LABEL,
+    present: voiceLocalModel.present,
+    sizeMb: Math.round((voiceLocalModel.sizeBytes / 1024 / 1024) * 10) / 10,
+    expectedMb: Math.round((ASR_MODEL_BYTES / 1024 / 1024) * 10) / 10,
+    dir: voiceLocalModel.dir,
+    downloading: asrDownloadState,
+  }
+}
+
+async function downloadVoiceModel() {
+  if (asrDownloadState && asrDownloadState.phase !== 'error') return { ok: false, error: '正在下载中' }
+  asrDownloadState = { phase: 'download', received: 0, total: ASR_MODEL_BYTES }
+  const notify = (payload) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    try { mainWindow.webContents.send('eab:voice-model-progress', payload) } catch { /* 窗口在关 */ }
+  }
+  try {
+    const result = await ensureAsrModel(app.getPath('userData'), {
+      onProgress: (progress) => {
+        asrDownloadState = { phase: progress.phase, received: progress.received, total: progress.total }
+        notify(asrDownloadState)
+      },
+    })
+    await refreshVoiceLocalModel()
+    asrDownloadState = null
+    notify({ phase: 'done' })
+    writeDesktopLog('info', ['[asr] model installed', `size ${result.sizeBytes}`])
+    return { ok: true, status: voiceModelStatus() }
+  } catch (error) {
+    asrDownloadState = null
+    const message = String(error?.message || error)
+    notify({ phase: 'error', error: message })
+    writeDesktopLog('warn', ['[asr] model install failed', message.slice(0, 200)])
+    return { ok: false, error: message }
+  }
+}
+
+async function removeVoiceModel() {
+  stopAsrHost('model-removed')
+  await removeAsrModel(app.getPath('userData'))
+  await refreshVoiceLocalModel()
+  return { ok: true, status: voiceModelStatus() }
+}
+
+/**
+ * 把文字送进当前焦点输入框：复用电脑接管的 type 通道
+ * （剪贴板 SetText → ctrl+v → 恢复原剪贴板）。
+ */
+async function injectVoiceText(text) {
+  const value = String(text || '').replace(/\s+$/, '')
+  if (!value) throw new Error('没有要写入的文字')
+  const result = await runComputerHelper({ action: 'type', text: value }, 15_000)
+  if (!result || result.ok !== true) {
+    throw new Error(String(result?.error || '写入当前输入框失败'))
+  }
+  return result
+}
+
+async function handleVoiceAudio(payload = {}) {
+  const pcm = String(payload.pcm || '')
+  const dataUrl = String(payload.dataUrl || '')
+  const durationMs = Number(payload.durationMs || 0)
+  if (!pcm && !dataUrl.startsWith('data:audio/')) {
+    voiceSettle('error', '录音无效', '没有拿到音频数据', { hideAfter: 2200 })
+    return { ok: false, error: '录音无效' }
+  }
+  const requestStartedAt = Date.now()
+  try {
+    let text = ''
+    let engine = 'server'
+    if (pcm) {
+      // D18：装了离线模型就走本地，音不出机器
+      try {
+        text = await transcribeVoiceLocal(pcm)
+        engine = 'local'
+      } catch (error) {
+        const localError = String(error?.message || error)
+        writeDesktopLog('warn', ['[voice] local asr failed', localError.slice(0, 160)])
+        throw Object.assign(new Error(`离线识别没成功：${localError}`), { code: 'local' })
+      }
+    } else {
+      text = await transcribeVoiceAudio(dataUrl)
+    }
+    const transcribeMs = Date.now() - requestStartedAt
+    if (!text) {
+      voiceLastResult = { ok: false, message: '没听清，再说一次' }
+      voiceSettle('error', '没听清', '再说一次，或离麦克风近一点', { hideAfter: 2200 })
+      writeDesktopLog('info', ['[voice] empty transcript', `audio ${durationMs}ms`, `asr ${transcribeMs}ms`, engine])
+      return { ok: false, error: '没听清' }
+    }
+    const injectStartedAt = Date.now()
+    await injectVoiceText(text)
+    const injectMs = Date.now() - injectStartedAt
+    voiceLastResult = { ok: true, chars: text.length, at: new Date().toISOString() }
+    voiceSettle('done', '已写入', `写进当前输入框 ${text.length} 字`, { hideAfter: 1200 })
+    // 日志只记字数和耗时，转写文本本身不入日志。
+    writeDesktopLog('info', [
+      '[voice] done',
+      engine,
+      `audio ${durationMs}ms`,
+      `asr ${transcribeMs}ms`,
+      `inject ${injectMs}ms`,
+      `chars ${text.length}`,
+    ])
+    return { ok: true, chars: text.length }
+  } catch (error) {
+    const message = String(error?.message || error)
+    voiceLastResult = { ok: false, message }
+    voiceSettle('error', '没能写进去', message.slice(0, 80), { hideAfter: 3000 })
+    writeDesktopLog('warn', ['[voice] failed', message.slice(0, 200)])
+    return { ok: false, error: message }
+  }
+}
+
+function applyVoiceHotkey(enabled) {
+  if (voiceHotkeyRegistered) {
+    try {
+      globalShortcut.unregister(VOICE_HOTKEY)
+    } catch {
+      // 已经失效时忽略
+    }
+    voiceHotkeyRegistered = false
+  }
+  if (!enabled || isQuitting) {
+    if (!enabled) cancelVoiceInput()
+    return false
+  }
+  try {
+    voiceHotkeyRegistered = globalShortcut.register(VOICE_HOTKEY, () => {
+      const result = toggleVoiceInput()
+      if (result && result.ok === false && result.error) {
+        writeDesktopLog('info', ['[voice] toggle ignored', result.error])
+      }
+    })
+  } catch (error) {
+    voiceHotkeyRegistered = false
+    writeDesktopLog('warn', ['[voice] hotkey register failed', String(error?.message || error)])
+  }
+  if (!voiceHotkeyRegistered) {
+    writeDesktopLog('warn', ['[voice] hotkey unavailable', VOICE_HOTKEY_LABEL])
+  }
+  return voiceHotkeyRegistered
+}
+
+function voiceInputStatus() {
+  const win = voiceWindow && !voiceWindow.isDestroyed() ? voiceWindow : null
+  return {
+    enabled: voiceInputEnabled(),
+    hotkey: VOICE_HOTKEY_LABEL,
+    registered: voiceHotkeyRegistered,
+    phase: voicePhase,
+    lastResult: voiceLastResult,
+    // D18：本地模型在不在，决定这次说话走不走网络
+    local: voiceModelStatus(),
+    // 悬浮窗「可见但不聚焦」是这条链路成立的前提，自检时要能直接看到。
+    hud: win ? { visible: win.isVisible(), focused: win.isFocused(), bounds: win.getBounds() } : null,
+  }
+}
+
+ipcMain.handle('eab:voice-status', (event) => {
+  assertMainWindowSender(event)
+  return voiceInputStatus()
+})
+
+ipcMain.handle('eab:voice-toggle', (event) => {
+  assertMainWindowSender(event)
+  return toggleVoiceInput()
+})
+
+// D18：离线语音模型的查询 / 下载 / 删除（打包版可用，不是 dev-only）
+ipcMain.handle('eab:voice-model-status', async (event) => {
+  assertMainWindowSender(event)
+  await refreshVoiceLocalModel()
+  return voiceModelStatus()
+})
+
+ipcMain.handle('eab:voice-model-download', async (event) => {
+  assertMainWindowSender(event)
+  return downloadVoiceModel()
+})
+
+ipcMain.handle('eab:voice-model-remove', async (event) => {
+  assertMainWindowSender(event)
+  return removeVoiceModel()
+})
+
+// D14：本地能力包。安装前必须验签，没有「忽略签名」这条路。
+function capabilityErrorPayload(error) {
+  if (error instanceof CapabilityError) {
+    return { ok: false, error: { code: error.code, message: error.message, details: error.details || null } }
+  }
+  return { ok: false, error: { code: 'EAB_UNKNOWN', message: String(error?.message || error) } }
+}
+
+ipcMain.handle('eab:local-tools', () => {
+  // 随包自带的本机工具清单：设置页要显示「装完自带什么」，服务端注册也上报这份。
+  return { ok: true, data: { tools: listLocalTools({ refresh: true }) } }
+})
+
+ipcMain.handle('eab:capability-list', async (event) => {
+  assertMainWindowSender(event)
+  const userDataDir = app.getPath('userData')
+  await cleanupCapabilityLeftovers(userDataDir).catch(() => {})
+  return {
+    ok: true,
+    data: {
+      items: await listCapabilities(userDataDir),
+      trustKeys: await trustKeysOf(userDataDir),
+      root: capabilitiesRoot(userDataDir),
+      runtime: capabilityRuntimeInfo(),
+    },
+  }
+})
+
+ipcMain.handle('eab:capability-install', async (event, payload) => {
+  assertMainWindowSender(event)
+  const userDataDir = app.getPath('userData')
+  let archive = String(payload?.path || '')
+  if (!archive) {
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '选择能力包',
+      buttonLabel: '安装',
+      properties: ['openFile'],
+      filters: [{ name: '能力包', extensions: ['gz', 'tgz', 'tar'] }],
+    })
+    if (picked.canceled || !picked.filePaths?.length) return { ok: false, error: { code: 'EAB_CANCELED', message: '没有选择文件' } }
+    archive = picked.filePaths[0]
+  }
+  try {
+    const installed = await installCapability(userDataDir, archive, { overwrite: payload?.overwrite === true })
+    return { ok: true, data: installed }
+  } catch (error) {
+    const failure = capabilityErrorPayload(error)
+    if (failure.error.code !== 'EAB_CONFLICT') return failure
+    // 同版本已装：问一次再覆盖，覆盖本身也是原子切换
+    const confirm = await dialog.showMessageBox(mainWindow, {
+      type: 'question',
+      buttons: ['覆盖安装', '取消'],
+      defaultId: 0,
+      cancelId: 1,
+      message: '这个版本已经装过了',
+      detail: `${failure.error.message}\n覆盖会先把旧目录挪进回收区，装完再删。`,
+    })
+    if (confirm.response !== 0) return { ok: false, error: { code: 'EAB_CANCELED', message: '已取消覆盖' } }
+    try {
+      const installed = await installCapability(userDataDir, archive, { overwrite: true })
+      return { ok: true, data: installed }
+    } catch (retryError) {
+      return capabilityErrorPayload(retryError)
+    }
+  }
+})
+
+ipcMain.handle('eab:capability-remove', async (event, payload) => {
+  assertMainWindowSender(event)
+  const userDataDir = app.getPath('userData')
+  const id = String(payload?.id || '')
+  if (!id) return { ok: false, error: { code: 'EAB_VALIDATION', message: '缺少能力包 id' } }
+  const confirm = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['卸载', '取消'],
+    defaultId: 1,
+    cancelId: 1,
+    message: `卸载 ${id}？`,
+    detail: '会删掉它的所有版本与工作区文件；签名不会被保留，重装要重新验签。',
+  })
+  if (confirm.response !== 0) return { ok: false, error: { code: 'EAB_CANCELED', message: '已取消' } }
+  try {
+    return { ok: true, data: await removeCapability(userDataDir, id) }
+  } catch (error) {
+    return capabilityErrorPayload(error)
+  }
+})
+
+ipcMain.handle('eab:capability-trust-list', async (event) => {
+  assertMainWindowSender(event)
+  return { ok: true, data: { keys: await trustKeysOf(app.getPath('userData')) } }
+})
+
+ipcMain.handle('eab:capability-trust-add', async (event, payload) => {
+  assertMainWindowSender(event)
+  const userDataDir = app.getPath('userData')
+  try {
+    if (payload?.key && typeof payload.key === 'object') {
+      return { ok: true, data: { keys: await addTrustKey(userDataDir, payload.key) } }
+    }
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '导入企业公钥',
+      buttonLabel: '导入',
+      properties: ['openFile'],
+      filters: [{ name: '公钥文件', extensions: ['json'] }],
+    })
+    if (picked.canceled || !picked.filePaths?.length) return { ok: false, error: { code: 'EAB_CANCELED', message: '没有选择文件' } }
+    const raw = JSON.parse(await readFile(picked.filePaths[0], 'utf8'))
+    const key = raw?.key && typeof raw.key === 'object' ? raw.key : raw
+    return { ok: true, data: { keys: await addTrustKey(userDataDir, key) } }
+  } catch (error) {
+    return capabilityErrorPayload(error)
+  }
+})
+
+ipcMain.handle('eab:capability-trust-remove', async (event, payload) => {
+  assertMainWindowSender(event)
+  const id = String(payload?.id || '')
+  if (!id) return { ok: false, error: { code: 'EAB_VALIDATION', message: '缺少公钥 id' } }
+  try {
+    return { ok: true, data: { keys: await removeTrustKey(app.getPath('userData'), id) } }
+  } catch (error) {
+    return capabilityErrorPayload(error)
+  }
+})
+
+ipcMain.handle('eab:capability-run', async (event, payload) => {
+  assertMainWindowSender(event)
+  const userDataDir = app.getPath('userData')
+  try {
+    const run = await runCapability(userDataDir, String(payload?.id || ''), {
+      args: Array.isArray(payload?.args) ? payload.args : [],
+      timeoutMs: Number(payload?.timeoutMs || 0) || undefined,
+      onEvent: (item) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('eab:capability-event', item)
+      },
+    })
+    return { ok: run.ok, data: run }
+  } catch (error) {
+    return capabilityErrorPayload(error)
+  }
+})
+
+ipcMain.on('eab:voice-ready', (event, payload) => {
+  if (!voiceWindow || voiceWindow.isDestroyed() || event.sender !== voiceWindow.webContents) return
+  writeDesktopLog('info', ['[voice] capture ready', String(payload?.mime || '')])
+})
+
+ipcMain.on('eab:voice-audio', (event, payload) => {
+  if (!voiceWindow || voiceWindow.isDestroyed() || event.sender !== voiceWindow.webContents) return
+  // 只留音频体积与时长，音频本体与转写文本都不写日志。
+  writeDesktopLog('info', [
+    '[voice] audio',
+    `bytes ${Number(payload?.bytes || 0)}`,
+    `duration ${Number(payload?.durationMs || 0)}ms`,
+    String(payload?.mime || ''),
+  ])
+  void handleVoiceAudio(payload || {})
+})
+
+ipcMain.on('eab:voice-failed', (event, payload) => {
+  if (!voiceWindow || voiceWindow.isDestroyed() || event.sender !== voiceWindow.webContents) return
+  const message = String(payload?.message || '录音失败')
+  voiceLastResult = { ok: false, message }
+  voiceSettle('error', '录音没成功', message.slice(0, 80), { hideAfter: 2600 })
+  writeDesktopLog('warn', ['[voice] capture failed', message.slice(0, 200)])
+})
+
+// 仅开发自检：不经过麦克风也能验「转写 + 写入」，打包版不注册。
+if (!app.isPackaged) {
+  ipcMain.handle('eab:dev-voice', async (event, payload) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以执行语音自检')
+    }
+    const action = String(payload?.action || '')
+    if (action === 'toggle') return toggleVoiceInput()
+    if (action === 'stop') return stopVoiceInput()
+    if (action === 'cancel') return cancelVoiceInput()
+    if (action === 'status') return voiceInputStatus()
+    if (action === 'inject') return injectVoiceText(payload?.text)
+    if (action === 'transcribe') {
+      const text = await transcribeVoiceAudio(String(payload?.dataUrl || ''))
+      return { ok: true, text }
+    }
+    if (action === 'local-transcribe') {
+      const text = await transcribeVoiceLocal(String(payload?.pcm || ''))
+      return { ok: true, text }
+    }
+    if (action === 'model-status') {
+      await refreshVoiceLocalModel()
+      return voiceModelStatus()
+    }
+    if (action === 'model-download') return downloadVoiceModel()
+    if (action === 'model-remove') return removeVoiceModel()
+    if (action === 'host-stop') {
+      stopAsrHost('dev')
+      return { ok: true }
+    }
+    if (action === 'settle') {
+      const state = String(payload?.state || 'done')
+      voiceSettle(state, String(payload?.title || ''), String(payload?.sub || ''), {
+        hideAfter: Number(payload?.hideAfter ?? 1400),
+      })
+      return { ok: true }
+    }
+    throw new Error('未知的语音自检动作')
+  })
+}
+
+// 仅开发自检：不经过 UI 直接跑一次录制/试运行，打包版不注册。
+if (!app.isPackaged) {
+  // D13 自检：在指定的原生页里跑一段脚本，用来造页面状态（打包版不注册）。
+  ipcMain.handle('eab:dev-page-eval', async (event, payload) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以执行页面脚本自检')
+    }
+    const entry = browserViews.get(String(payload?.pageId || ''))
+    if (!entry) throw new Error('页面不存在')
+    return entry.view.webContents.executeJavaScript(String(payload?.script || ''), true)
+  })
+  ipcMain.handle('eab:dev-record', async (event, payload) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以执行录制自检')
+    }
+    const action = String(payload?.action || '')
+    if (action === 'start') return startPageRecording(payload || {})
+    if (action === 'drain') {
+      const session = recordingSessions.get(String(payload?.pageId || ''))
+      if (!session) return { ok: false, error: '没有在录制' }
+      await drainPageRecording(session)
+      return recordingSnapshot(session)
+    }
+    if (action === 'stop') {
+      const session = recordingSessions.get(String(payload?.pageId || ''))
+      if (!session) return { ok: false, error: '没有在录制' }
+      await drainPageRecording(session)
+      return { ok: true, flow: stopRecordingSession(session, { persist: true }) }
+    }
+    if (action === 'dry-run') {
+      const flow = payload?.flow ? normalizeFlow(payload.flow) : readRecording(String(payload?.id || ''))
+      return dryRunFlow(flow, { pageId: payload?.pageId, allowSubmit: payload?.allowSubmit === true })
+    }
+    throw new Error('未知的录制自检动作')
+  })
+}
+
+
+// 仅开发态可用的自检口：返回窗口内容区与每个原生页的实时 bounds/可见性。
+// 打包后的正式应用不暴露内部视图结构。
+ipcMain.handle('eab:diagnostics', async () => {
+  if (app.isPackaged) return { ok: false, reason: 'packaged' }
+  // Cookie 数量是 D3 的核心证据：用户分区有登录态，Agent 分区必须是 0。
+  const cookies = { user: null, agent: null }
+  try {
+    cookies.user = (await webSession().cookies.get({})).length
+  } catch {
+    cookies.user = null
+  }
+  try {
+    cookies.agent = (await agentWebSession().cookies.get({})).length
+  } catch {
+    cookies.agent = null
+  }
+  return {
+    ok: true,
+    profile: { id: activeProfileId(), partition: browserPartition(), agentPartition: agentBrowserPartition() },
+    cookies,
     window: mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentBounds() : null,
     views: [...browserViews.values()].map((entry) => ({
       pageId: entry.pageId,
+      kind: entry.kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : 'user',
       visible: entry.visible,
       bounds: entry.view.getBounds(),
       url: entry.view.webContents.getURL(),
@@ -5282,6 +8526,157 @@ ipcMain.handle('eab:diagnostics', () => {
       loading: entry.view.webContents.isLoading(),
     })),
   }
+})
+
+/* 仅开发自检：直接跑一条 Agent 浏览器任务，用来验证隔离行为；打包版不注册。 */
+if (!app.isPackaged) {
+  ipcMain.handle('eab:dev-agent-browser', (event, args) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以执行 Agent 浏览器自检')
+    }
+    return executeNativeBrowserJob({ kind: 'browser', args: args && typeof args === 'object' ? args : {} })
+  })
+  // D11 自检通道：按和线上完全一样的入口（executeComputerBridgeJob）跑一条电脑接管任务，
+  // 用来验证 UIA 动作能从 IPC 一路走到 helper；打包版不注册。
+  ipcMain.handle('eab:dev-computer-job', (event, args) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以执行电脑接管自检')
+    }
+    return executeComputerBridgeJob({ kind: 'computer', args: args && typeof args === 'object' ? args : {} })
+  })
+  // D7 自检：跳过保存对话框直接落盘，用来验证诊断包确实带上了体检结论。
+  ipcMain.handle('eab:dev-doctor-export', async (event, filePath) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以执行诊断导出自检')
+    }
+    return exportDesktopDiagnostics({ filePath: String(filePath || '') })
+  })
+}
+
+/* -------------------------------------------------------------------------- */
+/* D7 桌面 Doctor：一键体检                                                     */
+/* -------------------------------------------------------------------------- */
+
+/** 最近一次体检结论；导出诊断包时原样带上，省得用户再跑一遍。 */
+let lastDoctorReport = null
+
+/** 启动探测：只用真实 shell 二进制跑一次 exit，验证"能起来"，不建 PTY、不占终端面板。 */
+function probeTerminalStart() {
+  const spec = terminalShellSpec(TERMINAL_SHELL_DEFAULT)
+  if (!spec.ok) return Promise.resolve({ ok: false, error: spec.error })
+  const args = spec.id === 'cmd'
+    ? ['/D', '/C', 'exit']
+    : spec.id === 'bash'
+      ? ['-c', 'exit 0']
+      : ['-NoLogo', '-NoProfile', '-Command', 'exit 0']
+  return new Promise((resolve) => {
+    const started = Date.now()
+    let settled = false
+    const done = (payload) => {
+      if (settled) return
+      settled = true
+      resolve(payload)
+    }
+    let child
+    try {
+      child = spawn(spec.file, args, { windowsHide: true })
+    } catch (error) {
+      done({ ok: false, error: String(error?.message || error) })
+      return
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        // 已经退出时 kill 会抛，忽略。
+      }
+      done({ ok: false, error: '启动超时（6 秒）', ms: Date.now() - started })
+    }, 6000)
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      done({ ok: false, error: String(error?.message || error), ms: Date.now() - started })
+    })
+    child.on('exit', (code) => {
+      clearTimeout(timer)
+      done(code === 0 ? { ok: true, ms: Date.now() - started } : { ok: false, error: `退出码 ${code}`, ms: Date.now() - started })
+    })
+  })
+}
+
+/** 内存采样读数：全进程工作集 + 主进程 RSS。 */
+function doctorMetrics() {
+  try {
+    const metrics = app.getAppMetrics()
+    let workingSetKb = 0
+    for (const item of metrics) workingSetKb += Number(item?.memory?.workingSetSize || 0)
+    return {
+      totalWorkingSetMb: Math.round(workingSetKb / 1024),
+      mainRssMb: Math.round(process.memoryUsage().rss / 1024 / 1024),
+      processes: metrics.length,
+    }
+  } catch {
+    return null
+  }
+}
+
+function doctorContext() {
+  return {
+    chatUrl,
+    appVersion: app.getVersion(),
+    packaged: app.isPackaged,
+    healthStatus: serviceHealth,
+    desktopInfo,
+    leaseState: () => desktopLease.state(),
+    browserSnapshot: async () => {
+      const cookies = { user: null, agent: null }
+      try {
+        cookies.user = (await webSession().cookies.get({})).length
+      } catch {
+        cookies.user = null
+      }
+      try {
+        cookies.agent = (await agentWebSession().cookies.get({})).length
+      } catch {
+        cookies.agent = null
+      }
+      return {
+        cookies,
+        partition: browserPartition(),
+        agentPartition: agentBrowserPartition(),
+        views: [...browserViews.values()].map((entry) => ({
+          pageId: entry.pageId,
+          kind: entry.kind === AGENT_BROWSER_KIND ? 'agent' : 'user',
+          visible: entry.visible,
+          loading: entry.view.webContents.isLoading(),
+        })),
+      }
+    },
+    terminalShells: () => terminalShellOptions(),
+    defaultShellId: TERMINAL_SHELL_DEFAULT,
+    terminalProbe: probeTerminalStart,
+    metrics: doctorMetrics,
+  }
+}
+
+// 体检必须在打包版可用：它是用户自己能跑的自救入口，不能和开发自检一样被 isPackaged 挡掉。
+ipcMain.handle('eab:doctor-run', async (event, options) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以发起体检')
+  }
+  const report = await runDoctor(doctorContext(), {
+    sampleMs: Number(options?.sampleMs) || undefined,
+    checks: Array.isArray(options?.checks) ? options.checks.map(String) : undefined,
+  })
+  lastDoctorReport = report
+  console.log('[eab-desktop] doctor', {
+    overall: report.overall,
+    counts: report.counts,
+    durationMs: report.durationMs,
+    sampleMs: report.memory?.windowMs,
+  })
+  // 结构化事件直接进主日志：用户导出诊断包时，结论和时间点能对上。
+  for (const item of report.events) console.warn('[eab-desktop] doctor-event', item)
+  return report
 })
 
 function desktopLogTail(maxLines = 400) {
@@ -5332,18 +8727,22 @@ async function openDesktopLogDirectory() {
   }
 }
 
-async function exportDesktopDiagnostics() {
+async function exportDesktopDiagnostics(options = {}) {
   try {
     const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)
-    const options = {
-      title: '导出 EAB 诊断包',
-      defaultPath: path.join(app.getPath('downloads'), `EAB-diagnostics-${stamp}.json`),
-      filters: [{ name: 'JSON 诊断包', extensions: ['json'] }],
+    let filePath = String(options.filePath || '')
+    if (!filePath) {
+      const dialogOptions = {
+        title: '导出 EAB 诊断包',
+        defaultPath: path.join(app.getPath('downloads'), `EAB-diagnostics-${stamp}.json`),
+        filters: [{ name: 'JSON 诊断包', extensions: ['json'] }],
+      }
+      const result = mainWindow && !mainWindow.isDestroyed()
+        ? await dialog.showSaveDialog(mainWindow, dialogOptions)
+        : await dialog.showSaveDialog(dialogOptions)
+      if (result.canceled || !result.filePath) return { ok: false, canceled: true }
+      filePath = result.filePath
     }
-    const result = mainWindow && !mainWindow.isDestroyed()
-      ? await dialog.showSaveDialog(mainWindow, options)
-      : await dialog.showSaveDialog(options)
-    if (result.canceled || !result.filePath) return { ok: false, canceled: true }
     const config = readLocalConfig()
     const sanitizedConfig = { ...config }
     delete sanitizedConfig.browserTabs
@@ -5377,10 +8776,13 @@ async function exportDesktopDiagnostics() {
       },
       crashDumps: desktopCrashDumps(),
       logs: desktopLogTail(),
+      // D7：最近一次体检结论（结构化 + 人读文本），没跑过就是 null。
+      doctor: lastDoctorReport,
+      doctorText: lastDoctorReport ? formatDoctorReport(lastDoctorReport) : '',
     }
-    writeFileSync(result.filePath, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
-    console.log('[eab-desktop] diagnostics exported', { file: result.filePath })
-    return { ok: true, path: result.filePath }
+    writeFileSync(filePath, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
+    console.log('[eab-desktop] diagnostics exported', { file: filePath })
+    return { ok: true, path: filePath }
   } catch (error) {
     console.warn('[eab-desktop] export diagnostics failed', error)
     return { ok: false, error: String(error?.message || error) }
@@ -5389,10 +8791,106 @@ async function exportDesktopDiagnostics() {
 
 ipcMain.handle('eab:diagnostics-open-logs', () => openDesktopLogDirectory())
 ipcMain.handle('eab:diagnostics-export', () => exportDesktopDiagnostics())
+// D1：恢复页里的「重新加载工作台」；只重载页面，不动标签页和终端。
+ipcMain.handle('eab:renderer-recover', () => reloadWorkspaceFromRecovery())
+// D1：恢复页里的「退出 EAB」。托盘常驻下 window-close 只是隐藏，这里必须真退出。
+ipcMain.handle('eab:quit', () => {
+  isQuitting = true
+  setTimeout(() => app.quit(), 60)
+  return { ok: true }
+})
+
+// D9：启动器窗口提交 / 关闭；以及给自检与"设置页试一下"用的手动唤起
+ipcMain.on('eab:launcher-submit', (_event, payload) => submitLauncher(payload))
+ipcMain.on('eab:launcher-close', () => hideLauncher())
+// 小窗置顶：豆包标题栏的图钉；关掉之后窗口会被别的应用盖住，适合查资料时临时放在一边
+ipcMain.handle('eab:launcher-pin', () => {
+  if (!launcherWindow || launcherWindow.isDestroyed()) return { ok: false, pinned: false }
+  const next = !launcherWindow.isAlwaysOnTop()
+  launcherWindow.setAlwaysOnTop(next, next ? 'floating' : 'normal')
+  return { ok: true, pinned: next }
+})
+ipcMain.on('eab:launcher-resize', (_event, height) => {
+  if (!launcherWindow || launcherWindow.isDestroyed()) return
+  const next = Math.max(LAUNCHER_SIZE.height, Math.min(360, Math.round(Number(height) || 0)))
+  const bounds = launcherWindow.getBounds()
+  if (next === bounds.height) return
+  launcherWindow.setBounds({ ...bounds, height: next })
+})
+ipcMain.handle('eab:launcher-show', async () => {
+  await showLauncher()
+  return { ok: true, shortcut: launcherShortcut?.label || '' }
+})
+// 小窗 → 主窗口：同一个会话接着开；newTab 时再让主窗口新开一个网页标签页
+ipcMain.handle('eab:launcher-open-main', (_event, payload) => {
+  const sessionId = String(payload?.sessionId || '')
+  const newTab = Boolean(payload?.newTab)
+  showMainWindow()
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, error: 'main-window-unavailable' }
+  hideLauncher()
+  const send = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    mainWindow.webContents.send('eab:open-session', { sessionId, newTab })
+  }
+  if (mainWindow.webContents.isLoading()) mainWindow.webContents.once('did-finish-load', send)
+  else send()
+  return { ok: true }
+})
+ipcMain.handle('eab:launcher-state', () => ({
+  ok: true,
+  shortcut: launcherShortcut?.label || '',
+  candidates: LAUNCHER_SHORTCUTS.map((item) => item.label),
+  visible: Boolean(launcherWindow && !launcherWindow.isDestroyed() && launcherWindow.isVisible()),
+}))
+// D10：页面与设置页读取当前租约状态（不含签名，只给展示用）
+ipcMain.handle('eab:lease-state', () => {
+  const state = desktopLease.state()
+  return {
+    ok: true,
+    mode: state.mode,
+    leaseId: state.leaseId,
+    scopes: state.scopes,
+    expiresAt: state.expiresAt,
+    sessionId: state.sessionId,
+    error: state.lastError,
+  }
+})
+// D10：按会话取/续租约；页面切会话时调一次，terminal 与电脑接管首动作也会自动触发。
+ipcMain.handle('eab:lease-issue', async (_event, payload = {}) => {
+  if (payload?.sessionId) leaseSessionId = String(payload.sessionId)
+  const requested = Array.isArray(payload?.requested) ? payload.requested.map(String) : undefined
+  const ensured = await desktopLease.ensure({
+    sessionId: leaseSessionId,
+    requested,
+    ttlMs: Number(payload?.ttlMs) || undefined,
+    force: payload?.force === true,
+  })
+  const state = desktopLease.state()
+  return {
+    ok: ensured.ok,
+    mode: state.mode,
+    leaseId: state.leaseId,
+    scopes: state.scopes,
+    expiresAt: state.expiresAt,
+    error: ensured.ok ? '' : ensured.error || state.lastError,
+  }
+})
 
 app.whenReady().then(async () => {
   if (!instanceLock) return
+  // D8：安装器请求退出时不要建窗口、不要连服务，直接走收尾退出。
+  if (INSTALLER_QUIT_REQUEST) {
+    requestInstallerQuit()
+    return
+  }
+  // 老配置迁移必须在建窗口前完成：分区名与窗口态都按当前 Profile 计算。
+  const migratedProfiles = migrateProfilesIfNeeded()
+  console.log(`[eab-desktop] profiles ready migrated=${migratedProfiles} active=${activeProfileId()}`)
+  // 内置工具先进 PATH：终端宿主与各类子进程都继承 process.env，之后一律可直接调 ffmpeg。
+  const bundledDirs = installBundledToolsPath()
+  if (bundledDirs.length > 0) console.log(`[eab-desktop] bundled tools on PATH: ${bundledDirs.join(';')}`)
   registerLocalPreviewProtocol()
+  startLocalMediaServer().catch((error) => console.log(`[eab-desktop] local media server failed: ${error?.message || error}`))
   if (TERMINAL_PROBE) {
     const probeFile = path.join(here, '../../.eab-dev/terminal-probe-result.json')
     const writeProbe = (value) => {
@@ -5435,10 +8933,12 @@ app.whenReady().then(async () => {
       ])
     `)
     writeProbe({ stage: 'quick-invoke', quick })
+    // EAB_TERMINAL_PROBE_SHELL=cmd|bash 时按指定 shell 自检，默认仍是 PowerShell。
+    const probeShellId = String(process.env.EAB_TERMINAL_PROBE_SHELL || '').trim().toLowerCase() || 'powershell'
     let created
     try {
       created = await mainWindow.webContents.executeJavaScript(`
-        Promise.resolve(window.eabDesktop.terminalCreate({ cwd: ${JSON.stringify(path.resolve(here, '../..'))} }))
+        Promise.resolve(window.eabDesktop.terminalCreate({ cwd: ${JSON.stringify(path.resolve(here, '../..'))}, shellId: ${JSON.stringify(probeShellId)} }))
           .then((value) => ({ kind: 'resolved', value }))
           .catch((error) => ({ kind: 'rejected', error: String(error?.stack || error) }))
       `)
@@ -5455,17 +8955,20 @@ app.whenReady().then(async () => {
       return
     }
     created = created.value
+    // cmd / bash / PowerShell 的换目录与取当前目录写法不一样，自检按 shell 分别下发。
+    const probeCwdCommand = probeShellId === 'bash' ? 'cd /d\r' : probeShellId === 'cmd' ? 'cd /d D:\\\r' : 'cd D:\\\r'
+    const probePwdCommand = probeShellId === 'bash' ? 'pwd\r' : probeShellId === 'cmd' ? 'cd\r' : '$PWD.Path\r'
     await new Promise((resolve) => setTimeout(resolve, 900))
     await mainWindow.webContents.executeJavaScript(
       `window.eabDesktop.terminalInput(${JSON.stringify(created.id)}, ${JSON.stringify('echo 中文终端测试\r\n')})`,
     )
     await new Promise((resolve) => setTimeout(resolve, 700))
     await mainWindow.webContents.executeJavaScript(
-      `window.eabDesktop.terminalInput(${JSON.stringify(created.id)}, ${JSON.stringify('cd D:\\\r')})`,
+      `window.eabDesktop.terminalInput(${JSON.stringify(created.id)}, ${JSON.stringify(probeCwdCommand)})`,
     )
     await new Promise((resolve) => setTimeout(resolve, 500))
     await mainWindow.webContents.executeJavaScript(
-      `window.eabDesktop.terminalInput(${JSON.stringify(created.id)}, ${JSON.stringify('$PWD.Path\r')})`,
+      `window.eabDesktop.terminalInput(${JSON.stringify(created.id)}, ${JSON.stringify(probePwdCommand)})`,
     )
     await new Promise((resolve) => setTimeout(resolve, 500))
     const beforeExit = await mainWindow.webContents.executeJavaScript('window.__term')
@@ -5478,20 +8981,27 @@ app.whenReady().then(async () => {
       `window.eabDesktop.terminalCopy(${JSON.stringify('EAB terminal copy probe')})`,
     )
     const text = (afterExit.data || []).map((item) => item.data || '').join('')
+    const expectDrive = probeShellId === 'bash' ? /(?:\/d\b|D:)/ : /D:/
+    const expectPrompt = probeShellId === 'powershell' ? /PS [^\r\n]*>/ : /EAB:[^\r\n]*>/
     const result = {
       ok: Boolean(
         created.ok &&
           text.includes('中文终端测试') &&
-          text.includes('D:\\') &&
+          expectDrive.test(text) &&
+          expectPrompt.test(text) &&
           (afterExit.exit || []).length > 0 &&
           copied.ok,
       ),
       stage: 'done',
+      requestedShellId: probeShellId || 'powershell(default)',
+      resolvedShellId: String(created.shellId || ''),
+      resolvedShell: String(created.shell || ''),
       setup,
       created,
       text,
       hasChinese: text.includes('中文终端测试'),
-      hasDriveSwitch: text.includes('D:\\'),
+      hasDriveSwitch: expectDrive.test(text),
+      hasShellPrompt: expectPrompt.test(text),
       exit: afterExit.exit,
       copy: copied,
     }
@@ -5499,6 +9009,85 @@ app.whenReady().then(async () => {
     writeProbe(result)
     console.log(JSON.stringify(result))
     setTimeout(() => app.quit(), 200)
+    return
+  }
+  if (RENDERER_PROBE) {
+    // D1 自检：真窗口打开工作台 → 人为把渲染进程打崩 → 确认页面自己回来、
+    // 且终端会话没被销毁。结果写 .eab-dev/renderer-probe-result.json。
+    const probeFile = path.join(here, '../../.eab-dev/renderer-probe-result.json')
+    const writeProbe = (value) => {
+      try {
+        writeFileSync(probeFile, JSON.stringify(value, null, 2), 'utf8')
+      } catch {
+        // 探针写盘失败不影响退出。
+      }
+    }
+    const watchdog = setTimeout(() => {
+      writeProbe({ ok: false, stage: 'timeout' })
+      app.quit()
+    }, 40_000)
+    watchdog.unref?.()
+    try {
+      writeProbe({ stage: 'creating-window' })
+      await createWindow()
+      writeProbe({ stage: 'window-ready', url: mainWindow?.webContents.getURL() || '' })
+      let terminalId = ''
+      try {
+        const created = await createTerminalSession({ conversationId: 'probe_renderer_recovery' })
+        terminalId = String(created?.id || '')
+      } catch (error) {
+        writeProbe({ stage: 'terminal-failed', error: String(error?.message || error) })
+      }
+      const before = { terminals: terminalSessions.size, views: browserViews.size }
+      let recoveredAt = 0
+      const startedAt = Date.now()
+      // 追加一档：把重试次数直接耗光，验证“三次失败进恢复页”这条分支和恢复页本身。
+      const forceSafeMode = process.env.EAB_RENDER_PROBE_SAFE === '1'
+      if (forceSafeMode) renderRecoveryAttempts = RENDER_RECOVERY_DELAYS.length
+      mainWindow.webContents.on('did-finish-load', () => {
+        if (recoveredAt) return
+        const url = mainWindow.webContents.getURL()
+        if (/^https?:/i.test(url) || (forceSafeMode && /^file:/i.test(url))) recoveredAt = Date.now()
+      })
+      writeProbe({ stage: 'crashing', before, terminalId, forceSafeMode })
+      mainWindow.webContents.forcefullyCrashRenderer()
+      while (!recoveredAt && Date.now() - startedAt < 20_000) {
+        await new Promise((resolve) => setTimeout(resolve, 150))
+      }
+      let pageHint = ''
+      if (forceSafeMode && renderSafeMode) {
+        try {
+          pageHint = await mainWindow.webContents.executeJavaScript(
+            'document.querySelector("h1")?.textContent || ""',
+          )
+        } catch {
+          pageHint = ''
+        }
+      }
+      const after = {
+        recoveredMs: recoveredAt ? recoveredAt - startedAt : 0,
+        url: mainWindow?.webContents.getURL() || '',
+        terminals: terminalSessions.size,
+        terminalKept: Boolean(terminalId) && terminalSessions.has(terminalId),
+        views: browserViews.size,
+        attemptsLeft: renderRecoveryAttempts,
+        safeMode: renderSafeMode,
+        safeModeReason: renderSafeModeReason,
+        safeModeHeading: pageHint,
+      }
+      clearTimeout(watchdog)
+      const ok = forceSafeMode
+        ? after.safeMode && /^file:/i.test(after.url) && after.safeModeHeading.includes('工作台')
+        : Boolean(after.recoveredMs) && after.terminalKept && !after.safeMode
+      const result = { ok, stage: 'done', before, after }
+      writeProbe(result)
+      console.log(JSON.stringify(result))
+      setTimeout(() => app.quit(), 200)
+    } catch (error) {
+      clearTimeout(watchdog)
+      writeProbe({ ok: false, stage: 'error', error: String(error?.stack || error) })
+      app.quit()
+    }
     return
   }
   if (PROBE) {
@@ -5509,11 +9098,304 @@ app.whenReady().then(async () => {
     app.quit()
     return
   }
+  if (LEASE_PROBE) {
+    // D10 自检：真实登录态要租约 → 收窄 → 越权被拒 → 过期被拒。结果写 .eab-dev/lease-probe-result.json
+    const probeDir = path.join(here, '../../.eab-dev')
+    const probeFile = path.join(probeDir, 'lease-probe-result.json')
+    const writeLeaseProbe = (value) => {
+      try {
+        mkdirSync(probeDir, { recursive: true })
+        writeFileSync(probeFile, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+      } catch {
+        /* 探针写盘失败不影响结论输出 */
+      }
+    }
+    try {
+      // 探针不开窗口，得先把服务器地址与登录态准备好，否则 bridgeRequest 没有 base。
+      if (!chatUrl) chatUrl = readConfiguredChatUrl()
+      if (chatUrl) await applyDesktopSessionCookie()
+      const checks = {}
+      const full = await desktopLease.ensure({ force: true })
+      checks.full = {
+        ok: full.ok,
+        mode: full.mode,
+        scopes: desktopLease.state().scopes,
+        leaseId: desktopLease.state().leaseId,
+        error: full.ok ? '' : full.error,
+      }
+      // 收窄到只有 fs，再要 shell：本地守卫必须拒
+      const narrowed = await desktopLease.narrowTo(['fs'])
+      checks.narrowed = {
+        ok: narrowed.ok,
+        scopes: desktopLease.state().scopes,
+      }
+      const denyLocal = await desktopLease.assert('eab:terminal-create')
+      checks.localDeny = {
+        ok: denyLocal.ok,
+        reason: denyLocal.reason,
+        scope: denyLocal.scope,
+        leaseId: denyLocal.leaseId,
+      }
+      const allowLocal = await desktopLease.assert('eab:open-path')
+      checks.localAllow = { ok: allowLocal.ok, scope: allowLocal.scope, leaseId: allowLocal.leaseId }
+      // 服务端复核：同一张窄租约要 shell，必须 reason=scope
+      const narrowLease = desktopLease.current()
+      const serverScope = await bridgeRequest('api/desktop/lease/check', {
+        method: 'POST',
+        body: { lease: narrowLease, scope: 'shell' },
+        timeoutMs: 8000,
+      })
+      checks.serverScope = { valid: serverScope?.valid, reason: serverScope?.reason, missing: serverScope?.missing }
+      // 过期：发一张 5 秒租约，等它过点再让服务端复核
+      await desktopLease.ensure({ force: true, ttlMs: 5000 })
+      const shortLease = desktopLease.current()
+      await new Promise((resolve) => setTimeout(resolve, 5600))
+      const expired = await bridgeRequest('api/desktop/lease/check', {
+        method: 'POST',
+        body: { lease: shortLease, scope: 'fs' },
+        timeoutMs: 8000,
+      })
+      checks.serverExpired = { valid: expired?.valid, reason: expired?.reason }
+      const ok =
+        checks.full.ok &&
+        checks.full.scopes.length === 7 &&
+        checks.localDeny.ok === false &&
+        checks.localDeny.reason === 'scope' &&
+        checks.localAllow.ok === true &&
+        checks.serverScope.valid === false &&
+        checks.serverScope.reason === 'scope' &&
+        checks.serverExpired.valid === false &&
+        checks.serverExpired.reason === 'expired'
+      const result = { ok, stage: 'done', checks }
+      writeLeaseProbe(result)
+      console.log(JSON.stringify(result))
+    } catch (error) {
+      const result = { ok: false, stage: 'error', error: String(error?.stack || error) }
+      writeLeaseProbe(result)
+      console.log(JSON.stringify(result))
+    }
+    setTimeout(() => app.quit(), 200)
+    return
+  }
+  if (LAUNCHER_PROBE) {
+    // D9 自检：热键唤起链路走真实窗口，验证"多久能开始打字"和"上下文是否真的进了输入框"。
+    const probeDir = path.join(here, '../../.eab-dev')
+    const probeFile = path.join(probeDir, 'launcher-probe-result.json')
+    const writeLauncherProbe = (value) => {
+      try {
+        mkdirSync(probeDir, { recursive: true })
+        writeFileSync(probeFile, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+      } catch {
+        /* 写盘失败不影响结论输出 */
+      }
+    }
+    try {
+      const checks = {}
+      checks.shortcut = registerLauncherShortcut() || launcherShortcut?.label || ''
+      checks.helperWarmStart = Date.now()
+      ensureLauncherHelper()
+      await new Promise((resolve) => setTimeout(resolve, 800))
+      // 剪贴板里有字也不应该变成引用条：唤起时输入区必须是干净的
+      clipboard.writeText('PROBE_CLIPBOARD_选中文字')
+      await createWindow()
+      await new Promise((resolve) => {
+        if (mainWindow?.webContents?.isLoading?.() === false) return resolve()
+        mainWindow?.webContents.once('did-finish-load', resolve)
+        setTimeout(resolve, 15000)
+      })
+      const startedAt = Date.now()
+      await showLauncher()
+      const shownMs = Date.now() - startedAt
+      const launcherReady = Boolean(launcherWindow && !launcherWindow.isDestroyed() && launcherWindow.isVisible())
+      // 小窗里装的是真实聊天页：等它启动完，再看上下文有没有落到自己的输入框里
+      await new Promise((resolve) => setTimeout(resolve, 2200))
+      let pageState = {}
+      try {
+        pageState = await launcherWindow.webContents.executeJavaScript(`(() => {
+          const input = document.querySelector('#input')
+          const box = (sel) => {
+            const el = document.querySelector(sel)
+            if (!el) return null
+            const r = el.getBoundingClientRect()
+            return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }
+          }
+          return {
+            embed: document.documentElement.classList.contains('eab-embed-launcher'),
+            hasInput: Boolean(input),
+            value: String(input?.value || ''),
+            chips: document.querySelectorAll('.lch-chip').length,
+            quote: String(document.querySelector('.lch-quote .lch-chip-label')?.textContent || ''),
+            title: String(document.querySelector('#lch-title')?.textContent || ''),
+            bridge: Boolean(window.__eabLauncherBridge),
+            barHeight: Math.round(document.querySelector('.lch-bar')?.getBoundingClientRect().height || 0),
+            htmlClass: document.documentElement.className,
+            bodyClass: document.body.className,
+            boot: (() => {
+              const boot = document.querySelector('#eab-boot')
+              return boot ? { hidden: boot.hidden, display: getComputedStyle(boot).display } : null
+            })(),
+            stage: box('.chat-stage'),
+            thread: box('#thread'),
+            composer: box('.composer'),
+            loginGate: box('.login-gate'),
+            stageChildren: [...(document.querySelector('.chat-stage')?.children || [])].map((el) => {
+              const r = el.getBoundingClientRect()
+              const cs = getComputedStyle(el)
+              return { cls: el.className, hidden: el.hidden, display: cs.display, h: Math.round(r.height), w: Math.round(r.width) }
+            }),
+            visibleText: String(document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 120),
+            mainChildren: [...(document.querySelector('.chat-main')?.children || [])].map((el) => {
+              const r = el.getBoundingClientRect()
+              const cs = getComputedStyle(el)
+              return { cls: el.className, hidden: el.hidden, display: cs.display, h: Math.round(r.height), w: Math.round(r.width) }
+            }),
+            viewport: { w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio },
+            bodyBox: box('body'),
+            stageStyle: (() => {
+              const el = document.querySelector('.chat-stage')
+              if (!el) return null
+              const cs = getComputedStyle(el)
+              return { display: cs.display, position: cs.position, width: cs.width, height: cs.height, opacity: cs.opacity, parent: el.parentElement?.className || '' }
+            })(),
+          }
+        })()`)
+      } catch (error) {
+        pageState = { error: String(error?.message || error) }
+      }
+      const inputValue = String(pageState?.value || '')
+      checks.launcherReady = launcherReady
+      checks.shownMs = shownMs
+      checks.embedMode = pageState.embed === true
+      checks.hasComposer = pageState.hasInput === true
+      checks.bridgeReady = pageState.bridge === true
+      checks.chips = pageState.chips
+      checks.titlebarHeight = pageState.barHeight
+      checks.inputHasRecentChip = Number(pageState.chips) > 0
+      // 唤起后的输入框必须是空的，选中文字只以引用条的形式挂在输入区上方
+      checks.inputQuote = String(pageState.quote || '')
+      checks.inputValueEmpty = inputValue.length === 0
+      checks.clipboardIgnored = !checks.inputQuote.includes('PROBE_CLIPBOARD')
+      checks.inputHasContext = Boolean(checks.inputQuote)
+      checks.inputPreview = String(inputValue).slice(0, 160)
+      checks.layout = pageState
+      // 小窗里必须真的排出「消息区 + 输入区」，只有标题栏不算通过
+      checks.threadHeight = Math.round(pageState?.thread?.h || 0)
+      checks.composerHeight = Math.round(pageState?.composer?.h || 0)
+      const ok =
+        Boolean(checks.shortcut) &&
+        checks.launcherReady &&
+        checks.embedMode &&
+        checks.hasComposer &&
+        checks.titlebarHeight === 40 &&
+        checks.threadHeight > 100 &&
+        checks.composerHeight > 60 &&
+        checks.clipboardIgnored === true
+      const result = { ok, stage: 'done', checks }
+      writeLauncherProbe(result)
+      console.log(JSON.stringify(result))
+    } catch (error) {
+      const result = { ok: false, stage: 'error', error: String(error?.stack || error) }
+      writeLauncherProbe(result)
+      console.log(JSON.stringify(result))
+    }
+    setTimeout(() => app.quit(), 300)
+    return
+  }
+  if (Number(process.env.EAB_LAUNCHER_HOLD_MS || 0) > 0) {
+    // 只为肉眼/截图验收：把启动器留在屏幕上若干毫秒
+    if (!chatUrl) chatUrl = readConfiguredChatUrl()
+    registerLauncherShortcut()
+    ensureLauncherHelper()
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    await showLauncher()
+    if (process.env.EAB_LAUNCHER_DRAG_TEST) {
+      // 模拟按住标题栏拖动，验证 app-region: drag 真的能把窗口带走
+      setTimeout(() => {
+        const win = launcherWindow
+        if (!win || win.isDestroyed()) return
+        const before = win.getBounds()
+        const startX = Math.round(LAUNCHER_SIZE.width / 2)
+        const startY = 20
+        win.webContents.sendInputEvent({ type: 'mouseDown', x: startX, y: startY, button: 'left', clickCount: 1 })
+        for (let step = 1; step <= 8; step += 1) {
+          win.webContents.sendInputEvent({
+            type: 'mouseMove',
+            x: startX + step * 10,
+            y: startY + step * 5,
+            button: 'left',
+            modifiers: ['leftButtonDown'],
+          })
+        }
+        win.webContents.sendInputEvent({ type: 'mouseUp', x: startX + 80, y: startY + 40, button: 'left', clickCount: 1 })
+        setTimeout(() => {
+          if (!launcherWindow || launcherWindow.isDestroyed()) return
+          const after = launcherWindow.getBounds()
+          writeDesktopLog('info', ['[launcher] drag test', JSON.stringify({ before, after })])
+        }, 800)
+      }, 4000)
+    }
+    if (process.env.EAB_LAUNCHER_EVAL && !launcherEvalState.started) {
+      setTimeout(() => {
+        const win = launcherWindow
+        if (!win || win.isDestroyed()) return
+        void win.webContents
+          .executeJavaScript(process.env.EAB_LAUNCHER_EVAL)
+          .then((r) => writeDesktopLog('info', ['[launcher] eval', JSON.stringify(r ?? null)]))
+          .catch((error) => writeDesktopLog('warn', ['[launcher] eval failed', String(error?.message || error)]))
+      }, 5000)
+    }
+    if (process.env.EAB_LAUNCHER_SEND) {
+      setTimeout(() => {
+        const win = launcherWindow
+        if (!win || win.isDestroyed()) return
+        const text = process.env.EAB_LAUNCHER_SEND
+        void win.webContents
+          .executeJavaScript(
+            `(() => {
+              const input = document.querySelector('#input')
+              const send = document.querySelector('#send')
+              if (!input || !send) return 'no-input'
+              input.value = ${JSON.stringify(text)}
+              input.dispatchEvent(new Event('input', { bubbles: true }))
+              send.click()
+              return 'sent'
+            })()`,
+          )
+          .then((r) => writeDesktopLog('info', ['[launcher] probe send', String(r)]))
+          .catch((error) => writeDesktopLog('warn', ['[launcher] probe send failed', String(error?.message || error)]))
+      }, 5000)
+    }
+    if (process.env.EAB_LAUNCHER_SHOT) {
+      setTimeout(() => {
+        const win = launcherWindow
+        if (!win || win.isDestroyed()) return
+        void win.webContents.capturePage().then((image) => {
+          try {
+            writeFileSync(process.env.EAB_LAUNCHER_SHOT, image.toPNG())
+            writeDesktopLog('info', ['[launcher] page shot', process.env.EAB_LAUNCHER_SHOT])
+          } catch (error) {
+            writeDesktopLog('warn', ['[launcher] page shot failed', String(error?.message || error)])
+          }
+        })
+      }, Number(process.env.EAB_LAUNCHER_SHOT_DELAY || 6000))
+    }
+    setTimeout(() => app.quit(), Number(process.env.EAB_LAUNCHER_HOLD_MS))
+    return
+  }
   registerDesktopProtocol()
   createTray()
   const startupPrefs = desktopPreferences()
   applyLaunchAtLogin(startupPrefs.launchAtLogin)
   applyGlobalShortcut(startupPrefs.globalShortcut)
+  // D15：跨应用语音输入的全局热键（默认开，设置页可关）
+  applyVoiceHotkey(startupPrefs.voiceInput)
+  // D18：先摸一次离线语音模型在不在，决定第一次说话走本地还是服务端
+  void refreshVoiceLocalModel().then((model) => {
+    writeDesktopLog('info', ['[asr] model', model.present ? `present ${model.sizeBytes}` : 'absent'])
+  })
+  // D9：启动器热键与选区读数的常驻助手（第一次热键前先热好，热键时才快）
+  registerLauncherShortcut()
+  ensureLauncherHelper()
   createWindow().catch((err) => {
     console.error('[eab-desktop] create window failed', err)
     app.quit()
@@ -5525,6 +9407,16 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true
+  // 退出前务必收掉语音悬浮窗，别把麦克风一直占着。
+  try {
+    cancelVoiceInput()
+    if (voiceHotkeyRegistered) globalShortcut.unregister(VOICE_HOTKEY)
+    voiceHotkeyRegistered = false
+    // D18：识别宿主是独立进程，退出主进程时要主动收掉，别留孤儿
+    stopAsrHost('quit')
+  } catch {
+    // 退出路径上不抛错
+  }
   if (consoleWindow && !consoleWindow.isDestroyed()) consoleWindow.destroy()
   shutdownDesktop()
 })

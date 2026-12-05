@@ -1381,7 +1381,9 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       expect(await card.togglePanel('eab_a2ui_demo', 'thinking', true)).toBe(true)
       const update = requests.find((request) => request.url.endsWith('/v1.0/card/ai/instances/update'))
       expect(update?.body.outTrackId).toBe('eab_a2ui_demo')
-      expect(update?.body.flowStatus).toBe('FINISH')
+      // 未确认收口过的卡一律按活跃处理：发 FINISH 会把整张卡锁死，
+      // 之后所有流式更新都会 400。真机验证见 docs/dingtalk-ai-card.md。
+      expect(update?.body.flowStatus).toBe('INPUTTING')
       const messages = parsed(update?.body.a2uiMessages ?? [])
       expect(messages).toHaveLength(1)
       expect(messages[0]?.updateDataModel).toMatchObject({
@@ -1390,6 +1392,36 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
         value: true,
       })
       expect(messages.some((message) => 'updateComponents' in message)).toBe(false)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+
+  it('已收口的卡只能被 FINISH 覆盖改写，不能拉回活跃态', async () => {
+    const requests: Array<{ url: string; body: Record<string, any> }> = []
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const url = String(input)
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>
+      requests.push({ url, body })
+      const response = url.includes('/v1.0/oauth2/accessToken')
+        ? { accessToken: 'overwrite-token', expireIn: 7200 }
+        : { success: true }
+      return { ok: true, status: 200, text: async () => JSON.stringify(response) } as Response
+    }) as typeof fetch
+    try {
+      const card = new DingTalkAICardStream('overwrite-app', 'secret', 'user-1', 'robot-1')
+      expect(
+        await card.overwriteAnswer('eab_a2ui_old', '**这一轮回复被服务重启打断**\n\n下面用一条新消息接着回答。'),
+      ).toBe(true)
+      const update = requests.find((request) => request.url.endsWith('/v1.0/card/ai/instances/update'))
+      expect(update?.body.flowStatus).toBe('FINISH')
+      const messages = parsed(update?.body.a2uiMessages ?? [])
+      expect(messages).toHaveLength(1)
+      expect(messages[0]?.updateDataModel).toMatchObject({
+        surfaceId: 'eab_a2ui_surface_old',
+        path: '/answer',
+      })
     } finally {
       globalThis.fetch = realFetch
     }

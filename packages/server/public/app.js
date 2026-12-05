@@ -11265,12 +11265,7 @@ function modelSupportsRoutePurpose(model, purpose) {
     return (capabilities.includes('vision') || capabilities.includes('multimodal')) && endpointKind === 'chat'
   }
   if (purpose === 'router.intent') {
-    return (
-      (capabilities.includes('decision') ||
-        capabilities.includes('reasoning') ||
-        capabilities.includes('chat')) &&
-      endpointKind === 'chat'
-    )
+    return (capabilities.includes('decision') || capabilities.includes('reasoning')) && endpointKind === 'chat'
   }
   if (purpose === 'agent.model_choice') {
     return (
@@ -13061,232 +13056,37 @@ async function loadModels() {
     const pluginProviderCount = providers.length - writableProviders.length
     const models = modelData.models
     const roles = modelData.roles || []
-    const enabledModels = models.filter((model) => model.enabled)
-    const visionModels = models.filter((model) => {
-      const caps = modelCapabilitySummary(model.tags)
-      return caps.keys.includes('vision') || caps.keys.includes('multimodal')
-    })
-    const autoModel = enabledModels[0] || models[0] || null
+    const byId = new Map(providers.map((item) => [item.id, item]))
+    const modelById = new Map(models.map((item) => [item.id, item]))
+    /* 可用 = 模型启用且供应商启用；停用只影响生效，不改数据，重新启用即恢复。 */
+    const providerUsable = (provider) => provider.source === 'plugin' || provider.status === 'active'
+    const modelUsable = (model) => model.enabled === true && model.providerStatus === 'active'
+    const modelsOfProvider = (providerId) => models.filter((model) => model.providerId === providerId)
     state.modelsFilter = state.modelsFilter || 'all'
     state.modelsSearch = state.modelsSearch || ''
+    /* 供应商折叠状态跨刷新保留：未记录 = 默认收起，点开过的才记住。 */
+    const collapseKey = 'eab.console.modelsCollapsed'
+    const persistCollapsed = () => {
+      try {
+        localStorage.setItem(collapseKey, JSON.stringify(state.modelsCollapsed))
+      } catch {
+        /* 隐私模式等场景写不进去就只在本次会话生效 */
+      }
+    }
+    if (!state.modelsCollapsedLoaded) {
+      state.modelsCollapsed = {}
+      try {
+        const saved = JSON.parse(localStorage.getItem(collapseKey) || '{}')
+        if (saved && typeof saved === 'object') state.modelsCollapsed = saved
+      } catch {
+        state.modelsCollapsed = {}
+      }
+      state.modelsCollapsedLoaded = true
+    }
     // 页头不再放“添加供应商 / 添加模型”：两个动作分别落在对应的功能区里，避免同一页出现重复入口。
     setPageActions('')
 
-    const providerRows =
-      providers
-        .map((provider) => {
-          const pluginChannel = provider.source === 'plugin'
-          const providerKeyText = provider.apiKeyEnv
-            ? `${provider.apiKeyEnv} ${provider.keyPresent ? '已注入' : '未注入'}`
-            : ''
-          const providerKeyState = provider.apiKeyEnv ? (provider.keyPresent ? '已注入' : '未注入') : ''
-          const providerKeyBrief = pluginChannel
-            ? '密钥 · 插件托管'
-            : provider.apiKeyEnv
-              ? `密钥 · ${provider.keyPresent ? '已注入' : '未注入'}`
-              : '密钥 · 不需要'
-          return `<tr>
-            <td class="col-provider-name">
-              <div class="models-provider-cell">
-                <span class="models-provider-mark">${esc((provider.name || '?').slice(0, 1).toUpperCase())}</span>
-                <div><strong>${esc(provider.name)}</strong><div class="desc">${
-                  pluginChannel
-                    ? `插件 ${esc(provider.pluginId || '')}<br>${esc(provider.route || '')}`
-                    : esc(provider.kindLabel)
-                }</div><div class="desc models-key-brief">${esc(providerKeyBrief)}</div></div>
-              </div>
-            </td>
-            <td class="mono models-endpoint col-provider-endpoint">${esc(pluginChannel ? '随插件宿主注入' : (provider.baseUrl || '—'))}</td>
-            <td class="models-secret-cell col-provider-key">${
-              pluginChannel
-                ? '<span class="pill ok"><span class="models-secret-text">插件托管</span></span>'
-                : provider.apiKeyEnv
-                  ? `<span class="pill ${provider.keyPresent ? 'ok' : 'warn'}" title="${esc(providerKeyText)}"><span class="models-secret-text">${esc(
-                      provider.apiKeyEnv,
-                    )}</span><span class="models-secret-state">${providerKeyState}</span></span>`
-                  : '<span class="muted">不需要</span>'
-            }</td>
-            <td class="col-provider-model"><span class="models-count">${provider.models}</span></td>
-            <td class="col-provider-status"><span class="pill ${pluginChannel ? 'ok' : (provider.status === 'active' ? 'ok' : 'warn')}">${
-              pluginChannel ? '已注入' : (provider.status === 'active' ? '启用' : '停用')
-            }</span></td>
-            <td class="model-actions col-provider-actions">
-              ${
-                pluginChannel
-                  ? `<button class="btn sm model-action-btn" type="button" data-refresh-plugin-channel="${esc(provider.id)}" data-tip="让插件重新探测模型并刷新目录。" aria-label="刷新插件模型">${modelActionIcon('discover')}</button>`
-                  : `<button class="btn sm model-action-btn" type="button" data-test="${esc(provider.id)}" data-tip="测试连接：用当前凭证请求一次供应商端点。" aria-label="测试连接">${modelActionIcon('test')}</button>
-              ${
-                provider.kind === 'demo' && !provider.baseUrl
-                  ? ''
-                  : `<button class="btn sm model-action-btn" type="button" data-discover-provider="${esc(provider.id)}" data-tip="检测模型：读取 /models 清单并导入。" aria-label="检测模型">${modelActionIcon('discover')}</button>`
-              }
-              <button class="btn sm model-action-btn" type="button" data-edit-provider="${esc(provider.id)}" data-tip="编辑供应商。" aria-label="编辑供应商">${modelActionIcon('edit')}</button>
-              <button class="btn sm model-action-btn" type="button" data-toggle-provider="${esc(provider.id)}" data-tip="${provider.status === 'active' ? '停用供应商。' : '启用供应商。'}" aria-label="${provider.status === 'active' ? '停用供应商' : '启用供应商'}">${modelActionIcon('toggle')}</button>
-              <button class="btn sm model-action-btn is-danger" type="button" data-del-provider="${esc(provider.id)}" data-tip="删除供应商及其下模型。" aria-label="删除供应商">${modelActionIcon('delete')}</button>`
-              }
-            </td>
-          </tr>`
-        })
-        .join('') || '<tr><td colspan="6" class="empty">还没有供应商，先接入一个端点</td></tr>'
-
-    const routeItems = routeData?.routes ?? []
-    const pluginModelCount = models.filter((model) => model.source === 'plugin' || model.readonly === true).length
-    const boundRouteCount = routeItems.filter((item) => item.boundModelId).length
-    const routeRows = routeItems
-      .map((item) => {
-        const eligible = models.filter(
-          (model) => model.readonly !== true && model.source !== 'plugin' && modelSupportsRoutePurpose(model, item.purpose),
-        )
-        if (item.boundModelId && !eligible.some((model) => model.id === item.boundModelId)) {
-          const bound = models.find((model) => model.id === item.boundModelId)
-          if (bound) eligible.push(bound)
-        }
-        const options = eligible.length
-          ? eligible
-              .map(
-                (model) =>
-                  `<option value="${esc(model.id)}"${item.boundModelId === model.id ? ' selected' : ''}>${esc(
-                    model.name,
-                  )}${model.endpointKind ? ` · ${esc(endpointKindLabel(model.endpointKind))}` : ''}</option>`,
-              )
-              .join('')
-          : `<option value="" selected>${pluginModelCount ? '插件模型只读，未开放用途绑定' : '没有匹配该用途的模型'}</option>`
-        const selectHtml = eligible.length
-          ? `<select data-route-purpose="${esc(item.purpose)}">
-            <option value="">自动选择</option>
-            ${options}
-          </select>`
-          : `<select data-route-purpose="${esc(item.purpose)}" disabled>${options}</select>`
-        const badgeText = item.boundModelId ? '已绑定' : item.effectiveModelId ? '自动' : '未配置'
-        const badgeHint = item.boundModelId
-          ? '已手动绑定模型，不会随优先级自动变化'
-          : item.effectiveModelId
-            ? '未手动绑定，自动模式选择'
-            : '没有可用模型，该用途会降级'
-        const tone = item.boundModelId ? 'is-bound' : item.effectiveModelId ? 'is-fallback' : 'is-empty'
-        const effectiveName = (item.boundModelId ? item.boundModelName || item.effectiveModelName : item.effectiveModelName) || ''
-        const subText = effectiveName ? `当前生效：${effectiveName}` : '没有可用模型，该用途会降级'
-        return `<div class="models-route-row ${tone}" data-route-row="${esc(item.purpose)}">
-          <div class="models-route-copy">
-            <strong>${esc(item.label)}</strong>
-            <span>${esc(item.hint)}</span>
-            <code>${esc(item.purpose)}</code>
-          </div>
-          <div class="models-route-pick">
-            ${selectHtml}
-            <span class="models-route-sub" title="${esc(subText)}">${esc(subText)}</span>
-          </div>
-          <span class="models-route-badge" title="${esc(badgeHint)}">${esc(badgeText)}</span>
-        </div>`
-      })
-      .join('')
-
-    const providerPanel = `
-      <section class="panel models-panel" data-section-panel="providers">
-        <div class="models-panel-head">
-          <div class="models-title-line">
-            <h2>供应商与端点</h2>
-            ${hintBadge('端点说明', '接入端点后会自动读取模型清单；读不到也可以手动添加模型。密钥只保存在服务端，不会回到浏览器。')}
-          </div>
-          <div class="models-panel-actions">
-            <span class="models-panel-note">${writableProviders.length} 个端点 · ${pluginProviderCount} 个插件通道 · ${providers.filter((item) => item.status === 'active').length} 个启用</span>
-            <button class="btn primary" type="button" id="add-provider">添加供应商</button>
-          </div>
-        </div>
-        <div class="models-table-scroll">
-          <table class="data models-provider-table">
-            <thead><tr><th class="col-provider-name">供应商</th><th class="col-provider-endpoint">端点</th><th class="col-provider-key">密钥</th><th class="col-provider-model">模型</th><th class="col-provider-status">状态</th><th class="col-provider-actions">操作</th></tr></thead>
-            <tbody>${providerRows}</tbody>
-          </table>
-        </div>
-        <div class="models-test-line" id="provider-test-msg"></div>
-      </section>`
-
-    const routePanel = `
-      <section class="panel models-panel models-route-panel" data-section-panel="routes">
-        <div class="models-panel-head">
-          <div class="models-title-line">
-            <h2>用途路由 <span class="models-panel-count">${boundRouteCount}/${routeItems.length}</span></h2>
-            ${hintBadge('路由说明', '把「这次要做什么」绑定到具体模型；对话自动模式按实测回复速度选，其他用途留空时按能力和优先级自动挑。变更立即生效，未配置的用途会降级但不阻断现有对话。插件模型只读，暂不参与显式用途绑定。')}
-          </div>
-          <span class="models-panel-note">${routeItems.length ? '绑定后立即生效' : '迁移后可用'}</span>
-        </div>
-        <div class="models-route-list">${routeRows || '<div class="empty">还没有可路由的用途</div>'}</div>
-      </section>`
-
-    const catalogPanel = `
-      <section class="panel models-panel models-catalog-panel" data-section-panel="catalog">
-        <div class="models-panel-head">
-          <div class="models-title-line">
-            <h2>模型目录 <span class="models-panel-count" id="model-count">${models.length}</span></h2>
-            ${hintBadge('能力说明', '按能力管理模型：点击「能力」可直接勾选，保存后立即生效。插件模型要先真实探测通过才会出现在这里；插件停用或卸载后会自动消失。')}
-          </div>
-          <div class="models-tools">
-            <label class="models-search"><span class="models-search-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4 4"></path></svg></span><input id="model-search" type="search" value="${esc(state.modelsSearch)}" placeholder="搜索模型、标识或供应商" autocomplete="off" /></label>
-            ${writableProviders.length ? '<button class="btn primary" type="button" id="add-model">添加模型</button>' : ''}
-          </div>
-        </div>
-        <div class="models-filter-bar" id="model-filter"></div>
-        <div class="models-table-scroll models-catalog-scroll">
-          <table class="data models-table">
-            <thead><tr><th class="col-model-name">模型</th><th class="col-model-provider">供应商</th><th class="col-model-type">类型</th><th class="col-model-context">上下文 / 输出</th><th class="col-model-capabilities">能力 / 擅长场景</th><th class="col-model-roles">可见角色</th><th class="col-model-status">状态</th><th class="col-model-actions">操作</th></tr></thead>
-            <tbody id="model-rows"></tbody>
-          </table>
-        </div>
-      </section>`
-
-    view.innerHTML = `
-      <div class="models-overview">
-        <div class="models-overview-copy">
-          <span class="models-eyebrow">MODEL ROUTER</span>
-          <strong>模型与路由，按任务分开管理 ${hintBadge('使用顺序', '先绑定供应商与端点，再确认模型目录，最后按任务绑定用途路由；密钥只保留在服务端。')}</strong>
-        </div>
-        <div class="models-summary">
-          <div class="models-summary-card"><span>供应商</span><strong id="stat-providers">${providers.length}</strong><small>${writableProviders.length} 个端点 · ${pluginProviderCount} 个插件通道</small></div>
-          <div class="models-summary-card"><span>可用模型</span><strong id="stat-enabled">${enabledModels.length}</strong><small>/ ${models.length} 个 · 自动选择 ${esc(autoModel?.name || '—')}</small></div>
-          <div class="models-summary-card ${visionModels.length ? 'is-highlight' : ''}"><span>图片识别</span><strong id="stat-vision">${visionModels.length}</strong><small id="stat-vision-note">${visionModels.length ? '工作台可直接粘贴图片' : '尚未标记视觉模型'}</small></div>
-          <div class="models-summary-card"><span>模型类型</span><strong id="stat-type">${new Set(models.map((model) => modelTypeOf(model.tags).label)).size}</strong><small>按能力自动归类</small></div>
-        </div>
-      </div>
-
-      ${sectionNavHtml(
-        [
-          { key: 'providers', label: '供应商与端点', meta: `${providers.length} 个来源` },
-          { key: 'catalog', label: '模型目录', meta: `${models.length} 个模型` },
-          {
-            key: 'routes',
-            label: '用途路由',
-            meta: `${boundRouteCount}/${routeItems.length} 已绑定`,
-            attention: boundRouteCount < routeItems.length,
-          },
-        ],
-        state.modelsSection || 'providers',
-      )}
-      <div class="section-panels">
-        ${catalogPanel}
-        ${routePanel}
-        ${providerPanel}
-      </div>`
-
-    mountSectionNav(view, state.modelsSection, 'providers', (key) => {
-      state.modelsSection = key
-    })
-
-    /* 路由行改绑后，页签计数 / 面板计数 / 未绑定高亮都按当前 DOM 重算，避免各算各的。 */
-    const syncRouteCounts = () => {
-      const routeRows = [...view.querySelectorAll('[data-route-row]')]
-      const total = routeRows.length
-      const bound = routeRows.filter((row) => row.classList.contains('is-bound')).length
-      const counter = view.querySelector('.models-route-panel .models-panel-count')
-      if (counter) counter.textContent = `${bound}/${total}`
-      const tab = view.querySelector('[data-section-target="routes"]')
-      const meta = tab?.querySelector('span')
-      if (meta) meta.textContent = `${bound}/${total} 已绑定`
-      if (tab) tab.classList.toggle('is-attention', bound < total)
-    }
-
-    const byId = new Map(providers.map((item) => [item.id, item]))
-    const modelById = new Map(models.map((item) => [item.id, item]))
+    /* 供应商分组：每个供应商一张卡，模型作为子列表挂在它下面。 */
     const modelFilters = [
       { key: 'all', label: '全部' },
       { key: 'chat', label: '对话' },
@@ -13314,21 +13114,33 @@ async function loadModels() {
       if (!input && !output) return '未配置单价'
       return `¥${input.toFixed(2)} / ¥${output.toFixed(2)} 每百万 token`
     }
-    const modelRowHtml = (model) => {
-      const caps = modelCapabilitySummary(model.tags)
+    const modelsMatching = (query, filter) =>
+      models.filter((model) => {
+        if (!modelMatchesFilter(model, filter)) return false
+        if (!query) return true
+        const haystack = `${model.name} ${model.modelKey} ${model.providerName} ${modelCapabilitySummary(model.tags).labels.join(' ')}`.toLowerCase()
+        return haystack.includes(query)
+      })
+    const modelRowButtonsHtml = (model) => {
+      const readonly = model.readonly === true || model.source === 'plugin'
+      if (readonly) {
+        return `<button class="btn sm model-action-btn" type="button" data-edit-plugin-model="${esc(model.id)}" data-tip="配置这个插件模型可见的角色；上下文与输出由插件声明。" aria-label="配置插件模型可见角色">${modelActionIcon('edit')}</button>`
+      }
+      return `${
+        (model.endpointKind ?? 'chat') === 'chat'
+          ? `<button class="btn sm model-action-btn" type="button" data-stress-model="${esc(model.id)}" data-tip="压测：直接调用真实模型，检查端点并发能力。" aria-label="压测">${modelActionIcon('stress')}</button>`
+          : ''
+      }
+      <button class="btn sm model-action-btn" type="button" data-edit-model="${esc(model.id)}" data-tip="编辑模型。" aria-label="编辑模型">${modelActionIcon('edit')}</button>
+      <button class="btn sm model-action-btn" type="button" data-toggle-model="${esc(model.id)}" data-tip="${model.enabled ? '停用模型。' : '启用模型。'}" aria-label="${model.enabled ? '停用模型' : '启用模型'}">${modelActionIcon('toggle')}</button>
+      <button class="btn sm model-action-btn is-danger" type="button" data-del-model="${esc(model.id)}" data-tip="删除模型。" aria-label="删除模型">${modelActionIcon('delete')}</button>`
+    }
+    const modelChildRowHtml = (model, provider) => {
       const type = modelTypeOf(model.tags)
       const readonly = model.readonly === true || model.source === 'plugin'
       const chatLike = model.endpointKind === 'chat' || model.endpointKind === 'systemone'
-      const contextLabel = model.maxContext
-        ? tokenLimitLabel(model.maxContext)
-        : chatLike
-          ? '默认 32K'
-          : '—'
-      const outputLabel = model.maxOutputTokens
-        ? tokenLimitLabel(model.maxOutputTokens)
-        : chatLike
-          ? '默认 4K'
-          : '—'
+      const contextLabel = model.maxContext ? tokenLimitLabel(model.maxContext) : chatLike ? '默认 32K' : '—'
+      const outputLabel = model.maxOutputTokens ? tokenLimitLabel(model.maxOutputTokens) : chatLike ? '默认 4K' : '—'
       const thinkTag = model.thinking?.enabled
         ? `<span class="models-source-tag is-think" title="员工可在对话页切换思考档位">可调思考</span>`
         : ''
@@ -13338,59 +13150,251 @@ async function loadModels() {
           : model.roles
               .slice(0, 2)
               .map((code) => `<span class="chip accent">${esc(ROLE_LABEL[code] || code)}</span>`)
-              .join('') +
-            (model.roles.length > 2 ? `<span class="models-role-more">+${model.roles.length - 2}</span>` : '')
+              .join('') + (model.roles.length > 2 ? `<span class="models-role-more">+${model.roles.length - 2}</span>` : '')
         : '<span class="muted">未授权角色</span>'
-      return `<tr data-model-row="${esc(model.id)}">
-        <td class="col-model-name">
-          <div class="models-model-cell">
-            <strong>${esc(model.name)}${readonly ? '<span class="models-source-tag">插件</span>' : ''}${thinkTag}</strong>
-            <span class="mono models-model-key">${esc(model.modelKey)}</span>
-            ${readonly ? '' : `<span class="desc">${formatModelPrice(model)}</span>`}
-          </div>
-        </td>
-        <td class="col-model-provider">
-          <span class="models-provider-pill">${esc(model.providerName)}</span>
-          <div class="desc">${readonly ? '插件注入 · 角色可配置' : `${esc(model.providerKind)} · 优先级 ${model.priority}`}</div>
-        </td>
-        <td class="col-model-type"><span class="models-type-badge ${type.tone}">${esc(type.label)}</span>${
+      const providerOff = !providerUsable(provider)
+      const statusHtml = !model.enabled
+        ? '<span class="pill warn">停用</span>'
+        : providerOff
+          ? '<span class="pill warn" title="所属供应商已停用，这个模型暂不可用">不可用</span>'
+          : '<span class="pill ok">启用</span>'
+      return `<div class="models-child-row${!model.enabled || providerOff ? ' is-off' : ''}" data-model-row="${esc(model.id)}">
+        <div class="models-model-cell">
+          <strong>${esc(model.name)}${readonly ? '<span class="models-source-tag">插件</span>' : ''}${thinkTag}</strong>
+          <span class="mono models-model-key">${esc(model.modelKey)}</span>
+          ${readonly ? '' : `<span class="desc">${formatModelPrice(model)}</span>`}
+        </div>
+        <div><span class="models-type-badge ${type.tone}">${esc(type.label)}</span>${
           model.endpointKind && model.endpointKind !== 'chat'
             ? `<div class="desc">${esc(endpointKindLabel(model.endpointKind))}端点</div>`
             : ''
-        }</td>
-        <td class="models-limits-cell col-model-context">
-          <span class="mono">${contextLabel}</span>
-          <div class="desc">输出 ${outputLabel}</div>
-        </td>
-        <td class="col-model-capabilities">
-          ${
-            readonly
-              ? `<span class="models-caps-readonly" title="能力由插件定义，插件更新后自动变化">${capabilityChipsHtml(model.tags, 3)}</span>`
-              : `<button class="models-cap-trigger" type="button" data-cap-model="${esc(model.id)}" title="点击设置能力 / 擅长场景">
-            ${capabilityChipsHtml(model.tags, 3)}
-          </button>`
-          }
-        </td>
-        <td class="models-roles-cell col-model-roles">${roleChips}</td>
-        <td class="col-model-status"><span class="pill ${model.enabled ? 'ok' : 'warn'}">${model.enabled ? '启用' : '停用'}</span></td>
-        <td class="model-actions col-model-actions">
-          ${
-            readonly
-              ? `<button class="btn sm model-action-btn" type="button" data-edit-plugin-model="${esc(model.id)}" data-tip="配置这个插件模型可见的角色；上下文与输出由插件声明。" aria-label="配置插件模型可见角色">${modelActionIcon('edit')}</button>`
-              : `
-          ${
-            (model.endpointKind ?? 'chat') === 'chat'
-              ? `<button class="btn sm model-action-btn" type="button" data-stress-model="${esc(model.id)}" data-tip="压测：直接调用真实模型，检查端点并发能力。" aria-label="压测">${modelActionIcon('stress')}</button>`
-              : ''
-          }
-          <button class="btn sm model-action-btn" type="button" data-edit-model="${esc(model.id)}" data-tip="编辑模型。" aria-label="编辑模型">${modelActionIcon('edit')}</button>
-          <button class="btn sm model-action-btn" type="button" data-toggle-model="${esc(model.id)}" data-tip="${model.enabled ? '停用模型。' : '启用模型。'}" aria-label="${model.enabled ? '停用模型' : '启用模型'}">${modelActionIcon('toggle')}</button>
-          <button class="btn sm model-action-btn is-danger" type="button" data-del-model="${esc(model.id)}" data-tip="删除模型。" aria-label="删除模型">${modelActionIcon('delete')}</button>
-          `
-          }
-        </td>
-      </tr>`
+        }</div>
+        <div class="models-limits-cell"><span class="mono">${contextLabel}</span><div class="desc">输出 ${outputLabel}</div></div>
+        <div>${
+          readonly
+            ? `<span class="models-caps-readonly" title="能力由插件定义，插件更新后自动变化">${capabilityChipsHtml(model.tags, 3)}</span>`
+            : `<button class="models-cap-trigger" type="button" data-cap-model="${esc(model.id)}" title="点击设置能力 / 擅长场景">${capabilityChipsHtml(model.tags, 3)}</button>`
+        }</div>
+        <div class="models-roles-cell">${roleChips}</div>
+        <div>${statusHtml}</div>
+        <div class="model-actions">${modelRowButtonsHtml(model)}</div>
+      </div>`
     }
+    const modelsChildHtml = (list, provider) => {
+      if (!list.length) {
+        const pluginChannel = provider.source === 'plugin'
+        return `<div class="models-group-empty">
+          <strong>这个供应商下还没有模型</strong>
+          <span>${
+            pluginChannel
+              ? '插件未探测到可用模型，刷新插件模型后重试。'
+              : provider.status === 'active'
+                ? '检测端点清单，或手动添加一个。'
+                : '供应商已停用，启用后才能添加模型。'
+          }</span>
+          <div class="models-group-empty-actions">
+            ${
+              pluginChannel
+                ? `<button class="btn sm" type="button" data-refresh-plugin-channel="${esc(provider.id)}">刷新插件模型</button>`
+                : provider.status === 'active'
+                  ? `${provider.kind === 'demo' && !provider.baseUrl ? '' : `<button class="btn sm" type="button" data-discover-provider="${esc(provider.id)}">检测模型</button>`}<button class="btn sm primary" type="button" data-add-model="${esc(provider.id)}">添加模型</button>`
+                  : ''
+            }
+          </div>
+        </div>`
+      }
+      return `<div class="models-child-scroll"><div class="models-child">
+        <div class="models-child-head"><span>模型</span><span>类型</span><span>上下文 / 输出</span><span>能力 / 擅长场景</span><span>可见角色</span><span>状态</span><span></span></div>
+        ${list.map((model) => modelChildRowHtml(model, provider)).join('')}
+      </div></div>`
+    }
+    const providerGroupHtml = (provider, list, total, filtering) => {
+      const pluginChannel = provider.source === 'plugin'
+      const off = !providerUsable(provider)
+      const usableCount = modelsOfProvider(provider.id).filter(modelUsable).length
+      const collapsed = !filtering && state.modelsCollapsed[provider.id] !== false
+      const endpointText = pluginChannel ? provider.route || '随插件宿主注入' : provider.baseUrl || '—'
+      const keyText = pluginChannel
+        ? '密钥 · 插件托管'
+        : provider.apiKeyEnv
+          ? `密钥 · ${provider.keyPresent ? '已注入' : '未注入'}`
+          : '密钥 · 不需要'
+      return `<section class="models-group${off ? ' is-off' : ''}${collapsed ? ' is-collapsed' : ''}" data-provider-group="${esc(provider.id)}">
+        <header class="models-group-head" data-group-toggle="${esc(provider.id)}" role="button" tabindex="0" aria-expanded="${collapsed ? 'false' : 'true'}">
+          <span class="models-group-caret" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"></path></svg></span>
+          <span class="models-provider-mark">${esc((provider.name || '?').slice(0, 1).toUpperCase())}</span>
+          <div class="models-group-title">
+            <strong>${esc(provider.name)}${pluginChannel ? '<span class="models-source-tag">插件</span>' : ''}</strong>
+            <div class="models-group-sub">
+              <span>${esc(pluginChannel ? `插件 ${provider.pluginId || ''}` : provider.kindLabel)}</span>
+              <span class="models-group-dot">·</span>
+              <span class="mono models-group-endpoint" title="${esc(endpointText)}">${esc(endpointText)}</span>
+              <span class="models-group-dot">·</span>
+              <span>${esc(keyText)}</span>
+            </div>
+          </div>
+          <div class="models-group-meta">
+            ${off ? '<span class="pill warn">停用</span>' : '<span class="pill ok">启用</span>'}
+            <span class="models-group-count">${filtering ? `命中 ${list.length} / 共 ${total}` : total ? `${usableCount} / ${total} 可用` : '暂无模型'}</span>
+          </div>
+          <div class="models-group-actions model-actions">
+            ${
+              pluginChannel
+                ? `<button class="btn sm model-action-btn" type="button" data-refresh-plugin-channel="${esc(provider.id)}" data-tip="让插件重新探测模型并刷新目录。" aria-label="刷新插件模型">${modelActionIcon('discover')}</button>`
+                : `<button class="btn sm model-action-btn" type="button" data-test="${esc(provider.id)}" data-tip="测试连接：用当前凭证请求一次供应商端点。" aria-label="测试连接">${modelActionIcon('test')}</button>
+              ${
+                provider.kind === 'demo' && !provider.baseUrl
+                  ? ''
+                  : `<button class="btn sm model-action-btn" type="button" data-discover-provider="${esc(provider.id)}" data-tip="检测模型：读取 /models 清单并导入。" aria-label="检测模型">${modelActionIcon('discover')}</button>`
+              }
+              <button class="btn sm model-action-btn" type="button" data-edit-provider="${esc(provider.id)}" data-tip="编辑供应商。" aria-label="编辑供应商">${modelActionIcon('edit')}</button>
+              <button class="btn sm model-action-btn" type="button" data-toggle-provider="${esc(provider.id)}" data-tip="${provider.status === 'active' ? '停用供应商。' : '启用供应商。'}" aria-label="${provider.status === 'active' ? '停用供应商' : '启用供应商'}">${modelActionIcon('toggle')}</button>
+              <button class="btn sm model-action-btn is-danger" type="button" data-del-provider="${esc(provider.id)}" data-tip="删除供应商及其下模型。" aria-label="删除供应商">${modelActionIcon('delete')}</button>`
+            }
+            ${!pluginChannel && provider.status === 'active' ? `<button class="btn sm models-group-add" type="button" data-add-model="${esc(provider.id)}">添加模型</button>` : ''}
+          </div>
+        </header>
+        <div class="models-group-body"${collapsed ? ' hidden' : ''}>${modelsChildHtml(list, provider)}</div>
+      </section>`
+    }
+
+    const routeItems = routeData?.routes ?? []
+    const routeBoundUsable = (item) => {
+      const bound = item.boundModelId ? modelById.get(item.boundModelId) : null
+      return Boolean(bound && modelUsable(bound) && modelSupportsRoutePurpose(bound, item.purpose))
+    }
+    const boundRouteCount = routeItems.filter((item) => routeBoundUsable(item)).length
+    const brokenRouteCount = routeItems.filter((item) => item.boundModelId && !routeBoundUsable(item)).length
+    const routeRows = routeItems
+      .map((item) => {
+        /* 只列「模型启用 + 供应商启用 + 能力匹配」的模型；已失效的绑定不再塞回候选。 */
+        const eligible = models.filter(
+          (model) =>
+            model.readonly !== true &&
+            model.source !== 'plugin' &&
+            modelUsable(model) &&
+            modelSupportsRoutePurpose(model, item.purpose),
+        )
+        const groups = new Map()
+        for (const model of eligible) {
+          const key = model.providerName || '其他供应商'
+          if (!groups.has(key)) groups.set(key, [])
+          groups.get(key).push(model)
+        }
+        const optionHtml = (model) =>
+          `<option value="${esc(model.id)}"${item.boundModelId === model.id ? ' selected' : ''}>${esc(model.name)}${
+            model.endpointKind ? ` · ${esc(endpointKindLabel(model.endpointKind))}` : ''
+          }</option>`
+        const options = eligible.length
+          ? [...groups.entries()]
+              .map(([name, list]) => `<optgroup label="${esc(name)}">${list.map(optionHtml).join('')}</optgroup>`)
+              .join('')
+          : item.purpose === 'router.intent'
+            ? `<option value="" selected>没有带「决策 / 推理」能力的对话模型</option>`
+            : `<option value="" selected>没有匹配该用途的模型</option>`
+        const selectHtml = eligible.length
+          ? `<select data-route-purpose="${esc(item.purpose)}">
+            <option value="">自动选择</option>
+            ${options}
+          </select>`
+          : `<select data-route-purpose="${esc(item.purpose)}" disabled>${options}</select>`
+        const boundModel = item.boundModelId ? modelById.get(item.boundModelId) : null
+        const boundBroken = Boolean(item.boundModelId) && !routeBoundUsable(item)
+        const boundLabel = boundModel?.name || item.boundModelName || '已绑定模型'
+        const badgeText = boundBroken ? '绑定失效' : item.boundModelId ? '已绑定' : item.effectiveModelId ? '自动' : '未配置'
+        const badgeHint = boundBroken
+          ? '绑定的模型或它的供应商已停用，这条绑定不再生效，当前按自动选择回落'
+          : item.boundModelId
+            ? '已手动绑定模型，不会随优先级自动变化'
+            : item.effectiveModelId
+              ? '未手动绑定，自动模式选择'
+              : '没有可用模型，该用途会降级'
+        const tone = boundBroken ? 'is-broken' : item.boundModelId ? 'is-bound' : item.effectiveModelId ? 'is-fallback' : 'is-empty'
+        const effectiveName = item.effectiveModelName || ''
+        const subText = boundBroken
+          ? `${boundLabel} 已不可用 · 当前生效：${effectiveName || '无'}`
+          : effectiveName
+            ? `当前生效：${effectiveName}`
+            : '没有可用模型，该用途会降级'
+        return `<div class="models-route-row ${tone}" data-route-row="${esc(item.purpose)}">
+          <div class="models-route-copy">
+            <strong>${esc(item.label)}</strong>
+            <span>${esc(item.hint)}</span>
+            <code>${esc(item.purpose)}</code>
+          </div>
+          <div class="models-route-pick">
+            ${selectHtml}
+            <span class="models-route-sub" title="${esc(subText)}">${esc(subText)}</span>
+          </div>
+          <div class="models-route-tail">
+            <span class="models-route-badge" title="${esc(badgeHint)}">${esc(badgeText)}</span>
+            ${boundBroken ? `<button class="models-route-clear" type="button" data-clear-route="${esc(item.purpose)}">清除绑定</button>` : ''}
+          </div>
+        </div>`
+      })
+      .join('')
+
+    const supplierPanel = `
+      <section class="panel models-panel models-supplier-panel" data-section-panel="suppliers">
+        <div class="models-toolbar">
+          <h2 class="models-toolbar-title">供应商与模型</h2>
+          <label class="models-search"><span class="models-search-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4 4"></path></svg></span><input id="model-search" type="search" value="${esc(state.modelsSearch)}" placeholder="搜索模型、标识或供应商" autocomplete="off" /></label>
+          <div class="models-filter-bar" id="model-filter"></div>
+          <button class="btn primary sm" type="button" id="add-provider">添加供应商</button>
+        </div>
+        <div class="models-groups" id="provider-groups"></div>
+        <div class="models-test-line" id="provider-test-msg"></div>
+      </section>`
+
+    const routePanel = `
+      <section class="panel models-panel models-route-panel" data-section-panel="routes">
+        <div class="models-panel-head">
+          <div class="models-title-line">
+            <h2>用途路由 <span class="models-panel-count">${boundRouteCount}/${routeItems.length}</span></h2>
+            ${hintBadge('路由说明', '把「这次要做什么」绑定到具体模型；对话自动模式按实测回复速度选，其他用途留空时按能力和优先级自动挑。已停用的模型和供应商下的模型不会出现在候选里；原绑定失效时会回落到自动选择。变更立即生效，未配置的用途会降级但不阻断现有对话。插件模型只读，暂不参与显式用途绑定。')}
+          </div>
+          <span class="models-panel-note">${routeItems.length ? (brokenRouteCount ? `${brokenRouteCount} 个绑定已失效` : '绑定后立即生效') : '迁移后可用'}</span>
+        </div>
+        <div class="models-route-list">${routeRows || '<div class="empty">还没有可路由的用途</div>'}</div>
+      </section>`
+
+    if (state.modelsSection !== 'suppliers' && state.modelsSection !== 'routes') state.modelsSection = 'suppliers'
+
+    view.innerHTML = `
+      ${sectionNavHtml(
+        [
+          { key: 'suppliers', label: '供应商与模型', meta: `${providers.length} 个供应商 · ${models.length} 个模型` },
+          {
+            key: 'routes',
+            label: '用途路由',
+            meta: `${boundRouteCount}/${routeItems.length} 有效绑定`,
+            attention: boundRouteCount < routeItems.length,
+          },
+        ],
+        state.modelsSection,
+      )}
+      <div class="section-panels">
+        ${routePanel}
+        ${supplierPanel}
+      </div>`
+
+    mountSectionNav(view, state.modelsSection, 'suppliers', (key) => {
+      state.modelsSection = key
+    })
+
+    /* 路由行改绑后，页签计数 / 面板计数 / 未绑定高亮都按当前 DOM 重算，避免各算各的。 */
+    const syncRouteCounts = () => {
+      const routeRows = [...view.querySelectorAll('[data-route-row]')]
+      const total = routeRows.length
+      const bound = routeRows.filter((row) => row.classList.contains('is-bound')).length
+      const counter = view.querySelector('.models-route-panel .models-panel-count')
+      if (counter) counter.textContent = `${bound}/${total}`
+      const tab = view.querySelector('[data-section-target="routes"]')
+      const meta = tab?.querySelector('span')
+      if (meta) meta.textContent = `${bound}/${total} 有效绑定`
+      if (tab) tab.classList.toggle('is-attention', bound < total)
+    }
+
     const renderFilterChips = () => {
       const filterHtml = modelFilters
         .map((filter) => {
@@ -13403,97 +13407,127 @@ async function loadModels() {
       const filterBar = view.querySelector('#model-filter')
       if (filterBar) filterBar.innerHTML = filterHtml
     }
-    const renderModelRows = () => {
-      const rows = view.querySelector('#model-rows')
-      if (!rows) return
+    const renderGroups = () => {
+      const host = view.querySelector('#provider-groups')
+      if (!host) return
       const query = String(state.modelsSearch || '').trim().toLowerCase()
-      const visible = models.filter((model) => {
-        if (!modelMatchesFilter(model, state.modelsFilter)) return false
-        if (!query) return true
-        const haystack = `${model.name} ${model.modelKey} ${model.providerName} ${modelCapabilitySummary(model.tags).labels.join(' ')}`.toLowerCase()
-        return haystack.includes(query)
-      })
-      rows.innerHTML =
-        visible.map(modelRowHtml).join('') ||
-        `<tr><td colspan="8" class="empty models-empty">
-          <strong>${query || state.modelsFilter !== 'all' ? '没有匹配的模型' : '还没有模型'}</strong>
-          <span>${query || state.modelsFilter !== 'all' ? '换个关键词或筛选条件试试。' : '先添加一个模型；任意模型都可以接入，能力标签决定它能做什么。'}</span>
-          ${
-            query || state.modelsFilter !== 'all'
-              ? '<button class="btn" type="button" data-clear-model-filter>清除筛选</button>'
-              : writableProviders.length
-                ? '<button class="btn primary" type="button" data-empty-add-model>添加模型</button>'
-                : ''
-          }
-        </td></tr>`
-      const count = view.querySelector('#model-count')
-      if (count) count.textContent = `${visible.length} / ${models.length}`
-    }
-    const updateModelStats = () => {
-      const enabled = models.filter((model) => model.enabled).length
-      const visual = models.filter((model) => {
-        const caps = modelCapabilitySummary(model.tags).keys
-        return caps.includes('vision') || caps.includes('multimodal')
-      }).length
-      view.querySelector('#stat-enabled')?.replaceChildren(document.createTextNode(String(enabled)))
-      view.querySelector('#stat-vision')?.replaceChildren(document.createTextNode(String(visual)))
-      const visionNote = view.querySelector('#stat-vision-note')
-      if (visionNote) visionNote.textContent = visual ? '工作台可直接粘贴图片' : '尚未标记视觉模型'
-      view.querySelector('#stat-type')?.replaceChildren(
-        document.createTextNode(String(new Set(models.map((model) => modelTypeOf(model.tags).label)).size)),
-      )
-      const visualCard = view.querySelector('#stat-vision')?.closest('.models-summary-card')
-      visualCard?.classList.toggle('is-highlight', visual > 0)
+      const filtering = Boolean(query) || state.modelsFilter !== 'all'
+      const visible = modelsMatching(query, state.modelsFilter)
+      if (!providers.length) {
+        host.innerHTML = `<div class="models-groups-empty">
+          <strong>还没有供应商</strong>
+          <span>先接入一个端点，再在它下面添加模型。</span>
+          <button class="btn primary" type="button" data-empty-add-provider>添加供应商</button>
+        </div>`
+      } else {
+        const html = providers
+          .map((provider) => {
+            const all = modelsOfProvider(provider.id)
+            const list = filtering ? visible.filter((model) => model.providerId === provider.id) : all
+            if (filtering && !list.length) return ''
+            return providerGroupHtml(provider, list, all.length, filtering)
+          })
+          .join('')
+        host.innerHTML =
+          html ||
+          `<div class="models-groups-empty">
+            <strong>没有匹配的模型</strong>
+            <span>换个关键词或筛选条件试试。</span>
+            <button class="btn" type="button" data-clear-model-filter>清除筛选</button>
+          </div>`
+      }
     }
     renderFilterChips()
-    renderModelRows()
+    renderGroups()
 
     view.querySelector('#add-provider')?.addEventListener('click', () => openProviderModal(null))
-    view.querySelector('#add-model')?.addEventListener('click', () => openModelModal(null, writableProviders, modelData.roles))
-    view.querySelectorAll('[data-refresh-plugin-channel]').forEach((button) => {
-      button.addEventListener('click', async () => {
-        const channelId = button.dataset.refreshPluginChannel
-        button.disabled = true
-        try {
-          const queued = await apiPost(`/api/console/plugin-channels/${encodeURIComponent(channelId)}/refresh`)
-          if (queued.jobId) {
-            showTopToast('已提交后台探测，完成后自动刷新列表')
-            let job = null
-            for (let attempt = 0; attempt < 150; attempt += 1) {
-              await new Promise((resolve) => setTimeout(resolve, 1200))
-              job = await api(`/api/console/jobs/${encodeURIComponent(queued.jobId)}`)
-              if (['succeeded', 'failed', 'cancelled'].includes(job.status)) break
-            }
-            if (!job) throw new Error('作业状态读取超时')
-            if (job.status === 'succeeded') {
-              const result = job.result || {}
-              showTopToast(
-                result.checked
-                  ? `插件模型已探测：${result.models}/${result.checked} 个可正常回复`
-                  : '插件通道没有可探测的模型',
-              )
-            } else if (job.status === 'failed') {
-              showTopToast(job.error || '插件模型刷新失败', { tone: 'warn' })
-            } else {
-              showTopToast('作业已取消或仍未完成，稍后重试', { tone: 'warn' })
-            }
-            loadModels()
-            return
+
+    /* 分组会随搜索/筛选重渲染，动作按钮统一走事件委托，不逐次绑定。 */
+    const refreshPluginChannel = async (button) => {
+      const channelId = button.dataset.refreshPluginChannel
+      button.disabled = true
+      try {
+        const queued = await apiPost(`/api/console/plugin-channels/${encodeURIComponent(channelId)}/refresh`)
+        if (queued.jobId) {
+          showTopToast('已提交后台探测，完成后自动刷新列表')
+          let job = null
+          for (let attempt = 0; attempt < 150; attempt += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 1200))
+            job = await api(`/api/console/jobs/${encodeURIComponent(queued.jobId)}`)
+            if (['succeeded', 'failed', 'cancelled'].includes(job.status)) break
           }
-          const result = queued
-          showTopToast(
-            result.checked
-              ? `插件模型已探测：${result.models}/${result.checked} 个可正常回复`
-              : '插件通道没有可探测的模型',
-          )
+          if (!job) throw new Error('作业状态读取超时')
+          if (job.status === 'succeeded') {
+            const result = job.result || {}
+            showTopToast(
+              result.checked
+                ? `插件模型已探测：${result.models}/${result.checked} 个可正常回复`
+                : '插件通道没有可探测的模型',
+            )
+          } else if (job.status === 'failed') {
+            showTopToast(job.error || '插件模型刷新失败', { tone: 'warn' })
+          } else {
+            showTopToast('作业已取消或仍未完成，稍后重试', { tone: 'warn' })
+          }
           loadModels()
-        } catch (err) {
-          showTopToast(err.message || '插件模型刷新失败', { tone: 'warn' })
-        } finally {
-          button.disabled = false
+          return
         }
+        const result = queued
+        showTopToast(
+          result.checked
+            ? `插件模型已探测：${result.models}/${result.checked} 个可正常回复`
+            : '插件通道没有可探测的模型',
+        )
+        loadModels()
+      } catch (err) {
+        showTopToast(err.message || '插件模型刷新失败', { tone: 'warn' })
+      } finally {
+        button.disabled = false
+      }
+    }
+
+    const toggleProvider = async (button) => {
+      const provider = byId.get(button.dataset.toggleProvider)
+      if (!provider) return
+      if (provider.status === 'active') {
+        const enabledCount = modelsOfProvider(provider.id).filter((model) => model.enabled).length
+        const boundLabels = routeItems
+          .filter((item) => routeBoundUsable(item) && modelById.get(item.boundModelId)?.providerId === provider.id)
+          .map((item) => item.label)
+        const ok = await confirmCard({
+          title: '停用供应商？',
+          message: `「${provider.name}」下 ${enabledCount} 个已启用模型会一起不可用${
+            boundLabels.length ? `，绑定它们的用途（${boundLabels.join('、')}）会回落到自动选择` : ''
+          }。只影响生效，不改数据，重新启用即恢复。`,
+          confirmText: '停用供应商',
+        })
+        if (!ok) return
+      }
+      try {
+        await apiSend('PATCH', `/api/console/providers/${encodeURIComponent(provider.id)}`, {
+          status: provider.status === 'active' ? 'disabled' : 'active',
+        })
+        loadModels()
+      } catch (err) {
+        alert(err.message || '保存失败')
+      }
+    }
+
+    const removeProvider = async (button) => {
+      const ok = await confirmCard({
+        title: '删除供应商？',
+        message: '如果这个供应商下面还有模型，服务端会拒绝删除。',
+        confirmText: '删除供应商',
       })
-    })
+      if (!ok) return
+      try {
+        await apiSend('DELETE', `/api/console/providers/${encodeURIComponent(button.dataset.delProvider)}`)
+        loadModels()
+      } catch (err) {
+        alert(err.message || '删除失败')
+      }
+    }
+
     for (const select of view.querySelectorAll('[data-route-purpose]')) {
       select.addEventListener('change', async () => {
         const row = select.closest('[data-route-row]')
@@ -13508,8 +13542,9 @@ async function loadModels() {
           const name = result.effectiveModelName || ''
           const tone = bound ? 'is-bound' : name ? 'is-fallback' : 'is-empty'
           if (row) {
-            row.classList.remove('is-bound', 'is-fallback', 'is-empty')
+            row.classList.remove('is-bound', 'is-fallback', 'is-empty', 'is-broken')
             row.classList.add(tone)
+            row.querySelector('[data-clear-route]')?.remove()
           }
           syncRouteCounts()
           if (badge) {
@@ -13530,16 +13565,18 @@ async function loadModels() {
         }
       })
     }
+
     view.querySelector('#model-search')?.addEventListener('input', (event) => {
       state.modelsSearch = event.target.value
-      renderModelRows()
+      renderGroups()
     })
+
     view.onclick = async (event) => {
       const filterButton = event.target.closest('[data-model-filter]')
       if (filterButton) {
         state.modelsFilter = filterButton.dataset.modelFilter
         renderFilterChips()
-        renderModelRows()
+        renderGroups()
         return
       }
       const clearFilter = event.target.closest('[data-clear-model-filter]')
@@ -13549,11 +13586,81 @@ async function loadModels() {
         const search = view.querySelector('#model-search')
         if (search) search.value = ''
         renderFilterChips()
-        renderModelRows()
+        renderGroups()
         return
       }
-      if (event.target.closest('[data-empty-add-model]')) {
-        openModelModal(null, writableProviders, modelData.roles)
+      if (event.target.closest('[data-empty-add-provider]')) {
+        openProviderModal(null)
+        return
+      }
+      const addModelButton = event.target.closest('[data-add-model]')
+      if (addModelButton) {
+        const provider = byId.get(addModelButton.dataset.addModel)
+        openModelModal(null, provider ? [provider] : writableProviders, modelData.roles)
+        return
+      }
+      const groupHead = event.target.closest('[data-group-toggle]')
+      if (groupHead && !event.target.closest('.models-group-actions')) {
+        const providerId = groupHead.dataset.groupToggle
+        const collapsed = groupHead.getAttribute('aria-expanded') === 'true'
+        state.modelsCollapsed[providerId] = collapsed
+        persistCollapsed()
+        const group = groupHead.closest('.models-group')
+        group?.classList.toggle('is-collapsed', collapsed)
+        const body = group?.querySelector('.models-group-body')
+        if (body) body.hidden = collapsed
+        groupHead.setAttribute('aria-expanded', collapsed ? 'false' : 'true')
+        return
+      }
+      const clearRouteButton = event.target.closest('[data-clear-route]')
+      if (clearRouteButton) {
+        clearRouteButton.disabled = true
+        try {
+          await apiSend('PUT', `/api/console/model-routes/${encodeURIComponent(clearRouteButton.dataset.clearRoute)}`, {
+            modelId: null,
+          })
+          loadModels()
+        } catch (err) {
+          clearRouteButton.disabled = false
+          alert(err.message || '清除绑定失败')
+        }
+        return
+      }
+      const refreshButton = event.target.closest('[data-refresh-plugin-channel]')
+      if (refreshButton) {
+        await refreshPluginChannel(refreshButton)
+        return
+      }
+      const testButton = event.target.closest('[data-test]')
+      if (testButton) {
+        const msg = view.querySelector('#provider-test-msg')
+        if (msg) msg.textContent = '测试中…'
+        try {
+          const result = await apiPost(`/api/console/providers/${encodeURIComponent(testButton.dataset.test)}/test`)
+          if (msg) msg.textContent = `${result.ok ? '✓' : '✗'} ${result.message}`
+        } catch (err) {
+          if (msg) msg.textContent = err.message || '测试失败'
+        }
+        return
+      }
+      const discoverButton = event.target.closest('[data-discover-provider]')
+      if (discoverButton) {
+        await discoverProviderModels(byId.get(discoverButton.dataset.discoverProvider))
+        return
+      }
+      const providerEditButton = event.target.closest('[data-edit-provider]')
+      if (providerEditButton) {
+        openProviderModal(byId.get(providerEditButton.dataset.editProvider))
+        return
+      }
+      const providerToggleButton = event.target.closest('[data-toggle-provider]')
+      if (providerToggleButton) {
+        await toggleProvider(providerToggleButton)
+        return
+      }
+      const providerDeleteButton = event.target.closest('[data-del-provider]')
+      if (providerDeleteButton) {
+        await removeProvider(providerDeleteButton)
         return
       }
       const capButton = event.target.closest('[data-cap-model]')
@@ -13564,8 +13671,7 @@ async function loadModels() {
           await apiSend('PATCH', `/api/console/models/${encodeURIComponent(model.id)}`, { tags })
           model.tags = tags
           renderFilterChips()
-          renderModelRows()
-          updateModelStats()
+          renderGroups()
         })
         return
       }
@@ -13590,6 +13696,17 @@ async function loadModels() {
       if (toggleButton) {
         const model = modelById.get(toggleButton.dataset.toggleModel)
         if (!model) return
+        if (model.enabled) {
+          const boundLabels = routeItems.filter((item) => item.boundModelId === model.id).map((item) => item.label)
+          if (boundLabels.length) {
+            const ok = await confirmCard({
+              title: '停用模型？',
+              message: `「${model.name}」正被 ${boundLabels.length} 个用途使用（${boundLabels.join('、')}），停用后会回落到自动选择。只影响生效，不改数据。`,
+              confirmText: '停用模型',
+            })
+            if (!ok) return
+          }
+        }
         try {
           await apiSend('PATCH', `/api/console/models/${encodeURIComponent(model.id)}`, { enabled: !model.enabled })
           loadModels()
@@ -13617,48 +13734,12 @@ async function loadModels() {
       }
     }
 
-    view.querySelectorAll('[data-edit-provider]').forEach((button) => {
-      button.addEventListener('click', () => openProviderModal(byId.get(button.dataset.editProvider)))
-    })
-    view.querySelectorAll('[data-test]').forEach((button) => {
-      button.addEventListener('click', async () => {
-        const msg = $('#provider-test-msg')
-        if (msg) msg.textContent = '测试中…'
-        try {
-          const result = await apiPost(`/api/console/providers/${encodeURIComponent(button.dataset.test)}/test`)
-          if (msg) msg.textContent = `${result.ok ? '✓' : '✗'} ${result.message}`
-        } catch (err) {
-          if (msg) msg.textContent = err.message || '测试失败'
-        }
-      })
-    })
-    view.querySelectorAll('[data-discover-provider]').forEach((button) => {
-      button.addEventListener('click', () => discoverProviderModels(byId.get(button.dataset.discoverProvider)))
-    })
-    view.querySelectorAll('[data-toggle-provider]').forEach((button) => {
-      button.addEventListener('click', async () => {
-        const provider = byId.get(button.dataset.toggleProvider)
-        await apiSend('PATCH', `/api/console/providers/${encodeURIComponent(provider.id)}`, {
-          status: provider.status === 'active' ? 'disabled' : 'active',
-        })
-        loadModels()
-      })
-    })
-    view.querySelectorAll('[data-del-provider]').forEach((button) => {
-      button.addEventListener('click', async () => {
-        const ok = await confirmCard({
-          title: '删除供应商？',
-          message: '如果这个供应商下面还有模型，服务端会拒绝删除。',
-          confirmText: '删除供应商',
-        })
-        if (!ok) return
-        try {
-          await apiSend('DELETE', `/api/console/providers/${encodeURIComponent(button.dataset.delProvider)}`)
-          loadModels()
-        } catch (err) {
-          alert(err.message || '删除失败')
-        }
-      })
+    view.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return
+      const head = event.target.closest('[data-group-toggle]')
+      if (!head || event.target !== head) return
+      event.preventDefault()
+      head.click()
     })
   } catch (err) {
     renderDenied(view, err)

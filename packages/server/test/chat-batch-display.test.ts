@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildBrowserToolView,
+  buildComputerToolView,
   buildWorkspaceToolView,
   summarizeBatchToolResult,
   summarizeWebToolResult,
@@ -222,5 +223,36 @@ describe('联网和浏览器工具卡', () => {
   it('未配置搜索时摘要明确提示，不伪装成空结果', () => {
     expect(summarizeWebToolResult('web_search', { configured: false, query: '重庆', results: [] })).toContain('未配置')
     expect(summarizeWebToolResult('web_fetch', { title: '示例', url: 'https://example.com/', text: 'abc' })).toContain('3 字')
+  })
+})
+
+describe('电脑接管工具卡', () => {
+  it('桌面截屏落成文件后给出截图和屏幕尺寸，正文不再带 base64', () => {
+    const view = buildComputerToolView('computer', {
+      action: 'click',
+      title: '记事本',
+      size: { width: 1920, height: 1080 },
+      screenshot: { fileId: 'wf_2', name: '电脑截图-20261205120000.png', relPath: '电脑截图-20261205120000.png', size: 800, mime: 'image/png' },
+      surface: 'desktop',
+      deviceId: 'desk_1',
+    })
+    expect(view?.kind).toBe('computer')
+    if (!view || view.kind !== 'computer') return
+    expect(view.action).toBe('click')
+    expect(view.label).toBe('记事本 · 1920×1080')
+    expect(view.screenshot?.fileId).toBe('wf_2')
+  })
+
+  it('没有截图的操作只给动作，不伪造图片', () => {
+    const view = buildComputerToolView('computer', { action: 'type', screenshot: null })
+    expect(view?.kind).toBe('computer')
+    if (!view || view.kind !== 'computer') return
+    expect(view.screenshot).toBeNull()
+    expect(view.label).toBe('')
+  })
+
+  it('不接管别的工具名', () => {
+    expect(buildComputerToolView('browser', { action: 'click' })).toBeNull()
+    expect(buildComputerToolView('computer', null)).toBeNull()
   })
 })

@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>文件预览</title>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #1c2430;
+    --muted: #68737f;
+    --line: #e6e8eb;
+    --brand: #0f7a5a;
+    --code-bg: #f6f7f8;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: #fff;
+    color: var(--ink);
+    font: 15px/1.78 -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  #root { max-width: 880px; margin: 0 auto; padding: 40px 40px 72px; }
+  .doc-head {
+    display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 24px; padding-bottom: 14px; border-bottom: 1px solid var(--line);
+  }
+  .doc-name { font-size: 13px; color: var(--muted); }
+  .doc-meta { font-size: 12px; color: var(--muted); }
+  .doc-meta b { font-weight: 500; color: #4a555f; }
+  h1, h2, h3, h4 { line-height: 1.4; margin: 28px 0 12px; }
+  h1 { font-size: 26px; margin-top: 8px; }
+  h2 { font-size: 21px; }
+  h3 { font-size: 17.5px; }
+  h4 { font-size: 15.5px; }
+  p { margin: 12px 0; }
+  ul, ol { margin: 12px 0; padding-left: 24px; }
+  li { margin: 5px 0; }
+  code {
+    padding: 1px 5px; border-radius: 5px; background: var(--code-bg);
+    font: 13px/1.5 "Cascadia Mono", Consolas, "Courier New", monospace;
+  }
+  pre {
+    margin: 16px 0; padding: 14px 16px; overflow: auto;
+    border: 1px solid var(--line); border-radius: 10px; background: var(--code-bg);
+  }
+  pre code { padding: 0; background: transparent; font-size: 13px; line-height: 1.7; }
+  blockquote {
+    margin: 14px 0; padding: 2px 14px; border-left: 3px solid #d8dde2; color: #4a555f;
+  }
+  a { color: var(--brand); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #fafbfb; font-weight: 600; }
+  hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
+  img.doc-img { display: block; max-width: 100%; height: auto; margin: 8px auto 0; border-radius: 10px; }
+  .img-wrap { text-align: center; }
+  .state { color: var(--muted); font-size: 13.5px; padding: 24px 0; }
+  .state.is-bad { color: #b3261e; }
+  .empty-line { height: 10px; }
+</style>
+</head>
+<body>
+<div id="root"><div class="state">正在读取文件…</div></div>
+<script>
+  const root = document.getElementById('root')
+  const params = new URLSearchParams(location.search)
+  const ticket = params.get('t') || ''
+
+  const escapeHtml = (value) => String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+
+  const formatSize = (bytes) => {
+    const size = Number(bytes) || 0
+    if (size < 1024) return size + ' B'
+    if (size < 1024 * 1024) return (size / 1024).toFixed(1) + ' KB'
+    return (size / 1024 / 1024).toFixed(1) + ' MB'
+  }
+  const formatTime = (ms) => {
+    const date = new Date(Number(ms) || Date.now())
+    const pad = (n) => String(n).padStart(2, '0')
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  }
+
+  function renderInline(text) {
+    let html = escapeHtml(text)
+    html = html.replace(/`([^`]+)`/g, '<code>$1</code>')
+    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    html = html.replace(/(^|[\s(])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    html = html.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
+    return html
+  }
+
+  function renderMarkdown(source) {
+    const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n')
+    const out = []
+    let fence = null
+    let fenceLines = []
+    let listType = ''
+    let tableRows = []
+
+    const closeList = () => { if (listType) { out.push(`</${listType}>`); listType = '' } }
+    const flushTable = () => {
+      if (tableRows.length === 0) return
+      const rows = tableRows.filter((row) => !/^\s*\|?[\s:|-]+\|?\s*$/.test(row))
+      const cells = (row) => row.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((cell) => cell.trim())
+      if (rows.length > 0) {
+        const head = cells(rows[0])
+        const body = rows.slice(1).map(cells)
+        out.push('<table><thead><tr>' + head.map((cell) => `<th>${renderInline(cell)}</th>`).join('') + '</tr></thead><tbody>'
+          + body.map((row) => '<tr>' + row.map((cell) => `<td>${renderInline(cell)}</td>`).join('') + '</tr>').join('')
+          + '</tbody></table>')
+      }
+      tableRows = []
+    }
+
+    for (const raw of lines) {
+      const line = raw.replace(/\s+$/, '')
+      if (fence) {
+        if (/^\s*```/.test(line)) {
+          out.push(`<pre><code>${escapeHtml(fenceLines.join('\n'))}</code></pre>`)
+          fence = null
+          fenceLines = []
+        } else {
+          fenceLines.push(raw)
+        }
+        continue
+      }
+      if (/^\s*```/.test(line)) {
+        closeList(); flushTable()
+        fence = '`'
+        continue
+      }
+      if (/^\s*\|.*\|\s*$/.test(line)) {
+        closeList()
+        tableRows.push(line)
+        continue
+      }
+      flushTable()
+      if (!line.trim()) { closeList(); out.push('<div class="empty-line"></div>'); continue }
+      const heading = line.match(/^(#{1,6})\s+(.*)$/)
+      if (heading) {
+        closeList()
+        const level = Math.min(4, heading[1].length)
+        out.push(`<h${level}>${renderInline(heading[2])}</h${level}>`)
+        continue
+      }
+      if (/^\s*([-*+])\s+/.test(line)) {
+        if (listType !== 'ul') { closeList(); out.push('<ul>'); listType = 'ul' }
+        out.push(`<li>${renderInline(line.replace(/^\s*([-*+])\s+/, ''))}</li>`)
+        continue
+      }
+      if (/^\s*\d+[.)]\s+/.test(line)) {
+        if (listType !== 'ol') { closeList(); out.push('<ol>'); listType = 'ol' }
+        out.push(`<li>${renderInline(line.replace(/^\s*\d+[.)]\s+/, ''))}</li>`)
+        continue
+      }
+      if (/^\s*>\s?/.test(line)) {
+        closeList()
+        out.push(`<blockquote>${renderInline(line.replace(/^\s*>\s?/, ''))}</blockquote>`)
+        continue
+      }
+      if (/^\s*([-*_])\1{2,}\s*$/.test(line)) { closeList(); out.push('<hr />'); continue }
+      closeList()
+      out.push(`<p>${renderInline(line)}</p>`)
+    }
+    if (fence) out.push(`<pre><code>${escapeHtml(fenceLines.join('\n'))}</code></pre>`)
+    closeList(); flushTable()
+    return out.join('\n')
+  }
+
+  function renderText(info) {
+    const ext = String(info.ext || '').toLowerCase()
+    const isMarkdown = ['md', 'markdown', 'mdx'].includes(ext)
+    let bodyHtml = ''
+    if (isMarkdown) {
+      bodyHtml = renderMarkdown(info.text)
+    } else if (ext === 'json' || ext === 'jsonc') {
+      let pretty = info.text
+      try { pretty = JSON.stringify(JSON.parse(info.text), null, 2) } catch { pretty = info.text }
+      bodyHtml = `<pre><code>${escapeHtml(pretty)}</code></pre>`
+    } else {
+      bodyHtml = `<pre><code>${escapeHtml(info.text)}</code></pre>`
+    }
+    return bodyHtml
+  }
+
+  function renderImage(info) {
+    return `<div class="img-wrap"><img class="doc-img" src="${info.dataUrl}" alt="${escapeHtml(info.name)}" /></div>`
+  }
+
+  function header(info) {
+    return `<div class="doc-head">
+      <span class="doc-name">${escapeHtml(info.name)}</span>
+      <span class="doc-meta"><b>${formatSize(info.size)}</b> · 修改于 ${formatTime(info.mtimeMs)}</span>
+    </div>`
+  }
+
+  async function boot() {
+    if (!ticket) { root.innerHTML = '<div class="state is-bad">缺少预览凭据，请重新点击文件</div>'; return }
+    try {
+      const info = await window.eabLocalPreview.read(ticket)
+      document.title = info.name || '文件预览'
+      root.innerHTML = header(info) + (info.kind === 'image' ? renderImage(info) : renderText(info))
+    } catch (err) {
+      root.innerHTML = `<div class="state is-bad">${escapeHtml(err?.message || '读取失败')}</div>`
+    }
+  }
+  boot()
+</script>
+</body>
+</html>

@@ -136,7 +136,7 @@ import {
   destroySession,
   hasConsoleSession,
   isConsoleRequest,
-  isLoopback,
+  isDirectLoopback,
   memberSessionFromRequest,
   revokeOtherSessions,
   sessionCookie,
@@ -406,13 +406,14 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     '/api/console/login',
     async (req, reply) => {
       // 控制台只给服务器本机/跳板机用；要远程必须显式打开。这个开关可以在系统页热切换。
-      if (!effectiveNetwork(deps.config).allowRemoteConsole && !isLoopback(req.ip)) {
+      // 判定用「本机直连」而不是 req.ip：反代后面所有请求的 IP 都是 127.0.0.1。
+      if (!effectiveNetwork(deps.config).allowRemoteConsole && !isDirectLoopback(req)) {
         throw new EabError(EC.FORBIDDEN, '控制台只允许在服务器本机登录', {
           hint: '如需从其他机器访问，请在部署侧设置 EAB_CONSOLE_ALLOW_REMOTE=1 并配合内网/隧道',
         })
       }
 
-      const payload = readSecurePayload<{ username?: unknown; password?: unknown; token?: unknown }>(req)
+      const payload = await readSecurePayload<{ username?: unknown; password?: unknown; token?: unknown }>(req)
       const username = String(payload.username ?? '').trim()
       const password = String(payload.password ?? '')
       const token = String(payload.token ?? '').trim()
