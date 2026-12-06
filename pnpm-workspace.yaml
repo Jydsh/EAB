@@ -13,3 +13,10 @@ allowBuilds:
   node-pty: true
   # D14 能力包沙箱用 koffi 调 CreateJobObjectW 做内核级收口，安装脚本负责编译/取平台二进制
   koffi: true
+
+# koffi@3.4.0 的 optionalDependencies 声明了 @koromix/koffi-linux-riscv64@3.4.0，
+# 但上游从未发布该版本（镜像源上最新只到 3.3.8），pnpm 12 的 minimumReleaseAge
+# 校验查不到发布时间，会把整份 lockfile 判为违规、安装直接失败。
+# 只豁免这一个查不到 manifest 的平台包，其余依赖仍按默认策略等待。
+minimumReleaseAgeExclude:
+  - '@koromix/koffi-linux-riscv64'
