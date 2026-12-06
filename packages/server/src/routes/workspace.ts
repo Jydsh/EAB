@@ -31,6 +31,7 @@ import { ok, requireScope } from '../http.js'
 import { resolveActor, type RequestActor } from '../session.js'
 import { TEXT_EXTENSIONS, isTextEditableFile } from '../workspace-text.js'
 export { isTextEditableFile }
+import { deleteWorkspaceFileMetadata } from '../workspace-recycle.js'
 import { inspectChatAttachment, isChatAttachmentRelPath } from '../attachment-security.js'
 import {
   createAttachmentObjectStore,
@@ -132,6 +133,7 @@ interface FileRow {
   mime: string | null
   storage_path: string | null
   deleted_at: number | null
+  recycled_path: string | null
   archived_at: number | null
   created_at: number
   updated_at: number
@@ -412,13 +414,171 @@ export function deleteUserWorkspaceFile(
   return { file: publicFile(updated), row: updated, recycled }
 }
 
+export interface WorkspaceRecycleItem {
+  id: string
+  name: string
+  relPath: string
+  size: number
+  mime: string | null
+  projectPath: string
+  deletedAt: number
+}
+
+/** 回收区列表：只列本人、还留着物理回收文件的软删记录，新删的排前面。 */
+export function listUserWorkspaceRecycle(
+  deps: ServerDeps,
+  actor: RequestActor,
+): WorkspaceRecycleItem[] {
+  const rows = deps.db
+    .prepare(
+      `SELECT * FROM workspace_files
+        WHERE company_id = ? AND owner_user_id = ? AND deleted_at IS NOT NULL AND recycled_path IS NOT NULL
+        ORDER BY deleted_at DESC`,
+    )
+    .all(actor.subject.companyId, actor.subject.userId) as unknown as FileRow[]
+  return rows
+    .filter((row) => row.recycled_path && existsSync(row.recycled_path))
+    .map((row) => ({
+      id: row.id,
+      name: row.name,
+      relPath: row.rel_path,
+      size: row.size,
+      mime: row.mime,
+      projectPath: projectPathOfRelPath(row.rel_path),
+      deletedAt: Number(row.deleted_at) || 0,
+    }))
+}
+
+/** `projects/<项目>/…` 的文件回填所属项目路径，回收区里按项目分组看更直观。 */
+function projectPathOfRelPath(relPath: string): string {
+  const segments = String(relPath || '').split('/').filter(Boolean)
+  if (segments.length >= 2 && segments[0] === 'projects') return segments[1]
+  return ''
+}
+
+/** 还原时的目标文件名：`说明（还原）.md`、`说明（还原 2）.md`……避开同目录重名。 */
+function restoreTargetRelPath(deps: ServerDeps, row: FileRow, scopeRoot: string): string {
+  const dir = dirname(row.rel_path) === '.' ? '' : dirname(row.rel_path)
+  const ext = extname(row.name)
+  const stem = ext ? row.name.slice(0, -ext.length) : row.name
+  const taken = (relPath: string) => {
+    if (existsSync(safeJoin(scopeRoot, relPath))) return true
+    const dup = deps.db
+      .prepare(
+        `SELECT id FROM workspace_files
+          WHERE company_id = ? AND scope_type = ? AND scope_id = ? AND rel_path = ? AND deleted_at IS NULL AND id <> ?`,
+      )
+      .get(row.company_id, row.scope_type, row.scope_id, relPath, row.id)
+    return Boolean(dup)
+  }
+  if (!taken(row.rel_path)) return row.rel_path
+  for (let index = 1; index < 100; index += 1) {
+    const suffix = index === 1 ? '（还原）' : `（还原 ${index}）`
+    const candidate = `${dir ? `${dir}/` : ''}${stem}${suffix}${ext}`
+    if (!taken(candidate)) return candidate
+  }
+  throw new EabError(EC.VALIDATION, '同名文件太多，请先整理原目录再还原')
+}
+
+/**
+ * 从回收区还原一个文件：挪回原相对路径（重名加「（还原）」），清软删标记并回补容量。
+ * 删除时扣掉的额度在这里加回来，和上传共用同一套配额校验。
+ */
+export function restoreUserWorkspaceFile(
+  deps: ServerDeps,
+  actor: RequestActor,
+  fileId: string,
+): { file: ReturnType<typeof publicFile>; row: FileRow; relPath: string } {
+  const row = deps.db
+    .prepare('SELECT * FROM workspace_files WHERE id = ? AND company_id = ? AND deleted_at IS NOT NULL')
+    .get(fileId, actor.subject.companyId) as unknown as FileRow | undefined
+  if (!row) throw new EabError(EC.NOT_FOUND, '回收区里没有这个文件')
+  if (row.owner_user_id !== actor.subject.userId) throw new EabError(EC.FORBIDDEN, '只能还原自己的文件')
+
+  const from = row.recycled_path && existsSync(row.recycled_path) ? row.recycled_path : ''
+  if (!from) throw new EabError(EC.NOT_FOUND, '回收区里的文件内容已不在磁盘')
+
+  const size = statSync(from).size
+  const policy = resolveUserWorkspaceQuota(deps.db, actor.subject.companyId, actor.subject.userId)
+  const userQuota = ensureQuota(deps, actor.subject.companyId, 'user', actor.subject.userId, policy.limitBytes)
+  if (userQuota.used + size > userQuota.limit) {
+    throw new EabError(
+      EC.VALIDATION,
+      `还原后超出个人配额（剩余 ${formatQuotaBytes(userQuota.limit - userQuota.used)}），先清掉一些文件再还原`,
+    )
+  }
+
+  const scopeRoot = scopeDir(deps, row.company_id, row.scope_type, row.scope_id)
+  const relPath = restoreTargetRelPath(deps, row, scopeRoot)
+  const target = safeJoin(scopeRoot, relPath)
+  mkdirSync(dirname(target), { recursive: true })
+  renameSync(from, target)
+  workspaceStorageCacheFor(deps)?.moveSoon(from, target)
+  deps.db
+    .prepare(
+      `UPDATE workspace_files
+          SET rel_path = ?, name = ?, size = ?, storage_path = ?, deleted_at = NULL, recycled_path = NULL, updated_at = ?
+        WHERE id = ?`,
+    )
+    .run(relPath, basename(relPath), size, target, Date.now(), row.id)
+  addUsage(deps, row.company_id, 'user', row.owner_user_id, size)
+  addUsage(deps, row.company_id, 'company', row.company_id, size)
+  const updated = deps.db.prepare('SELECT * FROM workspace_files WHERE id = ?').get(row.id) as unknown as FileRow
+  publishWorkspaceFilesChanged(row.company_id, row.owner_user_id, 'restored', [row.id])
+  return { file: publicFile(updated), row: updated, relPath }
+}
+
+/**
+ * 清空回收区：物理回收文件、历史版本快照和数据库行一起删掉，容量早在删除时已扣回，不再调整。
+ * 只清本人的，别人的回收区不受影响。
+ */
+export function purgeUserWorkspaceRecycle(
+  deps: ServerDeps,
+  actor: RequestActor,
+): { files: number; bytes: number } {
+  const rows = deps.db
+    .prepare(
+      `SELECT * FROM workspace_files
+        WHERE company_id = ? AND owner_user_id = ? AND deleted_at IS NOT NULL`,
+    )
+    .all(actor.subject.companyId, actor.subject.userId) as unknown as FileRow[]
+  if (rows.length === 0) return { files: 0, bytes: 0 }
+
+  let bytes = 0
+  const removedIds: string[] = []
+  for (const row of rows) {
+    if (row.recycled_path && existsSync(row.recycled_path)) {
+      rmSync(row.recycled_path, { force: true })
+      void workspaceStorageCacheFor(deps)?.deletePath(row.recycled_path)
+    }
+    // 版本快照也跟着清，否则 `_versions/<fileId>/` 会永久留在磁盘上。
+    const versions = deps.db
+      .prepare('SELECT id, storage_path FROM workspace_file_versions WHERE file_id = ?')
+      .all(row.id) as unknown as Array<{ id: string; storage_path: string }>
+    for (const version of versions) {
+      if (version.storage_path && existsSync(version.storage_path)) rmSync(version.storage_path, { force: true })
+    }
+    const versionDir = safeJoin(
+      scopeDir(deps, row.company_id, row.scope_type, row.scope_id),
+      `_versions/${toSlug(row.id, 'f')}`,
+    )
+    if (existsSync(versionDir)) rmSync(versionDir, { recursive: true, force: true })
+    // 主行挂着共享、版本、GUI 兜底、Office 刷新水位四个外键，必须由内向外一起删。
+    deleteWorkspaceFileMetadata(deps.db, row.id)
+    dropChatAttachmentObject(deps, row)
+    bytes += Number(row.size) || 0
+    removedIds.push(row.id)
+  }
+  publishWorkspaceFilesChanged(actor.subject.companyId, actor.subject.userId, 'deleted', removedIds)
+  return { files: rows.length, bytes }
+}
+
 export interface WorkspaceFolderSummary {
   path: string
   name: string
   parentPath: string
   fileCount: number
 }
-
 /**
  * 从扁平的 `workspace_files.rel_path` 推导文件夹树。
  * `.gitkeep` 只负责保留空文件夹，不计入文件数；所有后代文件都计入祖先文件夹。
@@ -3768,6 +3928,38 @@ export function registerWorkspaceRoutes(app: FastifyInstance, deps: ServerDeps):
     const deleted = deleteUserWorkspaceFile(deps, actor, req.params.id)
     audit(deps, req, 'workspace.file.delete', deleted.row, { recycled: deleted.recycled })
     return ok({ deleted: true, recycled: deleted.recycled })
+  })
+
+  /** 回收区：本人软删文件列表，带所属项目，供云空间「回收区」视图展示。 */
+  app.get('/api/workspace/recycle', async (req) => {
+    const actor = resolveActor(deps.db, deps.config, req)
+    requireEnabled(actor)
+    requireScope(actor.subject, SC.WORKSPACE_READ)
+    const items = listUserWorkspaceRecycle(deps, actor)
+    return ok({
+      items,
+      fileCount: items.length,
+      totalBytes: items.reduce((sum, item) => sum + (Number(item.size) || 0), 0),
+    })
+  })
+
+  app.post<{ Params: { id: string } }>('/api/workspace/recycle/:id/restore', async (req) => {
+    const actor = resolveActor(deps.db, deps.config, req)
+    requireEnabled(actor)
+    requireScope(actor.subject, SC.WORKSPACE_WRITE)
+    const restored = restoreUserWorkspaceFile(deps, actor, req.params.id)
+    audit(deps, req, 'workspace.file.restore', restored.row, { relPath: restored.relPath })
+    return ok({ restored: true, ...restored.file })
+  })
+
+  /** 清空回收区：连带历史版本一起删，删除前已扣过容量，这里不再改配额。 */
+  app.delete('/api/workspace/recycle', async (req) => {
+    const actor = resolveActor(deps.db, deps.config, req)
+    requireEnabled(actor)
+    requireScope(actor.subject, SC.WORKSPACE_WRITE)
+    const purged = purgeUserWorkspaceRecycle(deps, actor)
+    audit(deps, req, 'workspace.recycle.purge', null, purged)
+    return ok({ purged: true, ...purged })
   })
 
   app.post<{ Params: { id: string }; Body: { scopeType?: string; scopeId?: string } }>(

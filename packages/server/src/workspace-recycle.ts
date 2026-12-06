@@ -67,6 +67,22 @@ function mapSafeVersionTarget(root: string, realRoot: string | null, target: str
 }
 
 /**
+ * 删掉一个文件的主行与全部从属行（历史快照、共享、GUI 兜底、Office 刷新水位）。
+ *
+ * 只动数据库，不碰磁盘：物理文件由调用方按各自的安全边界处理。
+ * 顺序很重要，`workspace_files` 上挂着四个 NO ACTION 外键，主行必须最后删。
+ */
+export function deleteWorkspaceFileMetadata(db: Db, fileId: string): void {
+  withTransaction(db, () => {
+    db.prepare('DELETE FROM workspace_file_versions WHERE file_id = ?').run(fileId)
+    db.prepare('DELETE FROM workspace_shares WHERE file_id = ?').run(fileId)
+    db.prepare('DELETE FROM workspace_gui_fallbacks WHERE file_id = ?').run(fileId)
+    db.prepare('DELETE FROM workspace_office_refresh_guards WHERE file_id = ?').run(fileId)
+    db.prepare('DELETE FROM workspace_files WHERE id = ?').run(fileId)
+  })
+}
+
+/**
  * 删除一个回收站条目的全部元数据与历史快照。
  * 任何快照文件无法安全删除时返回 false，保留父行与 recycled_path，下一轮继续重试。
  */
@@ -95,13 +111,7 @@ function purgeRecycleMetadata(
     }
   }
 
-  withTransaction(db, () => {
-    db.prepare('DELETE FROM workspace_file_versions WHERE file_id = ?').run(fileId)
-    db.prepare('DELETE FROM workspace_shares WHERE file_id = ?').run(fileId)
-    db.prepare('DELETE FROM workspace_gui_fallbacks WHERE file_id = ?').run(fileId)
-    db.prepare('DELETE FROM workspace_office_refresh_guards WHERE file_id = ?').run(fileId)
-    db.prepare('DELETE FROM workspace_files WHERE id = ?').run(fileId)
-  })
+  deleteWorkspaceFileMetadata(db, fileId)
   return true
 }
 

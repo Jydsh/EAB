@@ -491,6 +491,7 @@ function runOnWorker(
   toolName: string,
   args: Record<string, unknown>,
   exec: Record<string, unknown>,
+  warmup = false,
 ): Promise<unknown> {
   if (worker.dead) {
     return Promise.reject(
@@ -511,7 +512,7 @@ function runOnWorker(
     const id = `sandbox-${Date.now()}-${requestSeq += 1}`
     const timer = null
     worker.pending = { id, toolName, resolve, reject, timer }
-    const payload = JSON.stringify({ id, toolName, args, exec, spec: worker.spec })
+    const payload = JSON.stringify({ id, toolName, args, exec, spec: worker.spec, ...(warmup ? { warmup: true } : {}) })
     worker.child.stdin.write(`${payload}\n`, (error) => {
       if (!error || !worker.pending) return
       const pending = worker.pending
@@ -593,6 +594,54 @@ function acquireWorker(spec: PluginToolSandboxSpec): WorkerHandle {
     return worker
   }
   return createWorker(spec)
+}
+
+/** 预热节流：同一实例同一工具 90 秒内只预热一次，避免每轮工具装配都起进程。 */
+const prewarmAt = new Map<string, number>()
+
+/**
+ * 预热插件 worker：spawn 子进程并把 host apply 完，之后正式调用直接复用。
+ *
+ * 首次调用插件时子进程要启动 Node、解包插件、读配置、apply 全部接口，
+ * 实测 10–18 秒，正好卡在原来的 10 秒注册等待上，于是第一次调用必失败一次。
+ * 预热发生在“本轮工具表装配”时（模型还在生成回答），把这段时间重叠掉。
+ * 失败一律静默：预热只是加速，不能因为它让正常调用失败。
+ */
+export function prewarmPluginToolSandbox(spec: PluginToolSandboxSpec, toolName: string): void {
+  if (process.env.EAB_PLUGIN_TOOL_SANDBOX === 'off') return
+  const instanceKey = specKey(spec)
+  const key = `${instanceKey}::${toolName}`
+  const now = Date.now()
+  const last = prewarmAt.get(key)
+  if (last !== undefined && now - last < 90_000) return
+  // 已经有空闲且同代的 worker：host 已经 apply 过，无需再起一个。
+  if ((idleByKey.get(instanceKey) ?? []).some((worker) => !worker.dead && workerIsCurrent(worker))) {
+    prewarmAt.set(key, now)
+    return
+  }
+  prewarmAt.set(key, now)
+  let worker: WorkerHandle
+  try {
+    worker = createWorker(spec)
+  } catch {
+    prewarmAt.delete(key)
+    return
+  }
+  const handle = worker
+  const guard = setTimeout(() => {
+    if (!handle.dead) killWorker(handle)
+  }, 45_000)
+  guard.unref?.()
+  runOnWorker(handle, toolName, {}, {}, true).then(
+    () => {
+      clearTimeout(guard)
+      releaseWorker(handle)
+    },
+    () => {
+      clearTimeout(guard)
+      killWorker(handle)
+    },
+  )
 }
 
 export function pluginSandboxPoolStats(): { idle: number; busy: number; total: number; queued: number } {

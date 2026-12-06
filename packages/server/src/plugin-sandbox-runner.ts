@@ -26,6 +26,8 @@ interface SandboxRequest {
   toolName: string
   args: Record<string, unknown>
   exec: Record<string, unknown>
+  /** 预热：只做 host apply + 等工具注册，不执行工具，用于首个真调用不再吃冷启动。 */
+  warmup?: boolean
   spec: {
     dbPath: string
     dataRoot: string
@@ -66,13 +68,28 @@ function redirectPluginConsole(): void {
   console.debug = write
 }
 
-async function waitForTool(instanceKey: string, toolName: string, timeoutMs = 10_000): Promise<void> {
+/**
+ * 等 host 把工具注册出来。
+ *
+ * 首次启动要解包插件、读配置、apply 全部接口，实测能到 10–18 秒；原来固定 10 秒，
+ * 冷启动必然失败一次，用户看到的是“插件 host 没有在 10 秒内注册工具”。
+ * 这里放宽到 30 秒（可用 EAB_PLUGIN_HOST_READY_MS 覆盖），并保持 100ms 轮询。
+ */
+async function waitForTool(instanceKey: string, toolName: string, timeoutMs = pluginHostReadyMs()): Promise<void> {
   const started = Date.now()
   while (Date.now() - started < timeoutMs) {
-    if (pluginToolRegistration(instanceKey, toolName)) return
+    if (!toolName || pluginToolRegistration(instanceKey, toolName)) return
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
-  throw new Error(`插件 host 没有在 ${Math.round(timeoutMs / 1000)} 秒内注册工具「${toolName}」`)
+  throw new Error(
+    `插件 host 没有在 ${Math.round(timeoutMs / 1000)} 秒内注册工具「${toolName || '（未知）'}」；`
+      + '这是插件首次启动太慢，不是调用参数的问题，不要反复重试同一调用',
+  )
+}
+
+function pluginHostReadyMs(): number {
+  const raw = Number(process.env.EAB_PLUGIN_HOST_READY_MS ?? '')
+  return Number.isFinite(raw) && raw >= 5_000 ? raw : 30_000
 }
 
 async function main(): Promise<void> {
@@ -131,6 +148,11 @@ async function main(): Promise<void> {
       try {
         await ensureReady(request)
         await waitForTool(instanceKey, request.toolName)
+        if (request.warmup) {
+          // 预热：host 已 apply、工具已注册，直接回报，不执行任何业务调用。
+          send({ id, ok: true, result: { warmed: request.toolName || true } })
+          continue
+        }
         const tool = pluginToolRegistration(instanceKey, request.toolName)
         if (!tool) throw new Error(`插件工具「${request.toolName}」未注册`)
         beginPluginSandboxPolicyObservation()

@@ -183,7 +183,7 @@ export interface ServerConfig {
   readonly chatTurnMaxToolCalls?: number
   /** 工程/项目意图单轮最多几次工具调用；默认 160 */
   readonly chatProjectTurnMaxToolCalls?: number
-  /** 单轮最多多少字思考；默认 4000（超出部分不再进入上下文和前端） */
+  /** 单轮最多多少字思考；默认 8000（与时间线上限对齐，超出部分不再进入上下文和前端） */
   readonly chatTurnMaxReasoningChars?: number
   /** 普通回合累计 token 预算；默认 400000，0 表示不设 */
   readonly chatTurnMaxTokens?: number
@@ -607,9 +607,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       160,
       'EAB_CHAT_PROJECT_TURN_MAX_TOOL_CALLS',
     ),
+    /**
+     * 单轮思考字数预算。思考会完整进时序思维链给用户看，上限低于时间线的
+     * 8000 字就会在「思考正写到关键处」被切断，看起来像卡死。两者对齐，
+     * 只有真的异常啰嗦（超过 8000 字）才截。
+     */
     chatTurnMaxReasoningChars: readInt(
       env.EAB_CHAT_TURN_MAX_REASONING_CHARS,
-      4_000,
+      8_000,
       'EAB_CHAT_TURN_MAX_REASONING_CHARS',
     ),
     chatTurnMaxTokens: readNonNegativeInt(

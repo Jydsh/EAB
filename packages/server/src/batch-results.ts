@@ -970,10 +970,47 @@ export interface RowStatsSample {
   rows: Array<Record<string, string>>
 }
 
+export interface RowStatsCategory {
+  /** 分类字段名，例如“当班类型”“站点”“部门”。 */
+  field: string
+  /** 各取值及其行数，按行数降序。 */
+  values: Array<{ value: string; count: number }>
+  /**
+   * 该字段为空的行数。排班表里站点、当班类型常有人没填，
+   * 这些行既不属于任何取值、也不能当成“不在岗”静默丢掉——必须让模型看见并说明。
+   */
+  empty?: number
+}
+
+export interface RowStatsCrosstab {
+  /** 行字段，一般是站点/部门这类范围维度。 */
+  rowField: string
+  /** 列字段，一般是当班类型/状态这类状态维度。 */
+  colField: string
+  rows: Array<{ value: string; cells: Array<{ value: string; count: number }> }>
+  /** 行字段为空的行数（既不属于任何行，也不能推成“不在岗”）。 */
+  rowEmpty?: number
+  /** 列字段为空的行数。 */
+  colEmpty?: number
+}
+
 export interface RowStats {
   rows: number
   path: string
   fields: Record<string, RowStatsField>
+  /**
+   * 纯分类数据的取值分布（如排班表里“白班/夜班/值守班/休息”各多少人）。
+   * 这类表没有数值列，模型只能一行行数，最后往往写出对不上的总人数；
+   * 服务端先数好，模型直接抄。
+   */
+  categories?: RowStatsCategory[]
+  /**
+   * 两个分类字段的交叉计数（如“站点 × 当班类型”）。
+   * 用户问“某工区今天几个人上班”时，模型要从明细里挑子集再分组，
+   * 实测会漏站点、还会把站点为空的休息人员混进这个口径；
+   * 服务端先把交叉格数算好，模型只需挑行相加。
+   */
+  crosstab?: RowStatsCrosstab
   /** 姓名/员工/部门这类身份字段的取值分布；多人时提示筛选条件可能没生效。 */
   labels?: Record<string, RowStatsLabels>
   /**
@@ -988,11 +1025,15 @@ export interface RowStats {
 
 const ROW_STATS_MAX_ROWS = 5_000
 const ROW_STATS_MAX_FIELDS = 12
-/** 分类字段的取值个数上限：超过这个数更像编号/时间戳，不适合分组。 */
-const ROW_STATS_MAX_GROUP_VALUES = 12
+/** 分类字段的取值个数上限：超过这个数更像编号/时间戳，不适合分组。站点十几个也算正常分类。 */
+const ROW_STATS_MAX_GROUP_VALUES = 20
 const ROW_STATS_MAX_GROUP_FIELDS = 2
 /** 分类字段取值文本长度上限，避免把长描述或地址当分组。 */
 const ROW_STATS_MAX_GROUP_VALUE_CHARS = 24
+/** 分类分布最多保留几个字段：站点、工种、当班类型足够，再多就淹掉结论。 */
+const ROW_STATS_MAX_CATEGORY_FIELDS = 4
+/** 交叉表最多多少格：站点 × 班次这种十几乘五仍在范围内，编号 × 时间戳会被挡掉。 */
+const ROW_STATS_MAX_CROSSTAB_CELLS = 60
 const ROW_STATS_MAX_DEPTH = 6
 
 function statNumber(raw: unknown): number | null {
@@ -1092,7 +1133,8 @@ export function summarizeRowStats(payload: unknown): RowStats | null {
       stats: { count, sum: round2(sum), avg: round2(sum / count), min: round2(min), max: round2(max) },
     })
   }
-  if (fields.length === 0) return null
+  // 没有任何数值字段时不再直接放弃：排班表、台账这类纯分类数据同样需要
+  // “各分类各多少条”的确定答案，否则模型只能自己数，最后总数对不上。
   const top = fields.sort((a, b) => b.stats.count - a.stats.count).slice(0, ROW_STATS_MAX_FIELDS)
   const statsFields: Record<string, RowStatsField> = {}
   for (const field of top) statsFields[field.name] = field.stats
@@ -1124,7 +1166,10 @@ export function summarizeRowStats(payload: unknown): RowStats | null {
       const raw = row[key]
       if (typeof raw !== 'string') { sane = false; break }
       const text = raw.trim()
-      if (!text || text.length > ROW_STATS_MAX_GROUP_VALUE_CHARS) { sane = false; break }
+      // 空值只是这行没填（排班表里“张锐”的当班类型就是空的），
+      // 不能因此把整列注销——否则最该给的“白班 52 条 / 休息 37 条”反而给不出来。
+      if (!text) continue
+      if (text.length > ROW_STATS_MAX_GROUP_VALUE_CHARS) { sane = false; break }
       if (!seenValues.has(text)) {
         seenValues.add(text)
         values.push(text)
@@ -1173,15 +1218,96 @@ export function summarizeRowStats(payload: unknown): RowStats | null {
       groups.push({ field: candidate.key, values: entries })
     }
   }
+  // 分类字段的取值计数：不依赖数值列，直接告诉模型“白班 46 条、休息 47 条”。
+  const categories: RowStatsCategory[] = []
+  for (const candidate of groupCandidates.slice(0, ROW_STATS_MAX_CATEGORY_FIELDS)) {
+    const counts = new Map<string, number>()
+    let empty = 0
+    for (const row of rows) {
+      const text = String(row[candidate.key] ?? '').trim()
+      if (!text) {
+        empty += 1
+        continue
+      }
+      counts.set(text, (counts.get(text) ?? 0) + 1)
+    }
+    if (counts.size < 2) continue
+    const values = [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hans-CN'))
+      .slice(0, ROW_STATS_MAX_GROUP_VALUES)
+      .map(([value, count]) => ({ value, count }))
+    categories.push({ field: candidate.key, values, ...(empty > 0 ? { empty } : {}) })
+  }
+  // 模型最先要抄的是“谁上班/谁休息”这类状态列；站点、部门排在后面。
+  // “班次/状态”必须排在“工种/类别”前面：两者都带“类型”字样，但用户问的多是班次。
+  const categoryRank = (field: string): number => {
+    if (/班|状态/.test(field)) return 0
+    if (/类型|岗位|职务|类别|工种/.test(field)) return 1
+    if (/站|部门|地点|区域|班组/.test(field)) return 2
+    return 3
+  }
+  categories.sort((a, b) => categoryRank(a.field) - categoryRank(b.field))
+  const crosstab = buildRowStatsCrosstab(rows, categories)
+  if (Object.keys(statsFields).length === 0 && categories.length === 0) return null
   const sample = buildRowSample(rows, statsFields, groups)
   return {
     rows: found.rows.length,
     path: found.path,
     fields: statsFields,
+    ...(categories.length > 0 ? { categories } : {}),
+    ...(crosstab ? { crosstab } : {}),
     ...(Object.keys(labels).length > 0 ? { labels } : {}),
     ...(groups.length > 0 ? { groups } : {}),
     ...(sample ? { sample } : {}),
-    note: `服务端对该批 ${found.rows.length} 条记录逐字段精确统计（最多取前 ${ROW_STATS_MAX_ROWS} 条）；合计、平均、条数、最大最小一律引用这里的值，不要再从明细重算；按分类字段分组的条数/合计/平均/占比见 groups；明细行见 sample。`,
+    note: `服务端对该批 ${found.rows.length} 条记录逐字段精确统计（最多取前 ${ROW_STATS_MAX_ROWS} 条）；合计、平均、条数、最大最小一律引用这里的值，不要再从明细重算；按分类字段分组的条数/合计/平均/占比见 groups，各分类取值的条数见 categories，两个分类字段的交叉计数见 crosstab（问“某站点/某部门几个人上班”这类子集问题直接查它，不要自己从明细挑行）；明细行见 sample。`,
+  }
+}
+
+/**
+ * 两个分类字段的交叉计数：取“班次/状态”类列作列字段，“站点/部门”类列作行字段。
+ * 格子太多（编号 × 时间戳）就不出，避免把上下文塞满。
+ */
+function buildRowStatsCrosstab(
+  rows: Array<Record<string, unknown>>,
+  categories: RowStatsCategory[],
+): RowStatsCrosstab | undefined {
+  if (categories.length < 2) return undefined
+  const col = categories.find((item) => /班|状态/.test(item.field))
+    ?? categories.find((item) => /类型|岗位|职务|类别|工种/.test(item.field))
+  const row = categories.find((item) => item !== col && /站|部门|地点|区域|班组/.test(item.field))
+  if (!col || !row) return undefined
+  if (row.values.length * col.values.length > ROW_STATS_MAX_CROSSTAB_CELLS) return undefined
+  const counts = new Map<string, Map<string, number>>()
+  let rowEmpty = 0
+  let colEmpty = 0
+  for (const line of rows) {
+    const rowText = String(line[row.field] ?? '').trim()
+    const colText = String(line[col.field] ?? '').trim()
+    if (!rowText) rowEmpty += 1
+    if (!colText) colEmpty += 1
+    if (!rowText || !colText) continue
+    const bucket = counts.get(rowText) ?? new Map<string, number>()
+    bucket.set(colText, (bucket.get(colText) ?? 0) + 1)
+    counts.set(rowText, bucket)
+  }
+  const colOrder = col.values.map((item) => item.value)
+  const outRows = row.values
+    .map((item) => item.value)
+    .filter((value) => counts.has(value))
+    .map((value) => {
+      const bucket = counts.get(value) as Map<string, number>
+      return {
+        value,
+        cells: colOrder.filter((item) => bucket.has(item)).map((item) => ({ value: item, count: bucket.get(item) as number })),
+      }
+    })
+  if (outRows.length < 2) return undefined
+  return {
+    rowField: row.field,
+    colField: col.field,
+    rows: outRows,
+    ...(rowEmpty > 0 ? { rowEmpty } : {}),
+    ...(colEmpty > 0 ? { colEmpty } : {}),
   }
 }
 
@@ -1260,13 +1386,34 @@ export function formatRowStatsInsights(stats: RowStats): string {
 export function formatRowStatsBrief(stats: RowStats): string {  const lines: string[] = []
   const totals = Object.entries(stats.fields).map(([name, field]) =>
     `${name}：${field.count} 条有值，合计 ${field.sum}，平均 ${field.avg}，最小 ${field.min}，最大 ${field.max}`)
-  lines.push(`整批 ${stats.rows} 条。${totals.join('；')}`)
+  lines.push(totals.length > 0
+    ? `整批 ${stats.rows} 条。${totals.join('；')}`
+    : `整批 ${stats.rows} 条（该批没有数值字段，只能按分类计数）。`)
   for (const group of stats.groups ?? []) {
     lines.push(`按${group.field}分组：`)
     for (const entry of group.values) {
       const metrics = Object.entries(entry.fields).map(([name, field]) =>
         `${name}合计 ${field.sum}（${field.count} 条，平均 ${field.avg}，占 ${field.sharePct}%）`)
       lines.push(`- ${entry.value}：${entry.count} 条，${metrics.join('；')}`)
+    }
+  }
+  // 纯分类数据（排班、考勤、台账）没有数值列，模型最容易在这里把总数数错。
+  for (const category of stats.categories ?? []) {
+    const covered = category.values.reduce((sum, item) => sum + item.count, 0)
+    const empty = category.empty ?? Math.max(0, stats.rows - covered)
+    // “覆盖 89 条”这种说法模型看不懂，会直接当成整批；空值必须点名说清楚。
+    const scope = empty > 0 ? `，另有 ${empty} 条该字段为空、未填写（既不属于任何取值，也不能算作不在岗）` : ''
+    lines.push(
+      `按${category.field}计数：${covered} 条有值${scope}；${category.values.map((item) => `${item.value} ${item.count} 条`).join('、')}`,
+    )
+  }
+  // 交叉表：问“成都这几个站点今天几个人上班”时模型只需挑行相加，不必从明细挑子集。
+  if (stats.crosstab) {
+    const { rowField, colField, rowEmpty, colEmpty } = stats.crosstab
+    const empties = [rowEmpty ? `${rowField}为空 ${rowEmpty} 条` : '', colEmpty ? `${colField}为空 ${colEmpty} 条` : ''].filter(Boolean)
+    lines.push(`按${rowField}×${colField}交叉计数${empties.length > 0 ? `（${empties.join('、')}，不计入交叉）` : ''}：`)
+    for (const item of stats.crosstab.rows) {
+      lines.push(`- ${item.value}：${item.cells.map((cell) => `${cell.value} ${cell.count} 条`).join('、')}`)
     }
   }
   const labelEntries = Object.entries(stats.labels ?? {})

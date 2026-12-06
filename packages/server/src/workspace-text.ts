@@ -70,6 +70,8 @@ export interface TextRangeResult {
   /** 下一次读取建议使用的 offset；没有更多内容时为 null。 */
   nextOffset: number | null
   size: number
+  /** 服务端替调用方纠正过范围（例如 offset 超界被夹到最后一页）时的说明。 */
+  note?: string
 }
 
 /**
@@ -158,10 +160,35 @@ export function readTextFileRange(
 
   if (totalLines === 0) {
     if (requestedOffset > 1) {
-      throw new EabError(EC.VALIDATION, `文件为空，offset ${requestedOffset} 超出范围（总行数 0）`)
+      return {
+        text: '',
+        startLine: 1,
+        endLine: 0,
+        totalLines: 0,
+        truncated: false,
+        truncatedByBytes: false,
+        longLines: 0,
+        nextOffset: null,
+        size: stat.size,
+        note: `文件是空的（0 行），offset ${requestedOffset} 已按第 1 行处理`,
+      }
     }
   } else if (requestedOffset > totalLines) {
-    throw new EabError(EC.VALIDATION, `offset ${requestedOffset} 超出文件总行数 ${totalLines}`)
+    /**
+     * offset 超出总行数不再抛错。
+     *
+     * 模型按“上一页 nextOffset”往下翻时很容易多跳一页（例如文件只有 440 行，它按 441 读），
+     * 原来直接 throw，用户看到一次失败，模型只能重试。这里夹到最后一页并附说明，一次就成。
+     */
+    const clamped = Math.max(1, totalLines)
+    const retry = readTextFileRange(target, {
+      ...options,
+      offset: clamped,
+    })
+    return {
+      ...retry,
+      note: `请求的 offset ${requestedOffset} 超过文件总行数 ${totalLines}，已按最后一页（第 ${clamped} 行）返回`,
+    }
   }
 
   const text = collected.join('')

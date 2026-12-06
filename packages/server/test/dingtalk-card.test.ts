@@ -90,30 +90,29 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       }),
     )
     expect(data.ui).toMatchObject({
-      showThinking: true,
-      showThinkingPreview: true,
-      showThinkingHeader: true,
-      thinkingExpanded: false,
-      showTools: false,
+      showProcess: true,
+      showProcessPreview: true,
+      showProcessHeader: true,
+      processExpanded: false,
     })
-    expect(data.thinking.preview).toBe('正在分析你的问题…')
-    expect(data.thinking.header).toBe('✦ 思考中 · 正在分析你的问题…')
+    expect(data.process.preview).toBe('正在分析你的问题…')
+    expect(data.process.header).toBe('✦ 思考中 · 正在分析你的问题…')
     const components = componentsOf(
       buildDingTalkA2UICreateMessages('s', { answer: '', reasoning: '', tools: [], thinkingDone: false }),
     )
-    expect(components.find((component) => component.id === 'thinkingHeader')).toMatchObject({
+    expect(components.find((component) => component.id === 'processHeader')).toMatchObject({
       component: 'Text',
-      text: { path: '/thinking/header' },
+      text: { path: '/process/header' },
       maxLine: 1,
       weight: 1,
       variant: 'body',
     })
-    expect(components.find((component) => component.id === 'thinkingBody')).toMatchObject({
+    expect(components.find((component) => component.id === 'processBody')).toMatchObject({
       component: 'Markdown',
-      content: { path: '/thinking/text' },
-      visible: { path: '/ui/thinkingExpanded' },
+      content: { path: '/process/text' },
+      visible: { path: '/ui/processExpanded' },
     })
-    expect(components.find((component) => component.id === 'thinkingPanel')).toBeUndefined()
+    expect(components.find((component) => component.id === 'processPanel')).toBeUndefined()
   })
 
   it('思考阶段只显示思考面板，标题下带流式预览，不用“等待工具调用”占位', () => {
@@ -126,15 +125,12 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       }),
     )
     expect(data.ui).toMatchObject({
-      showThinking: true,
-      showThinkingPreview: true,
-      showTools: false,
-      showToolsPreview: false,
+      showProcess: true,
+      showProcessPreview: true,
     })
-    expect(data.thinking.text).toContain('先确认用户身份')
-    expect(data.thinking.preview).toContain('先确认用户身份')
-    expect(data.thinking.header).toContain('✦ 思考中 · 先确认用户身份')
-    expect(data.tools.text).toBe('')
+    expect(data.process.text).toContain('先确认用户身份')
+    expect(data.process.preview).toContain('先确认用户身份')
+    expect(data.process.header).toContain('✦ 思考中 · 先确认用户身份')
   })
 
   it('思考结束后保留首句预览，并把标题切成“已思考 X.Xs”', () => {
@@ -150,17 +146,15 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       true,
     )
     expect(uiValues(messages)).toMatchObject({
-      '/ui/showThinking': true,
-      '/ui/showThinkingPreview': true,
-      '/ui/showTools': false,
-      '/ui/showToolsPreview': false,
+      '/ui/showProcess': true,
+      '/ui/showProcessPreview': true,
     })
-    expect(updateValues(messages)['/thinking/preview']).toBe('先确认用户身份，再查部门。')
-    expect(updateValues(messages)['/thinking/header']).toBe(
+    expect(updateValues(messages)['/process/preview']).toBe('先确认用户身份，再查部门。')
+    expect(updateValues(messages)['/process/header']).toBe(
       '✦ 已思考 3.2s · 先确认用户身份，再查部门。',
     )
-    const thinkingHeader = finalComponentsOf(messages).find((component) => component.id === 'thinkingHeader')
-    expect(thinkingHeader?.textEffect).toBeUndefined()
+    const processHeader = finalComponentsOf(messages).find((component) => component.id === 'processHeader')
+    expect(processHeader?.textEffect).toBeUndefined()
   })
 
   it('思考进行中的摘要随最新尾文变化，结束后收回首行摘要', () => {
@@ -176,8 +170,8 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       }),
     )
     const tail = liveText.replace(/\s+/g, ' ').trim().slice(-96).trimStart()
-    expect(live.thinking.preview).toBe(`…${tail}`)
-    expect(live.thinking.header).toBe(`✦ 思考中 · …${tail}`)
+    expect(live.process.preview).toBe(`…${tail}`)
+    expect(live.process.header).toBe(`✦ 思考中 · …${tail}`)
 
     const final = buildDingTalkA2UIUpdateMessages(
       's',
@@ -190,8 +184,8 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       },
       false,
     )
-    expect(updateValues(final)['/thinking/preview']).toContain('先确认用户身份')
-    expect(updateValues(final)['/thinking/preview']).not.toContain('现在开始查询组织架构')
+    expect(updateValues(final)['/process/preview']).toContain('先确认用户身份')
+    expect(updateValues(final)['/process/preview']).not.toContain('现在开始查询组织架构')
   })
 
   it('旧模板卡的流式摘要也取最新尾文，不卡在长段落开头', () => {
@@ -211,15 +205,12 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
   it('真正调用工具后仍显示“思考中”标题和思考摘要，工具结束后工具面板保留数量与耗时', () => {
     const tooling = updatesOfTooling()
     expect(uiValues(tooling)).toMatchObject({
-      '/ui/showThinking': true,
-      '/ui/showThinkingPreview': true,
-      '/ui/showTools': true,
-      '/ui/showToolsPreview': true,
+      '/ui/showProcess': true,
+      '/ui/showProcessPreview': true,
     })
-    expect(updateValues(tooling)['/thinking/preview']).toContain('查一下')
-    expect(updateValues(tooling)['/tools/text']).toContain('org.directory')
-    expect(updateValues(tooling)['/tools/text']).toContain('参数：')
-    expect(updateValues(tooling)['/tools/preview']).toContain('org.directory')
+    expect(updateValues(tooling)['/process/preview']).toBe('org.directory · 执行中')
+    expect(updateValues(tooling)['/process/text']).toContain('org.directory')
+    expect(updateValues(tooling)['/process/text']).toContain('参数：')
 
     const final = buildDingTalkA2UIUpdateMessages(
       's',
@@ -244,21 +235,16 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       false,
     )
     expect(uiValues(final)).toMatchObject({
-      '/ui/showThinking': true,
-      '/ui/showThinkingPreview': true,
-      '/ui/showTools': true,
-      '/ui/showToolsPreview': true,
+      '/ui/showProcess': true,
+      '/ui/showProcessPreview': true,
     })
-    expect(updateValues(final)['/thinking/preview']).toBe('查一下')
-    expect(updateValues(final)['/thinking/header']).toBe('✦ 已思考 1.2s · 查一下')
-    expect(updateValues(final)['/tools/preview']).toBe('org.directory · 320ms')
-    expect(updateValues(final)['/tools/header']).toBe('• 工具 · org.directory · 320ms')
-    expect(updateValues(final)['/tools/text']).toContain('**org.directory** · 320ms')
-    expect(updateValues(final)['/tools/text']).not.toContain('参数：')
-    expect(updateValues(final)['/tools/text']).not.toContain('结果：找到 3 个部门')
+    expect(updateValues(final)['/process/preview']).toBe('查一下')
+    expect(updateValues(final)['/process/header']).toBe('✦ 已思考 1.2s · 1 个工具 · 查一下')
+    expect(updateValues(final)['/process/text']).toContain('**org.directory** · 320ms')
+    expect(updateValues(final)['/process/text']).not.toContain('参数：')
+    expect(updateValues(final)['/process/text']).not.toContain('结果：找到 3 个部门')
     const finalHeaders = finalComponentsOf(final)
-    expect(finalHeaders.find((component) => component.id === 'thinkingHeader')?.textEffect).toBeUndefined()
-    expect(finalHeaders.find((component) => component.id === 'toolHeader')?.textEffect).toBeUndefined()
+    expect(finalHeaders.find((component) => component.id === 'processHeader')?.textEffect).toBeUndefined()
   })
 
   it('工具详情还没到时仍保持正在思考，并给工具面板补一行工具名', () => {
@@ -268,15 +254,14 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       true,
     )
     expect(uiValues(tooling)).toMatchObject({
-      '/ui/showThinking': true,
-      '/ui/showThinkingPreview': true,
-      '/ui/showTools': true,
-      '/ui/showToolsPreview': true,
+      '/ui/showProcess': true,
+      '/ui/showProcessPreview': true,
     })
-    expect(updateValues(tooling)['/thinking/preview']).toContain('查一下')
-    expect(updateValues(tooling)['/tools/preview']).toBe('org.directory · 执行中')
-    expect(updateValues(tooling)['/tools/header']).toBe('• 工具调用中 · org.directory · 执行中')
-    expect(updateValues(tooling)['/tools/text']).toContain('org.directory')
+    expect(updateValues(tooling)['/process/preview']).toBe('org.directory · 执行中')
+    expect(updateValues(tooling)['/process/header']).toBe(
+      '✦ 思考中 · 工具调用中 · org.directory · 执行中',
+    )
+    expect(updateValues(tooling)['/process/text']).toContain('org.directory')
   })
 
   it('没有工具调用时完成后不显示工具面板', () => {
@@ -286,13 +271,11 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       false,
     )
     expect(uiValues(final)).toMatchObject({
-      '/ui/showThinking': true,
-      '/ui/showThinkingPreview': true,
-      '/ui/showTools': false,
-      '/ui/showToolsPreview': false,
+      '/ui/showProcess': true,
+      '/ui/showProcessPreview': true,
     })
-    expect(updateValues(final)['/thinking/preview']).toBe('想过一下')
-    expect(updateValues(final)['/thinking/header']).toBe('✦ 已思考 0.8s · 想过一下')
+    expect(updateValues(final)['/process/preview']).toBe('想过一下')
+    expect(updateValues(final)['/process/header']).toBe('✦ 已思考 0.8s · 想过一下')
     expect(answerBlock(final)?.text).toBe('答案')
   })
 
@@ -539,13 +522,11 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       previous,
     )
     const components = finalComponentsOf(messages)
-    expect(components.find((component) => component.id === 'thinkingHeader')).toBeDefined()
-    expect(components.find((component) => component.id === 'toolHeader')).toBeDefined()
-    expect(components.find((component) => component.id === 'thinkingPanel')).toBeUndefined()
-    expect(components.find((component) => component.id === 'toolPanel')).toBeUndefined()
+    expect(components.find((component) => component.id === 'processHeader')).toBeDefined()
+    expect(components.find((component) => component.id === 'processPanel')).toBeUndefined()
   })
 
-  it('根卡片显式白色，思考和工具入口是 Row + Text + 独立箭头的严格单行头部', () => {
+  it('根卡片显式白色，过程入口是 Row + Text + 独立箭头的严格单行头部', () => {
     const data = initialData(
       buildDingTalkA2UICreateMessages('s', { answer: '', reasoning: '', tools: [] }),
     )
@@ -553,52 +534,33 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       buildDingTalkA2UICreateMessages('s', { answer: '', reasoning: '', tools: [] }),
     )
     const root = components.find((component) => component.id === 'root')!
-    const thinkingHeader = components.find((component) => component.id === 'thinkingHeader')!
-    const thinkingBody = components.find((component) => component.id === 'thinkingBody')!
-    const toolHeader = components.find((component) => component.id === 'toolHeader')!
-    const toolBody = components.find((component) => component.id === 'toolBody')!
+    const processHeader = components.find((component) => component.id === 'processHeader')!
+    const processBody = components.find((component) => component.id === 'processBody')!
     expect(root).toMatchObject({ component: 'Card', backgroundColorToken: 'common_bg_color' })
     expect(root.child).toBe('rootColumn')
-    expect(data.thinking.header).toBe('✦ 思考中 · 正在分析你的问题…')
-    // 收起态只保留一个 Text：标题、首句和箭头都在 /thinking/header 里，
+    expect(data.process.header).toBe('✦ 思考中 · 正在分析你的问题…')
+    // 收起态只保留一个 Text：标题、首句和箭头都在 /process/header 里，
     // 不能再有 CollapsiblePanel 标题 + 独立预览两个节点。
-    expect(thinkingHeader).toMatchObject({
+    expect(processHeader).toMatchObject({
       component: 'Text',
-      text: { path: '/thinking/header' },
+      text: { path: '/process/header' },
       maxLine: 1,
       weight: 1,
       variant: 'body',
       onLinkClick: {
         event: {
           name: 'eab_panel_toggle',
-          context: { action: 'panel_toggle', panel: 'thinking' },
+          context: { action: 'panel_toggle', panel: 'process' },
         },
       },
     })
-    expect(thinkingHeader.textEffect).toBe('shimmer')
-    expect(thinkingBody).toMatchObject({
+    expect(processHeader.textEffect).toBe('shimmer')
+    expect(processBody).toMatchObject({
       component: 'Markdown',
-      content: { path: '/thinking/text' },
-      visible: { path: '/ui/thinkingExpanded' },
+      content: { path: '/process/text' },
+      visible: { path: '/ui/processExpanded' },
     })
-    expect(data.ui.thinkingExpanded).toBe(false)
-    expect(toolHeader).toMatchObject({
-      component: 'Text',
-      text: { path: '/tools/header' },
-      maxLine: 1,
-      onLinkClick: {
-        event: {
-          name: 'eab_panel_toggle',
-          context: { action: 'panel_toggle', panel: 'tools' },
-        },
-      },
-    })
-    expect(toolHeader.textEffect).toBeUndefined()
-    expect(toolBody).toMatchObject({
-      component: 'Markdown',
-      content: { path: '/tools/text' },
-      visible: { path: '/ui/toolsExpanded' },
-    })
+    expect(data.ui.processExpanded).toBe(false)
     expect(components.find((component) => component.id === 'answerSpinner')).toBeUndefined()
     expect(components.find((component) => component.id === 'answerRow')).toMatchObject({
       component: 'Row',
@@ -607,7 +569,7 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
     })
   })
 
-  it('工具执行中头部流光，工具结束后切回“工具”并停止', () => {
+  it('工具执行中头部流光，工具结束后切回“已思考 + N 个工具”并停止', () => {
     const running = {
       answer: '',
       reasoning: '正在查询组织架构…',
@@ -616,9 +578,9 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       toolDetails: [{ id: 'tool-1', name: 'org.search', status: 'running' as const }],
     }
     const runningComponents = componentsOf(buildDingTalkA2UICreateMessages('s-running', running))
-    const runningTool = runningComponents.find((component) => component.id === 'toolHeader')!
+    const runningTool = runningComponents.find((component) => component.id === 'processHeader')!
     expect(runningTool).toMatchObject({
-      text: { path: '/tools/header' },
+      text: { path: '/process/header' },
       textEffect: 'shimmer',
     })
 
@@ -630,15 +592,12 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       toolDetails: [{ id: 'tool-1', name: 'org.search', status: 'done' as const, durationMs: 128 }],
     }
     const messages = buildDingTalkA2UIUpdateMessages('s-running', done, false, running)
-    expect(updateValues(messages)['/thinking/header']).toBe(
-      '✦ 已思考 3.2s · 正在查询组织架构…',
+    expect(updateValues(messages)['/process/header']).toBe(
+      '✦ 已思考 3.2s · 1 个工具 · 正在查询组织架构…',
     )
-    expect(updateValues(messages)['/tools/header']).toBe('• 工具 · org.search · 128ms')
     const finalComponents = finalComponentsOf(messages)
-    const finalTool = finalComponents.find((component) => component.id === 'toolHeader')!
-    const finalThinking = finalComponents.find((component) => component.id === 'thinkingHeader')!
-    expect(finalTool.textEffect).toBeUndefined()
-    expect(finalThinking.textEffect).toBeUndefined()
+    const finalProcess = finalComponents.find((component) => component.id === 'processHeader')!
+    expect(finalProcess.textEffect).toBeUndefined()
   })
 
   it('旧模板卡显示流式预览，工具执行期间不退回“已深度思考”', () => {
@@ -1018,7 +977,8 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
 
     // 钉钉一次 update 最多接受 100 条；这里留 5 条余量。没有上一帧时 /ui 必须整份下发，
     // 否则三道题会把逐项 UI 更新推过上限，finish 失败后退回纯文本。
-    expect(messages.length).toBe(11)
+    // 思考与工具合成一块 process 面板后，数据面只剩 process/text、process/preview、process/header。
+    expect(messages.length).toBe(8)
     expect(updateValues(messages)['/ui']).toMatchObject({
       showClarify: true,
       showClarifyNav: true,
@@ -1346,10 +1306,13 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
         ),
       ).toBe(true)
       const updates = requests.filter((request) => request.url.endsWith('/v1.0/card/ai/instances/update'))
-      expect(updates).toHaveLength(2)
-      expect(updates[1]?.body.flowStatus).toBe('FINISH')
-      const messages = parsed(updates[1]?.body.a2uiMessages ?? [])
-      expect(messages.some((message) => 'updateComponents' in message)).toBe(false)
+      // 收口三段式：先用 PROCESSING 落正文与过程，再单独把 flowStatus 推到 FINISH，
+      // 否则会话列表会一直显示“正在回复中…”，看不到这一轮的回复正文。
+      expect(updates.length).toBeGreaterThanOrEqual(2)
+      expect(updates.some((request) => request.body.flowStatus === 'PROCESSING')).toBe(true)
+      expect(updates.at(-1)?.body.flowStatus).toBe('FINISH')
+      const messages = updates.flatMap((request) => parsed(request.body.a2uiMessages ?? []))
+      // 首两条字段被拒后逐项续发，正文必须已经写进 /answer，不能退回纯文本。
       expect(
         messages.find((message) => message.updateDataModel?.path === '/answer')
           ?.updateDataModel?.value,
@@ -1360,7 +1323,7 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
   })
 
 
-  it('切换思考/工具面板只更新一条展开数据，不重建组件树', async () => {
+  it('切换过程面板只更新一条展开数据，不重建组件树', async () => {
     const requests: Array<{ url: string; body: Record<string, any> }> = []
     const realFetch = globalThis.fetch
     globalThis.fetch = (async (input: any, init?: RequestInit) => {
@@ -1388,7 +1351,7 @@ describe('钉钉 A2UI 卡片可见性与底色', () => {
       expect(messages).toHaveLength(1)
       expect(messages[0]?.updateDataModel).toMatchObject({
         surfaceId: 'eab_a2ui_surface_demo',
-        path: '/ui/thinkingExpanded',
+        path: '/ui/processExpanded',
         value: true,
       })
       expect(messages.some((message) => 'updateComponents' in message)).toBe(false)
@@ -1899,9 +1862,10 @@ describe('钉钉 A2UI 多选与填空澄清', () => {
       await new Promise((resolve) => setTimeout(resolve, 400))
 
       const updates = requests.filter((request) => request.url.endsWith('/v1.0/card/ai/instances/update'))
-      expect(updateAttempts).toBe(11)
+      // 合并成 process 面板后数据面只剩 7 条字段（含 /ui、/process/*、/answer）。
+      expect(updateAttempts).toBe(7)
       expect(updates.every((request) => request.body.a2uiMessages?.length === 1)).toBe(true)
-      // 前两条被 400 拒绝的字段被跳过，后续 9 条仍应继续发出去。
+      // 前两条被 400 拒绝的字段被跳过，后续 5 条仍应继续发出去。
       expect(updates.slice(2).every((request) => request.body.a2uiMessages?.length === 1)).toBe(true)
       expect(updates.some((request) => request.body.a2uiMessages?.some((message: string) => {
         const parsedMessage = JSON.parse(message) as Record<string, any>
@@ -1923,7 +1887,7 @@ describe('钉钉 A2UI 多选与填空澄清', () => {
     }))
     const answer = created.answer as { blocks: Array<Record<string, any>> }
     expect(answer.blocks[0]?.text).toContain('内容过长')
-    expect(Buffer.byteLength(String(created.thinking.text), 'utf8')).toBeLessThan(80 * 1024)
+    expect(Buffer.byteLength(String(created.process.text), 'utf8')).toBeLessThan(80 * 1024)
     expect(Buffer.byteLength(JSON.stringify(created), 'utf8')).toBeLessThan(200 * 1024)
   })
 
@@ -2003,5 +1967,88 @@ describe('钉钉 A2UI 多选与填空澄清', () => {
         optionLabel: 'C',
       } } },
     })
+  })
+})
+
+describe('钉钉工具执行审批卡', () => {
+  it('建卡首帧就下发可点的允许/拒绝行，不用等后续更新帧', () => {
+    const messages = buildDingTalkA2UICreateMessages('s', {
+      answer: '### 工具执行审批\n\n**工具**：删除云空间文件（workspace.delete）',
+      reasoning: '',
+      tools: [],
+      thinkingDone: true,
+      clarify: {
+        sessionId: 'toolapproval:abc123',
+        question: '是否允许这次工具执行？',
+        options: [
+          { id: 'approve', label: '允许一次', description: '只放行本次参数' },
+          { id: 'reject', label: '拒绝', description: '工具不会运行' },
+        ],
+        kind: 'single',
+        allowCustom: false,
+        step: 1,
+      },
+    })
+    const components = componentsOf(messages)
+    expect(initialData(messages)?.ui?.showClarifySingle).toBe(true)
+    expect(components.find((component) => component.id === 'clarifyOptionCard0')).toMatchObject({
+      action: { event: { name: 'eab_clarify_select', context: {
+        sessionId: 'toolapproval:abc123',
+        optionId: 'approve',
+      } } },
+    })
+    expect(components.find((component) => component.id === 'clarifyOptionCard1')).toMatchObject({
+      action: { event: { name: 'eab_clarify_select', context: { optionId: 'reject' } } },
+    })
+  })
+})
+describe('钉钉工具审批卡建卡请求', () => {
+  it('createAndDeliver 的组件树里就带允许/拒绝行，回调带着审批单号', async () => {
+    const realFetch = globalThis.fetch
+    const requests: Array<{ url: string; body: any }> = []
+    globalThis.fetch = (async (input: any, init: any) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      requests.push({ url, body })
+      if (url.includes('/v1.0/oauth2/accessToken')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ accessToken: 'token-1', expireIn: 7200 }) } as Response
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ success: true }) } as Response
+    }) as typeof fetch
+    try {
+      const card = new DingTalkAICardStream('app-1', 'secret-1', 'user-1', 'robot-1')
+      const started = await card.start(
+        {
+          answer: '### 工具执行审批',
+          reasoning: '',
+          tools: [],
+          thinkingDone: true,
+          clarify: {
+            sessionId: 'toolapproval:abc123',
+            question: '是否允许这次工具执行？',
+            options: [
+              { id: 'approve', label: '允许一次', description: '' },
+              { id: 'reject', label: '拒绝', description: '' },
+            ],
+            kind: 'single',
+            allowCustom: false,
+            step: 1,
+          },
+        },
+        '工具审批：删除云空间文件',
+        { outTrackId: 'eab_a2ui_probe' },
+      )
+      expect(started).toBe(true)
+      const create = requests.find((request) => request.url.endsWith('/v1.0/card/ai/instances/createAndDeliver'))
+      const components = JSON.parse(create!.body.a2uiMessages[2]).updateComponents.components as Array<Record<string, any>>
+      const ids = components.map((component) => component.id)
+      expect(ids).toContain('clarifyOptionCard0')
+      expect(ids).toContain('clarifyOptionCard1')
+      expect(components.find((component) => component.id === 'clarifyOptionCard1')).toMatchObject({
+        action: { event: { name: 'eab_clarify_select', context: { sessionId: 'toolapproval:abc123', optionId: 'reject' } } },
+      })
+    } finally {
+      globalThis.fetch = realFetch
+    }
   })
 })

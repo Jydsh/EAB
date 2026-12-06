@@ -2323,6 +2323,55 @@ async function captureDesktopScreenshot(options = {}) {
   }
 }
 
+// 独立桌面（P2）的画面由 helper 用 PrintWindow 从隐藏桌面窗口截，不是桌面捕获。
+// 这里把 helper 的扁平回包翻译成和 captureDesktopScreenshot 一样的形状，
+// 好让 rememberComputerCapture / mapComputerPoint 继续把「截图坐标」还原成屏幕坐标。
+function isolatedCapture(raw) {
+  const width = Math.max(1, Number(raw.displayWidth) || Number(raw.screenshotWidth) || 1)
+  const height = Math.max(1, Number(raw.displayHeight) || Number(raw.screenshotHeight) || 1)
+  const originX = Number(raw.originX) || 0
+  const originY = Number(raw.originY) || 0
+  return {
+    ok: true,
+    isolated: true,
+    desktop: 'isolated',
+    windowId: raw.windowId ?? null,
+    title: raw.title || '',
+    screenshotBase64: raw.screenshotBase64,
+    screenshotMime: raw.screenshotMime || 'image/png',
+    screenshotWidth: Number(raw.screenshotWidth) || width,
+    screenshotHeight: Number(raw.screenshotHeight) || height,
+    physicalWidth: width,
+    physicalHeight: height,
+    display: { id: 'isolated', scaleFactor: 1, width, height },
+    displays: [{ id: 'isolated', primary: false, scaleFactor: 1, x: originX, y: originY, width, height }],
+  }
+}
+
+// 同一个 action 有两套画面来源：默认桌面用 Electron desktopCapturer，
+// 独立桌面必须走 helper（隐藏桌面不在屏幕捕获范围内）。
+async function captureComputerShot(args, sessionId) {
+  if (String(args?.desktop || '').trim() !== 'isolated') {
+    return captureDesktopScreenshot({ displayId: args?.displayId, maxDimension: args?.maxDimension })
+  }
+  const raw = await runComputerHelper({
+    action: 'screenshot',
+    sessionId,
+    desktop: 'isolated',
+    desktopName: args?.desktopName,
+    windowId: args?.windowId,
+    window: args?.window,
+    maxDimension: args?.maxDimension,
+  }, 30_000)
+  if (!raw?.ok) {
+    const message = String(raw?.error || '独立桌面截图失败')
+    const error = new Error(message)
+    error.computerStatus = 'internal'
+    throw error
+  }
+  return isolatedCapture(raw)
+}
+
 // 截屏返回的是缩放后的图像像素；PowerShell 的 SetCursorPos 在 DPI 虚拟化下按 DIP 工作。
 // 记住最近一次截图的换算比例，把模型给出的截图坐标还原成 DIP 再操作鼠标。
 let lastComputerCapture = null
@@ -2358,11 +2407,14 @@ let computerActionTrace = createComputerActionTrace()
 
 function computerActionNeedsConfirmation(action, args) {
   if (action === 'launch') return true
+  // 独立桌面里起应用的风险和前台 launch 一样：都要用户点头，只是不占他的桌面
+  if (action === 'virtualLaunch') return true
+  if (action === 'virtualCreate') return Boolean(String(args.target || '').trim())
   return action === 'window' && String(args.state || '') === 'close'
 }
 
 async function confirmComputerAction(action, args) {
-  const isLaunch = action === 'launch'
+  const isLaunch = action === 'launch' || action === 'virtualLaunch' || action === 'virtualCreate'
   const target = String(args.target || '').slice(0, 300)
   const windowRef = String(args.window || args.windowId || args.pid || '').slice(0, 120)
   const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined
@@ -2471,7 +2523,7 @@ async function executeComputerBridgeJob(job) {
   let fingerprint = null
   try {
     if (action === 'screenshot') {
-      outcome = await captureDesktopScreenshot({ displayId: args.displayId, maxDimension: args.maxDimension })
+      outcome = await captureComputerShot(args, sessionId)
       rememberComputerCapture(sessionId, outcome)
     } else {
       if (state.confirmSensitive && computerActionNeedsConfirmation(action, args)) {
@@ -2544,7 +2596,7 @@ async function executeComputerBridgeJob(job) {
       }
       if (outcome?.ok === true && args.observe === true) {
         await new Promise((resolve) => setTimeout(resolve, 260))
-        const observation = await captureDesktopScreenshot({ displayId: args.displayId, maxDimension: args.maxDimension })
+        const observation = await captureComputerShot(args, sessionId)
         rememberComputerCapture(sessionId, observation)
         outcome = {
           ...outcome,

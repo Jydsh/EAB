@@ -421,7 +421,7 @@ async function createContext(
       await assertPublicHttpUrl(url, {
         allowPrivateNetwork: options.allowPrivateNetwork,
         privateNetworkHosts: options.privateNetworkHosts,
-        allowedPorts: options.allowedPorts,
+        allowedPorts: options.allowedPorts, allowLocalPreview: true,
       })
       await route.continue()
     } catch {
@@ -496,7 +496,7 @@ async function assertPageUrl(page: import('playwright-core').Page, options: Brow
     await assertPublicHttpUrl(url, {
       allowPrivateNetwork: options.allowPrivateNetwork,
       privateNetworkHosts: options.privateNetworkHosts,
-      allowedPorts: options.allowedPorts,
+      allowedPorts: options.allowedPorts, allowLocalPreview: true,
     })
   } catch (err) {
     await page.close().catch(() => undefined)
@@ -1049,7 +1049,7 @@ export async function openBrowserPageFast(
   const validated = await assertPublicHttpUrl(rawUrl, {
     allowPrivateNetwork: options.allowPrivateNetwork,
     privateNetworkHosts: options.privateNetworkHosts,
-    allowedPorts: options.allowedPorts,
+    allowedPorts: options.allowedPorts, allowLocalPreview: true,
   })
   const state = await createBrowserPageState(options.ownerKey, options)
   touchPage(state)
@@ -1088,7 +1088,7 @@ export async function navigateBrowserPageFast(
     const validated = await assertPublicHttpUrl(raw, {
       allowPrivateNetwork: options.allowPrivateNetwork,
       privateNetworkHosts: options.privateNetworkHosts,
-      allowedPorts: options.allowedPorts,
+      allowedPorts: options.allowedPorts, allowLocalPreview: true,
     })
     targetUrl = validated.href
   }
@@ -1133,7 +1133,7 @@ export async function executeBrowserAction(
     const validated = await assertPublicHttpUrl(rawUrl, {
       allowPrivateNetwork: options.allowPrivateNetwork,
       privateNetworkHosts: options.privateNetworkHosts,
-      allowedPorts: options.allowedPorts,
+      allowedPorts: options.allowedPorts, allowLocalPreview: true,
     })
     const state = await createBrowserPageState(options.ownerKey, options)
     const page = state.page
@@ -1228,7 +1228,7 @@ export async function executeBrowserAction(
     const validated = await assertPublicHttpUrl(rawUrl, {
       allowPrivateNetwork: options.allowPrivateNetwork,
       privateNetworkHosts: options.privateNetworkHosts,
-      allowedPorts: options.allowedPorts,
+      allowedPorts: options.allowedPorts, allowLocalPreview: true,
     })
     try {
       return await withPageResult(action, state, async () => {

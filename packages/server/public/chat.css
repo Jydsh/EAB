@@ -1915,54 +1915,6 @@ body.is-image-lightbox-open {
   display: none;
 }
 
-.message-edit-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 2px 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--brand-soft);
-  color: var(--ink-2);
-  font-size: 12px;
-  line-height: 1.4;
-}
-
-.message-edit-bar[hidden] {
-  display: none;
-}
-
-.message-edit-dot {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  background: var(--brand, #0f7a5a);
-}
-
-#message-edit-text {
-  flex: 1;
-  min-width: 0;
-}
-
-.message-edit-cancel {
-  flex: 0 0 auto;
-  border: 1px solid var(--line-strong);
-  border-radius: 7px;
-  background: transparent;
-  color: var(--ink-2);
-  font-size: 12px;
-  line-height: 1;
-  padding: 6px 9px;
-  cursor: pointer;
-}
-
-.message-edit-cancel:hover {
-  border-color: var(--brand, #0f7a5a);
-  color: var(--brand, #0f7a5a);
-}
-
 .queue-dot {
   width: 6px;
   height: 6px;
@@ -2455,6 +2407,9 @@ body.is-image-lightbox-open {
 .runtime-option.is-active { background: transparent; }
 .runtime-option:disabled { cursor: default; opacity: 1; }
 .runtime-option:disabled:hover { background: transparent; }
+.runtime-option.is-locked { color: var(--muted); }
+.runtime-option.is-locked .runtime-option-icon,
+.runtime-option.is-locked .runtime-option-check { opacity: 0.45; }
 .runtime-menu-empty {
   display: grid;
   gap: 3px;
@@ -7118,6 +7073,17 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   animation: tool-pulse 1s ease-in-out infinite;
 }
 
+/* 完成态：点不再呼吸，颜色转灰；没有思考/工具记录的回合用它兜住一行状态。 */
+.ai-status.is-done .ai-status-dot {
+  animation: none;
+  background: #b6c0bb;
+  box-shadow: none;
+}
+
+.ai-status.is-done {
+  color: #8a9691;
+}
+
 .ai-waiting {
   display: flex;
   align-items: center;
@@ -7150,86 +7116,29 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   margin: 0 0 9px;
 }
 
+/* 审批卡：与 ask_user 同一外观（问题 + 胶囊选项），不再单独画一套卡片。 */
 .approval-card {
-  display: grid;
-  gap: 8px;
-  padding: 12px 14px;
-  border: 1px solid #f0d6a8;
-  border-radius: 12px;
-  background: #fffaf0;
+  display: block;
+  max-width: 660px;
 }
 
-.approval-card.is-decided {
-  border-color: #d8e3dd;
-  background: #f7faf8;
+.approval-card.is-decided .clarify-chat-chip {
+  opacity: .55;
 }
 
-.approval-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: #3d3428;
+.approval-card.is-decided .clarify-chat-chip.is-picked {
+  opacity: 1;
 }
 
-.approval-badge {
-  flex: 0 0 auto;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: #f5e1bc;
-  color: #8a5a12;
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.approval-args {
-  padding: 7px 9px;
-  border-radius: 8px;
-  background: #fff;
-  color: #62594e;
-  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.approval-note,
-.approval-state {
-  color: #7a6a52;
-  font-size: 12px;
-  line-height: 1.55;
+/* 作者样式里的 display:flex 会压过 [hidden] 的 UA 规则，这里显式兜住。 */
+.approval-actions[hidden] {
+  display: none;
 }
 
 .approval-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
-}
-
-.approval-actions button {
-  min-height: 30px;
-  padding: 0 13px;
-  border-radius: 8px;
-  border: 1px solid #d9c9ac;
-  background: #fff;
-  color: #584834;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.approval-actions .approval-allow {
-  border-color: #2e7d5b;
-  background: #2e7d5b;
-  color: #fff;
-}
-
-.approval-actions button:disabled {
-  opacity: .55;
-  cursor: default;
-}
-
-.approval-feedback {
-  color: #8a5a12;
-  font-size: 12px;
 }
 
 .ai-turn .clarify-slot {
@@ -7385,6 +7294,41 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   display: grid;
   gap: 2px;
   margin-top: 10px;
+}
+
+/* 短选项（考试题 A/B/C/D 这类）铺满整行会留下大片空白，按列数并排。 */
+.clarify-guide-list.is-compact {
+  gap: 6px;
+}
+
+.clarify-guide-list.is-compact.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.clarify-guide-list.is-compact.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.clarify-guide-list.is-compact .clarify-guide-option {
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-color: #eef1f4;
+}
+
+.clarify-guide-list.is-compact .clarify-guide-badge {
+  width: 22px;
+  height: 22px;
+  margin-top: 0;
+  font-size: 11px;
+}
+
+.clarify-guide-list.is-compact .clarify-guide-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .clarify-guide .clarify-auto {
@@ -13752,6 +13696,127 @@ body:has(#clarify-dock.is-open) .run-clarify-jump {
   transform: translateY(0) scale(0.98);
 }
 
+/* 编辑已发送消息：不是把原文搬到下面输入框，而是在这条消息原来的位置就地改成
+   灰底大圆角块，块内多行原文直接改，块下方右侧只剩「取消 / 发送」。
+   对标豆包：编辑区不参与消息气泡的蓝底样式，也不显示消息操作图标。 */
+.msg.is-editing .msg-body {
+  width: min(88%, 760px);
+  max-width: 88%;
+}
+
+.msg.me.is-editing .msg-body {
+  align-items: stretch;
+}
+
+/* 编辑态不挂头像与名字：豆包那边就只是一块可编辑区域加两个按钮。 */
+.msg.is-editing .who-me {
+  display: none;
+}
+
+/* 原文气泡让位给编辑块，避免同一段文字在页面上出现两遍。 */
+.msg.is-editing .msg-body > .bubble {
+  display: none;
+}
+
+/* 原消息带的附件卡还留在编辑块上方，保持右对齐的一串，不跟着编辑块拉满。 */
+.msg.is-editing .bubble-files {
+  align-self: flex-end;
+}
+
+.msg.is-editing .msg-footer {
+  visibility: hidden;
+  min-height: 0;
+  margin-top: 0;
+}
+
+.msg-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+
+.msg-edit-box {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--surface-2, #f5f6f7);
+}
+
+.msg-edit-input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 24px;
+  resize: none;
+  overflow-y: hidden;
+  outline: none;
+}
+
+.msg-edit-input::placeholder {
+  color: var(--muted);
+}
+
+.msg-edit-input:focus {
+  outline: none;
+}
+
+.msg-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.msg-edit-btn {
+  box-sizing: border-box;
+  height: 34px;
+  padding: 0 18px;
+  border: 1px solid var(--line, #e2e5e7);
+  border-radius: 8px;
+  background: var(--surface, #fff);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 32px;
+  cursor: pointer;
+  transition: background 140ms var(--eab-ease, ease), border-color 140ms var(--eab-ease, ease), transform 140ms var(--eab-ease, ease);
+}
+
+.msg-edit-btn:hover {
+  background: var(--surface-2, #f2f4f5);
+}
+
+.msg-edit-btn:active {
+  transform: scale(0.98);
+}
+
+.msg-edit-btn.is-primary {
+  border-color: transparent;
+  background: #4d6bfe;
+  color: #fff;
+  box-shadow: 0 4px 12px rgba(77, 107, 254, 0.24);
+}
+
+.msg-edit-btn.is-primary:hover {
+  background: #4262f5;
+}
+
+.msg-edit-btn[disabled] {
+  opacity: 0.5;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
 .space-chip {
   transition: background 160ms var(--eab-ease), color 160ms var(--eab-ease);
 }
@@ -15455,6 +15520,73 @@ body.is-file-preview-fullscreen .file-pane {
 .cloud-row-tail.is-open {
   font-size: 11.5px;
   opacity: .8;
+}
+
+/* 回收区：顶部只有「多少个文件 · 多大」和清空，行内只留一个还原按钮 */
+.cloud-recycle-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 2px 10px;
+}
+
+.cloud-recycle-summary {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.cloud-recycle-head .btn.is-danger {
+  color: var(--danger, #b42318);
+  border-color: rgba(180, 35, 24, .2);
+}
+
+.cloud-recycle-head .btn.is-danger:hover {
+  background: rgba(180, 35, 24, .07);
+  border-color: rgba(180, 35, 24, .34);
+}
+
+.cloud-row.is-recycle {
+  cursor: default;
+}
+
+.cloud-row.is-recycle:hover,
+.cloud-row.is-recycle:active {
+  border-color: var(--line);
+  background: var(--surface-2);
+  transform: none;
+}
+
+.cloud-row.is-recycle .cloud-row-name {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.cloud-row.is-recycle .cloud-row-icon {
+  color: #a3aaa7;
+}
+
+.cloud-row-action {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: border-color .16s ease, color .16s ease, background-color .16s ease;
+}
+
+.cloud-row-action:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.cloud-crumb-current {
+  color: var(--text);
+  font-weight: 600;
 }
 
 .cloud-pane-state {
@@ -19472,6 +19604,11 @@ body.is-resizing-team-list .team-list-resizer {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+}
+
+/* 作者样式里的 display:inline-flex 会压过 [hidden] 的 UA 规则，这里显式兜住。 */
+.voice-mode-trigger[hidden] {
+  display: none;
 }
 
 .voice-mode-trigger svg {
@@ -34245,8 +34382,8 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   box-shadow: none;
 }
 .project-child-row.is-active {
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, .05), 0 4px 12px rgba(15, 23, 42, .035);
+  background: #e8ecef;
+  box-shadow: none;
 }
 .project-child {
   min-height: 34px;
@@ -34257,7 +34394,7 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   font-size: 13px;
   font-weight: 400;
 }
-.project-child.is-active { color: #171b1f; font-weight: 500; }
+.project-child.is-active { color: #14181c; font-weight: 500; }
 .project-child:hover,
 .project-child:focus-visible { background: transparent; }
 .project-child-icon {
@@ -34277,11 +34414,13 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   background: #f0f2f4;
   box-shadow: none;
 }
+/* 选中态要和白底区分开：侧栏本身是 #f7f8f9，用一档更深的灰填充，
+   层级顺序为 默认透明 → 悬停 #f0f2f4 → 选中 #e8ecef，悬停不会盖过选中。 */
 .side-session.active {
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, .05), 0 4px 12px rgba(15, 23, 42, .035);
+  background: #e8ecef;
+  box-shadow: none;
 }
-.side-session.active { color: #171b1f; font-weight: 500; }
+.side-session.active { color: #14181c; font-weight: 500; }
 .side-session-main {
   min-height: 34px;
   padding: 6px 28px 6px 8px;
@@ -35943,11 +36082,11 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
 
 .side-session { --session-tail-bg: transparent; }
 .side-session:hover { --session-tail-bg: #eff1f3; }
-.side-session.active { --session-tail-bg: #fff; }
+.side-session.active { --session-tail-bg: #e8ecef; }
 
 .project-child-row { --session-tail-bg: transparent; }
 .project-child-row:hover { --session-tail-bg: #f0f2f4; }
-.project-child-row.is-active { --session-tail-bg: #fff; }
+.project-child-row.is-active { --session-tail-bg: #e8ecef; }
 
 [data-theme='dark'] .side-session { --session-tail-bg: transparent; }
 [data-theme='dark'] .side-session:hover { --session-tail-bg: #1e252a; }
@@ -36323,6 +36462,17 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   color: #61666b;
 }
 
+/* 没有可展开过程时，任务头只是一行状态（div 而非 button），不该有手型或悬停变色。 */
+.run-head.is-static,
+.run-head.is-static:hover {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  background: none;
+  cursor: default;
+  color: #81858c;
+}
+
 .run-state,
 .run-duration-value,
 .run-meter-prefix,
@@ -36563,9 +36713,9 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   font-size: 11px;
 }
 
-/* 最终正文和过程之间留出更明确的一口气。 */
+/* 正文和过程之间的间距由下方收起态规则统一收口。 */
 .ai-turn .process-stack + .answer-block {
-  margin-top: 14px;
+  margin-top: 10px;
 }
 
 .ai-turn .answer-text {
@@ -36687,9 +36837,33 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   line-height: 22px;
 }
 
-/* 最终正文和过程之间留出更明确的一口气。 */
-.ai-turn .process-stack + .answer-block {
-  margin-top: 16px;
+/* 收起态任务头只是一条分隔线，和正文之间收成一口短气，不再叠四层留白
+   （头部下边距 2 + 面板下边距 0 + 回合 flex gap 10 + 正文上边距 4 = 16px）。 */
+.ai-turn .process-stack .run-panel.is-collapsed:not(.is-active) {
+  margin-bottom: 0;
+}
+
+.ai-turn .run-panel.is-collapsed:not(.is-active) .run-head {
+  margin-bottom: 2px;
+}
+
+.ai-turn .process-stack + .answer-block.answer-block {
+  margin-top: 4px;
+}
+
+/* 只有一行「已完成 · 用时」的任务头（本轮没有思考也没有工具）：它就是一条状态线，
+   不是可展开的任务卡，别给手指光标、也别在悬停时变色。 */
+.run-panel.is-head-only .run-head {
+  cursor: default;
+  background: none;
+}
+
+.run-panel.is-head-only .run-head:hover {
+  color: inherit;
+}
+
+.run-panel.is-head-only .run-rule {
+  display: none;
 }
 
 .ai-turn .answer-text {
@@ -38337,4 +38511,98 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
 .takeover-pop-empty {
   padding: 6px 0;
   color: var(--muted, #6b7b78);
+}
+
+/* 侧边栏文字加深：浅灰底 #f7f8f9 上，原来的 #41474d 导航项和 #92979d 分组标题
+   在 13.5px / 11px 小字下看着发虚。统一压到更实的深灰，同时保留
+   “分组标题 < 导航项 < 会话标题 < 当前项”的层级，不整体拉成一个色。
+   只作用于浅色主题：深色主题有自己的浅字规则，不能被这里的深灰盖掉。 */
+[data-theme='light'] .chat-side .side-nav-item {
+  color: #1f2429;
+}
+
+[data-theme='light'] .chat-side .side-nav-icon {
+  color: #4a5158;
+}
+
+[data-theme='light'] .chat-side .side-nav-chevron {
+  color: #8a9096;
+}
+
+[data-theme='light'] .chat-side .side-section-title {
+  color: #5c636a;
+}
+
+[data-theme='light'] .chat-side .side-session {
+  color: #24292e;
+}
+
+[data-theme='light'] .chat-side .side-session-title {
+  color: #14181c;
+}
+
+[data-theme='light'] .chat-side .who-name {
+  color: #333a42;
+}
+
+[data-theme='light'] .chat-side .side-user-meta .muted {
+  color: #666d74;
+}
+
+/* 侧边栏用户区的职位行有 #side-user 这一层 id 规则，特异性更高，必须同权重覆盖。 */
+[data-theme='light'] #side-user .side-user-meta .muted {
+  color: #666d74;
+}
+
+/* 侧边栏里其余 10～13px 的小字（职位、项目名、项目下的会话、空状态、更多按钮）同步压深一档。 */
+[data-theme='light'] .chat-side .muted {
+  color: #666d74;
+}
+
+[data-theme='light'] .chat-side .project-row-main .project-row-copy strong {
+  color: #262c32;
+}
+
+[data-theme='light'] .chat-side .project-child-name {
+  color: #2c3238;
+}
+
+[data-theme='light'] .chat-side .project-more {
+  color: #7d848b;
+}
+
+[data-theme='light'] .chat-side .project-empty {
+  color: #6d747b;
+}
+
+/* 选中项要比未选中更"实"：底色加深一档之外，文字再压深、标题加重，
+   这样扫一眼就能看到当前停在哪条对话上。选择器带上 .chat-side 与主题前缀，
+   为了压过上面那几条只按主题固定字色的规则。 */
+[data-theme='light'] .chat-side .side-session.active {
+  background: #e8ecef;
+  color: #101418;
+}
+
+[data-theme='light'] .chat-side .side-session.active .side-session-title {
+  color: #0d1013;
+  font-weight: 500;
+}
+
+[data-theme='light'] .chat-side .side-session.active .side-session-icon {
+  background: #dde3e8;
+  color: #4a6479;
+}
+
+[data-theme='light'] .chat-side .project-child-row.is-active {
+  background: #e8ecef;
+}
+
+[data-theme='light'] .chat-side .project-child.is-active .project-child-name {
+  color: #0d1013;
+  font-weight: 500;
+}
+
+[data-theme='light'] .chat-side .project-child.is-active .project-child-icon {
+  background: #dde3e8;
+  color: #4a6479;
 }

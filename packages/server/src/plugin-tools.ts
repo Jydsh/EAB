@@ -399,9 +399,11 @@ export function pluginToolSpecsFor(
  *
  * 插件往往是业务数据入口，工具名不一定包含用户的业务词；因此只要问题落在
  * 业务域，就不做逐工具相关性裁剪，避免“查工区/班次”找不到插件工具。
+ * 值班/上班/当班这类口语词也要算业务域：用户问“今天有哪些人上班”时，
+ * 裁剪一旦漏掉排班类插件，模型就只能硬说“没这个接口”。
  */
 const PLUGIN_BROAD_INTENT =
-  /(工单|台账|报表|记录|数据|名单|成员|通讯录|邮件|日程|安排|会议|提醒|待办|任务|项目|合同|订单|库存|设备|故障|检查|整治|审批|打卡|考勤|客户|供应商|发票|报销|预算|资产|车辆|班次|工区|组织|部门|员工|文档|文件|表格|excel|word|pdf|ppt|插件|工具|安装|调用|发送|消息|群)/i
+  /(工单|台账|报表|记录|数据|名单|成员|通讯录|邮件|日程|安排|会议|提醒|待办|任务|项目|合同|订单|库存|设备|故障|检查|整治|审批|打卡|考勤|上班|当班|值班|值守|出勤|排班|班次|交接班|工区|组织|部门|员工|客户|供应商|发票|报销|预算|资产|车辆|文档|文件|表格|excel|word|pdf|ppt|插件|工具|安装|调用|发送|消息|群)/i
 
 /**
  * 按当前问题裁剪插件工具 schema。
@@ -600,7 +602,8 @@ export async function executePluginTool(
 const MAX_PLUGIN_PROMPT_CHARS = 3_000
 const MAX_PLUGIN_PROMPT_ITEM_CHARS = 800
 
-function promptRelevance(text: string, query: string): number {
+/** 词面相关度：中文按二字滑窗、英文按空格分词，两者都只做加权命中，不做语义匹配。 */
+export function promptRelevance(text: string, query: string): number {
   const q = query.toLowerCase().trim()
   if (!q) return 1
   const t = text.toLowerCase()

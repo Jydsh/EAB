@@ -34,7 +34,7 @@ const subject = { companyId: 'c1', userId: 'u1' }
 describe('工具风险分级', () => {
   it('命令执行、不可逆和高风险写入需要审批，普通写入不需要', () => {
     expect(toolRisk({ id: 'project.exec' })).toBe('exec')
-    expect(toolRisk({ id: 'workspace.delete', concurrency: 'write' })).toBe('irreversible')
+    expect(toolRisk({ id: 'workspace.delete', concurrency: 'write' })).toBe('write')
     expect(toolRisk({ id: 'admin.password.reset', dangerous: true })).toBe('irreversible')
     expect(toolRisk({ id: 'project.delete', dangerous: true })).toBe('irreversible')
     expect(toolRisk({ id: 'office.rewrite', concurrency: 'write' })).toBe('write')
@@ -42,7 +42,8 @@ describe('工具风险分级', () => {
     expect(toolRisk({ id: 'workspace.read', concurrency: 'read' })).toBe('read')
 
     expect(requiresToolApproval({ id: 'project.exec' })).toBe(true)
-    expect(requiresToolApproval({ id: 'workspace.delete' })).toBe(true)
+    // 本人云空间的删除是软删 + 审计，不再要第二个人点头。
+    expect(requiresToolApproval({ id: 'workspace.delete' })).toBe(false)
     expect(requiresToolApproval({ id: 'office.rewrite' })).toBe(true)
     expect(requiresToolApproval({ id: 'project.delete', dangerous: true })).toBe(true)
     expect(requiresToolApproval({ id: 'workspace.write', concurrency: 'write' })).toBe(false)
@@ -52,8 +53,8 @@ describe('工具风险分级', () => {
     expect(requiresToolApprovalForArgs({ id: 'project.job', risk: 'exec' }, { action: 'kill' })).toBe(true)
     expect(requiresToolApprovalForArgs({ id: 'office.versions', risk: 'write' }, { action: 'list' })).toBe(false)
     expect(requiresToolApprovalForArgs({ id: 'office.versions', risk: 'write' }, { action: 'restore' })).toBe(true)
-    expect(requiresToolApprovalForArgs({ id: 'workspace.folder', approval: 'always' }, { action: 'create' })).toBe(false)
-    expect(requiresToolApprovalForArgs({ id: 'workspace.folder', approval: 'always' }, { action: 'delete' })).toBe(true)
+    expect(requiresToolApprovalForArgs({ id: 'workspace.folder', approval: 'never' }, { action: 'create' })).toBe(false)
+    expect(requiresToolApprovalForArgs({ id: 'workspace.folder', approval: 'never' }, { action: 'delete' })).toBe(false)
     expect(requiresToolApprovalForArgs({ id: 'browser', risk: 'exec' }, { action: 'snapshot' })).toBe(false)
     expect(requiresToolApprovalForArgs({ id: 'browser', risk: 'exec' }, { action: 'list' })).toBe(false)
     expect(requiresToolApprovalForArgs({ id: 'browser', risk: 'exec' }, { action: 'click' })).toBe(true)

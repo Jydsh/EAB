@@ -6,7 +6,7 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { Scope } from '@eab/domain'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { notifyToolApprovalPending } from '../src/tool-approval-dingtalk.js'
+import { notifyToolApprovalPending, syncToolApprovalToDingTalk } from '../src/tool-approval-dingtalk.js'
 import type { ToolApprovalRequest } from '../src/tool-approval.js'
 
 const dirs: string[] = []
@@ -122,5 +122,88 @@ describe('钉钉工具审批卡投递', () => {
     expect(sent).toBe(true)
     const create = calls.find((call) => call.url.includes('/v1.0/card/ai/instances/createAndDeliver'))
     expect(create?.body.openSpaceId).toBe('dtv1.card//im_robot.staff_admin')
+  })
+})
+
+describe('审批就地长在回复卡里', () => {
+  it('申请人有审批权时不再另发审批卡，结论只交给这一轮自己收口', async () => {
+    process.env.EAB_TEST_DING_SECRET = 'secret_test'
+    const { db, deps } = makeDeps()
+    const calls = mockDingTalkCard()
+    const settled: string[] = []
+    const now = Date.now()
+    db.prepare(
+      `INSERT INTO approvals (id, company_id, requester_user_id, action, resource_type, resource_id, payload_json, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('ap-inline', 'c1', 'u-admin', 'tool:project.exec', 'tool', 'sha', '{}', 'pending', now + 300_000, now)
+
+    const sent = await notifyToolApprovalPending(
+      deps,
+      actor('u-admin', ['approval:decide']),
+      { ...request(), approvalId: 'ap-inline' },
+      {
+        show: () => ({ outTrackId: 'eab_a2ui_turncard', settle: (mode) => settled.push(mode) }),
+      },
+    )
+
+    expect(sent).toBe(true)
+    // 关键：一条审批不再产生一张新卡。
+    expect(calls.some((call) => call.url.includes('/v1.0/card/ai/instances/createAndDeliver'))).toBe(false)
+
+    // 投递位置仍要记下来，网页端点了之后才知道回来折哪一行。
+    const payload = JSON.parse(
+      (db.prepare('SELECT payload_json FROM approvals WHERE id = ?').get('ap-inline') as { payload_json: string }).payload_json,
+    )
+    expect(payload.dingtalkCards[0].outTrackId).toBe('eab_a2ui_turncard')
+
+    // 跨端同步不能对这张对话卡走 completeClarify（会把正在跑的回复卡锁成终态）。
+    expect(await syncToolApprovalToDingTalk(deps, 'c1', 'ap-inline', 'approved')).toBe(true)
+    expect(settled).toEqual(['approved'])
+    expect(calls.some((call) => call.url.includes('/v1.0/card/ai/instances/update'))).toBe(false)
+  })
+})
+
+describe('审批结论跨端同步', () => {
+  function insertApproval(db: ReturnType<typeof makeDeps>['db'], id: string) {
+    const now = Date.now()
+    db.prepare(
+      `INSERT INTO approvals (id, company_id, requester_user_id, action, resource_type, resource_id, payload_json, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(id, 'c1', 'u-req', 'tool:project.exec', 'tool', 'sha', '{}', 'pending', now + 300_000, now)
+  }
+
+  it('钉钉卡投递位置会记进审批单，网页端点允许后回写同一张卡', async () => {
+    process.env.EAB_TEST_DING_SECRET = 'secret_test'
+    const { db, deps } = makeDeps()
+    const calls = mockDingTalkCard()
+    insertApproval(db, 'ap-1')
+
+    expect(await notifyToolApprovalPending(deps, actor('u-admin', ['approval:decide']), request())).toBe(true)
+    const payload = JSON.parse(
+      (db.prepare('SELECT payload_json FROM approvals WHERE id = ?').get('ap-1') as { payload_json: string }).payload_json,
+    )
+    expect(payload.dingtalkCards).toHaveLength(1)
+    const outTrackId = payload.dingtalkCards[0].outTrackId
+    expect(payload.dingtalkCards[0].externalId).toBe('staff_admin')
+
+    // 网页端 / 控制台点了允许：审批单先落结论，再把钉钉那张卡收口。
+    db.prepare('UPDATE approvals SET status = ?, decided_by = ?, decided_at = ? WHERE id = ?')
+      .run('approved', 'u-admin', Date.now(), 'ap-1')
+    calls.length = 0
+
+    expect(await syncToolApprovalToDingTalk(deps, 'c1', 'ap-1', 'approved')).toBe(true)
+    const update = calls.find((call) => call.url.includes('/v1.0/card/ai/instances/update'))
+    expect(update?.body.outTrackId).toBe(outTrackId)
+    expect(JSON.stringify(update?.body)).toContain('已允许一次执行')
+  })
+
+  it('钉钉里已经点过的单，网页端再同步不会重复报成功', async () => {
+    process.env.EAB_TEST_DING_SECRET = 'secret_test'
+    const { db, deps } = makeDeps()
+    mockDingTalkCard()
+    insertApproval(db, 'ap-2')
+
+    // 没有投递记录（例如审批人根本没绑钉钉）：同步直接返回 false，交给单卡兜底。
+    expect(await syncToolApprovalToDingTalk(deps, 'c1', 'ap-2', 'rejected')).toBe(false)
   })
 })

@@ -36,7 +36,7 @@ describe('自动选模', () => {
     expect(chooseAutoChatModel(toolModels, stats)?.id).toBe('tool_fast')
   })
 
-  it('有实测速度时，速度优先于工具能力；没有速度样本才回到工具优先', () => {
+  it('只在支持工具的模型里按速度选；没有 tool 能力的模型不参与', () => {
     const stats = new Map([
       ['model_fast', {
         modelId: 'model_fast', modelName: '快速模型', samples: 2,
@@ -47,7 +47,9 @@ describe('自动选模', () => {
         ttftMs: 6000, tokensPerSecond: 10, estimatedReplyMs: 31_600, measuredAt: Date.now(),
       }],
     ])
-    expect(chooseAutoChatModel(models, stats)?.id).toBe('model_fast')
+    // model_fast 虽然快得多，但它只有 fast 能力、无法调用工具：
+    // 选进业务会话就会变成“不调接口直接编”，所以候选池先按 tool 能力收窄。
+    expect(chooseAutoChatModel(models, stats)?.id).toBe('model_code')
     expect(chooseAutoChatModel(models)?.id).toBe('model_code')
   })
 

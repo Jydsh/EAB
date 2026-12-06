@@ -18,7 +18,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpat
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { basename, dirname, join, relative } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Readable, Writable } from 'node:stream'
 import { finished } from 'node:stream/promises'
@@ -2595,6 +2595,21 @@ function cleanupSandboxStates(previousKeys: ReadonlySet<string>): void {
  * 不能再假设同一个 id 的所有实例都看到同一份物理目录。
  */
 /**
+ * 沙箱 spec 传进来的是「实例根」，而 host 启动会按 scope 再拼一次 `<base>/scopes/users/...`。
+ * 个人实例必须先退回基座，否则会被拼成 `<实例根>/scopes/users/<c>/<u>`：插件读写的
+ * 是另一份陈旧配置副本，页面上新增的接口永远注册不成工具。
+ * 形状对不上时保持原值，避免影响别的调用方。
+ */
+function dshHomeBaseForScope(dataRoot: string, companyId: string, scope: PluginScope): string {
+  const root = resolve(dataRoot)
+  if (scope.kind !== 'user') return root
+  let base = root
+  for (let depth = 0; depth < 4; depth += 1) base = dirname(base)
+  const rebuilt = resolve(pluginDataRoot({ dbPath: '', dshHomeDir: base }, companyId, scope))
+  return rebuilt === root ? base : root
+}
+
+/**
  * 子进程 runner 专用：在独立进程里只启动一个插件实例，不复用主进程全局实例表。
  * 返回的 instance 只在当前子进程里有效；父进程拿到的是工具结果，不共享 fiber。
  */
@@ -2609,11 +2624,18 @@ export async function startPluginHostForSandbox(input: {
   loadedDb = input.db
   loadedOptions = {
     dbPath: input.dbPath,
-    dshHomeDir: input.dataRoot,
+    dshHomeDir: dshHomeBaseForScope(input.dataRoot, input.companyId, input.scope),
     companyId: input.companyId,
   }
   prepareDshImCompat(input.db, loadedOptions)
   const instance = createHostInstance(input.record, loadedOptions, input.companyId, input.scope)
+  // 自检：沙箱实例的数据根必须与 spec 一致，否则插件会读写到错位目录（工具注册不上）。
+  if (resolve(instance.dataRoot) !== resolve(input.dataRoot)) {
+    const message =
+      `插件沙箱数据根错位：期望 ${resolve(input.dataRoot)}，实际 ${resolve(instance.dataRoot)}（${instance.instanceKey}）`
+    instance.logs.push(`[${new Date().toISOString()}] warn sandbox-data-root: ${message}`)
+    console.warn(message)
+  }
   await startHostInstance(input.db, instance, loadedOptions)
   return instance
 }

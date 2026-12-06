@@ -558,8 +558,10 @@ describe('引导式澄清', () => {
     expect(result?.clarify?.questions?.map((question) => question.kind)).toEqual([
       'single', 'multiple', 'text', 'single', 'text',
     ])
-    expect(result?.clarify?.questions?.[0]?.options[0]?.recommended).toBe(true)
-    expect(result?.clarify?.questions?.[1]?.options[0]?.recommended).toBe(true)
+    // 出题不带「推荐」：题卡上的推荐标签会像在暗示正确答案。
+    expect(result?.clarify?.mode).toBe('quiz')
+    expect(result?.clarify?.questions?.[0]?.options[0]?.recommended).toBeUndefined()
+    expect(result?.clarify?.questions?.[1]?.options[0]?.recommended).toBeUndefined()
     expect(result?.clarify?.question).toBe('判断题：可以直接离开现场吗？')
     expect(result?.text).toBe('判断题：可以直接离开现场吗？')
     const clarifyNode = result?.timeline?.find((item) => item.kind === 'clarify')
@@ -726,6 +728,54 @@ describe('引导式澄清', () => {
     expect(result?.clarify?.question).toContain('红灯')
     expect(result?.clarify?.options.map((option) => option.label)).toEqual(['停车', '通行'])
     expect(result?.text).toContain('红灯')
+  })
+
+  // 真机回归：钉钉会话里模型把单选题写成正文，选项用的是 A/B/C/D，
+  // 旧解析只认数字序号，整段题面就漏成了纯文本（钉钉没卡、网页也没选项）。
+  it('选项用 A/B/C/D 字母时，题面同样转成可点的题目卡片', async () => {
+    const { callModelStream } = await import('../src/llm.js')
+    // 前面的用例可能还留着未消费的 mockImplementationOnce，这里先清空队列，
+    // 保证本轮第一次模型调用就是“字母选项的纯文本题面”。
+    const mocked = callModelStream as unknown as {
+      getMockImplementation: () => ((...args: any[]) => unknown) | undefined
+      mockReset: () => void
+      mockImplementation: (fn: (...args: any[]) => unknown) => void
+    }
+    const original = mocked.getMockImplementation()
+    const letteredQuiz = async () => ({
+      text: '**第 1 题（单选）**\n\n公司客维排班表里，"所在部门"字段实际存储的是什么？\n\nA. 部门名称（如"重庆东环线组"）\nB. 部门 ID（一串 UUID）\nC. 站点名称\nD. 员工工号\n\n请回复 A / B / C / D，我马上判分。',
+      reasoning: '',
+      toolCalls: [],
+      promptTokens: 1,
+      completionTokens: 1,
+    })
+    mocked.mockReset()
+    mocked.mockImplementation(letteredQuiz)
+    try {
+      const { deps, actor } = testEnv()
+      const result = await runAgentTurn({
+        deps,
+        actor,
+        modelId: 'model_test',
+        messages: [{ role: 'user', content: '测试一下出审批或者题目交互消息' }],
+        maxTokens: 32,
+        emit: () => {},
+      })
+
+      expect(result?.clarify).toBeTruthy()
+      expect(result?.clarify?.question).toContain('所在部门')
+      expect(result?.clarify?.options.map((option) => option.label)).toEqual([
+        '部门名称（如"重庆东环线组"）',
+        '部门 ID（一串 UUID）',
+        '站点名称',
+        '员工工号',
+      ])
+      // 题干以外的邀请句不进卡片问题正文。
+      expect(result?.clarify?.question).not.toContain('请回复')
+    } finally {
+      mocked.mockReset()
+      if (original) mocked.mockImplementation(original)
+    }
   })
 
   it('模型把单题放进 questions 时，仍只按单题卡片下发', async () => {

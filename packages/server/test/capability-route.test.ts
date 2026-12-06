@@ -150,6 +150,10 @@ describe('本轮能力路由', () => {
     expect(routeCapabilities('用电脑接管帮我按 Win 键打开开始菜单再截屏').computer).toBe(true)
     expect(routeCapabilities('用鼠标点一下这个窗口的最小化按钮').computer).toBe(true)
     expect(routeCapabilities('启动记事本应用').computer).toBe(true)
+    // 桌面动作链的续指令没有启动动词，靠界面部位词兜住，别让模型第二轮“没有能力”。
+    expect(routeCapabilities('把记事本的状态栏关掉，再打开回来').computer).toBe(true)
+    expect(routeCapabilities('点菜单栏里的格式，再选字体').computer).toBe(true)
+    expect(routeCapabilities('右键桌面新建一个文件夹').computer).toBe(true)
     expect(routeCapabilities('帮我总结 https://example.com/a').computer).toBe(false)
     expect(routeCapabilities('查看今天天气').computer).toBe(false)
   })

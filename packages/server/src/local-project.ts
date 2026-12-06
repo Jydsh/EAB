@@ -11,6 +11,7 @@ import {
   accessSync,
   constants,
   existsSync,
+  mkdirSync,
   readdirSync,
   realpathSync,
   statSync,
@@ -94,6 +95,7 @@ export interface LocalProjectRow {
   device_id: string | null
   instructions: string | null
   cloud_refs_json: string | null
+  origin?: string | null
   created_at: number
   updated_at: number
   last_used_at: number | null
@@ -103,11 +105,17 @@ export interface LocalProjectRow {
 export interface LocalProject {
   id: string
   name: string
+  /**
+   * 项目文件放在哪：
+   * - local：某台桌面电脑上的真实目录，deviceId 必有值；
+   * - cloud：这名员工个人云空间里的 projects/<slug>/，deviceId 为空，云端与网页端都能直接读写。
+   */
+  origin: 'local' | 'cloud'
   rootPath: string
   rootRealPath: string
   mode: 'read_write' | 'read_only'
   allowSensitive: boolean
-  /** 项目绑定的桌面设备；旧数据为空时仍按服务端本机目录兼容。 */
+  /** 项目绑定的桌面设备；云项目恒为 null。 */
   deviceId: string | null
   /** 项目指令，项目内所有对话与工作任务共用。 */
   instructions: string
@@ -142,6 +150,7 @@ function toProject(row: LocalProjectRow): LocalProject {
   return {
     id: row.id,
     name: row.name,
+    origin: row.origin === 'cloud' ? 'cloud' : 'local',
     rootPath: row.root_path,
     rootRealPath: row.root_realpath,
     mode: row.mode === 'read_only' ? 'read_only' : 'read_write',
@@ -155,14 +164,30 @@ function toProject(row: LocalProjectRow): LocalProject {
   }
 }
 
-export function listLocalProjects(db: Db, companyId: string, userId: string): LocalProject[] {
-  const rows = db
-    .prepare(
-      `SELECT * FROM user_local_spaces
-        WHERE company_id = ? AND user_id = ? AND deleted_at IS NULL
-        ORDER BY COALESCE(last_used_at, updated_at) DESC`,
-    )
-    .all(companyId, userId) as unknown as LocalProjectRow[]
+export function listLocalProjects(
+  db: Db,
+  companyId: string,
+  userId: string,
+  origin?: 'local' | 'cloud',
+): LocalProject[] {
+  const rows = (
+    origin
+      ? db
+          .prepare(
+            `SELECT * FROM user_local_spaces
+              WHERE company_id = ? AND user_id = ? AND deleted_at IS NULL
+                AND COALESCE(NULLIF(origin, ''), 'local') = ?
+              ORDER BY COALESCE(last_used_at, updated_at) DESC`,
+          )
+          .all(companyId, userId, origin)
+      : db
+          .prepare(
+            `SELECT * FROM user_local_spaces
+              WHERE company_id = ? AND user_id = ? AND deleted_at IS NULL
+              ORDER BY COALESCE(last_used_at, updated_at) DESC`,
+          )
+          .all(companyId, userId)
+  ) as unknown as LocalProjectRow[]
   return rows.map(toProject)
 }
 
@@ -338,6 +363,7 @@ export function createLocalProject(
     project: {
       id,
       name: projectName,
+      origin: 'local',
       rootPath,
       rootRealPath,
       mode: input.mode === 'read_only' ? 'read_only' : 'read_write',
@@ -351,6 +377,126 @@ export function createLocalProject(
     },
     created: true,
   }
+}
+
+const CLOUD_PROJECT_DIR = 'projects'
+
+/** 把项目名变成能在个人云空间里当目录名用的 slug：保留中英文与数字，其余压成 -。 */
+function cloudProjectSlug(raw: string, fallback: string): string {
+  const text = String(raw ?? '')
+    .trim()
+    .replace(/[\\/:*?"<>|\s]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+  return (text || fallback).slice(0, 40)
+}
+
+/**
+ * 云项目：文件放在这名员工自己的个人云空间里，不占用任何一台电脑的目录。
+ * 目录固定为 `<个人云空间>/projects/<slug>/`，同名时自动加 -2、-3。
+ */
+export function createCloudProject(
+  db: Db,
+  companyId: string,
+  userId: string,
+  baseDir: string,
+  input: { name?: string; instructions?: string; cloudRefs?: string[] },
+): { project: LocalProject; created: boolean } {
+  const projectName = normalizeProjectName(input.name, '云空间项目')
+  const rootParent = join(baseDir, CLOUD_PROJECT_DIR)
+  const baseSlug = cloudProjectSlug(projectName, 'project')
+  let slug = baseSlug
+  let rootPath = join(rootParent, slug)
+  for (let index = 2; index < 100; index += 1) {
+    const taken = db
+      .prepare(
+        `SELECT id FROM user_local_spaces
+          WHERE company_id = ? AND user_id = ? AND root_realpath = ? AND deleted_at IS NULL`,
+      )
+      .get(companyId, userId, rootPath) as { id: string } | undefined
+    if (!taken) break
+    slug = `${baseSlug}-${index}`
+    rootPath = join(rootParent, slug)
+  }
+
+  mkdirSync(rootPath, { recursive: true })
+  const rootRealPath = realpathSync(rootPath)
+
+  const existing = db
+    .prepare(
+      `SELECT * FROM user_local_spaces
+        WHERE company_id = ? AND user_id = ? AND root_realpath = ? AND deleted_at IS NULL`,
+    )
+    .get(companyId, userId, rootRealPath) as LocalProjectRow | undefined
+  if (existing) {
+    touchLocalProject(db, existing.id, companyId, userId)
+    const project = getLocalProject(db, companyId, userId, existing.id) ?? toProject(existing)
+    return { project, created: false }
+  }
+
+  const count = db
+    .prepare(
+      'SELECT COUNT(*) AS n FROM user_local_spaces WHERE company_id = ? AND user_id = ? AND deleted_at IS NULL',
+    )
+    .get(companyId, userId) as { n: number }
+  if (Number(count.n) >= MAX_LOCAL_PROJECTS) {
+    throw new EabError(EC.VALIDATION, `项目最多 ${MAX_LOCAL_PROJECTS} 个，请先删除不再使用的项目`)
+  }
+
+  const now = Date.now()
+  const id = `lp_${ulid()}`
+  const instructions = String(input.instructions ?? '').trim().slice(0, 8000)
+  const cloudRefs = (input.cloudRefs ?? [])
+    .map((item) => String(item ?? '').trim())
+    .filter(Boolean)
+    .slice(0, 100)
+  db.prepare(
+    `INSERT INTO user_local_spaces
+      (id, company_id, user_id, name, root_path, root_realpath, mode, allow_sensitive,
+       device_id, instructions, cloud_refs_json, origin, created_at, updated_at, last_used_at, deleted_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'read_write', 0, NULL, ?, ?, 'cloud', ?, ?, ?, NULL)`,
+  ).run(
+    id,
+    companyId,
+    userId,
+    projectName,
+    rootPath,
+    rootRealPath,
+    instructions,
+    JSON.stringify(cloudRefs),
+    now,
+    now,
+    now,
+  )
+
+  return {
+    project: {
+      id,
+      name: projectName,
+      origin: 'cloud',
+      rootPath,
+      rootRealPath,
+      mode: 'read_write',
+      allowSensitive: false,
+      deviceId: null,
+      instructions,
+      cloudRefs,
+      createdAt: now,
+      updatedAt: now,
+      lastUsedAt: now,
+    },
+    created: true,
+  }
+}
+
+/**
+ * 云项目在个人云空间里的相对根目录（`projects/<slug>`）。
+ * 会话把它交给模型，项目文件都写在这个目录下，而不是散落在云空间根。
+ */
+export function cloudProjectPrefix(project: LocalProject): string {
+  if (project.origin !== 'cloud') return ''
+  const leaf = basename(project.rootRealPath)
+  return `${CLOUD_PROJECT_DIR}/${leaf}`
 }
 
 export function updateLocalProject(

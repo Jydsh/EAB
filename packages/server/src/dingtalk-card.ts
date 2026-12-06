@@ -377,8 +377,32 @@ function richThinkingTitle(thinkingDone: boolean, thinkingMs?: number): string {
   return thinkingMs && thinkingMs > 0 ? `✦ 已思考 ${thinkingDuration(thinkingMs)}` : '✦ 思考'
 }
 
-function richToolTitle(toolRunning: boolean): string {
-  return toolRunning ? '• 工具调用中' : '• 工具'
+/**
+ * 思考与工具合成一行入口：钉钉上它们本来就是同一条过程链。
+ * 思考还在跑时只报“思考中”；工具在跑时补一句当前状态；收口后给“已思考 X · N 个工具”。
+ */
+function richProcessTitle(opts: {
+  thinkingDone: boolean
+  thinkingMs?: number
+  hasThinking: boolean
+  hasTools: boolean
+  toolRunning: boolean
+  toolCount: number
+}): string {
+  const parts: string[] = []
+  if (!opts.thinkingDone) {
+    parts.push('✦ 思考中')
+  } else if (opts.hasThinking) {
+    parts.push(richThinkingTitle(true, opts.thinkingMs))
+  }
+  if (opts.hasTools) {
+    parts.push(opts.toolRunning
+      ? '工具调用中'
+      : `${Math.max(1, opts.toolCount)} 个工具`)
+  }
+  if (parts.length === 0) return '✦ 思考'
+  if (!opts.hasThinking && opts.hasTools) return `• ${parts.join(' · ')}`
+  return parts.join(' · ')
 }
 
 /**
@@ -891,6 +915,11 @@ function isActiveFlowStatus(status: string): boolean {
 const liveA2UICards = new Map<string, DingTalkAICardStream>()
 /** 本进程内已收口的卡：只有确定收口过才敢发 FINISH，未知一律按活跃处理（发 FINISH 会锁死卡）。 */
 const closedA2UICards = new Set<string>()
+/**
+ * 就地收口、但仍保持 PROCESSING 的卡：普通回合收口不再发 FINISH，
+ * 这样用户点“思考与工具”还能展开看过程；面板切换按 PROCESSING 更新即可。
+ */
+const settledA2UICards = new Set<string>()
 
 function registerLiveA2UICard(id: string, card: DingTalkAICardStream): void {
   if (!id) return
@@ -1002,6 +1031,8 @@ function cloneClarifyState(clarify: DingTalkClarifyState): DingTalkClarifyState 
     ...(Object.keys(answers).length > 0 ? { answers } : {}),
     index: Math.max(0, Math.trunc(Number(clarify.index ?? 0) || 0)),
     ...(clarify.origin === 'model-picker' ? { origin: 'model-picker' as const } : {}),
+    ...(clarify.badge !== undefined ? { badge: String(clarify.badge) } : {}),
+    ...(clarify.hint !== undefined ? { hint: String(clarify.hint) } : {}),
   }
 }
 
@@ -1181,6 +1212,12 @@ export interface DingTalkClarifyState {
   index?: number
   /** 模型选择卡没有对应的 assistant 消息，回调不能按历史消息兜底恢复。 */
   origin?: 'model-picker'
+  /**
+   * 审批类澄清：卡片已经有结论时，用一行状态替代「需要你确认方向 + 两个按钮」。
+   * badge 覆盖顶部标签，hint 覆盖副标题；options 传空数组即可收起所有可点行。
+   */
+  badge?: string
+  hint?: string
 }
 
 export interface DingTalkRichCardState {
@@ -1197,6 +1234,8 @@ export interface DingTalkRichCardState {
   attachments?: DingTalkCardAttachment[]
   /** 收口时若有澄清请求，卡片底部渲染 2–4 个可点击方向。 */
   clarify?: DingTalkClarifyState | null
+  /** “思考与工具”面板是否展开；由卡片实例在本次回合内沿用。 */
+  processExpanded?: boolean
 }
 
 function cloneRichState(state: DingTalkRichCardState): DingTalkRichCardState {
@@ -1215,6 +1254,7 @@ function cloneRichState(state: DingTalkRichCardState): DingTalkRichCardState {
     })),
     attachments: (state.attachments ?? []).slice(0, 3).map((attachment) => ({ ...attachment })),
     clarify: state.clarify ? cloneClarifyState(state.clarify) : null,
+    processExpanded: Boolean(state.processExpanded),
   }
 }
 
@@ -1262,8 +1302,11 @@ interface DingTalkRichCardData {
       chart: DingTalkA2UIChart | null
     }>
   }
-  thinking: { text: string; preview: string; header: string }
-  tools: { text: string; preview: string; header: string }
+  /**
+   * 思考与工具合成一个面板：钉钉上它们本来就是同一条过程链，
+   * 分两行折叠会让用户以为“思考”和“调工具”是两件事。
+   */
+  process: { text: string; preview: string; header: string }
   attachments: Array<{
     fileName: string
     url: string
@@ -1301,14 +1344,10 @@ interface DingTalkRichCardData {
   }
   thinkingDone: boolean
   ui: {
-    showThinking: boolean
-    showThinkingPreview: boolean
-    showThinkingHeader: boolean
-    thinkingExpanded: boolean
-    showTools: boolean
-    showToolsPreview: boolean
-    showToolsHeader: boolean
-    toolsExpanded: boolean
+    showProcess: boolean
+    showProcessPreview: boolean
+    showProcessHeader: boolean
+    processExpanded: boolean
     showAttachments: boolean
     showAttachment0: boolean
     showAttachment1: boolean
@@ -1670,6 +1709,12 @@ function richCardData(
   const hasTools = richHasTools(state)
   const thinkingDone = richThinkingDone(state)
   const toolRunning = richToolRunning(state)
+  // 思考与工具同属一条过程链，合成一个面板：正文里先放思考，再放工具动作。
+  const toolsMarkdown = hasTools ? richToolsMarkdown(details, tools) : ''
+  const processText = capCardText([
+    reasoningText ? flattenMarkdownTables(reasoningText) : '',
+    toolsMarkdown,
+  ].filter(Boolean).join('\n\n'))
   const thinkingPreviewText = reasoningText || (active && !thinkingDone ? '正在分析你的问题…' : '')
   // 思考进行中跟网页一样取最新尾文，避免长段落没有换行时摘要一直停在开头；
   // 思考结束后再收回首行摘要，保留可读的结论入口。
@@ -1678,11 +1723,21 @@ function richCardData(
       ? livePreviewLine(reasoning, 96)
       : previewLine(thinkingPreviewText, 96)
   const toolsPreview = hasTools ? richToolsPreview(details, tools, active) : ''
-  const thinkingHeader = richPanelHeader(richThinkingTitle(thinkingDone, state.thinkingMs), thinkingPreview)
-  // 工具事件可能先到 tools 名称、后到 toolDetails；预览已经显示“执行中”时，
-  // 头部也要同步切成“工具调用中”，不能只剩一个“工具”。
-  const toolRunningForHeader = toolRunning || toolsPreview.endsWith('执行中')
-  const toolsHeader = richPanelHeader(richToolTitle(toolRunningForHeader), toolsPreview)
+  // 工具还在跑时，收起态入口优先交代当前动作；工具收口后回到思考首句。
+  const processPreview = toolRunning || toolsPreview.endsWith('执行中')
+    ? toolsPreview
+    : (thinkingPreview || toolsPreview)
+  const processHeader = richPanelHeader(
+    richProcessTitle({
+      thinkingDone,
+      thinkingMs: state.thinkingMs,
+      hasThinking: Boolean(reasoning),
+      hasTools,
+      toolRunning: toolRunning || toolsPreview.endsWith('执行中'),
+      toolCount: details.length || tools.length,
+    }),
+    processPreview,
+  )
   const answerText = capCardText(state.answer.trim())
   const answerBlocks = parseAnswerBlocks(answerText)  // 不在正文里拼光标或 loading 图标：流式刷新本身已经能表达“还在生成”。
   // 光标既会破坏 Markdown（表格/代码块尾部尤其明显），也容易在收口失败时残留。
@@ -1754,6 +1809,34 @@ function richCardData(
     : hasClarify && clarifyStep > 1
       ? `第 ${clarifyStep} 题`
       : ''
+  // 审批类澄清在决定之后只剩一行状态，调用方直接给 badge/hint；
+  // 其余澄清仍按题型给默认文案。
+  const clarifyBadgeDefault = hasClarify
+    ? clarifyIsBatch || clarifyLooksLikeQuiz
+      ? clarifyKind === 'text'
+        ? '请填写答案'
+        : '请选择答案'
+      : clarifyKind === 'text'
+        ? '需要你填写答案'
+        : clarifyKind === 'multiple'
+          ? '需要你多选'
+          : '需要你确认方向'
+    : ''
+  const clarifyHintDefault = hasClarify
+    ? clarifyIsBatch
+      ? '**一题一页作答**，可点“上一题/下一题”切换；最后一题点“提交全部”。'
+      : clarifyKind === 'text'
+        ? useClarifyBlankFields
+          ? '**请逐个填写每个空后提交**'
+          : clarifyPlaceholder || '**请填写答案后提交**'
+        : clarifyKind === 'multiple'
+          ? '**请选择所有符合的选项**，然后点“提交多选”'
+          : state.clarify?.allowCustom !== false
+            ? '**请选择一个方向继续**，也可以直接回复你自己的方向'
+            : '**请选择一个方向继续**'
+    : ''
+  const clarifyBadgeText = state.clarify?.badge ?? clarifyBadgeDefault
+  const clarifyHintText = state.clarify?.hint ?? clarifyHintDefault
   const clarifyUi = {} as Record<ClarifyOptionUiKey, boolean>
   for (let index = 0; index < MAX_CLARIFY_CARD_OPTIONS; index += 1) {
     clarifyUi[`showClarifyOption${index}`] = false
@@ -1776,46 +1859,18 @@ function richCardData(
   return {
     // 正文拆成文本段、原生表格段和原生图表段；表格横滚，图表点击可看大图。
     answer: { blocks: visibleAnswerBlocks },
-    thinking: {
-      text: capCardText(flattenMarkdownTables(thinkingPreviewText)),
-      // 和网页 CoT 一样保留首句摘要：收起时标题 + 首句，展开后仍能看完整思维链。
-      preview: thinkingPreview,
-      // 单行入口由同一个 Text 承载标题、首句和箭头，避免 A2UI 客户端拆成两行。
-      header: thinkingHeader,
-    },
-    tools: {
-      text: capCardText(flattenMarkdownTables(richToolsMarkdown(details, tools))),
-      // 工具结束后仍保留数量/总耗时，避免收起后只剩一个“工具”标题。
-      preview: toolsPreview,
-      header: toolsHeader,
+    process: {
+      // 展开后一条链：先思考，再工具动作；不再拆成两个折叠行。
+      text: processText,
+      // 收起态保留一行入口：标题 + 当前动作或思考首句。
+      preview: processPreview,
+      header: processHeader,
     },
     attachments,
     clarify: {
       sessionId: String(state.clarify?.sessionId ?? ''),
-      badge: hasClarify
-        ? clarifyIsBatch || clarifyLooksLikeQuiz
-          ? clarifyKind === 'text'
-            ? '请填写答案'
-            : '请选择答案'
-          : clarifyKind === 'text'
-            ? '需要你填写答案'
-            : clarifyKind === 'multiple'
-              ? '需要你多选'
-              : '需要你确认方向'
-        : '',
-      hint: hasClarify
-        ? clarifyIsBatch
-          ? '**一题一页作答**，可点“上一题/下一题”切换；最后一题点“提交全部”。'
-          : clarifyKind === 'text'
-            ? useClarifyBlankFields
-              ? '**请逐个填写每个空后提交**'
-              : clarifyPlaceholder || '**请填写答案后提交**'
-            : clarifyKind === 'multiple'
-              ? '**请选择所有符合的选项**，然后点“提交多选”'
-              : state.clarify?.allowCustom !== false
-                ? '**请选择一个方向继续**，也可以直接回复你自己的方向'
-                : '**请选择一个方向继续**'
-        : '',
+      badge: clarifyBadgeText,
+      hint: clarifyHintText,
       kind: clarifyKind,
       question: clarifyQuestion,
       displayQuestion: clarifyDisplayQuestion,
@@ -1834,16 +1889,12 @@ function richCardData(
     },
     thinkingDone,
     ui: {
-      // 思考面板不因工具出现而隐藏：工具阶段仍保留“正在思考中”，
-      // 工具面板在它下面单独占一行标题 + 一行当前工具信息。
-      showThinking: active || Boolean(reasoning) || hasTools,
-      showThinkingPreview: Boolean(thinkingPreview),
-      showThinkingHeader: active || Boolean(reasoning) || hasTools,
-      thinkingExpanded: false,
-      showTools: hasTools,
-      showToolsPreview: Boolean(toolsPreview),
-      showToolsHeader: hasTools,
-      toolsExpanded: false,
+      // 思考与工具共用一条入口：思考阶段也在同一行交代“正在做什么”，
+      // 收口后若既没思考也没工具就整块隐藏，不留“思考”空壳。
+      showProcess: active || Boolean(reasoning) || hasTools,
+      showProcessPreview: Boolean(processPreview),
+      showProcessHeader: active || Boolean(reasoning) || hasTools,
+      processExpanded: Boolean(state.processExpanded),
       showAttachments: attachments.length > 0,
       showAttachment0: attachments.length > 0,
       showAttachment1: attachments.length > 1,
@@ -1927,137 +1978,75 @@ function richCardComponents(
     {
       id: 'rootColumn',
       component: 'Column',
-      children: ['thinkingBlock', 'toolBlock', 'answerRow', 'clarifyBlock', 'attachmentBlock'],
+      children: ['processBlock', 'answerRow', 'clarifyBlock', 'attachmentBlock'],
       gap: 12,
     },
     {
-      id: 'thinkingBlock',
+      // 思考与工具是同一段过程：一条入口，展开后先思考正文、再工具动作。
+      id: 'processBlock',
       component: 'Column',
-      children: ['thinkingHeaderRow', 'thinkingBody'],
+      children: ['processHeaderRow', 'processBody'],
       gap: 2,
-      visible: { path: '/ui/showThinking' },
+      visible: { path: '/ui/showProcess' },
     },
     {
       // 入口是 Row + Text(weight=1) + 独立箭头：手机宽度不足时只有预览被省略，
       // 箭头永远留在行尾，不会像单个 Text 那样被省略号一起挤掉。
-      id: 'thinkingHeaderRow',
+      id: 'processHeaderRow',
       component: 'Row',
       align: 'center',
       gap: 2,
-      children: ['thinkingHeader', 'thinkingChevron'],
-      visible: { path: '/ui/showThinkingHeader' },
+      children: ['processHeader', 'processChevron'],
+      visible: { path: '/ui/showProcessHeader' },
     },
     {
       // 字号用 body，贴近网页端 12–13px 的入口，不使用更小的 caption。
-      id: 'thinkingHeader',
+      id: 'processHeader',
       component: 'Text',
-      text: { path: '/thinking/header' },
+      text: { path: '/process/header' },
       maxLine: 1,
       weight: 1,
       variant: 'body',
       customLightColor: '#667085',
       customDarkColor: '#98A2B3',
-      ...(thinkingShimmer ? { textEffect: 'shimmer' } : {}),
+      ...(thinkingShimmer || toolRunning ? { textEffect: 'shimmer' } : {}),
       onLinkClick: {
         event: {
           name: 'eab_panel_toggle',
           context: {
             action: 'panel_toggle',
-            panel: 'thinking',
+            panel: 'process',
             sessionId,
           },
         },
       },
-      fallbackMarkdown: '思考',
+      fallbackMarkdown: '思考与工具',
     },
     {
-      id: 'thinkingChevron',
+      id: 'processChevron',
       component: 'Text',
       text: '›',
       maxLine: 1,
       variant: 'body',
       customLightColor: '#667085',
       customDarkColor: '#98A2B3',
-      visible: { path: '/ui/showThinkingHeader' },
+      visible: { path: '/ui/showProcessHeader' },
       onLinkClick: {
         event: {
           name: 'eab_panel_toggle',
           context: {
             action: 'panel_toggle',
-            panel: 'thinking',
+            panel: 'process',
             sessionId,
           },
         },
       },
     },
     {
-      id: 'thinkingBody',
+      id: 'processBody',
       component: 'Markdown',
-      content: { path: '/thinking/text' },
-      visible: { path: '/ui/thinkingExpanded' },
-    },
-    {
-      id: 'toolBlock',
-      component: 'Column',
-      children: ['toolHeaderRow', 'toolBody'],
-      gap: 2,
-      visible: { path: '/ui/showTools' },
-    },
-    {
-      id: 'toolHeaderRow',
-      component: 'Row',
-      align: 'center',
-      gap: 2,
-      children: ['toolHeader', 'toolChevron'],
-      visible: { path: '/ui/showToolsHeader' },
-    },
-    {
-      id: 'toolHeader',
-      component: 'Text',
-      text: { path: '/tools/header' },
-      maxLine: 1,
-      weight: 1,
-      variant: 'body',
-      customLightColor: '#667085',
-      customDarkColor: '#98A2B3',
-      ...(toolRunning ? { textEffect: 'shimmer' } : {}),
-      onLinkClick: {
-        event: {
-          name: 'eab_panel_toggle',
-          context: {
-            action: 'panel_toggle',
-            panel: 'tools',
-            sessionId,
-          },
-        },
-      },
-      fallbackMarkdown: '工具',
-    },
-    {
-      id: 'toolChevron',
-      component: 'Text',
-      text: '›',
-      maxLine: 1,
-      variant: 'body',
-      customLightColor: '#667085',
-      customDarkColor: '#98A2B3',
-      visible: { path: '/ui/showToolsHeader' },
-      onLinkClick: {
-        event: {
-          name: 'eab_panel_toggle',
-          context: {
-            action: 'panel_toggle',
-            panel: 'tools',
-            sessionId,
-          },
-        },
-      },
-    },
-    {
-      id: 'toolBody',
-      component: 'Markdown',
-      content: { path: '/tools/text' },
-      visible: { path: '/ui/toolsExpanded' },
+      content: { path: '/process/text' },
+      visible: { path: '/ui/processExpanded' },
     },
     {
       // 正文是唯一渲染主体；保持纯 Markdown，不加光标或 loading 图标。
@@ -2421,7 +2410,10 @@ export function buildDingTalkA2UICreateMessages(
         components: richCardComponents(
           true,
           richThinkingDone(state),
-          undefined,
+          // 建卡时就带澄清/审批选项的卡（工具执行审批卡是典型：建卡即等人点按钮，
+          // 之后不会再有更新帧）必须把 clarify 一起下发，否则选项组件根本不存在，
+          // 用户只看到一段正文，没有任何可点的行。
+          state.clarify,
           richToolRunning(state),
           state.thinkingMs,
           state.sessionId,
@@ -2448,13 +2440,10 @@ export function buildDingTalkA2UIUpdateMessages(
   if (!previousData || JSON.stringify(data.answer) !== JSON.stringify(previousData.answer)) {
     messages.push(a2uiMessage({ updateDataModel: { surfaceId, path: '/answer', value: data.answer } }))
   }
-  pushData('/thinking/text', data.thinking.text, previousData?.thinking.text)
-  pushData('/thinking/preview', data.thinking.preview, previousData?.thinking.preview)
-  pushData('/thinking/header', data.thinking.header, previousData?.thinking.header)
-  pushData('/tools/text', data.tools.text, previousData?.tools.text)
-  pushData('/tools/preview', data.tools.preview, previousData?.tools.preview)
-  pushData('/tools/header', data.tools.header, previousData?.tools.header)
-  // UI 字段逐项更新，不整份下发：用户点开后服务端仍以为 thinkingExpanded=false，
+  pushData('/process/text', data.process.text, previousData?.process.text)
+  pushData('/process/preview', data.process.preview, previousData?.process.preview)
+  pushData('/process/header', data.process.header, previousData?.process.header)
+  // UI 字段逐项更新，不整份下发：用户点开后服务端仍以为 processExpanded=false，
   // 整份 /ui 会在下一帧把刚展开的面板重新收起。
   // 没有上一帧时（首次渲染 / resume / 澄清卡收口）整份下发一次即可；
   // 题组有 3 道题时逐项 /ui 会把消息数推到 100+，被钉钉以 param.invalid 拒绝。
@@ -2502,8 +2491,8 @@ export function buildDingTalkA2UIUpdateMessages(
       state.sessionId,
     )
     const structuralIds = new Set<string>()
-    if (thinkingChanged) structuralIds.add('thinkingHeader')
-    if (toolsChanged) structuralIds.add('toolHeader')
+    // 思考/工具状态变化都只影响同一条入口的标题与流光。
+    if (thinkingChanged || toolsChanged) structuralIds.add('processHeader')
     if (clarifyChanged) {
       // 输入框 ID 带页序号，不能再靠固定 ID 列表筛选；澄清区变化时整体重发 clarify* 组件。
       for (const component of terminal) {
@@ -2537,17 +2526,15 @@ function compactDataMessages(
   const data = richCardData(state, active)
   return [
     a2uiMessage({ updateDataModel: { surfaceId, path: '/answer', value: data.answer } }),
-    a2uiMessage({ updateDataModel: { surfaceId, path: '/thinking/text', value: data.thinking.text } }),
-    a2uiMessage({ updateDataModel: { surfaceId, path: '/thinking/preview', value: data.thinking.preview } }),
-    a2uiMessage({ updateDataModel: { surfaceId, path: '/thinking/header', value: data.thinking.header } }),
-    a2uiMessage({ updateDataModel: { surfaceId, path: '/tools/text', value: data.tools.text } }),
-    a2uiMessage({ updateDataModel: { surfaceId, path: '/tools/preview', value: data.tools.preview } }),
-    a2uiMessage({ updateDataModel: { surfaceId, path: '/tools/header', value: data.tools.header } }),
+    a2uiMessage({ updateDataModel: { surfaceId, path: '/process/text', value: data.process.text } }),
+    a2uiMessage({ updateDataModel: { surfaceId, path: '/process/preview', value: data.process.preview } }),
+    a2uiMessage({ updateDataModel: { surfaceId, path: '/process/header', value: data.process.header } }),
     a2uiMessage({ updateDataModel: { surfaceId, path: '/ui', value: data.ui } }),
     a2uiMessage({ updateDataModel: { surfaceId, path: '/attachments', value: data.attachments } }),
     a2uiMessage({ updateDataModel: { surfaceId, path: '/clarify', value: data.clarify } }),
+    // 整包刷新不再强制收起：展开态由卡片实例自己记，用户点开后继续流式也不回弹。
     a2uiMessage({
-      updateDataModel: { surfaceId, path: '/ui/thinkingExpanded', value: false },
+      updateDataModel: { surfaceId, path: '/ui/processExpanded', value: Boolean(data.ui.processExpanded) },
     }),
   ]
 }
@@ -2579,6 +2566,8 @@ export class DingTalkAICardStream {
   private retryAt = 0
   /** 某些卡片对 updateComponents 组合返回 400 时，后续只推数据。 */
   private skipComponentUpdates = false
+  /** 用户是否展开过“思考与工具”面板；每一帧都沿用，避免点开后又被收回。 */
+  private panelExpanded = false
   /** 单条数据也被拒时，降级为整包数据刷新，保证卡片仍能继续流式。 */
   private compactUpdates = false
 
@@ -2612,11 +2601,16 @@ export class DingTalkAICardStream {
   }
 
   private async putUpdate(
-    state: DingTalkRichCardState,
+    inputState: DingTalkRichCardState,
     flowStatus: string,
     active: boolean,
     previous?: DingTalkRichCardState | null,
+    forceTree = false,
   ): Promise<boolean> {
+    // 展开态跟着卡片实例走：用户点开后，后续流式帧和整包刷新都不能把它收回。
+    const state = this.panelExpanded
+      ? { ...inputState, processExpanded: true }
+      : inputState
     if (this.compactUpdates && isActiveFlowStatus(flowStatus)) {
       await this.putUpdateMessages(compactDataMessages(this.surfaceId, state, true), flowStatus)
       return true
@@ -2634,6 +2628,26 @@ export class DingTalkAICardStream {
     // 否则 100 条澄清字段会变成 100 次 update 请求，既慢又容易触发流控。
     if (isActiveFlowStatus(flowStatus) && messages.length > 12) {
       messages = compactDataMessages(this.surfaceId, state, true)
+    }
+    // 续用旧卡时组件树可能还是上一版（思考、工具两块折叠行）：
+    // 这里整棵下发一次，把 rootColumn 换成新的单一过程面板。
+    if (forceTree) {
+      messages = messages.filter((message) => !message.includes('"updateComponents"'))
+      messages.push(
+        a2uiMessage({
+          updateComponents: {
+            surfaceId: this.surfaceId,
+            components: richCardComponents(
+              active,
+              richThinkingDone(state),
+              state.clarify,
+              richToolRunning(state),
+              state.thinkingMs,
+              state.sessionId,
+            ).filter((component) => String(component.id ?? '') !== 'root'),
+          },
+        }),
+      )
     }
     if (messages.length === 0) return false
     try {
@@ -2747,6 +2761,23 @@ export class DingTalkAICardStream {
   }
 
   /**
+   * 只推进 flowStatus，不重发正文：会话列表的“正在回复中…”由这个状态决定。
+   * 数据字段沿用当前渲染值（面板展开态），既满足接口至少一条消息的要求，
+   * 也不会把用户刚展开的过程面板收回去。
+   */
+  private async putFlowStatus(status: string): Promise<void> {
+    await this.putUpdateMessages([
+      a2uiMessage({
+        updateDataModel: {
+          surfaceId: this.surfaceId,
+          path: '/ui/processExpanded',
+          value: Boolean(this.panelExpanded),
+        },
+      }),
+    ], status)
+  }
+
+  /**
    * flowStatus 枚举名以接口实际校验为准。FINISH 本身是合法值（已用真实卡验证 200），
    * 但在终态帧里同时带 updateComponents 时，钉钉会返回 400 且错误文案仍是
    * “flowStatus is not valid”。因此整包失败后依次降级：只发数据消息 -> 只推进状态，
@@ -2805,8 +2836,8 @@ export class DingTalkAICardStream {
           a2uiMessage({
             updateDataModel: {
               surfaceId: this.surfaceId,
-              path: '/ui/thinkingExpanded',
-              value: false,
+              path: '/ui/showProcess',
+              value: true,
             },
           }),
         ],
@@ -2905,20 +2936,21 @@ export class DingTalkAICardStream {
   }
 
   /**
-   * 只切换思考/工具正文的显隐，不重建整张卡。
-   * 回调只需要一条 updateDataModel：服务端不持久化展开态，避免用户点开后
-   * 下一次流式更新又把面板收回。
+   * 切换“思考与工具”面板的显隐，不重建整张卡。
+   * 展开态记在卡片实例上，后续流式/整包刷新都沿用，避免刚点开就被下一帧收回。
    */
   async togglePanel(
     outTrackId: string,
-    panel: 'thinking' | 'tools',
+    panel: 'process' | 'thinking' | 'tools',
     expanded: boolean,
   ): Promise<boolean> {
     const id = String(outTrackId ?? '').trim()
     if (!id.startsWith('eab_a2ui_')) return false
-    if (panel !== 'thinking' && panel !== 'tools') return false
+    // 旧卡片发的是 thinking / tools，现在都归到同一块过程面板。
+    if (panel !== 'process' && panel !== 'thinking' && panel !== 'tools') return false
     this.cardInstanceId = id
     this.surfaceId = `${A2UI_SURFACE_PREFIX}${id.slice('eab_a2ui_'.length)}`
+    this.panelExpanded = Boolean(expanded)
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         const token = await this.token()
@@ -2929,14 +2961,18 @@ export class DingTalkAICardStream {
             outTrackId: id,
             outUpdateId: randomUUID(),
             // 面板切换只是改一处数据，卡片该继续活跃还是已经收口要按相位决定：
-            // 只有确定收口过的卡才发 FINISH；未知一律按活跃处理——错发 FINISH 会把整卡锁死，
-            // 而错发 INPUTTING 最多被 400 拒绝一次，不影响用户看到的内容。
-            flowStatus: closedA2UICards.has(id) ? A2UI_STATUS.finished : A2UI_STATUS.inputting,
+            // 就地收口的卡仍是 PROCESSING，只有真正 FINISH 过的卡才发 FINISH。
+            // 错发 FINISH 会把整卡锁死，错发 INPUTTING 最多被 400 拒绝一次。
+            flowStatus: settledA2UICards.has(id)
+              ? A2UI_STATUS.processing
+              : closedA2UICards.has(id)
+                ? A2UI_STATUS.finished
+                : A2UI_STATUS.inputting,
             a2uiMessages: [
               a2uiMessage({
                 updateDataModel: {
                   surfaceId: this.surfaceId,
-                  path: `/ui/${panel}Expanded`,
+                  path: '/ui/processExpanded',
                   value: Boolean(expanded),
                 },
               }),
@@ -2975,9 +3011,11 @@ export class DingTalkAICardStream {
     this.lastSentState = null
     this.lastSentChars = 0
     this.lastUpdateAt = 0
+    // 新的一轮从头收起；同时整棵组件树下发，覆盖上一版“思考/工具”两行结构。
+    this.panelExpanded = Boolean(initialState.processExpanded)
     try {
       // 续用旧卡继续产出：卡片已存在，状态用 INPUTTING，不能再退回创建态。
-      await this.putUpdate(state, A2UI_STATUS.inputting, true, null)
+      await this.putUpdate(state, A2UI_STATUS.inputting, true, null, true)
       this.lastSentState = state
       this.lastSentChars = richTextLength(state)
       this.lastUpdateAt = Date.now()
@@ -3237,6 +3275,7 @@ export class DingTalkAICardStream {
          */
         if (finalState.clarify) {
           await this.putUpdate(cloneRichState(finalState), A2UI_STATUS.processing, false, null)
+          settledA2UICards.add(this.cardInstanceId)
           rememberClarifyCard(this.cardInstanceId, finalState.clarify)
           if (summary) {
             try {
@@ -3248,7 +3287,14 @@ export class DingTalkAICardStream {
           this.phase = 'finished'
           return true
         }
-        await this.putFinalStatus(cloneRichState(finalState), [A2UI_STATUS.finished])
+        /**
+         * 收口分两步：先写一帧 PROCESSING 把正文与过程落卡（这一帧失败也能重来），
+         * 再单独把 flowStatus 推到 FINISH。钉钉会话列表的副标题跟 flowStatus 走，
+         * 只停在 PROCESSING 就会一直显示“正在回复中…”，看不到这一轮的回复正文。
+         * FINISH 后仍接受 FINISH 状态的数据更新，所以展开过程照常可用。
+         */
+        await this.putUpdate(cloneRichState(finalState), A2UI_STATUS.processing, false, this.lastSentState)
+        settledA2UICards.add(this.cardInstanceId)
         rememberClarifyCard(this.cardInstanceId, finalState.clarify)
         // 外层摘要失败不能让已经收口的卡片回退成文字消息。
         if (summary) {
@@ -3258,8 +3304,17 @@ export class DingTalkAICardStream {
             this.logger.warn?.('[eab] 钉钉 A2UI 卡片更新外层摘要失败：', (error as Error).message)
           }
         }
-        this.phase = 'finished'
-        unregisterLiveA2UICard(this.cardInstanceId)
+        try {
+          await this.putFlowStatus(A2UI_STATUS.finished)
+          settledA2UICards.delete(this.cardInstanceId)
+          this.phase = 'finished'
+          unregisterLiveA2UICard(this.cardInstanceId)
+        } catch (error) {
+          // 收不上 FINISH 时保留 PROCESSING：卡片至少还能展开过程，不能整卡作废。
+          this.logger.warn?.('[eab] 钉钉 A2UI 终态未推进，保留处理中：', (error as Error).message)
+          this.phase = 'finished'
+          return true
+        }
         return true
       } catch (error) {
         this.phase = 'failed'

@@ -140,7 +140,7 @@ describe('会话执行位置接口', () => {
     expect(row).toEqual({ project_mode: 'task', environment: 'local', device_id: 'dev_test', space_kind: 'cloud' })
   })
 
-  it('本地项目跟随电脑；切回对话保留项目，切云电脑清掉项目', async () => {
+  it('本地项目跟随电脑；切回对话保留项目，切云电脑自动解除本地项目（云上另建云项目）', async () => {
     const { app, db, dir } = makeApp()
     await app.ready()
     await registerDesktop(app)
@@ -160,8 +160,9 @@ describe('会话执行位置接口', () => {
       payload: { target: 'local', projectId: project.id },
     })
     expect(local.statusCode).toBe(200)
-    expect((local.json() as { data: { session: { environment: string; spaceKind: string } } }).data.session)
-      .toMatchObject({ environment: 'local', spaceKind: 'local' })
+    // 项目里选电脑＝干这件项目的活，升成工作任务。
+    expect((local.json() as { data: { session: { projectMode: string; environment: string; spaceKind: string } } }).data.session)
+      .toMatchObject({ projectMode: 'task', environment: 'local', spaceKind: 'local' })
 
     const chat = await app.inject({
       method: 'PATCH',
@@ -169,8 +170,23 @@ describe('会话执行位置接口', () => {
       payload: { target: 'chat', projectId: project.id },
     })
     expect(chat.statusCode).toBe(200)
-    expect((chat.json() as { data: { session: { projectMode: string; environment: string; project: { id: string } } } })
-      .data.session).toMatchObject({ projectMode: 'chat', environment: 'local', project: { id: project.id } })
+    // 「对话」= 不派给电脑：项目留着（文件仍归项目），执行位置清空，芯片只有一个选中项。
+    expect((chat.json() as { data: { session: { projectMode: string; environment: string; deviceId: string | null; project: { id: string } } } })
+      .data.session).toMatchObject({ projectMode: 'chat', environment: 'none', deviceId: null, project: { id: project.id } })
+    const chatRow = db.prepare('SELECT environment, device_id, space_kind, space_id FROM chat_sessions WHERE id = ?')
+      .get(sessionId) as { environment: string; device_id: string | null; space_kind: string; space_id: string }
+    expect(chatRow).toEqual({ environment: 'none', device_id: null, space_kind: 'local', space_id: project.id })
+
+    // 再点回这台电脑：项目保留，执行位置回到本地电脑。
+    const boundAgain = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      headers: desktopHeaders,
+      payload: { target: 'local', projectId: project.id },
+    })
+    expect(boundAgain.statusCode).toBe(200)
+    expect((boundAgain.json() as { data: { session: { projectMode: string; environment: string; deviceId: string; spaceKind: string } } })
+      .data.session).toMatchObject({ projectMode: 'task', environment: 'local', deviceId: 'dev_test', spaceKind: 'local' })
 
     const cloud = await app.inject({
       method: 'PATCH',
@@ -178,8 +194,20 @@ describe('会话执行位置接口', () => {
       payload: { target: 'cloud' },
     })
     expect(cloud.statusCode).toBe(200)
-    const body = cloud.json() as { data: { session: { projectMode: string; environment: string; project: unknown } } }
-    expect(body.data.session).toMatchObject({ projectMode: 'task', environment: 'cloud', project: null })
+    // 项目自带来源：本地项目只跟本地电脑走，切到云电脑就解除归属（文件各用各的）。
+    const body = cloud.json() as {
+      data: { session: { projectMode: string; environment: string; deviceId: string | null; spaceKind: string; project: { id: string } | null } }
+    }
+    expect(body.data.session).toMatchObject({
+      projectMode: 'task',
+      environment: 'cloud',
+      deviceId: null,
+      spaceKind: 'cloud',
+      project: null,
+    })
+    const cloudRow = db.prepare('SELECT environment, device_id, space_kind, space_id FROM chat_sessions WHERE id = ?')
+      .get(sessionId) as { environment: string; device_id: string | null; space_kind: string; space_id: string | null }
+    expect(cloudRow).toEqual({ environment: 'cloud', device_id: null, space_kind: 'cloud', space_id: null })
   })
 
   it('网页端列出同账号在线电脑，并可把会话远程切到其中一台', async () => {
@@ -214,7 +242,70 @@ describe('会话执行位置接口', () => {
       .toMatchObject({ environment: 'local', deviceId: 'dev_remote' })
     const row = db.prepare('SELECT project_mode, environment, device_id FROM chat_sessions WHERE id = ?')
       .get(sessionId) as { project_mode: string; environment: string; device_id: string }
-    expect(row).toEqual({ project_mode: 'task', environment: 'local', device_id: 'dev_remote' })
+    // 对话会话挑一台电脑只换执行位置，不把会话升级成工作任务。
+    expect(row).toEqual({ project_mode: 'chat', environment: 'local', device_id: 'dev_remote' })
+  })
+
+  it('对话会话绑电脑后仍是对话；显式要任务才算任务', async () => {
+    const { app, db } = makeApp()
+    await app.ready()
+    await registerDesktop(app)
+    const sessionId = await createSession(app)
+
+    const bound = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      headers: desktopHeaders,
+      payload: { target: 'local', projectId: null, projectMode: 'chat' },
+    })
+    expect(bound.statusCode).toBe(200)
+    expect((bound.json() as { data: { session: { projectMode: string; environment: string; deviceId: string } } })
+      .data.session).toMatchObject({ projectMode: 'chat', environment: 'local', deviceId: 'dev_test' })
+
+    const asTask = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      headers: desktopHeaders,
+      payload: { target: 'local', projectId: null, projectMode: 'task' },
+    })
+    expect(asTask.statusCode).toBe(200)
+    expect((asTask.json() as { data: { session: { projectMode: string } } }).data.session)
+      .toMatchObject({ projectMode: 'task' })
+
+    // 工作任务再换电脑仍保持任务，不会因为没传 projectMode 退回对话。
+    const stillTask = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      headers: desktopHeaders,
+      payload: { target: 'local', projectId: null },
+    })
+    expect((stillTask.json() as { data: { session: { projectMode: string } } }).data.session)
+      .toMatchObject({ projectMode: 'task' })
+
+    const backToChat = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      payload: { target: 'chat', projectId: null },
+    })
+    expect((backToChat.json() as { data: { session: { projectMode: string; environment: string; deviceId: string | null } } })
+      .data.session).toMatchObject({ projectMode: 'chat', environment: 'none', deviceId: null })
+    const row = db.prepare('SELECT project_mode, environment, device_id FROM chat_sessions WHERE id = ?')
+      .get(sessionId) as { project_mode: string; environment: string; device_id: string | null }
+    expect(row).toEqual({ project_mode: 'chat', environment: 'none', device_id: null })
+  })
+
+  it('非法 projectMode 被拒绝', async () => {
+    const { app } = makeApp()
+    await app.ready()
+    await registerDesktop(app)
+    const sessionId = await createSession(app)
+    const bad = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      headers: desktopHeaders,
+      payload: { target: 'local', projectId: null, projectMode: 'weird' },
+    })
+    expect(bad.statusCode).toBe(400)
   })
 
   it('设备列表不会混入其他员工的电脑', async () => {

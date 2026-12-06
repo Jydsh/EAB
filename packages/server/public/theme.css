@@ -842,6 +842,35 @@
   border-color: var(--brand);
 }
 
+/* 编辑已发送消息：灰底块取深色主题的第二层底色，不能沿用浅色 #f5f6f7。 */
+[data-theme='dark'] .msg-edit-box {
+  background: var(--surface-2, #1b242c);
+}
+
+[data-theme='dark'] .msg-edit-input {
+  color: var(--text);
+}
+
+[data-theme='dark'] .msg-edit-btn {
+  border-color: var(--line, #2a3742);
+  background: var(--surface-3, #232e37);
+  color: var(--text);
+}
+
+[data-theme='dark'] .msg-edit-btn:hover {
+  background: var(--surface-4, #2a3742);
+}
+
+[data-theme='dark'] .msg-edit-btn.is-primary {
+  border-color: transparent;
+  background: #4d6bfe;
+  color: #fff;
+}
+
+[data-theme='dark'] .msg-edit-btn.is-primary:hover {
+  background: #4262f5;
+}
+
 [data-theme='dark'] .chat-suggest button,
 [data-theme='dark'] .chat-command-card,
 [data-theme='dark'] .file-dock-card,

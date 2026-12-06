@@ -39,6 +39,14 @@ export interface SafeFetchOptions {
   readonly privateNetworkHosts?: readonly string[]
   /** 仅测试或可信 provider 使用，允许非 80/443 端口。 */
   readonly allowedPorts?: readonly number[]
+  /**
+   * 本机项目预览专用（只给内置浏览器用）。
+   *
+   * 只放行 `http://127.0.0.1:<port>/api/local-projects/<id>/preview/<path>?pt=<票据>`
+   * 这一类地址，其它任何本机地址仍然拒绝。项目预览页自带 CSP（connect-src 'none'），
+   * 拿不到工作台会话和接口，所以这一处豁免是被收窄的。
+   */
+  readonly allowLocalPreview?: boolean
   readonly headers?: Readonly<Record<string, string>>
   /** 仅可信 provider 使用；网页抓取固定 GET。 */
   readonly method?: 'GET' | 'POST'
@@ -334,7 +342,26 @@ function proxyAuthorization(proxy: URL): Record<string, string> {
   return { 'proxy-authorization': `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}` }
 }
 
+/**
+ * 本机项目预览的精确豁免。
+ *
+ * 只认 `http://127.0.0.1|::1/api/local-projects/<id>/preview/<静态资源>`；
+ * 路径前缀之外的任何本机地址（包括工作台接口）都不在这里放行。
+ * 页面请求带票据、子资源（css/js/图片）带同一条 cookie，鉴权由路由自己做。
+ */
+function localPreviewTarget(url: URL): ResolvedTarget | null {
+  if (url.protocol !== 'http:') return null
+  const host = url.hostname.replace(/^\[|\]$/g, '')
+  if (host !== '127.0.0.1' && host !== '::1') return null
+  if (!/^\/api\/local-projects\/[^/]+\/preview\//.test(url.pathname)) return null
+  return { url, address: host, family: host === '::1' ? 6 : 4 }
+}
+
 async function resolveTarget(url: URL, options: SafeFetchOptions, env: NodeJS.ProcessEnv): Promise<ResolvedTarget> {
+  if (options.allowLocalPreview === true) {
+    const preview = localPreviewTarget(url)
+    if (preview) return preview
+  }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new EabError(EC.VALIDATION, '只支持 http/https 链接', {
       hint: '提供以 http:// 或 https:// 开头的公开链接',

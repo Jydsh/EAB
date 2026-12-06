@@ -573,7 +573,7 @@ async function update(flags, positional = []) {
   const fileFlag = typeof flags.file === 'string' ? flags.file.trim()
     : typeof flags.local === 'string' ? flags.local.trim() : ''
   if (flags.file === true || flags.local === true) {
-    throw new Error('--file 需要源码包路径，例如 --file=C:/Users/jy/upd/EAB-2026.12.05.zip')
+    throw new Error('--file 需要源码包路径，例如 --file=C:/Users/jy/upd/EAB-2026.12.06.zip')
   }
   const positionalRaw = positional[0]?.trim() ?? ''
   const localArg = fileFlag || (/\.zip$/i.test(positionalRaw) ? positionalRaw : '')

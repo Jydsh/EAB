@@ -7,7 +7,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, extname, isAbsolute, relative } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path'
 import { EC, EabError, SC, ulid, type Scope } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import { assertScoped, buildScopeFilter, predicateToSql } from '@eab/authz'
@@ -48,7 +48,8 @@ import { getDocAsset } from '../kb-assets.js'
 import { classifyRuntimeError } from '../error-classifier.js'
 import { breakerKey, runtimeBreaker } from '../breaker-registry.js'
 import { endSpan, startSpan } from '../runtime-trace.js'
-import { executePluginTool, pluginToolCatalogFor, pluginToolSpecsFor, pluginToolSpecsForQuery, prefersPersonalPluginTools, resolvePluginToolByCatalogId, invalidatePluginToolSpecsEverywhere } from '../plugin-tools.js'
+import { executePluginTool, pluginToolCatalogFor, pluginToolSpecsFor, pluginToolSpecsForQuery, prefersPersonalPluginTools, resolvePluginToolByCatalogId, invalidatePluginToolSpecsEverywhere, resolvePluginToolForActor } from '../plugin-tools.js'
+import { prewarmPluginToolSandbox } from '../plugin-sandbox.js'
 import { mcpToolSpecsFor, resolveMcpToolForActor } from '../mcp-registry.js'
 import { hasUsableA2APeers, delegateA2ATask, cancelA2ADelegation } from '../a2a-registry.js'
 import { refreshPluginHosts } from '../plugin-host.js'
@@ -81,6 +82,7 @@ import { assertWebToolRateLimit, type WebToolId } from '../web-rate-limit.js'
 import { browserStatus, executeBrowserAction, type BrowserAction } from '../browser-session.js'
 import { assertPublicHttpUrl } from '../net-policy.js'
 import { browserNetworkSettingsView } from '../browser-network-config.js'
+import { issuePreviewTicket } from '../preview-ticket.js'
 import { publishAgentArtifact } from '../agent-artifacts.js'
 import {
   AGENT_PLAN_MAX_STEPS,
@@ -317,6 +319,55 @@ function nearestWorkspacePath(deps: ServerDeps, actor: RequestActor, rawPath: st
       || name.replace(/[\s\u3000]+/g, '').toLowerCase() === normalized
   })
   return matches.length === 1 ? matches[0].rel_path : null
+}
+
+/**
+ * 文件不存在时给候选清单。
+ *
+ * 只给“最接近的那一个”不够：实测模型拿到 `README.md` 不存在时会连着猜
+ * `docs/README.md`、`README.txt`，每次都是一次失败回合。这里把同目录的文件
+ * （以及全库里文件名包含关键词的文件）列出来，模型看一眼就能改用真实路径。
+ */
+function workspacePathCandidates(
+  deps: ServerDeps,
+  actor: RequestActor,
+  rawPath: string,
+  limit = 8,
+): { sameDir: string[]; keyword: string[] } {
+  const rel = rawPath.replace(/\\/g, '/').replace(/^\/+/, '')
+  const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : ''
+  const base = rel.split('/').pop() ?? ''
+  const stem = base.replace(/\.[^.]+$/, '')
+  const rows = deps.db
+    .prepare(
+      'SELECT name, rel_path FROM workspace_files WHERE company_id = ? AND owner_user_id = ? AND deleted_at IS NULL',
+    )
+    .all(actor.subject.companyId, actor.subject.userId) as unknown as Array<{ name: string; rel_path: string }>
+  const paths = rows.map((row) => String(row.rel_path || '').replace(/\\/g, '/')).filter(Boolean)
+  const sameDir = paths
+    .filter((item) => (dir ? item.startsWith(`${dir}/`) : !item.includes('/')))
+    .filter((item) => item.split('/').pop() !== base)
+    .slice(0, limit)
+  const keyword = stem.length >= 2
+    ? paths
+        .filter((item) => item !== rel && !sameDir.includes(item) && item.toLowerCase().includes(stem.toLowerCase()))
+        .slice(0, limit)
+    : []
+  return { sameDir, keyword }
+}
+
+/** 文件不存在时的统一报错：先给最接近的一个，再给同目录/同关键词的候选清单。 */
+function workspaceMissingError(deps: ServerDeps, actor: RequestActor, path: string): EabError {
+  const suggestion = nearestWorkspacePath(deps, actor, path)
+  const candidates = workspacePathCandidates(deps, actor, path)
+  const lines: string[] = [`云空间文件不存在: ${path}`]
+  if (suggestion) lines.push(`最接近的是 ${suggestion}，请直接使用这个 path`)
+  if (candidates.sameDir.length > 0) lines.push(`同目录现有文件：${candidates.sameDir.join('、')}`)
+  if (candidates.keyword.length > 0) lines.push(`文件名含关键词的其它文件：${candidates.keyword.join('、')}`)
+  if (!suggestion && candidates.sameDir.length === 0 && candidates.keyword.length === 0) {
+    lines.push('这个云端空间里没有相似文件；不要继续猜路径，先用 workspace.search 按文件名或正文找，或告诉用户文件尚未上传')
+  }
+  return new EabError(EC.NOT_FOUND, lines.join('；'), { hint: '用上面列出的真实 path 重新读取，不要重复读一个不存在的路径' })
 }
 
 /**
@@ -736,7 +787,7 @@ export const TOOLS: readonly ToolDef[] = [
     id: 'computer',
     name: '电脑接管',
     description:
-      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用，且用户必须在设置 → 客户端开启“电脑接管”。优先走控件路径（AX-first）：action=axSnapshot 先取目标窗口的控件快照（每个元素带 ref（e1、e2…）、控件类型、名称、automationId、可用 patterns、当前状态和屏幕坐标），再用 axInvoke（按钮/菜单项）、axSetValue（输入框写值）、axToggle（勾选）、axSelect（下拉选项）、axFocus（聚焦）按 ref 操作；控件没有任何可用模式时这几个动作会自动退回点击它的中心（返回 via=coords、fallback=true）。ref 跨调用有效，失效时重新 axSnapshot。只有 UIA 覆盖不到（自绘、游戏、网页画布）才用 action=screenshot 看画面 + click 坐标兜底。action=status 检查授权并返回显示器、光标、前台窗口和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击（传 ref 或坐标都行：坐标会先按 UIA 命中控件原地触发，不移动鼠标不激活窗口，返回 via=ax；控件没有可调用模式才用真实鼠标，返回 via=input）；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文，默认按字符直发、不占用剪贴板：给了 ref 就直接写控件 value，不给 ref 就写前台焦点控件，写不进去才聚焦目标窗口用键盘输入并返回 focused=true）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter，快捷键必须落在前台，目标窗口不在前台时会被提上来并返回 focused=true）；action=clipboardRead / clipboardWrite 读写剪贴板；action=move 移动鼠标。action=observe 看一眼当前屏幕，返回一段你看得懂的文字：有视觉模型时给「界面 / 前台窗口 / 可交互元素带坐标 / 建议」，没有视觉模型时自动退回 UIA 元素树给「可交互元素 ref + 名称 + 中心坐标」，两种情况都一定有结果，不要在失败后反复重试。拿不准界面上有什么、或者刚打开一个陌生窗口时，先用 observe 再动手。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。用户在输入框上方状态条点了「暂停」时，任何动作都会失败并返回错误信息里的「用户暂停了电脑接管」；这时不要重试，停下来问用户要不要继续（用户点「继续」后同一件事可以接着做）。',
+      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用，且用户必须在设置 → 客户端开启“电脑接管”。优先走控件路径（AX-first）：action=axSnapshot 先取目标窗口的控件快照（每个元素带 ref（e1、e2…）、控件类型、名称、automationId、可用 patterns、当前状态和屏幕坐标），再用 axInvoke（按钮/菜单项）、axSetValue（输入框写值）、axToggle（勾选）、axSelect（下拉选项）、axFocus（聚焦）按 ref 操作；控件没有任何可用模式时这几个动作会自动退回点击它的中心（返回 via=coords、fallback=true）。ref 跨调用有效，失效时重新 axSnapshot。只有 UIA 覆盖不到（自绘、游戏、网页画布）才用 action=screenshot 看画面 + click 坐标兜底。action=status 检查授权并返回显示器、光标、前台窗口和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置），模态对话框也在里面（dialog=true，主窗口被置灰时先处理对话框）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击（传 ref 或坐标都行：坐标会先按 UIA 命中控件原地触发，不移动鼠标不激活窗口，返回 via=ax；控件没有可调用模式才用真实鼠标，返回 via=input）；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文，默认按字符直发、不占用剪贴板：给了 ref 就直接写控件 value，不给 ref 就写前台焦点控件，写不进去才聚焦目标窗口用键盘输入并返回 focused=true）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter，快捷键必须落在前台，目标窗口不在前台时会被提上来并返回 focused=true）；action=clipboardRead / clipboardWrite 读写剪贴板（desktop=isolated 下禁用：隐藏桌面与用户桌面共用同一份系统剪贴板）；action=move 移动鼠标。action=observe 看一眼当前屏幕，返回一段你看得懂的文字：有视觉模型时给「界面 / 前台窗口 / 可交互元素带坐标 / 建议」，没有视觉模型时自动退回 UIA 元素树给「可交互元素 ref + 名称 + 中心坐标」，两种情况都一定有结果，不要在失败后反复重试。拿不准界面上有什么、或者刚打开一个陌生窗口时，先用 observe 再动手。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。用户在输入框上方状态条点了「暂停」时，任何动作都会失败并返回错误信息里的「用户暂停了电脑接管」；这时不要重试，停下来问用户要不要继续（用户点「继续」后同一件事可以接着做）。需要「悄悄干、不抢用户鼠标键盘、不切屏」时传 desktop=isolated 走独立隐藏桌面：先 virtualCreate（可带 target 直接起应用），再照常用 axSnapshot / type / screenshot（都在这个桌面上生效），收尾用 virtualClose。独立桌面里 launch 只认确定的 exe，协议地址（ms-settings: 等）开不了；key 只支持单键。记事本这类经典 Win32 应用的菜单栏不在 UIA 里（axSnapshot 只看得到编辑区和状态栏），要用 action=menuList 先读菜单树（返回每个菜单栏项的 label 和下拉项 text/command/id/是否可用），再用 action=menuClick 传 menu=“格式/自动换行”直接触发，返回 via=wmcommand：菜单不展开、不点坐标、不抢焦点，前台和独立桌面都有效。menuClick 会带回 newWindows（dialog=true 就是弹出了模态对话框，主窗口这时是灰的，必须先在对话框上操作）和 mainWindowDisabled；勾选类命令（状态栏、自动换行、缩放）没有弹窗是正常的，用 screenshot 确认状态。Office、新版资源管理器、自绘界面的菜单 GetMenu 拿不到（menuList 返回 menuCount=0），改走 axSnapshot 或 key。',
     scope: SC.AGENT_TOOL_INVOKE,
     dangerous: false,
     concurrency: 'write',
@@ -748,11 +799,21 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       action: {
         type: 'string',
-        description: '推荐先 axSnapshot 再按 ref 操作：axSnapshot / axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick；看一眼屏幕：observe（截图转文字）；坐标兜底：status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move',
+        description: '推荐先 axSnapshot 再按 ref 操作：axSnapshot / axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick；经典菜单栏：menuList / menuClick；看一眼屏幕：observe（截图转文字）；坐标兜底：status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move；独立桌面：virtualCreate / virtualLaunch / virtualStatus / virtualClose',
         required: true,
+      },
+      desktop: {
+        type: 'string',
+        description: '在哪个桌面干活：current（默认，用户正看着的桌面）/ isolated（独立隐藏桌面，不抢前台、不切屏、不动用户的鼠标键盘）。isolated 下：输入走消息投递（type 默认可用，key 只支持单键），点击只有 UIA 控件或窗口内坐标两条路，截图是目标窗口的画面，剪贴板读写不可用（与用户桌面共用一份）',
+      },
+      desktopName: {
+        type: 'string',
+        description: '独立桌面名，默认 EAB-Agent-VD；同一会话里沿用同一个名字就能回到同一个桌面',
       },
       ref: { type: 'string', description: 'axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick 要操作的元素编号（axSnapshot 返回的 ref，如 e3）；ref 失效时重新 axSnapshot' },
       option: { type: 'string', description: 'action=axSelect 要选中的选项名（下拉/列表里的项目文字）' },
+      menu: { type: 'string', description: 'action=menuClick 的菜单路径，形如「格式/自动换行」「查看/状态栏」（菜单栏文字/下拉项文字，可省略 & 快捷键标记）' },
+      menuId: { type: 'number', description: 'action=menuClick 直接指定菜单命令 id（menuList 返回的 items[].id），一般用 menu 路径即可' },
       maxElements: { type: 'number', description: 'action=axSnapshot 最多返回多少个控件元素，默认 120，上限 400' },
       depth: { type: 'number', description: 'action=axSnapshot 遍历深度，默认 12，上限 30' },
       x: { type: 'number', description: '鼠标横坐标（截图像素），click/scroll/move 使用' },
@@ -1905,7 +1966,7 @@ export const TOOLS: readonly ToolDef[] = [
     id: 'workspace.delete',
     name: '删除云空间文件',
     description:
-      '删除个人云空间里的文件。用户明确说“删掉/删除/清理某个文件”时调用；先用 workspace.list 找到 fileId 或 path。要删多个文件时用 paths 一次删完，不要一个文件调一次——每调一次都要用户点一次批准。只能删自己的文件；删除是软删，文件会移到回收目录，列表里不再显示，但保留可审计。不要用它删除目录；文件夹删除请用 workspace.folder action=delete。',
+      '删除个人云空间里的文件。用户明确说“删掉/删除/清理某个文件”时调用；先用 workspace.list 找到 fileId 或 path。要删多个文件时用 paths 一次删完，不要一个文件调一次。只能删自己的文件；删除是软删，文件会移到回收目录，列表里不再显示，但保留可审计。不要用它删除目录；文件夹删除请用 workspace.folder action=delete。',
     scope: SC.WORKSPACE_WRITE,
     dangerous: false,
     concurrency: 'write',
@@ -1933,7 +1994,10 @@ export const TOOLS: readonly ToolDef[] = [
     scope: SC.WORKSPACE_WRITE,
     dangerous: false,
     concurrency: 'write',
-    approval: 'always',
+    // 本人云空间是自己的数据，删除又是软删进回收区并全程审计；
+    // 真值来源在 tool-approval 的 IRREVERSIBLE_TOOLS，这里不再单独开审批，
+    // 避免“自己的文件夹自己删”还要再找一次批准。
+    approval: 'never',
     lockKey: (_deps, actor) => `workspace:folder:${actor.subject.companyId}:${actor.subject.userId}`,
     idempotent: true,
     input: {
@@ -2540,6 +2604,11 @@ export function toolSpecsForAgent(
     toolIdAllowlist?: readonly string[]
     /** 本轮是否来自 EAB 桌面端；网页端不下发本机终端。 */
     desktopOrigin?: boolean
+    /**
+     * 同一会话上一轮用过 computer：桌面任务是一条动作链，后续「把状态栏关掉」
+     * 这类续指令不会再命中启动类动词，靠关键词路由会把 computer 丢掉。
+     */
+    previousComputerTurn?: boolean
   } = {},
 ): ChatToolSpec[] {
   // 计划是主 Agent 的编排对象；子 Agent 的 sessionId 是隔离的 agent:* 会话，
@@ -2581,6 +2650,11 @@ export function toolSpecsForAgent(
   if (route.web) routedIds.push(...CAPABILITY_TOOL_GROUPS.web)
   if (route.browser) routedIds.push(...CAPABILITY_TOOL_GROUPS.browser)
   if (route.computer) routedIds.push(...CAPABILITY_TOOL_GROUPS.computer)
+  // 桌面动作链的续指令（“把状态栏关掉”“再点一次”）不含启动动词，
+  // 靠上一轮用了 computer 这个事实把工具续上，避免模型突然“没有能力”。
+  if (options.previousComputerTurn === true && options.desktopOrigin === true) {
+    routedIds.push(...CAPABILITY_TOOL_GROUPS.computer)
+  }
   if (route.memoryRule) routedIds.push(...CAPABILITY_TOOL_GROUPS.memoryRule)
   if (route.content) routedIds.push(...CAPABILITY_TOOL_GROUPS.content)
   if (route.video) routedIds.push(...CAPABILITY_TOOL_GROUPS.video)
@@ -2614,6 +2688,20 @@ export function toolSpecsForAgent(
       return String(fn?.name ?? '')
     }),
   )
+  /**
+   * 把这些插件工具的 worker 提前热起来。
+   * 插件首次调用要冷启动 10–18 秒（启动 Node + 解包 + apply 全部接口），
+   * 原来的注册等待只有 10 秒，第一次调用必失败一次。预热与模型生成重叠，
+   * 正式调用直接命中已 apply 的常驻 worker。失败静默，不影响本轮工具表。
+   */
+  for (const name of pluginNames) {
+    try {
+      const tool = resolvePluginToolForActor(db, actor, name, { preferPersonal: prefersPersonalPluginTools(query) })
+      if (tool?.sandbox) prewarmPluginToolSandbox(tool.sandbox, tool.name)
+    } catch {
+      // 预热失败只是慢一点，绝不能影响工具下发
+    }
+  }
   const specs = toolSpecsForActor(db, actor, space, query, { desktopOrigin: options.desktopOrigin })
   return specs.filter((spec) => allowedCore.has(spec.function.name) || pluginNames.has(spec.function.name))
 }
@@ -2645,6 +2733,29 @@ function resolveSkillDevDir(root: string, raw: unknown): string {
   return safeJoin(root, value.replace(/\\/g, '/'))
 }
 
+/**
+ * 云空间项目的前缀（`projects/<名>/`）；普通云空间为空串。
+ * 会话在云空间项目里时，项目文件只认这个目录，不碰云空间根下的其它文件。
+ */
+function cloudProjectPrefixOf(space: ActiveSpace): string {
+  if (space.kind !== 'cloud' || !space.project?.prefix) return ''
+  return `${String(space.project.prefix).replace(/\/+$/, '')}/`
+}
+
+/**
+ * 把工具入参里的相对路径落到项目目录里：模型写 `说明.md` 或
+ * `projects/云上验收/说明.md` 都指向同一个文件，避免文件散落到云空间根。
+ * 绝对路径与云空间根下的既有顶层目录不改写。
+ */
+function spaceScopedPath(space: ActiveSpace, rawPath: string): string {
+  if (isAbsolute(rawPath)) return rawPath
+  const rel = rawPath.replace(/\\/g, '/').replace(/^\/+/, '')
+  const prefix = cloudProjectPrefixOf(space)
+  if (!prefix || !rel) return rel
+  if (rel === prefix.slice(0, -1) || rel.startsWith(prefix)) return rel
+  return `${prefix}${rel}`
+}
+
 function toolAllowedInSpace(toolId: string, space: ActiveSpace): boolean {
   if (toolId === 'plugin.dev') return space.kind === 'cloud'
   if (toolId === 'skill.dev') return space.kind === 'cloud'
@@ -2669,6 +2780,7 @@ function localProjectForSpace(space: ActiveSpace): LocalProject {
   return {
     id: space.id,
     name: space.name,
+    origin: 'local',
     rootPath: space.root,
     rootRealPath: space.root,
     mode: space.mode,
@@ -2688,7 +2800,9 @@ function projectRootForSpace(
   space: ActiveSpace,
 ): string {
   if (space.kind === 'local') return space.root
-  return userScopeDir(deps, actor.subject.companyId, actor.subject.userId)
+  const root = userScopeDir(deps, actor.subject.companyId, actor.subject.userId)
+  const prefix = cloudProjectPrefixOf(space)
+  return prefix ? join(root, prefix) : root
 }
 
 /** 模型有时把 steps 作为 JSON 字符串传；两种都接住，非法输入在写库前就报清楚。 */
@@ -3330,6 +3444,37 @@ export async function executeTool(
         },
       }
       const browserPolicy = browserNetworkSettingsView()
+      /**
+       * 模型经常把界面上的 `eab-preview://project/<id>/index.html` 原样交给内置浏览器，
+       * 这个协议内置浏览器打不开（原来是直接报“只支持 http/https 链接”）。
+       * 这里把它翻成带票据的本机预览地址：票据绑公司+人+项目、10 分钟有效，
+       * 页面用同一票据落 path 级 Cookie 取 css/js，不再需要工作台会话。
+       */
+      const previewTargetUrl = (raw: string): string | null => {
+        if (!/^eab-preview:\/\//i.test(raw)) return null
+        const rest = raw.replace(/^eab-preview:\/\//i, '').replace(/^\/+/, '').replace(/^project\//i, '')
+        const slash = rest.indexOf('/')
+        const projectId = (slash < 0 ? rest : rest.slice(0, slash)).split('?')[0] ?? ''
+        const relPath = slash < 0 ? 'index.html' : rest.slice(slash + 1).split('?')[0] || 'index.html'
+        if (!projectId) return null
+        const ticket = issuePreviewTicket(deps.config.dbPath, {
+          companyId: actor.subject.companyId,
+          userId: actor.person.id,
+          projectId,
+        })
+        const base = `http://127.0.0.1:${deps.config.port}`
+        return `${base}/api/local-projects/${encodeURIComponent(projectId)}/preview/${relPath}?pt=${encodeURIComponent(ticket)}`
+      }
+      const incomingUrl = String(args.url ?? '').trim()
+      if (incomingUrl && ['open', 'navigate'].includes(String(args.action ?? '').trim()) && /^eab-preview:/i.test(incomingUrl)) {
+        const translated = previewTargetUrl(incomingUrl)
+        if (!translated) {
+          throw new EabError(EC.VALIDATION, `项目预览地址不完整：${incomingUrl}`, {
+            hint: '格式是 eab-preview://project/<项目ID>/<文件路径>，缺项目 ID 或文件路径；请用项目列表里的完整地址。',
+          })
+        }
+        args.url = translated
+      }
       const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
         actor.subject.companyId,
         actor.person.id,
@@ -3350,6 +3495,7 @@ export async function executeTool(
           targetUrl = (await assertPublicHttpUrl(targetUrl, {
             allowPrivateNetwork: browserPolicy.enabled,
             privateNetworkHosts: browserPolicy.enabled ? browserPolicy.allowedHosts : [],
+            allowLocalPreview: true,
           })).href
         }
         const payload = await deps.desktopBridge!.browserCall<Record<string, unknown>>(
@@ -3493,10 +3639,17 @@ export async function executeTool(
         'axSnapshot', 'axInvoke', 'axClick', 'axSetValue', 'axFocus', 'axToggle', 'axSelect',
         // observe = 截一张图交给视觉模型转成文字，主模型不看图也知道界面上有什么
         'observe',
+        // P2 独立桌面：在用户看不见的隐藏桌面上开工，不抢前台、不切屏
+        'virtualCreate', 'virtualLaunch', 'virtualStatus', 'virtualClose',
+        // 经典菜单栏（记事本这类 Win32 菜单不在 UIA 里）：读菜单树 + WM_COMMAND 直接触发
+        'menuList', 'menuClick',
       ])
       if (!allowed.has(action)) throw new EabError(EC.VALIDATION, `不支持的电脑接管操作：${action}`)
       if (action === 'launch' && !String(args.target ?? '').trim()) {
         throw new EabError(EC.VALIDATION, 'action=launch 需要 target')
+      }
+      if (action === 'virtualLaunch' && !String(args.target ?? '').trim()) {
+        throw new EabError(EC.VALIDATION, 'action=virtualLaunch 需要 target（exe 路径或系统应用名）')
       }
       if (action === 'type' && args.text === undefined) {
         throw new EabError(EC.VALIDATION, 'action=type 需要 text')
@@ -3517,6 +3670,9 @@ export async function executeTool(
       if (action === 'window' && !String(args.state ?? '').trim()) {
         throw new EabError(EC.VALIDATION, 'action=window 需要 state')
       }
+      if (action === 'menuClick' && !String(args.menu ?? '').trim() && args.menuId === undefined) {
+        throw new EabError(EC.VALIDATION, 'action=menuClick 需要 menu（形如「格式/自动换行」）或 menuId')
+      }
       const numeric = (value: unknown): number | undefined => {
         if (value === undefined || value === null || value === '') return undefined
         const parsed = Number(value)
@@ -3524,9 +3680,17 @@ export async function executeTool(
       }
       // observe 在桌面端没有同名动作：翻译成「截图」并强制补一张图，回来再交给视觉模型。
       const bridgeAction = action === 'observe' ? 'screenshot' : action
+      // 独立桌面（P2）：同一套动作换个桌面干活。desktop 不传就是用户当前桌面，行为不变。
+      const desktopMode = String(args.desktop ?? '').trim().toLowerCase()
+      const useIsolated = desktopMode === 'isolated'
+      if (desktopMode && desktopMode !== 'isolated' && desktopMode !== 'current') {
+        throw new EabError(EC.VALIDATION, 'desktop 只能是 current 或 isolated')
+      }
       const payloadArgs: Record<string, unknown> = {
         action: bridgeAction,
         sessionId: context.sessionId ? String(context.sessionId) : '',
+        desktop: useIsolated ? 'isolated' : 'current',
+        desktopName: args.desktopName === undefined ? undefined : String(args.desktopName).slice(0, 60),
         x: numeric(args.x),
         y: numeric(args.y),
         fromX: numeric(args.fromX),
@@ -3548,6 +3712,8 @@ export async function executeTool(
         enter: args.enter === true,
         ref: args.ref === undefined ? undefined : String(args.ref).slice(0, 20),
         option: args.option === undefined ? undefined : String(args.option).slice(0, 120),
+        menu: args.menu === undefined ? undefined : String(args.menu).slice(0, 160),
+        menuId: numeric(args.menuId),
         maxElements: numeric(args.maxElements),
         depth: numeric(args.depth),
         displayId: numeric(args.displayId),
@@ -3615,6 +3781,8 @@ export async function executeTool(
                 sessionId: context.sessionId ? String(context.sessionId) : '',
                 maxElements: 160,
                 depth: 12,
+                desktop: useIsolated ? 'isolated' : 'current',
+                desktopName: payloadArgs.desktopName,
               },
               35_000,
             )
@@ -3912,7 +4080,7 @@ export async function executeTool(
       break
     }
     case 'workspace.list': {
-      const rows = deps.db
+      const allRows = deps.db
         .prepare(
           'SELECT id, name, rel_path, size, updated_at FROM workspace_files WHERE company_id = ? AND owner_user_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC',
         )
@@ -3923,9 +4091,17 @@ export async function executeTool(
         size: number
         updated_at: number
       }>
+      // 在云空间项目里只列项目目录下的文件；路径仍是完整相对路径，可直接喂给其它工具。
+      const prefix = cloudProjectPrefixOf(space)
+      const rows = prefix
+        ? allRows.filter((row) => String(row.rel_path || '').replace(/\\/g, '/').startsWith(prefix))
+        : allRows
       result = {
         folders: workspaceFolderSummaries(rows),
         files: rows.filter((row) => row.name !== '.gitkeep'),
+        ...(prefix
+          ? { projectPath: prefix.slice(0, -1), note: '这里只列当前云空间项目里的文件；路径都从云空间根算起。' }
+          : {}),
       }
       break
     }
@@ -3948,7 +4124,7 @@ export async function executeTool(
       break
     }
     case 'workspace.read': {
-      const path = String(args.path ?? '')
+      const path = spaceScopedPath(space, String(args.path ?? ''))
       const root = userScopeDir(deps, actor.subject.companyId, actor.subject.userId)
       const target = safeJoin(root, path)
       const mode = String(args.mode ?? 'lines').trim().toLowerCase() || 'lines'
@@ -3960,13 +4136,7 @@ export async function executeTool(
           text = readFileSync(target, 'utf8')
         } catch (error) {
           if (error instanceof EabError) throw error
-          const suggestion = nearestWorkspacePath(deps, actor, path)
-          throw new EabError(
-            EC.NOT_FOUND,
-            suggestion
-              ? `云空间文件不存在: ${path}；最接近的是 ${suggestion}，请直接使用这个 path`
-              : `云空间文件不存在: ${path}`,
-          )
+          throw workspaceMissingError(deps, actor, path)
         }
         const question = String(args.question ?? '').trim()
           || '总结整份文件的内容、结构、关键数据、分布和异常；如果能确认总量，请给出总量。'
@@ -4025,13 +4195,7 @@ export async function executeTool(
         })
       } catch (error) {
         if (error instanceof EabError) throw error
-        const suggestion = nearestWorkspacePath(deps, actor, path)
-        throw new EabError(
-          EC.NOT_FOUND,
-          suggestion
-            ? `云空间文件不存在: ${path}；最接近的是 ${suggestion}，请直接使用这个 path`
-            : `云空间文件不存在: ${path}`,
-        )
+        throw workspaceMissingError(deps, actor, path)
       }
       result = {
         path,
@@ -4056,10 +4220,12 @@ export async function executeTool(
     }
     case 'workspace.search': {
       const root = userScopeDir(deps, actor.subject.companyId, actor.subject.userId)
-      const rawPath = String(args.path ?? '').trim()
+      const rawPath = spaceScopedPath(space, String(args.path ?? '').trim())
+      // 在云空间项目里且没写路径时，默认搜项目目录，而不是整个云空间。
+      const projectDir = cloudProjectPrefixOf(space) ? join(root, cloudProjectPrefixOf(space)) : root
       const target =
         rawPath === '' || rawPath === '.' || rawPath === './' || rawPath === '.\\' || rawPath === '/' || rawPath === '\\'
-          ? root
+          ? projectDir
           : safeJoin(root, rawPath)
       let search: TextSearchResult
       try {
@@ -5974,8 +6140,10 @@ export async function executeTool(
           : new EabError(EC.INTERNAL, `导出 PDF 失败：${error instanceof Error ? error.message : String(error)}`)
       }
       const stem = file.name.replace(/\.[^.]+$/, '')
+      // 导出的 PDF 跟着源文件走：在项目里导出的就落在项目目录，不丢到云空间根。
+      const exportDir = file.relPath.includes('/') ? `${file.relPath.slice(0, file.relPath.lastIndexOf('/'))}/` : ''
       const saved = saveUserWorkspaceFile(deps, actor, {
-        relPath: `${stem}.pdf`,
+        relPath: `${exportDir}${stem}.pdf`,
         buffer: exported.buffer,
         mime: 'application/pdf',
         channel: 'agent',
@@ -6290,9 +6458,9 @@ export async function executeTool(
     }
     case 'workspace.delete': {
       const fileIdArg = String(args.fileId ?? '').trim()
-      const pathArg = String(args.path ?? '').trim()
+      const pathArg = spaceScopedPath(space, String(args.path ?? '').trim())
       const batchPaths = Array.isArray(args.paths)
-        ? (args.paths as unknown[]).map((item) => String(item ?? '').trim()).filter(Boolean)
+        ? (args.paths as unknown[]).map((item) => spaceScopedPath(space, String(item ?? '').trim())).filter(Boolean)
         : []
       const findByPath = (input: string) =>
         deps.db
@@ -6360,7 +6528,7 @@ export async function executeTool(
     }
     case 'workspace.folder': {
       const action = String(args.action ?? '').trim().toLowerCase()
-      const pathArg = String(args.path ?? '').trim()
+      const pathArg = spaceScopedPath(space, String(args.path ?? '').trim())
       if (!action) throw new EabError(EC.VALIDATION, 'action 不能为空；可选 create、rename、delete')
       if (!pathArg) throw new EabError(EC.VALIDATION, 'path 不能为空')
       if (action === 'create') {
@@ -6615,7 +6783,7 @@ export async function executeTool(
       break
     }
     case 'workspace.write': {
-      const path = String(args.path ?? '')
+      const path = spaceScopedPath(space, String(args.path ?? ''))
       const text = String(args.text ?? '')
       if (!path) throw new EabError(EC.VALIDATION, 'path 不能为空')
       if (text.startsWith('PK\u0003\u0004')) {
@@ -6682,7 +6850,7 @@ export async function executeTool(
       break
     }
     case 'workspace.edit': {
-      const path = String(args.path ?? '')
+      const path = spaceScopedPath(space, String(args.path ?? ''))
       if (!path) throw new EabError(EC.VALIDATION, 'path 不能为空')
       if (!isTextEditableFile(path)) {
         throw new EabError(EC.VALIDATION, '该文件类型暂不支持 Agent 文本局部编辑', {

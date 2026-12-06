@@ -17,10 +17,12 @@ import { consumeRobotUserFileSend } from './dingtalk-file-echo.js'
 import { clearDingTalkClarifySync, registerDingTalkClarifySync } from './dingtalk-clarify-sync.js'
 import { handlePermissionApprovalCardCallback } from './permission-approval-dingtalk.js'
 import {
+  forgetInlineApprovalCard,
   handleToolApprovalCardCallback,
   isToolApprovalCardSession,
   notifyToolApprovalPending,
 } from './tool-approval-dingtalk.js'
+import type { ToolApprovalRequest } from './tool-approval.js'
 import { sendDingTalkVoiceReply } from './dingtalk-voice.js'
 import {
   adoptLegacyInterruptedTurns,
@@ -38,6 +40,7 @@ import { memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldRe
 import { refreshSessionSummary, sessionSummaryForPrompt } from './chat-summary.js'
 import { extractMemoryShadow } from './memory-extractor.js'
 import { publishChatEvent, type ChatLiveToolEventPayload } from './chat-events.js'
+import { mergeContinuationRun } from './chat-continuation.js'
 import { findActivePerson, findPerson, actorFor, type RequestActor } from './session.js'
 import type { ServerDeps } from './deps.js'
 import { chatWriteStoreOf } from './chat-write.js'
@@ -1620,7 +1623,13 @@ export async function handleDingTalkMessage(
         tool,
       })
     }
-    const cardState = { answer: '', reasoning: '', tool: '' }
+    const cardState = {
+      answer: '',
+      reasoning: '',
+      tool: '',
+      // 审批块和正文共用这一张卡：pending 时是可点的两个方向，决定后折成一行状态。
+      clarify: null as DingTalkClarifyState | null,
+    }
     const cardAttachments: DingTalkCardAttachment[] = []
     const toolsUsed: string[] = []
     const toolDetails: DingTalkToolRecord[] = []
@@ -1636,6 +1645,86 @@ export async function handleDingTalkMessage(
      */
     const priorAnswerDraft = String(options.resume?.priorAnswer ?? '')
     const renderCardAnswer = (next: string): string => mergeResumeAnswer(priorAnswerDraft, next)
+    /**
+     * 工具执行审批就地长在这一轮回复卡里：
+     * - pending：卡片底部出现「需要你确认方向 + 允许一次 / 拒绝」，不再另发一条审批卡；
+     * - 决定后：同一位置折成一行「已允许一次 · 12:03 · 何鹏」，正文接着往下写。
+     */
+    const approvalSettled = new Set<string>()
+    const settleApprovalBlock = (
+      approvalId: string,
+      mode: 'approved' | 'rejected' | 'expired' | 'conflict' | 'no-permission',
+    ) => {
+      if (approvalSettled.has(approvalId)) return
+      approvalSettled.add(approvalId)
+      forgetInlineApprovalCard(approvalId)
+      if (!card || !cardState.clarify) return
+      const row = deps.db
+        .prepare('SELECT decided_by, decided_at FROM approvals WHERE id = ? AND company_id = ? LIMIT 1')
+        .get(approvalId, actor.subject.companyId) as
+        | { decided_by: string | null; decided_at: number | null }
+        | undefined
+      const label =
+        mode === 'approved' ? '已允许一次'
+          : mode === 'rejected' ? '已拒绝本次执行'
+            : mode === 'conflict' ? '已被其他管理员处理'
+              : mode === 'no-permission' ? '当前账号没有审批权限'
+                : '审批已超时，工具未执行'
+      const deciderId = String(row?.decided_by ?? '')
+      const who = deciderId && !deciderId.startsWith('system:')
+        ? (deps.db.prepare('SELECT name FROM users WHERE id = ? LIMIT 1').get(deciderId) as { name: string } | undefined)?.name ?? ''
+        : ''
+      const at = row?.decided_at
+        ? new Date(Number(row.decided_at)).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+        : ''
+      const hint = [who, at].filter(Boolean).join(' · ')
+      cardState.clarify = {
+        sessionId: '',
+        question: '',
+        options: [],
+        kind: 'single',
+        allowCustom: false,
+        step: 1,
+        badge: label,
+        hint: hint ? `${hint}` : ' ',
+      }
+      pushCard()
+    }
+    /** 决定可能发生在网页工作台或别的审批人手里：轮询同一张审批单，把这一行及时收掉。 */
+    const watchApprovalDecision = (approvalId: string) => {
+      const started = Date.now()
+      const tick = () => {
+        if (approvalSettled.has(approvalId)) return
+        const row = deps.db
+          .prepare('SELECT status FROM approvals WHERE id = ? AND company_id = ? LIMIT 1')
+          .get(approvalId, actor.subject.companyId) as { status: string } | undefined
+        const status = String(row?.status ?? '')
+        if (status && status !== 'pending') {
+          settleApprovalBlock(
+            approvalId,
+            status === 'approved' ? 'approved' : status === 'rejected' ? 'rejected' : 'expired',
+          )
+          return
+        }
+        if (Date.now() - started > 5 * 60_000 + 10_000) return
+        const timer = setTimeout(tick, 700)
+        timer.unref?.()
+      }
+      const first = setTimeout(tick, 700)
+      first.unref?.()
+    }
+    const approvalQuestionOf = (request: ToolApprovalRequest): string => {
+      const risk = request.risk === 'read' ? '只读'
+        : request.risk === 'write' ? '写入'
+          : request.risk === 'exec' ? '执行命令'
+            : '不可逆'
+      return [
+        `### 工具执行审批`,
+        `**工具**：${request.toolName}（${request.toolId}）`,
+        `**风险等级**：${risk} · **申请人**：${actor.person.name || actor.person.id}`,
+        `**参数摘要**：${request.argsSummary || '—'}`,
+      ].join('\n\n')
+    }
     const pushCard = () => {
       if (card) {
         card.update({
@@ -1647,6 +1736,7 @@ export async function handleDingTalkMessage(
           toolDetails,
           attachments: cardAttachments,
           sessionId,
+          clarify: cardState.clarify,
         })
       } else if (legacyCard) {
         legacyCard.update(
@@ -1748,7 +1838,32 @@ export async function handleDingTalkMessage(
         approvalMode: 'wait',
         messageId: assistantMessageId,
         onToolApprovalPending: (request) =>
-          notifyToolApprovalPending(deps, actor, request),
+          notifyToolApprovalPending(deps, actor, request, {
+            show: (pending) => {
+              if (!card) return null
+              const inlineCardId = card.providerMessageIds[0] ?? ''
+              if (!inlineCardId) return null
+              cardState.clarify = {
+                sessionId: `toolapproval:${pending.approvalId}`,
+                question: approvalQuestionOf(pending),
+                options: [
+                  { id: 'approve', label: '允许一次', description: '只放行本次参数；执行后审批立即失效' },
+                  { id: 'reject', label: '拒绝', description: '工具不会运行，模型会收到拒绝结果' },
+                ],
+                kind: 'single',
+                allowCustom: false,
+                step: 1,
+                badge: '需要你确认方向',
+                hint: '**5 分钟内有效**；点一个方向就地继续这一轮。',
+              }
+              pushCard()
+              watchApprovalDecision(pending.approvalId)
+              return {
+                outTrackId: inlineCardId,
+                settle: (mode) => settleApprovalBlock(pending.approvalId, mode),
+              }
+            },
+          }),
         emit: (event) => {
           if (event.type === 'reasoning') {
             turnTiming.token()
@@ -1874,6 +1989,20 @@ export async function handleDingTalkMessage(
     const clarifyStep = clarifyFlow?.clarifyStep ?? 1
     if (card) {
       try {
+        // 这一轮走到收口时审批块还停在等待（被拒绝、超时或出错）：按库里状态折成一行，
+        // 别把带按钮的卡直接收掉，也别把它留成一条挂着“允许/拒绝”的残卡。
+        const pendingApprovalSession = cardState.clarify?.sessionId ?? ''
+        if (pendingApprovalSession.startsWith('toolapproval:')) {
+          const approvalId = pendingApprovalSession.slice('toolapproval:'.length)
+          const row = deps.db
+            .prepare('SELECT status FROM approvals WHERE id = ? AND company_id = ? LIMIT 1')
+            .get(approvalId, actor.subject.companyId) as { status: string } | undefined
+          const status = String(row?.status ?? '')
+          settleApprovalBlock(
+            approvalId,
+            status === 'approved' ? 'approved' : status === 'rejected' ? 'rejected' : 'expired',
+          )
+        }
         const finalState: DingTalkRichCardState = {
           answer: clarifyCardAnswer,
           reasoning: finalReasoning,
@@ -1909,7 +2038,7 @@ export async function handleDingTalkMessage(
                     }
                   : {}),
               }
-            : null,
+            : cardState.clarify ?? null,
         }
         if (await card.finish(finalState, clarifyCardAnswer)) {
           replyText = null
@@ -1959,18 +2088,37 @@ export async function handleDingTalkMessage(
     const existingAssistant = continueAssistantId
       ? (deps.db
           .prepare(
-            `SELECT id, session_id, created_at FROM chat_messages
+            `SELECT id, session_id, created_at, meta_json FROM chat_messages
               WHERE id = ? AND company_id = ? AND user_id = ? AND role = 'assistant'
               LIMIT 1`,
           )
           .get(continueAssistantId, actor.subject.companyId, actor.person.id) as
-          | { id: string; session_id: string; created_at: number }
+          | { id: string; session_id: string; created_at: number; meta_json: string | null }
           | undefined)
       : undefined
     if (existingAssistant && existingAssistant.session_id !== sessionId) {
       return { handled: false, text: '这次引导已经失效，请重新发送一条消息。', sessionId, reason: 'clarify-message-mismatch' }
     }
     const assistantCreatedAt = existingAssistant?.created_at ?? Date.now()
+    // 续跑复用同一条 AI 消息：上一轮的思考/工具/时序链必须接在本轮后面，
+    // 不能整条覆盖，否则用户看到的就是“答完题，之前的过程像被撤回”。
+    const previousAssistantMeta = existingAssistant?.meta_json
+      ? (() => {
+          try {
+            const parsed = JSON.parse(existingAssistant.meta_json || '{}')
+            return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null
+          } catch {
+            return null
+          }
+        })()
+      : null
+    const continuation = mergeContinuationRun(previousAssistantMeta, {
+      reasoning: (agentResult?.reasoning || cardState.reasoning || '').trim(),
+      timeline: agentResult?.timeline ?? [],
+      toolCalls: agentResult?.toolCalls ?? [],
+      timing: agentResult ? turnTiming.snapshot() as unknown as Record<string, unknown> : null,
+      rounds,
+    })
     const assistantMeta = {
       channel: 'dingtalk',
       ...(clarifyFlow ?? {}),
@@ -1986,13 +2134,15 @@ export async function handleDingTalkMessage(
         source: hit.source ?? 'local',
       })),
       tokens: { prompt: promptTokens, completion: completionTokens },
-      timing: agentResult ? turnTiming.snapshot() : undefined,
-      reasoning: (agentResult?.reasoning || cardState.reasoning || '').trim(),
+      timing: agentResult ? continuation.timing : undefined,
+      reasoning: continuation.reasoning,
       // 与网页端共用同一份历史：钉钉回合也把真实思考/工具顺序落库，
       // 网页回放直接读 timeline，不再按聚合字段重排。
-      timeline: agentResult?.timeline ?? [],
-      toolCalls: agentResult?.toolCalls ?? [],
-      rounds,
+      timeline: continuation.timeline,
+      toolCalls: continuation.toolCalls,
+      rounds: continuation.rounds,
+      runStartedAt: continuation.runStartedAt,
+      runFinishedAt: continuation.runFinishedAt,
       clarify: agentResult?.clarify ?? null,
     }
     if (existingAssistant) {
@@ -2757,11 +2907,13 @@ export async function handleDingTalkCardCallback(
     return
   }
 
-  // 思考/工具单行入口：只切换当前卡的正文显隐，不进入模型回合。
+  // 思考与工具单行入口：只切换当前卡的正文显隐，不进入模型回合。
   // 旧卡片没有登记 channel_turn 时拒绝，避免任意卡片回调切换其他会话的面板。
   if (cardAction === 'panel_toggle') {
-    const panel = cardParamString(params, 'panel')
-    if (panel !== 'thinking' && panel !== 'tools') {
+    const rawPanel = cardParamString(params, 'panel')
+    // 新卡把思考与工具合成一块；旧卡仍可能发 thinking / tools，一并当同一块处理。
+    const panel = rawPanel === 'thinking' || rawPanel === 'tools' ? 'process' : rawPanel
+    if (panel !== 'process') {
       console.warn('[eab] 钉钉面板切换：未知 panel，已忽略')
       return
     }
@@ -3107,6 +3259,25 @@ export async function handleDingTalkCardCallback(
     .run(`evt_${randomUUID()}`, deps.companyId, cardEventKey, externalId, Date.now())
   if (Number(inserted.changes) === 0) return
 
+  // 钉钉侧这次作答已经受理（幂等键挡住的是重复点击，走到这里的都是第一次）。
+  // 立刻广播“这张题卡答完了”，桌面端/网页端挂着的同一张卡据此收起；
+  // 不能指望那一轮续跑跑完再收，模型一次判分要好几秒，用户会以为卡死了。
+  publishChatEvent({
+    type: 'clarify',
+    companyId: actor.subject.companyId,
+    userId: actor.person.id,
+    sessionId,
+    action: 'answered',
+    flowId: flowId || undefined,
+    messageId: assistantMessageId || undefined,
+    rootMessageId: assistantMessageId || undefined,
+    channel: 'dingtalk',
+    answerSummary: isBatch
+      ? `共 ${batchQuestions.length} 道题`
+      : String(optionLabel || '').slice(0, 40),
+    occurredAt: Date.now(),
+  })
+
   const cfg = dingTalkConfig(deps.db, deps.companyId)
   const channelSecret = cfg?.secret_ref ? resolveSecret(deps.config.dbPath, cfg.secret_ref) : null
 
@@ -3224,15 +3395,43 @@ export async function handleDingTalkCardCallback(
       externalId,
       cfg.robot_code || cfg.app_id,
     )
+    // 续用原卡时带上上一段思考与工具：作答只是思维链中的一个过程，
+    // 不是新一轮，卡上不能把已经跑过的过程清空。
+    const priorRow = assistantMessageId
+      ? (deps.db
+          .prepare('SELECT meta_json FROM chat_messages WHERE id = ? AND role = ? LIMIT 1')
+          .get(assistantMessageId, 'assistant') as { meta_json: string | null } | undefined)
+      : undefined
+    let priorMeta: Record<string, unknown> | null = null
+    if (priorRow?.meta_json) {
+      try {
+        const parsed = JSON.parse(priorRow.meta_json)
+        priorMeta = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null
+      } catch {
+        priorMeta = null
+      }
+    }
+    const priorReasoning = String(priorMeta?.reasoning ?? '').trim()
+    const priorTools: DingTalkToolRecord[] = Array.isArray(priorMeta?.toolCalls)
+      ? (priorMeta.toolCalls as Array<Record<string, unknown>>).map((tool, index) => ({
+          id: String(tool.id ?? `prior-${index + 1}`),
+          name: String(tool.name ?? tool.toolId ?? '工具'),
+          status: 'done' as const,
+          summary: typeof tool.summary === 'string' ? tool.summary : undefined,
+          durationMs: Number(tool.durationMs) || undefined,
+        }))
+      : []
+    const resumedNote = isBatch
+      ? `已收到全部 ${batchQuestions.length} 道题的答案，正在统一判分…`
+      : `已收到你的${registeredKind === 'text' ? '答案' : '选择'}「${optionLabel.slice(0, 40)}」，正在继续…`
     const resumed = await stream.resume(outTrackId, {
       answer: '',
-      reasoning: isBatch
-        ? `已收到全部 ${batchQuestions.length} 道题的答案，正在统一判分…`
-        : `已收到你的${registeredKind === 'text' ? '答案' : '选择'}「${optionLabel.slice(0, 40)}」，正在继续…`,
-      tools: [],
+      reasoning: [priorReasoning, resumedNote].filter(Boolean).join('\n\n'),
+      tools: priorTools.map((tool) => tool.name),
       thinkingDone: false,
-      toolDetails: [],
+      toolDetails: priorTools,
       clarify: null,
+      processExpanded: true,
     })
     if (resumed) resumedCard = stream
   }

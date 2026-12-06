@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
 import { EC } from '@eab/domain'
-import { isInternalNetworkAddress, isPrivateAddress, fetchJson, proxyForUrl, safeGet } from '../src/net-policy.js'
+import { isInternalNetworkAddress, isPrivateAddress, fetchJson, proxyForUrl, safeGet, assertPublicHttpUrl } from '../src/net-policy.js'
 
 const servers: Server[] = []
 
@@ -282,5 +282,29 @@ describe('公网访问安全层', () => {
     expect(calls()).toBe(1)
     expect(seenUrl).toBe('http://93.184.216.34/api/search')
     expect(JSON.parse(seenBody)).toEqual({ q: 'eab' })
+  })
+})
+
+describe('本机项目预览的豁免边界', () => {
+  it('只放行预览路径，其它本机地址仍然拒绝', async () => {
+    const env = {} as NodeJS.ProcessEnv
+    const preview = 'http://127.0.0.1:8787/api/local-projects/lp_1/preview/index.html?pt=t'
+    await expect(assertPublicHttpUrl(preview, { allowLocalPreview: true }, env)).resolves.toBeInstanceOf(URL)
+    for (const url of [
+      'http://127.0.0.1:8787/api/session',
+      'http://127.0.0.1:8788/api/console',
+      'http://127.0.0.1:8787/api/local-projects/lp_1/read',
+      'http://localhost:8787/api/local-projects/lp_1/preview/index.html',
+    ]) {
+      await expect(assertPublicHttpUrl(url, { allowLocalPreview: true }, env)).rejects.toBeInstanceOf(Error)
+    }
+  })
+
+  it('没开这个开关时预览地址也不放行', async () => {
+    await expect(assertPublicHttpUrl(
+      'http://127.0.0.1:8787/api/local-projects/lp_1/preview/index.html',
+      {},
+      {} as NodeJS.ProcessEnv,
+    )).rejects.toBeInstanceOf(Error)
   })
 })

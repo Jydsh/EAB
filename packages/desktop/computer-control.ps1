@@ -37,7 +37,8 @@ public class EabWin {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
   [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
-  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+  // 必须走 W 版：PostMessageA 会把 WM_CHAR 的 wParam 按 ANSI 再翻一次，中文过去全是乱码
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "PostMessageW")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
   // 坐标空间必须统一：UIA 的 BoundingRectangle、截图、SetCursorPos 全是物理像素，
   // 进程不声明 DPI 感知的话 GetWindowRect/GetCursorPos 会被系统按缩放比虚拟化（125% → 0.8），
   // 于是「坐标点击」和「控件坐标」差一截，点歪。
@@ -89,6 +90,7 @@ public class EabWin {
   public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr extraData);
   [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hWnd);
 
   // 按进程主窗口枚举会漏掉「一个进程多个窗口」和对话框（保存框、确认框都不是主窗口）。
   // 这里直接用 EnumWindows 把所有可见且有标题的顶层窗口都收进来。
@@ -104,11 +106,499 @@ public class EabWin {
     }, IntPtr.Zero);
     return found.ToArray();
   }
+
+  // ── 独立桌面（P2）：CreateDesktop 出来的隐藏桌面 ─────────────────────
+  // 关键约束（实测）：跨桌面读控件树、PrintWindow 截图都直接可用，不需要 SetThreadDesktop
+  // （pwsh 主线程调它必报 ERROR_BUSY）；键盘鼠标的 SendInput 只送「当前输入桌面」，
+  // 所以隐藏桌面上一切输入都要走 PostMessage(WM_CHAR / WM_LBUTTON*)。
+  public const uint DESKTOP_ALL2 = 0x000F01FF;
+  public const uint GENERIC_ALL2 = 0x10000000;
+
+  [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr CreateDesktopW(string name, string device, IntPtr devmode, int flags, uint access, IntPtr sa);
+  [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr OpenDesktopW(string name, int flags, bool inherit, uint access);
+  [DllImport("user32.dll", SetLastError = true)]
+  static extern bool CloseDesktop(IntPtr hDesk);
+  [DllImport("user32.dll", SetLastError = true)]
+  static extern bool EnumDesktopWindows(IntPtr hDesk, EnumWindowsProc callback, IntPtr extra);
+  [DllImport("user32.dll", SetLastError = true)]
+  static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr extra);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  static extern int GetClassName(IntPtr hWnd, StringBuilder name, int max);
+  [DllImport("user32.dll", SetLastError = true)]
+  static extern bool ScreenToClient(IntPtr hWnd, ref System.Drawing.Point point);
+  [DllImport("user32.dll")]
+  static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  static extern int GetWindowTextW(IntPtr hWnd, StringBuilder text, int maxCount);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct STARTUPINFO {
+    public int cb; public string reserved; public string desktop; public string title;
+    public int x, y, xSize, ySize, xChars, yChars, fill; public int flags;
+    public short show; public short reserved2; public IntPtr reservedPtr, stdIn, stdOut, stdErr;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION { public IntPtr process, thread; public int pid, tid; }
+
+  // 桌面名重复时 CreateDesktop 会返回「已存在」的失败，这里按「先 Open 再 Create」的语义做，
+  // 并且错误信息要带上 Win32 码，方便上层判断是权限问题还是名字问题。
+  public static IntPtr EnsureDesktop(string name, out string error) {
+    var h = OpenDesktopW(name, 0, false, GENERIC_ALL2);
+    if (h != IntPtr.Zero) { error = ""; return h; }
+    h = CreateDesktopW(name, null, IntPtr.Zero, 0, GENERIC_ALL2, IntPtr.Zero);
+    if (h == IntPtr.Zero) { error = "CreateDesktop err=" + Marshal.GetLastWin32Error(); return IntPtr.Zero; }
+    error = "";
+    return h;
+  }
+
+  public static IntPtr OpenDesktop(string name) {
+    return OpenDesktopW(name, 0, false, GENERIC_ALL2);
+  }
+
+  public static void ReleaseDesktop(IntPtr h) {
+    if (h != IntPtr.Zero) CloseDesktop(h);
+  }
+
+  // 某个桌面上的可见顶层窗口（和 TopWindows 同一套过滤口径）
+  public static IntPtr[] DesktopTopWindows(IntPtr hDesk) {
+    System.Collections.Generic.List<IntPtr> found = new System.Collections.Generic.List<IntPtr>();
+    if (hDesk == IntPtr.Zero) return found.ToArray();
+    EnumDesktopWindows(hDesk, delegate(IntPtr hWnd, IntPtr extra) {
+      if (!IsWindowVisible(hWnd)) return true;
+      if (GetWindow(hWnd, 4) != IntPtr.Zero) return true;
+      StringBuilder title = new StringBuilder(256);
+      if (GetWindowText(hWnd, title, 256) <= 0) return true;
+      found.Add(hWnd);
+      return true;
+    }, IntPtr.Zero);
+    return found.ToArray();
+  }
+
+  // 对话框（保存框、确认框、字体框）都带 GW_OWNER，上面两个枚举会跳过它们——
+  // 于是「点了菜单、弹窗明明出来了」却报告没窗口。这里专门把有属主的可见弹窗捞出来，
+  // 弹窗是把主窗口置灰的模态窗，是任务推进的关键一步，不能看不见。
+  // 同时排掉工具窗口（WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE）和输入法语言栏这类噪音。
+  [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+  static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int index);
+
+  public static IntPtr[] PopupWindows(IntPtr hDesk) {
+    System.Collections.Generic.List<IntPtr> found = new System.Collections.Generic.List<IntPtr>();
+    EnumWindowsProc callback = delegate(IntPtr hWnd, IntPtr extra) {
+      if (!IsWindowVisible(hWnd)) return true;
+      if (GetWindow(hWnd, 4) == IntPtr.Zero) return true;
+      long ex = GetWindowLongPtr(hWnd, -20).ToInt64(); // GWL_EXSTYLE
+      if ((ex & 0x00000080L) != 0) return true; // WS_EX_TOOLWINDOW
+      if ((ex & 0x08000000L) != 0) return true; // WS_EX_NOACTIVATE
+      StringBuilder title = new StringBuilder(256);
+      if (GetWindowText(hWnd, title, 256) <= 0) return true;
+      if (title.ToString().IndexOf("FloatingLangBar", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+      found.Add(hWnd);
+      return true;
+    };
+    if (hDesk == IntPtr.Zero) EnumWindows(callback, IntPtr.Zero);
+    else EnumDesktopWindows(hDesk, callback, IntPtr.Zero);
+    return found.ToArray();
+  }
+
+  public static bool IsEnabled(IntPtr hWnd) { return IsWindowEnabled(hWnd); }
+
+  // 在指定桌面上起进程：STARTUPINFO.lpDesktop 填桌面名，同窗口站内直接生效
+  public static int LaunchOnDesktop(string desktop, string exe, string args, out string error) {
+    var si = new STARTUPINFO();
+    si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+    si.desktop = desktop;
+    PROCESS_INFORMATION pi;
+    var cmd = new StringBuilder("\"" + exe + "\"" + (string.IsNullOrEmpty(args) ? "" : " " + args));
+    if (!CreateProcessW(exe, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x08000000 /*CREATE_NO_WINDOW*/, IntPtr.Zero, null, ref si, out pi)) {
+      error = "CreateProcess err=" + Marshal.GetLastWin32Error();
+      return 0;
+    }
+    error = "";
+    return pi.pid;
+  }
+
+  // 隐藏桌面上的文字输入：逐字 WM_CHAR，不依赖焦点，中文也能进
+  public static int PostChars(IntPtr hWnd, string text) {
+    int sent = 0;
+    foreach (char ch in text) {
+      if (ch == '\r') continue;
+      int code = ch == '\n' ? 13 : (int)ch;
+      if (PostMessage(hWnd, 0x0102, new IntPtr(code), new IntPtr(1))) sent++;
+    }
+    return sent;
+  }
+
+  // 隐藏桌面上的鼠标：屏幕坐标 → 客户区坐标，再投递按键消息
+  public static bool PostMouseClick(IntPtr hWnd, int screenX, int screenY, string button, int count) {
+    if (hWnd == IntPtr.Zero) return false;
+    var pt = new System.Drawing.Point(screenX, screenY);
+    if (!ScreenToClient(hWnd, ref pt)) return false;
+    int lParam = ((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF);
+    uint down = 0x0201, up = 0x0202;
+    if (button == "right") { down = 0x0204; up = 0x0205; }
+    else if (button == "middle") { down = 0x0207; up = 0x0208; }
+    int times = Math.Max(1, Math.Min(3, count));
+    for (int i = 0; i < times; i++) {
+      PostMessage(hWnd, down, new IntPtr(1), new IntPtr(lParam));
+      System.Threading.Thread.Sleep(30);
+      PostMessage(hWnd, up, IntPtr.Zero, new IntPtr(lParam));
+      if (i < times - 1) System.Threading.Thread.Sleep(60);
+    }
+    return true;
+  }
+
+  public static IntPtr FindChildOfClass(IntPtr parent, string className) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(parent, delegate(IntPtr h, IntPtr extra) {
+      var name = new StringBuilder(256);
+      GetClassName(h, name, 256);
+      if (string.Equals(name.ToString(), className, StringComparison.OrdinalIgnoreCase)) { found = h; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  public static bool CaptureWindow(IntPtr hWnd, IntPtr hdc) {
+    return PrintWindow(hWnd, hdc, 2 /*PW_RENDERFULLCONTENT*/);
+  }
+
+  // ── 经典菜单栏（HMENU）─────────────────────────────────────────────
+  // 记事本/经典 Win32 应用的菜单栏不是 UIA 元素（axSnapshot 里根本看不到「文件 编辑」），
+  // 但 GetMenu 能拿到完整菜单树，WM_COMMAND 能直接触发命令：不点坐标、不抢焦点，
+  // 前台和独立桌面上都成立。Office/新版资源管理器这类自绘菜单 GetMenu 返回 0，走别的路。
+  [DllImport("user32.dll")] static extern IntPtr GetMenu(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr hMenu);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetMenuStringW(IntPtr hMenu, uint item, StringBuilder text, int max, uint flags);
+  [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr hMenu, int pos);
+  [DllImport("user32.dll")] static extern IntPtr GetSubMenu(IntPtr hMenu, int pos);
+  [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr hMenu, uint item, uint flags);
+
+  const uint MF_BYPOSITION2 = 0x00000400;
+  const uint MF_GRAYED2 = 0x00000001;
+  const uint MF_DISABLED2 = 0x00000002;
+  const uint MF_SEPARATOR2 = 0x00000800;
+
+  // 返回 JSON 形状的菜单树（PSConvertFromJSON 直接可读），只展开两层：菜单栏项 + 下拉项
+  public static string MenuTreeJson(IntPtr hWnd) {
+    var root = GetMenu(hWnd);
+    if (root == IntPtr.Zero) return "[]";
+    var sb = new StringBuilder();
+    sb.Append("[");
+    int barCount = GetMenuItemCount(root);
+    for (int i = 0; i < barCount; i++) {
+      var label = MenuLabel(root, i);
+      var sub = GetSubMenu(root, i);
+      if (i > 0) sb.Append(",");
+      sb.Append("{");
+      sb.Append("\"index\":").Append(i);
+      sb.Append(",\"label\":").Append(JsonStr(label));
+      sb.Append(",\"items\":[");
+      if (sub != IntPtr.Zero) {
+        int count = GetMenuItemCount(sub);
+        bool first = true;
+        for (int j = 0; j < count; j++) {
+          uint state = GetMenuState(sub, (uint)j, MF_BYPOSITION2);
+          if ((state & MF_SEPARATOR2) != 0) continue;
+          var text = MenuLabel(sub, j);
+          uint id = GetMenuItemID(sub, j);
+          if (!first) sb.Append(",");
+          first = false;
+          sb.Append("{");
+          sb.Append("\"index\":").Append(j);
+          sb.Append(",\"text\":").Append(JsonStr(text));
+          sb.Append(",\"command\":").Append(JsonStr(CleanLabel(text)));
+          sb.Append(",\"shortcut\":").Append(JsonStr(ShortcutOf(text)));
+          sb.Append(",\"id\":").Append(id);
+          sb.Append(",\"enabled\":").Append(((state & (MF_GRAYED2 | MF_DISABLED2)) == 0) ? "true" : "false");
+          sb.Append(",\"submenu\":").Append(GetSubMenu(sub, j) != IntPtr.Zero ? "true" : "false");
+          sb.Append("}");
+        }
+      }
+      sb.Append("]}");
+    }
+    sb.Append("]");
+    return sb.ToString();
+  }
+
+  // 按「菜单/命令」路径找菜单项 id；找不到返回 0，并给出可选命令列表
+  public static uint ResolveMenuCommand(IntPtr hWnd, string barName, string commandText, out string detail) {
+    detail = "";
+    var root = GetMenu(hWnd);
+    if (root == IntPtr.Zero) { detail = "no-menu"; return 0; }
+    int barCount = GetMenuItemCount(root);
+    int barIndex = -1;
+    var barWanted = Normalize(barName);
+    for (int i = 0; i < barCount; i++) {
+      var label = CleanLabel(MenuLabel(root, i));
+      if (barWanted.Length == 0 || Normalize(label) == barWanted || Normalize(label).Contains(barWanted)) { barIndex = i; break; }
+    }
+    if (barIndex < 0) { detail = "no-bar"; return 0; }
+    var sub = GetSubMenu(root, barIndex);
+    if (sub == IntPtr.Zero) { detail = "no-submenu"; return 0; }
+    var wanted = Normalize(commandText);
+    var available = new StringBuilder();
+    int count = GetMenuItemCount(sub);
+    for (int j = 0; j < count; j++) {
+      uint state = GetMenuState(sub, (uint)j, MF_BYPOSITION2);
+      if ((state & MF_SEPARATOR2) != 0) continue;
+      var text = MenuLabel(sub, j);
+      var clean = CleanLabel(text);
+      if (available.Length > 0) available.Append("、");
+      available.Append(clean);
+      if (wanted.Length > 0 && (Normalize(clean) == wanted || Normalize(clean).Contains(wanted) || wanted.Contains(Normalize(clean)))) {
+        var id = GetMenuItemID(sub, j);
+        if (id == 0xFFFFFFFF) { detail = "submenu:" + clean; return 0; }
+        if ((state & (MF_GRAYED2 | MF_DISABLED2)) != 0) { detail = "disabled:" + clean; return 0; }
+        detail = "";
+        return id;
+      }
+    }
+    detail = "no-command:" + available.ToString();
+    return 0;
+  }
+
+  static string MenuLabel(IntPtr hMenu, int index) {
+    var sb = new StringBuilder(256);
+    int len = GetMenuStringW(hMenu, (uint)index, sb, 256, MF_BYPOSITION2);
+    return len <= 0 ? "" : sb.ToString();
+  }
+
+  // '自动换行(&W)' → '自动换行'；'字体(&F)...' → '字体...'
+  static string CleanLabel(string raw) {
+    if (string.IsNullOrEmpty(raw)) return "";
+    var sb = new StringBuilder();
+    int depth = 0;
+    foreach (char ch in raw) {
+      if (ch == '&') continue;
+      if (ch == '(') { depth++; continue; }
+      if (ch == ')') { if (depth > 0) depth--; continue; }
+      if (depth > 0) continue;
+      if (ch == '\t') break;
+      sb.Append(ch);
+    }
+    return sb.ToString().Trim();
+  }
+
+  // '撤消(&U)\tCtrl+Z' → 'Ctrl+Z'
+  static string ShortcutOf(string raw) {
+    if (string.IsNullOrEmpty(raw)) return "";
+    int tab = raw.IndexOf('\t');
+    return tab >= 0 ? raw.Substring(tab + 1).Trim() : "";
+  }
+
+  // 比较用：去空白、去省略号、小写
+  static string Normalize(string raw) {
+    if (string.IsNullOrEmpty(raw)) return "";
+    var sb = new StringBuilder();
+    foreach (char ch in CleanLabel(raw)) {
+      if (char.IsWhiteSpace(ch) || ch == '.' || ch == '…' || ch == '。') continue;
+      sb.Append(char.ToLowerInvariant(ch));
+    }
+    return sb.ToString();
+  }
+
+  static string JsonStr(string raw) {
+    if (raw == null) return "\"\"";
+    var sb = new StringBuilder("\"");
+    foreach (char ch in raw) {
+      if (ch == '"' || ch == '\\') sb.Append('\\').Append(ch);
+      else if (ch == '\n') sb.Append("\\n");
+      else if (ch == '\r') sb.Append("\\r");
+      else if (ch == '\t') sb.Append("\\t");
+      else sb.Append(ch);
+    }
+    sb.Append("\"");
+    return sb.ToString();
+  }
 }
 '@
 
   # 尽早声明 DPI 感知：之后窗口矩形 / 光标 / 鼠标坐标都是物理像素，和 UIA、截图同一坐标空间。
   try { [void][EabWin]::SetProcessDPIAware() } catch { }
+
+  # ── 独立桌面（P2）：desktop=isolated 时，窗口枚举 / 输入 / 截图全部落到隐藏桌面 ──
+  # 实测约束：跨桌面读 UIA、PrintWindow 都直接可用（不需要 SetThreadDesktop，pwsh 主线程调它必报 170）；
+  # SendInput 只会送到「当前输入桌面」，所以隐藏桌面上的输入一律走 PostMessage。
+  $script:Isolated = ([string]$request.desktop).Trim().ToLowerInvariant() -eq 'isolated'
+  $script:VdName = ([string]$request.desktopName).Trim()
+  if (-not $script:VdName) { $script:VdName = 'EAB-Agent-VD' }
+  $script:VdHandle = [IntPtr]::Zero
+  $script:VdError = ''
+
+  function Get-VdHandle([bool]$create) {
+    if ($script:VdHandle -ne [IntPtr]::Zero) { return $script:VdHandle }
+    $err = ''
+    if ($create) { $handle = [EabWin]::EnsureDesktop($script:VdName, [ref]$err) }
+    else { $handle = [EabWin]::OpenDesktop($script:VdName) }
+    if ($handle -eq [IntPtr]::Zero) {
+      if ($err) { $script:VdError = "独立桌面「$($script:VdName)」打不开：$err" }
+      else { $script:VdError = "独立桌面「$($script:VdName)」还没创建，先 action=virtualCreate" }
+      return [IntPtr]::Zero
+    }
+    $script:VdHandle = $handle
+    return $handle
+  }
+
+  function New-WindowItems($handles) {
+    $items = @()
+    $index = 0
+    foreach ($raw in @($handles)) {
+      $ptr = [IntPtr]$raw
+      $title = [System.Text.StringBuilder]::new(512)
+      [void][EabWin]::GetWindowText($ptr, $title, 512)
+      $processId = [uint32]0
+      [void][EabWin]::GetWindowThreadProcessId($ptr, [ref]$processId)
+      $processName = ''
+      try { $processName = (Get-Process -Id $processId -ErrorAction SilentlyContinue).ProcessName } catch { $processName = '' }
+      $rect = [EabWin+RECT]::new()
+      [void][EabWin]::GetWindowRect($ptr, [ref]$rect)
+      $items += [pscustomobject]@{
+        windowId = $ptr.ToInt64()
+        pid = [int]$processId
+        process = $processName
+        title = $title.ToString()
+        x = $rect.Left
+        y = $rect.Top
+        width = [Math]::Max(0, $rect.Right - $rect.Left)
+        height = [Math]::Max(0, $rect.Bottom - $rect.Top)
+        # 隐藏桌面上没有「前台窗口」概念，把第一个窗口当默认目标，别让模型以为窗口没激活就是不在了
+        active = ($index -eq 0)
+        desktop = 'isolated'
+      }
+      $index++
+    }
+    return @($items)
+  }
+
+  function Get-VdWindows {
+    $handle = Get-VdHandle $false
+    if ($handle -eq [IntPtr]::Zero) { return @() }
+    return @(New-WindowItems ([EabWin]::DesktopTopWindows($handle)))
+  }
+
+  # 独立桌面里起完进程要等「窗口真的出现」再回话：第一次在新建的桌面上拉起应用，
+  # 窗口晚到 4-6 秒是常态。固定 sleep 猜时间会让模型拿到 windowCount=0，
+  # 误判成没起来、再补一次 virtualLaunch，白掉一轮还多开一个进程。
+  function Wait-VdWindow {
+    param([IntPtr]$Handle, [int]$ProcessId = 0, [int]$TimeoutMs = 6000)
+    if ($Handle -eq [IntPtr]::Zero) { return @() }
+    $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+    while ($true) {
+      $items = @(New-WindowItems ([EabWin]::DesktopTopWindows($Handle)))
+      $hit = if ($ProcessId -gt 0) { @($items | Where-Object { $_.pid -eq $ProcessId }) } else { $items }
+      if ($hit.Count -gt 0 -or (Get-Date) -ge $deadline) { return $items }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+
+  # 模态对话框（保存/打开/确认/字体框）带属主，常规窗口枚举会跳过；
+  # 它们出现时主窗口会被置灰，模型必须能看见这一步，否则会以为「点了没反应」然后重复点。
+  function Get-DialogItems {
+    $handle = [IntPtr]::Zero
+    if ($script:Isolated) {
+      $handle = Get-VdHandle $false
+      if ($handle -eq [IntPtr]::Zero) { return @() }
+    }
+    $items = @()
+    foreach ($raw in @([EabWin]::PopupWindows($handle))) {
+      $ptr = [IntPtr]$raw
+      $title = [System.Text.StringBuilder]::new(512)
+      [void][EabWin]::GetWindowText($ptr, $title, 512)
+      $processId = [uint32]0
+      [void][EabWin]::GetWindowThreadProcessId($ptr, [ref]$processId)
+      $processName = ''
+      try { $processName = (Get-Process -Id $processId -ErrorAction SilentlyContinue).ProcessName } catch { $processName = '' }
+      $rect = [EabWin+RECT]::new()
+      [void][EabWin]::GetWindowRect($ptr, [ref]$rect)
+      $items += [pscustomobject]@{
+        windowId = $ptr.ToInt64()
+        pid = [int]$processId
+        process = $processName
+        title = $title.ToString()
+        x = $rect.Left
+        y = $rect.Top
+        width = [Math]::Max(0, $rect.Right - $rect.Left)
+        height = [Math]::Max(0, $rect.Bottom - $rect.Top)
+        active = $false
+        dialog = $true
+        desktop = $(if ($script:Isolated) { 'isolated' } else { 'current' })
+      }
+    }
+    return @($items)
+  }
+
+  # 独立桌面里只认确定的 exe：协议地址（ms-settings: 等）依赖 shell，隐藏桌面上起不来
+  function Resolve-VdExe([string]$target) {
+    $value = $target.Trim().Trim('"')
+    if (-not $value) { return '' }
+    if (Test-Path -LiteralPath $value -PathType Leaf) { return (Resolve-Path -LiteralPath $value).Path }
+    if ($value -match '^[a-zA-Z][a-zA-Z0-9+.\-]*:') { return '' }
+    $candidates = @()
+    if (-not $value.EndsWith('.exe')) { $candidates += "$value.exe" } else { $candidates += $value }
+    foreach ($name in $candidates) {
+      try {
+        $found = Get-Command $name -ErrorAction Stop
+        if ($found -and $found.Source) { return $found.Source }
+      } catch { }
+      foreach ($dir in @("$env:WINDIR\System32", "$env:WINDIR", "$env:WINDIR\System32\WindowsPowerShell\v1.0")) {
+        $full = Join-Path $dir $name
+        if (Test-Path -LiteralPath $full -PathType Leaf) { return $full }
+      }
+    }
+    return ''
+  }
+
+  # 独立桌面上的文字输入：优先把 WM_CHAR 打进窗口里的编辑控件；没有编辑控件就按字符点同名按钮（计算器这类）
+  function Send-VdText([IntPtr]$window, [string]$text) {
+    foreach ($cls in @('Edit', 'RichEdit20W', 'RichEdit50W', 'Scintilla')) {
+      $edit = [EabWin]::FindChildOfClass($window, $cls)
+      if ($edit -ne [IntPtr]::Zero) {
+        $sent = [EabWin]::PostChars($edit, $text)
+        return [pscustomobject]@{ via = 'wmchar'; sent = $sent; target = $edit.ToInt64() }
+      }
+    }
+    $sent = 0
+    if ($script:UiaOk) {
+      try {
+        $root = $script:AE::FromHandle($window)
+        foreach ($ch in $text.ToCharArray()) {
+          $cond = New-Object System.Windows.Automation.PropertyCondition($script:AE::NameProperty, [string]$ch)
+          $button = $root.FindFirst($script:TScope::Descendants, $cond)
+          if ($null -eq $button) { continue }
+          $holder = $null
+          if (Ax-PatternObject $button ([System.Windows.Automation.InvokePattern]::Pattern) ([ref]$holder)) {
+            ($holder -as [System.Windows.Automation.InvokePattern]).Invoke()
+            $sent++
+            Start-Sleep -Milliseconds 90
+          }
+        }
+      } catch { }
+    }
+    return [pscustomobject]@{ via = 'uiaKeys'; sent = $sent; target = [int64]0 }
+  }
+
+  # 统一入口：前台桌面走真实鼠标，独立桌面走 PostMessage
+  function Press-At([int]$x, [int]$y, [string]$button = 'left', [int]$count = 1, [IntPtr]$window = [IntPtr]::Zero) {
+    if ($script:Isolated) {
+      if ($window -eq [IntPtr]::Zero) {
+        foreach ($item in Get-VdWindows) {
+          if ($x -ge $item.x -and $x -lt ($item.x + $item.width) -and $y -ge $item.y -and $y -lt ($item.y + $item.height)) {
+            $window = [IntPtr]$item.windowId
+            break
+          }
+        }
+      }
+      if ($window -eq [IntPtr]::Zero) { return $false }
+      return [EabWin]::PostMouseClick($window, $x, $y, $button, $count)
+    }
+    Move-Cursor $x $y
+    Click-Button $button $count
+    return $true
+  }
   $LEFTDOWN = 0x0002
   $LEFTUP = 0x0004
   $RIGHTDOWN = 0x0008
@@ -119,6 +609,7 @@ public class EabWin {
   $KEYUP = 0x0002
 
   function Get-TopWindows {
+    if ($script:Isolated) { return Get-VdWindows }
     $foreground = [EabWin]::GetForegroundWindow()
     $items = @()
     foreach ($handle in [EabWin]::TopWindows()) {
@@ -165,6 +656,11 @@ public class EabWin {
           return [IntPtr]$window.windowId
         }
       }
+    }
+    # 独立桌面没有前台窗口：只开着一个窗口时就是它，别让模型因为「没给窗口名」而卡住
+    if ($script:Isolated) {
+      $virtual = @(Get-VdWindows)
+      if ($virtual.Count -gt 0) { return [IntPtr]$virtual[0].windowId }
     }
     return [IntPtr]::Zero
   }
@@ -633,8 +1129,20 @@ public class EabWin {
 
   switch ($action) {
     'windows' {
-      $windows = Get-TopWindows
-      Reply @{ ok = $true; windows = @($windows); count = $windows.Count }
+      $windows = @(Get-TopWindows)
+      # 模态对话框（「导出为」「另存为」「确认」）是带属主的窗口，常规枚举收不到，
+      # 但它是任务必须走的一步，挨着主窗口一起给出来并标 dialog=true。
+      $dialogs = @(Get-DialogItems)
+      foreach ($item in $dialogs) { $windows += $item }
+      $blocked = @($windows | Where-Object { -not $_.dialog -and -not [EabWin]::IsEnabled([IntPtr]$_.windowId) } | ForEach-Object { $_.title })
+      $payload = @{ ok = $true; windows = @($windows); count = $windows.Count; dialogCount = $dialogs.Count }
+      if ($dialogs.Count -gt 0) {
+        $payload.note = '有对话框开着（dialog=true）：先在上面操作或关掉它，主窗口在对话框关闭前不能点'
+        $payload.dialogs = @($dialogs | ForEach-Object { $_.title })
+      } elseif ($blocked.Count -gt 0) {
+        $payload.note = "这些窗口是灰的（被对话框挡住但没枚举到）：$($blocked -join '、')"
+      }
+      Reply $payload
     }
     'status' {
       $point = [System.Drawing.Point]::new(0, 0)
@@ -681,7 +1189,20 @@ public class EabWin {
       if ($cwd.Trim()) { $startArgs['WorkingDirectory'] = $cwd }
       $started = Start-Process -FilePath $target -PassThru @startArgs
       Start-Sleep -Milliseconds 220
-      Reply @{ ok = $true; pid = $started.Id; target = $target }
+      # 把新窗口的 windowId 一起带回：模型下一步 type/key 不带窗口时只能打给前台，
+      # 而前台常常是 EAB 自己的聊天窗口（实测把「hello eab」打进了聊天输入框）。
+      $window = $null
+      $deadline = (Get-Date).AddSeconds(4)
+      while ((Get-Date) -lt $deadline) {
+        $window = @(Get-TopWindows | Where-Object { $_.pid -eq $started.Id } | Select-Object -First 1)
+        if ($window.Count -gt 0) { break }
+        Start-Sleep -Milliseconds 250
+      }
+      if ($window.Count -gt 0) {
+        $hit = $window[0]
+        Reply @{ ok = $true; pid = $started.Id; target = $target; windowId = $hit.windowId; title = $hit.title; note = '下一步 type/key/axSnapshot 请带上这个 windowId，不要依赖前台' }
+      }
+      Reply @{ ok = $true; pid = $started.Id; target = $target; windowId = $null; note = '这个程序暂时没有可见窗口；下一步先用 windows 按标题找窗口再动手' }
     }
     'move' {
       Move-Cursor ([int]$request.x) ([int]$request.y)
@@ -708,10 +1229,9 @@ public class EabWin {
         }
         $cx = [int]($rect.X + $rect.Width / 2)
         $cy = [int]($rect.Y + $rect.Height / 2)
-        Move-Cursor $cx $cy
-        Click-Button $button $count
+        $null = Press-At $cx $cy $button $count ([IntPtr]$target.windowId)
         Start-Sleep -Milliseconds 120
-        Reply (Ax-Result $target 'coords' @{ fallback = $true; x = $cx; y = $cy })
+        Reply (Ax-Result $target 'coords' @{ fallback = $true; x = $cx; y = $cy; desktop = $(if ($script:Isolated) { 'isolated' } else { 'current' }) })
       }
       $hasPoint = ($null -ne $request.x -and $null -ne $request.y)
       $x = [int]$request.x
@@ -732,10 +1252,10 @@ public class EabWin {
           }
         }
       }
-      if ($hasPoint) { Move-Cursor $x $y }
-      Click-Button $button $count
+      if ($hasPoint) { $null = Press-At $x $y $button $count }
+      else { if (-not $script:Isolated) { Click-Button $button $count } }
       Start-Sleep -Milliseconds 60
-      Reply @{ ok = $true; via = 'input'; button = $button; count = $count; x = $x; y = $y; noFocus = $false }
+      Reply @{ ok = $true; via = 'input'; button = $button; count = $count; x = $x; y = $y; noFocus = $false; desktop = $(if ($script:Isolated) { 'isolated' } else { 'current' }) }
     }
     'drag' {
       $fromX = [int]$request.fromX
@@ -766,6 +1286,23 @@ public class EabWin {
     'key' {
       $combo = [string]$request.key
       if (-not $combo.Trim()) { Reply @{ ok = $false; error = 'key 需要按键组合' } }
+      # 独立桌面拿不到键盘焦点，只支持单键（enter/tab/esc/方向键等）的 PostMessage
+      if ($script:Isolated) {
+        $window = Find-Window
+        if ($window -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = '独立桌面里没有窗口，先 virtualLaunch 起应用' } }
+        $parts = @($combo.Split('+') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($parts.Count -ne 1) {
+          Reply @{ ok = $false; error = "独立桌面只支持单键（enter/tab/esc/方向键），组合键请改用 axInvoke 等控件动作或虚拟桌面里的快捷键语义动作" }
+        }
+        $virtualKey = Get-VirtualKey $parts[0]
+        $targetChild = [EabWin]::FindChildOfClass($window, 'Edit')
+        if ($targetChild -eq [IntPtr]::Zero) { $targetChild = $window }
+        [void][EabWin]::PostMessage($targetChild, 0x0100, [IntPtr]$virtualKey, [IntPtr]0)
+        Start-Sleep -Milliseconds 40
+        [void][EabWin]::PostMessage($targetChild, 0x0101, [IntPtr]$virtualKey, [IntPtr]0)
+        Start-Sleep -Milliseconds 80
+        Reply @{ ok = $true; via = 'postmessage'; key = $parts[0]; desktop = 'isolated'; focused = $false }
+      }
       # 快捷键只能落到前台窗口；目标窗口不在前台时明确把它提上来，并在结果里说实话。
       $focused = Bring-Foreground (Find-Window)
       Send-Combo $combo
@@ -781,6 +1318,29 @@ public class EabWin {
       $append = ($mode -ne 'replace')
       $needKeys = ($request.enter -eq $true)
       $ref = ([string]$request.ref).Trim()
+      # ⓞ 独立桌面：没有前台焦点，一律 PostMessage 进编辑控件（无编辑控件则按字符点同名按钮）
+      if ($script:Isolated) {
+        $window = Find-Window
+        if ($window -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = '独立桌面里没有窗口，先 virtualLaunch 起应用再输入' } }
+        $sent = Send-VdText $window $text
+        if ($needKeys) {
+          $edit = [IntPtr]$sent.target
+          if ($edit -eq [IntPtr]::Zero) { $edit = $window }
+          [void][EabWin]::PostMessage($edit, 0x0100, [IntPtr]13, [IntPtr]0)
+          [void][EabWin]::PostMessage($edit, 0x0101, [IntPtr]13, [IntPtr]0)
+          Start-Sleep -Milliseconds 60
+        }
+        Reply @{
+          ok = ($sent.sent -gt 0)
+          via = $sent.via
+          chars = $text.Length
+          sent = $sent.sent
+          windowId = $window.ToInt64()
+          desktop = 'isolated'
+          focused = $false
+          error = $(if ($sent.sent -le 0) { '这个窗口既没有编辑控件、也没有同名按钮，独立桌面里打不进字' } else { $null })
+        }
+      }
       # ① 指定了 ref 且不需要回车：直接给控件写值（ValuePattern），不抢焦点、不碰剪贴板。
       if ($ref -and $noFocus -and -not $needKeys -and $method -ne 'clipboard') {
         Ax-RequireUia
@@ -856,11 +1416,19 @@ public class EabWin {
       Reply @{ ok = $true; via = 'input'; chars = $text.Length; enter = $needKeys; focused = $focused; method = $(if ($method -eq 'clipboard') { 'clipboard' } else { 'unicode' }) }
     }
     'clipboardRead' {
+      # 隐藏桌面和当前桌面同属一个窗口站，系统剪贴板是共用的一份（CreateDesktop 隔离不了它）。
+      # 隔离的意义就是「不碰你桌面上的东西」，所以这里直接拒绝，别把用户剪贴板内容读给模型。
+      if ($script:Isolated) {
+        Reply @{ ok = $false; desktop = 'isolated'; blocked = 'clipboard'; error = '独立桌面与当前桌面共用系统剪贴板，隔离期间不读剪贴板。需要内容请截图或 axSnapshot。' }
+      }
       $text = ''
       try { $text = [System.Windows.Forms.Clipboard]::GetText() } catch { $text = '' }
       Reply @{ ok = $true; text = $text }
     }
     'clipboardWrite' {
+      if ($script:Isolated) {
+        Reply @{ ok = $false; desktop = 'isolated'; blocked = 'clipboard'; error = '独立桌面与当前桌面共用系统剪贴板，隔离期间不写剪贴板（会覆盖你复制的东西）。输入文字用 type。' }
+      }
       [System.Windows.Forms.Clipboard]::SetText([string]$request.text)
       Reply @{ ok = $true }
     }
@@ -868,9 +1436,15 @@ public class EabWin {
       Ax-RequireUia
       $handle = Find-Window
       if ($handle -eq [IntPtr]::Zero) {
-        $foreground = [EabWin]::GetForegroundWindow()
-        if ($foreground -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = '没有找到目标窗口' } }
-        $handle = $foreground
+        if ($script:Isolated) {
+          $virtual = @(Get-VdWindows)
+          if ($virtual.Count -gt 0) { $handle = [IntPtr]$virtual[0].windowId }
+        } else {
+          $foreground = [EabWin]::GetForegroundWindow()
+          if ($foreground -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = '没有找到目标窗口' } }
+          $handle = $foreground
+        }
+        if ($handle -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = $script:VdError } }
       }
       $maxElements = [int]$request.maxElements
       if ($maxElements -le 0) { $maxElements = 120 }
@@ -898,6 +1472,7 @@ public class EabWin {
         actionable = $actionable.Count
         truncated = (@($elements).Count -ge $maxElements)
         maxDepth = $maxDepth
+        desktop = $(if ($script:Isolated) { 'isolated' } else { 'current' })
         hint = $hint
         elements = @($elements)
       }
@@ -921,6 +1496,15 @@ public class EabWin {
           Start-Sleep -Milliseconds 60
           Reply (Ax-Result $target 'value' @{ chars = $text.Length })
         }
+      }
+      # 独立桌面：没有 ValuePattern 时不能靠「聚焦 + ctrl+v」——键盘落在当前桌面的前台窗口上，
+      # 而且系统剪贴板是共用的。改为按元素所在窗口 PostMessage 逐字打字。
+      if ($script:Isolated) {
+        $win = [IntPtr]::Zero
+        try { $win = [IntPtr]$target.element.Current.NativeWindowHandle } catch { $win = [IntPtr]::Zero }
+        if ($win -eq [IntPtr]::Zero) { $win = Find-Window }
+        $sentVd = Send-VdText $win $text
+        Reply (Ax-Result $target 'wmchar' @{ chars = $text.Length; sent = $sentVd.sent; desktop = 'isolated'; note = '控件不支持直接写值，已在独立桌面里逐字发送' })
       }
       # 没有 ValuePattern（比如网页编辑器、某些 Win32 输入框）：聚焦后粘贴，仍不走坐标。
       $target.element.SetFocus()
@@ -1023,8 +1607,7 @@ public class EabWin {
       }
       $cx = [int]($rect.X + $rect.Width / 2)
       $cy = [int]($rect.Y + $rect.Height / 2)
-      Move-Cursor $cx $cy
-      Click-Button 'left' 1
+      $null = Press-At $cx $cy 'left' 1 ([IntPtr]$target.windowId)
       Start-Sleep -Milliseconds 120
       Reply (Ax-Result $target 'coords' @{ fallback = $true; x = $cx; y = $cy })
     }
@@ -1051,10 +1634,252 @@ public class EabWin {
       }
       $cx = [int]($rect.X + $rect.Width / 2)
       $cy = [int]($rect.Y + $rect.Height / 2)
-      Move-Cursor $cx $cy
-      Click-Button ([string]$request.button) ([int]$request.count)
+      $null = Press-At $cx $cy ([string]$request.button) ([int]$request.count) ([IntPtr]$target.windowId)
       Start-Sleep -Milliseconds 120
       Reply (Ax-Result $target 'coords' @{ fallback = $true; x = $cx; y = $cy })
+    }
+    # ── 独立桌面（P2）：virtualCreate / virtualLaunch / virtualStatus / virtualClose / screenshot ──
+    'virtualCreate' {
+      $err = ''
+      $handle = [EabWin]::EnsureDesktop($script:VdName, [ref]$err)
+      if ($handle -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = "独立桌面创建失败：$err" } }
+      $script:VdHandle = $handle
+      $launched = ''
+      $pidValue = 0
+      $launchError = ''
+      $skipped = $false
+      $target = ([string]$request.target).Trim()
+      if ($target) {
+        $exe = Resolve-VdExe $target
+        if (-not $exe) {
+          $launchError = "独立桌面里只能起确定的 exe，找不到「$target」；协议地址（ms-settings: 等）依赖 shell，开不了"
+        } else {
+          # 桌面是跨调用活着的：同名 exe 已经在里面跑着就不要再拉一个（模型很容易重复 virtualCreate）
+          $processName = [System.IO.Path]::GetFileNameWithoutExtension($exe)
+          $already = @(New-WindowItems ([EabWin]::DesktopTopWindows($handle)) | Where-Object { $_.process -eq $processName })
+          if ($already.Count -gt 0 -and $request.relaunch -ne $true) {
+            $skipped = $true
+            $launched = $exe
+            $pidValue = [int]$already[0].pid
+          } else {
+            $pidValue = [EabWin]::LaunchOnDesktop($script:VdName, $exe, [string]$request.arguments, [ref]$launchError)
+            $launched = $exe
+          }
+        }
+        Start-Sleep -Milliseconds 400
+      }
+      # 别用固定 sleep 赌窗口出来的时间：新桌面上第一次拉起进程，窗口可能晚到 4-6 秒，
+      # 赌早了返回 windowCount=0，模型会误判成「没起来」再补一次 virtualLaunch，白跑一轮。
+      $windows = @(Wait-VdWindow -Handle $handle -ProcessId $pidValue -TimeoutMs 6000)
+      # Store/UWP 应用（计算器、设置、新版画图）会把窗口托管到用户桌面，隐藏桌面里一个窗口都不会有
+      $hint = $null
+      if ($launched -and $windows.Count -eq 0) {
+        $hint = '应用起来了但独立桌面上没有窗口：它大概是 Store/UWP 应用（计算器、设置、画图这类），窗口托管在用户桌面，独立桌面接不住；这类应用请用 desktop=current 在前台做。'
+      }
+      Reply @{
+        ok = $true
+        desktop = 'isolated'
+        desktopName = $script:VdName
+        created = $true
+        launched = $launched
+        relaunchSkipped = $skipped
+        pid = $pidValue
+        windowCount = $windows.Count
+        windows = $windows
+        hint = $hint
+        error = $(if ($launchError) { $launchError } else { $null })
+      }
+    }
+    'virtualLaunch' {
+      $target = ([string]$request.target).Trim()
+      if (-not $target) { Reply @{ ok = $false; error = 'virtualLaunch 需要 target（exe 路径或系统应用名）' } }
+      $handle = Get-VdHandle $false
+      if ($handle -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = $script:VdError } }
+      $exe = Resolve-VdExe $target
+      if (-not $exe) { Reply @{ ok = $false; error = "找不到「$target」；请给完整 exe 路径（如 C:\Windows\System32\notepad.exe），协议地址在独立桌面里开不了" } }
+      $err = ''
+      $pidValue = [EabWin]::LaunchOnDesktop($script:VdName, $exe, [string]$request.arguments, [ref]$err)
+      $windows = @(Wait-VdWindow -Handle $handle -ProcessId $pidValue -TimeoutMs 6000)
+      Reply @{ ok = (-not $err); desktop = 'isolated'; target = $exe; pid = $pidValue; windowCount = $windows.Count; windows = $windows; error = $(if ($err) { $err } else { $null }) }
+    }
+    'virtualStatus' {
+      $handle = Get-VdHandle $false
+      $windows = @()
+      if ($handle -ne [IntPtr]::Zero) { $windows = @(New-WindowItems ([EabWin]::DesktopTopWindows($handle))) }
+      Reply @{
+        ok = $true
+        desktop = 'isolated'
+        desktopName = $script:VdName
+        exists = ($handle -ne [IntPtr]::Zero)
+        windowCount = $windows.Count
+        windows = $windows
+        error = $(if ($handle -eq [IntPtr]::Zero) { $script:VdError } else { $null })
+      }
+    }
+    'virtualClose' {
+      $handle = Get-VdHandle $false
+      if ($handle -eq [IntPtr]::Zero) { Reply @{ ok = $true; closed = $false; desktopName = $script:VdName; note = '独立桌面本来就没开' } }
+      $killed = @()
+      foreach ($item in @(New-WindowItems ([EabWin]::DesktopTopWindows($handle)))) {
+        if ($item.pid -gt 0) {
+          try { Stop-Process -Id $item.pid -Force -ErrorAction Stop; $killed += $item.pid } catch { }
+        }
+      }
+      [EabWin]::ReleaseDesktop($handle)
+      $script:VdHandle = [IntPtr]::Zero
+      Reply @{ ok = $true; closed = $true; desktopName = $script:VdName; killed = @($killed) }
+    }
+    'screenshot' {
+      if (-not $script:Isolated) {
+        Reply @{ ok = $false; error = '前台截图由桌面端主进程负责；这个 action 只在 desktop=isolated 下走 helper' }
+      }
+      $handle = Get-VdHandle $false
+      if ($handle -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = $script:VdError } }
+      $window = Find-Window
+      if ($window -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = '独立桌面里没有窗口，先 virtualLaunch 起应用' } }
+      $rect = [EabWin+RECT]::new()
+      [void][EabWin]::GetWindowRect($window, [ref]$rect)
+      $width = $rect.Right - $rect.Left
+      $height = $rect.Bottom - $rect.Top
+      if ($width -lt 2 -or $height -lt 2) { Reply @{ ok = $false; error = '目标窗口尺寸异常，可能已经关闭' } }
+      $bmp = New-Object System.Drawing.Bitmap($width, $height)
+      $graphics = [System.Drawing.Graphics]::FromImage($bmp)
+      $hdc = $graphics.GetHdc()
+      $captured = [EabWin]::CaptureWindow($window, $hdc)
+      $graphics.ReleaseHdc($hdc)
+      $graphics.Dispose()
+      if (-not $captured) {
+        $bmp.Dispose()
+        Reply @{ ok = $false; error = 'PrintWindow 截图失败：这个窗口可能是 GPU 直出，独立桌面里截不到' }
+      }
+      $maxDimension = [int]$request.maxDimension
+      if ($maxDimension -le 0) { $maxDimension = 1400 }
+      $scale = [Math]::Min(1.0, $maxDimension / [double][Math]::Max($width, $height))
+      $targetBmp = $bmp
+      if ($scale -lt 0.999) {
+        $scaledWidth = [Math]::Max(1, [int]($width * $scale))
+        $scaledHeight = [Math]::Max(1, [int]($height * $scale))
+        $scaled = New-Object System.Drawing.Bitmap($scaledWidth, $scaledHeight)
+        $scaledGraphics = [System.Drawing.Graphics]::FromImage($scaled)
+        $scaledGraphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $scaledGraphics.DrawImage($bmp, 0, 0, $scaledWidth, $scaledHeight)
+        $scaledGraphics.Dispose()
+        $bmp.Dispose()
+        $targetBmp = $scaled
+      }
+      $stream = New-Object System.IO.MemoryStream
+      $targetBmp.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+      $bytes = $stream.ToArray()
+      $finalWidth = $targetBmp.Width
+      $finalHeight = $targetBmp.Height
+      $stream.Dispose()
+      $targetBmp.Dispose()
+      $title = [System.Text.StringBuilder]::new(512)
+      [void][EabWin]::GetWindowText($window, $title, 512)
+      Reply @{
+        ok = $true
+        desktop = 'isolated'
+        windowId = $window.ToInt64()
+        title = $title.ToString()
+        screenshotBase64 = [Convert]::ToBase64String($bytes)
+        screenshotMime = 'image/png'
+        screenshotWidth = $finalWidth
+        screenshotHeight = $finalHeight
+        displayWidth = $width
+        displayHeight = $height
+        originX = $rect.Left
+        originY = $rect.Top
+      }
+    }
+    # ── 经典菜单栏：记事本这类 Win32 菜单不在 UIA 里，走 HMENU + WM_COMMAND ──
+    'menuList' {
+      $window = Find-Window
+      if ($window -eq [IntPtr]::Zero) {
+        if ($script:Isolated) { Reply @{ ok = $false; error = '独立桌面里没有窗口，先 virtualLaunch 起应用' } }
+        $window = [EabWin]::GetForegroundWindow()
+      }
+      if ($window -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = '没有找到目标窗口' } }
+      $title = [System.Text.StringBuilder]::new(512)
+      [void][EabWin]::GetWindowText($window, $title, 512)
+      $json = [EabWin]::MenuTreeJson($window)
+      $menus = @(ConvertFrom-Json $json)
+      $commandCount = 0
+      foreach ($bar in $menus) { $commandCount += @($bar.items).Count }
+      $hint = '菜单命令用 menuClick，参数 menu 传「菜单/命令」（如 "格式/自动换行"）；不需要点坐标、不抢焦点'
+      if ($menus.Count -eq 0) {
+        $hint = '这个窗口没有经典菜单栏（Office、新版资源管理器、自绘界面都这样）：改用 axSnapshot 找按钮，或用 key 发快捷键'
+      }
+      Reply @{
+        ok = $true
+        windowId = $window.ToInt64()
+        title = $title.ToString()
+        menuCount = $menus.Count
+        commandCount = $commandCount
+        desktop = $(if ($script:Isolated) { 'isolated' } else { 'current' })
+        hint = $hint
+        menus = @($menus)
+      }
+    }
+    'menuClick' {
+      $window = Find-Window
+      if ($window -eq [IntPtr]::Zero) {
+        if ($script:Isolated) { Reply @{ ok = $false; error = '独立桌面里没有窗口，先 virtualLaunch 起应用' } }
+        $window = [EabWin]::GetForegroundWindow()
+      }
+      if ($window -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = '没有找到目标窗口' } }
+      $menuPath = ([string]$request.menu).Trim()
+      $commandId = [int64]0
+      if ($null -ne $request.menuId) { $commandId = [int64]([uint32](([int64]$request.menuId) -band 0xFFFFFFFF)) }
+      $barName = ''
+      $commandText = $menuPath
+      if ($menuPath.Contains('/')) {
+        $parts = @($menuPath.Split('/') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($parts.Count -ge 2) { $barName = $parts[0]; $commandText = ($parts[1..($parts.Count - 1)] -join '/') }
+      }
+      $detail = ''
+      if ($commandId -eq 0) {
+        $commandId = [int64][uint32]([EabWin]::ResolveMenuCommand($window, $barName, $commandText, [ref]$detail))
+      }
+      if ($commandId -eq 0) {
+        $message = switch -Wildcard ($detail) {
+          'no-menu' { '这个窗口没有经典菜单栏（Office、新版资源管理器、自绘界面都这样）：改用 axSnapshot 找按钮或 key 快捷键' }
+          'no-bar' { "没有找到名为「$barName」的菜单栏项，先 menuList 看有哪些" }
+          'no-submenu' { "「$barName」不是下拉菜单" }
+          'disabled:*' { "「$($detail.Substring(9))」当前是灰的（不可用），先确认界面状态" }
+          'submenu:*' { "「$($detail.Substring(8))」还有下一级菜单，当前只支持两级" }
+          'no-command:*' { "「$barName」下没有找到「$commandText」，可选：$($detail.Substring(11))" }
+          default { "没有找到菜单命令：$menuPath" }
+        }
+        Reply @{ ok = $false; error = $message; detail = $detail }
+      }
+      # WM_COMMAND 直接触发：菜单不用真的展开，独立桌面上也一样有效
+      $beforeIds = @(Get-TopWindows | ForEach-Object { [int64]$_.windowId })
+      $beforeIds += @(Get-DialogItems | ForEach-Object { [int64]$_.windowId })
+      [void][EabWin]::PostMessage($window, 0x0111, [IntPtr]$commandId, [IntPtr]0)
+      Start-Sleep -Milliseconds 320
+      # 顺手把「这条命令有没有弹出新窗口」带回去：勾选类命令本来就该是空的，
+      # 而「打开 / 另存为 / 字体」这类会弹模态对话框（dialog=true，主窗口被置灰），
+      # 对话框也是带属主的窗口，所以这里连 Get-DialogItems 一起比。
+      $newWindows = @()
+      try {
+        $nowAll = @(Get-TopWindows) + @(Get-DialogItems)
+        $newWindows = @($nowAll | Where-Object { $beforeIds -notcontains [int64]$_.windowId } | ForEach-Object {
+          @{ windowId = [int64]$_.windowId; title = $_.title; process = $_.process; dialog = ($_.dialog -eq $true) }
+        })
+      } catch { $newWindows = @() }
+      $windowBlocked = -not [EabWin]::IsEnabled($window)
+      Reply @{
+        ok = $true
+        via = 'wmcommand'
+        windowId = $window.ToInt64()
+        menu = $menuPath
+        commandId = $commandId
+        newWindowCount = $newWindows.Count
+        newWindows = $newWindows
+        mainWindowDisabled = $windowBlocked
+        desktop = $(if ($script:Isolated) { 'isolated' } else { 'current' })
+        note = $(if ($newWindows.Count -gt 0) { '命令已执行并弹出了对话框：在上面填内容或点确认，主窗口在对话框关闭前不能点' } elseif ($windowBlocked) { '命令已执行，出现了模态对话框（主窗口已置灰），用 windows 看它的标题' } else { '命令已投递，没有弹窗：勾选类命令（状态栏、自动换行、缩放）本来就这样，用 screenshot 或 axSnapshot 确认状态' })
+      }
     }
     default {
       Reply @{ ok = $false; error = "不支持的电脑操作：$action" }

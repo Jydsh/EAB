@@ -194,9 +194,61 @@ function ensureLazySummary(db: Db, sessionId: string): SummaryRow | null {
   return loadSummary(db, sessionId)
 }
 
+/**
+ * 取数轮把摘要里的业务数据行摘掉。
+ *
+ * 真实故障：会话摘要里留着上一轮查到的排班名单，用户再问「明天有哪些人上班」，
+ * 模型把它当现状直接拼答案，一次工具都不调——它并不觉得自己在编，只是“从记忆里取”。
+ * 只加一句“摘要已过时”压不住，因为名单本身还在上下文里。所以取数轮直接把这类行删掉。
+ */
+export function stripStaleBusinessData(summary: string): string {
+  return stripBusinessDataLines(
+    summary,
+    '（摘要里与排班/值班/加班/人员名单相关的行已省略：这些数据按天变化，本轮必须重新调用接口，不能引用历史名单。）',
+  ).text
+}
+
+/**
+ * 裁掉一段正文里的业务数据行（摘要与历史回答共用同一套判定）。
+ *
+ * `note` 为被裁时追加的替换说明；不传就只删不补。
+ */
+export function stripBusinessDataLines(
+  text: string,
+  note = '',
+): { text: string; removed: number } {
+  const raw = String(text || '')
+  const lines = raw.split(/\r?\n/)
+  const kept: string[] = []
+  let removed = 0
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    // 偏好/习惯是长期有效的，不随日期过期；“名字要全”“用表格”这类描述不能被当成数据删掉。
+    if (KEEP_SUMMARY_LINE_RE.test(trimmed)) {
+      kept.push(line)
+      continue
+    }
+    if (STALE_BUSINESS_LINE_RE.test(trimmed) || STALE_BUSINESS_COUNT_RE.test(trimmed)) {
+      removed += 1
+      continue
+    }
+    kept.push(line)
+  }
+  if (removed === 0) return { text: raw.trim(), removed: 0 }
+  const body = kept.join('\n').trim()
+  return { text: body && note ? `${body}\n${note}` : body || note, removed }
+}
+
+/** 命中这些词的摘要行属于“会过期的事实”，取数轮不注入。 */
+const STALE_BUSINESS_LINE_RE = /白班|夜班|值守|排班|值班|当班|上班|在岗|出勤|加班|考勤|休息|请假|名单|当班人员|人员安排/
+/** 带具体数量的行同样不可信（“共 67 人上班”这类）。 */
+const STALE_BUSINESS_COUNT_RE = /\d+\s*(?:人|名|条记录|条排班)/
+/** 偏好/习惯类行长期有效，属于“怎么答”而不是“答案是什么”，不参与脱敏。 */
+const KEEP_SUMMARY_LINE_RE = /^(?:用户偏好|长期偏好|偏好|回答偏好|输出偏好|习惯)[：:]/
+
 /** 注入系统提示的摘要块；没有足够旧消息时返回空字符串。 */
-export function sessionSummaryForPrompt(db: Db, sessionId: string): string {
-  let row = loadSummary(db, sessionId)
+export function sessionSummaryForPrompt(db: Db, sessionId: string): string {  let row = loadSummary(db, sessionId)
   if (!row) row = ensureLazySummary(db, sessionId)
   if (!row?.summary_text.trim()) return ''
   const time = memoryTime.format(new Date(row.updated_at)).replace(/\//g, '-')

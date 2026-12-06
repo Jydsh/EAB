@@ -232,13 +232,20 @@ string，且收起时不渲染 children；把预览放在面板外又会变成�
 | 流式刷新 | `PUT /v1.0/card/ai/instances/update` | `INPUTTING` | 更新正文/头部/工具链路数据 |
 | 思考结束 | `PUT /v1.0/card/ai/instances/update` | `INPUTTING` | 重发 `thinkingHeader`，切 `已思考 X.Xs` 并移除 shimmer |
 | 工具状态变化 | `PUT /v1.0/card/ai/instances/update` | `INPUTTING` | 重发 `toolHeader`，在 `工具调用中` / `工具` 间切换 |
-| 澄清卡更新 / 收口 | `PUT /v1.0/card/ai/instances/update` | `CONFIRMING` | 写澄清题组并停住，等待用户点击同卡续用 |
-| 用户点开面板 | `PUT /v1.0/card/ai/instances/update` | 活跃态 `INPUTTING`，已收口 `FINISH` | 只更新 `/ui/thinkingExpanded` 或 `/ui/toolsExpanded` |
-| 完成 | `PUT /v1.0/card/ai/instances/update` | `FINISH` | 更新正文 + 重发头部组件 |
+| 澄清卡更新 / 收口 | `PUT /v1.0/card/ai/instances/update` | `PROCESSING` | 写澄清题组并停住，等待用户点击同卡续用（**不能用 FINISH**：FINISH 卡再 `resume` 全 400） |
+| 用户点开面板 | `PUT /v1.0/card/ai/instances/update` | 活跃态 `INPUTTING`，已收口 `FINISH` | 只更新 `/ui/processExpanded` |
+| 完成（第一步） | `PUT /v1.0/card/ai/instances/update` | `PROCESSING` | 落正文与过程面板数据（这一帧失败可重试） |
+| 完成（第二步） | `PUT /v1.0/card/ai/instances/update` | `FINISH` | 只推一条 `/ui/processExpanded` 收口，不再重发正文 |
 | 失败 | `PUT /v1.0/card/ai/instances/update` | `FAILED` / `ERROR`（代码按候选尝试） | 显示失败正文 |
 
 `flowStatus` 用枚举名，不要用旧模板卡的数字码（旧模板是 `2/3/5`）。
 官方 JSON 卡文档的完成枚举名是 `FINISH`，不是 `FINISHED`。
+
+**收口必须真的推到 `FINISH`**：钉钉会话列表条目的副标题跟 `flowStatus` 走，
+停在 `PROCESSING` 就会一直显示“正在回复中…”，看不到这一轮的回复正文。
+所以普通回合收口是“先 `PROCESSING` 落数据 → 写外层摘要 → 再 `FINISH` 收口”；
+FINISH 那帧推进失败时保留 PROCESSING（卡片仍可展开过程），但不要回退成纯文字消息。
+已收口卡再改正文仍用 `FINISH`（真机 200）；用 `INPUTTING` 改会 400。
 
 **不要在活跃态一次发多条 `a2uiMessages`**。真机验证：卡片创建后用 `INPUTTING`
 或 `CONFIRMING` 更新时，`a2uiMessages` 只接受 **1 条**；同一次请求放 2 条（哪怕

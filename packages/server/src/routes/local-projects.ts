@@ -4,31 +4,97 @@
  * 让桌面端在它自己的电脑上校验目录，再把真实路径登记回来。
  */
 import type { FastifyInstance } from 'fastify'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { extname } from 'node:path'
 import { hostname } from 'node:os'
 import { EC, EabError, SC } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor, actorFor, findActivePerson, type RequestActor } from '../session.js'
+import { verifyPreviewTicket } from '../preview-ticket.js'
 import { assertDesktopOrigin } from '../desktop-bridge.js'
 import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
 import { describeDesktopRoot, listProjectEntries, readProjectText } from '../project-files.js'
 import {
+  cloudProjectPrefix,
+  createCloudProject,
   createLocalProject,
   deleteLocalProject,
   getLocalProject,
   listLocalProjects,
   resolveLocalProjectPath,
   updateLocalProject,
+  type LocalProject,
 } from '../local-project.js'
+import { deleteUserWorkspaceFile, userScopeDir } from './workspace.js'
+import { publishChatEvent } from '../chat-events.js'
+
+/**
+ * 项目列表变化：同一员工的其他页面（网页端、桌面端、多标签）收到后重拉项目快照。
+ * 不带项目名和路径，只带 id 与来源，避免个人数据跟着广播走。
+ */
+function publishProjectListEvent(
+  companyId: string,
+  userId: string,
+  project: LocalProject,
+  action: 'created' | 'updated' | 'deleted',
+): void {
+  publishChatEvent({
+    type: 'project',
+    companyId,
+    userId,
+    projectId: project.id,
+    origin: project.origin === 'cloud' ? 'cloud' : 'local',
+    action,
+    occurredAt: Date.now(),
+  })
+}
 
 /**
  * 服务端与项目绑定的桌面端在同一台电脑时，网页预览直接读本地磁盘。
  * 这避免了“网页端看自己电脑的文件”还要绕桌面桥排队，任务执行中尤其容易等满 30 秒。
  * 只有设备名与当前主机名一致时才走这条快路径，避免远程服务端误读同名路径。
  */
+/**
+ * 云空间项目删除时，项目目录里的文件不能就这么留在云空间里：
+ * 逐个走个人云空间的删除流程——物理文件移进 `_recycle/<文件id>-<名>`、库行记 `recycled_path` 并软删、容量扣回，
+ * 再把清空后的 `projects/<名>/` 目录去掉。用户仍能在回收区看到这些文件，云空间列表里则不再出现。
+ * 本地项目不走这里：本机目录不属于 EAB，删项目只解除绑定，不碰磁盘。
+ */
+function recycleCloudProjectFiles(
+  deps: ServerDeps,
+  actor: RequestActor,
+  project: LocalProject,
+): { files: number; skipped: number; dir: string } {
+  const prefix = `${cloudProjectPrefix(project)}/`
+  const rows = deps.db
+    .prepare(
+      `SELECT id FROM workspace_files
+        WHERE company_id = ? AND owner_user_id = ? AND deleted_at IS NULL AND rel_path LIKE ?
+        ORDER BY rel_path`,
+    )
+    .all(actor.subject.companyId, actor.subject.userId, `${prefix}%`) as unknown as Array<{ id: string }>
+  let files = 0
+  let skipped = 0
+  for (const row of rows) {
+    try {
+      deleteUserWorkspaceFile(deps, actor, row.id)
+      files += 1
+    } catch {
+      // 单个文件回收失败不阻塞删项目；剩下的一并算进 skipped，让审计里有据可查。
+      skipped += 1
+    }
+  }
+  const dir = project.rootRealPath
+  try {
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
+  } catch {
+    // 目录删不掉不影响项目记录已软删，留待运维清理。
+  }
+  return { files, skipped, dir }
+}
+
 function canReadProjectOnServer(
   deps: ServerDeps,
   companyId: string,
@@ -122,10 +188,14 @@ function projectPublicView(
   project: ReturnType<typeof listLocalProjects>[number],
   online: boolean,
   deviceName = '',
+  usage: { fileCount: number; fileBytes: number } = { fileCount: 0, fileBytes: 0 },
 ) {
   return {
     id: project.id,
     name: project.name,
+    /** local=那台电脑上的目录；cloud=个人云空间里的 projects/<名>/。 */
+    origin: project.origin,
+    projectPath: project.origin === 'cloud' ? cloudProjectPrefix(project) : '',
     rootPath: project.rootPath,
     rootRealPath: project.rootRealPath,
     mode: project.mode,
@@ -133,6 +203,9 @@ function projectPublicView(
     deviceId: project.deviceId,
     deviceName,
     deviceOnline: online,
+    /** 云项目在个人云空间里占用的文件数与字节数；只做展示，配额仍按整片云空间算。 */
+    fileCount: usage.fileCount,
+    fileBytes: usage.fileBytes,
     instructions: project.instructions,
     cloudRefs: project.cloudRefs,
     createdAt: project.createdAt,
@@ -141,22 +214,74 @@ function projectPublicView(
   }
 }
 
+/** 云项目用量：按 `projects/<名>/` 前缀统计未删除文件，项目名里的 % _ \ 先转义再 LIKE。 */
+function cloudProjectUsageOf(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  project: ReturnType<typeof listLocalProjects>[number],
+): { fileCount: number; fileBytes: number } {
+  if (project.origin !== 'cloud') return { fileCount: 0, fileBytes: 0 }
+  const prefix = `${cloudProjectPrefix(project).replace(/[\\%_]/g, (char) => `\\${char}`)}/%`
+  const row = deps.db
+    .prepare(
+      `SELECT COUNT(*) AS file_count, COALESCE(SUM(size), 0) AS file_bytes
+         FROM workspace_files
+        WHERE company_id = ? AND owner_user_id = ? AND deleted_at IS NULL
+          AND rel_path LIKE ? ESCAPE '\\'`,
+    )
+    .get(companyId, userId, prefix) as { file_count: number; file_bytes: number } | undefined
+  return { fileCount: Number(row?.file_count) || 0, fileBytes: Number(row?.file_bytes) || 0 }
+}
+
 export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDeps): void {
   const ownerOf = (req: Parameters<typeof resolveActor>[2]) => {
     const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
     return { actor, companyId: actor.subject.companyId, userId: actor.person.id }
   }
 
-  app.get('/api/local-projects', async (req) => {
+  /**
+   * 内置浏览器打开项目预览时没有工作台 Cookie，凭票据认人。
+   * 票据绑公司 + 人 + 项目，10 分钟有效；页面请求带 `pt=`，子资源用同票据
+   * 下发的 path 级 Cookie，所以 css/js/图片也能取到。
+   */
+  const ticketOwnerOf = (req: Parameters<typeof resolveActor>[2]) => {
+    const query = (req.query ?? {}) as Record<string, unknown>
+    const queryTicket = typeof query.pt === 'string' ? query.pt : ''
+    const cookieTicket = String(req.headers.cookie ?? '')
+      .split(';')
+      .map((part) => part.trim())
+      .find((part) => part.startsWith('eab_preview_ticket='))
+      ?.slice('eab_preview_ticket='.length) ?? ''
+    const payload = verifyPreviewTicket(deps.config.dbPath, queryTicket || decodeURIComponent(cookieTicket))
+    if (!payload) return null
+    const person = findActivePerson(deps.db, payload.userId)
+    if (!person || person.companyId !== payload.companyId) return null
+    return {
+      actor: actorFor(deps.db, person),
+      companyId: payload.companyId,
+      userId: payload.userId,
+      projectId: payload.projectId,
+      fromQuery: Boolean(queryTicket),
+    }
+  }
+
+  app.get<{ Querystring: { origin?: string } }>('/api/local-projects', async (req) => {
     const { actor, companyId, userId } = ownerOf(req)
     requireScope(actor.subject, SC.LOCAL_SPACE_READ)
+    // origin 缺省返回全部；输入区项目胶囊按「在哪执行」分别取 cloud / local 两份。
+    const originParam = String(req.query?.origin ?? '').trim()
+    const origin = originParam === 'cloud' || originParam === 'local' ? originParam : undefined
     return ok({
       projects: await Promise.all(
-        listLocalProjects(deps.db, companyId, userId).map(async (project) =>
+        listLocalProjects(deps.db, companyId, userId, origin).map(async (project) =>
           projectPublicView(
             project,
-            await deps.desktopBridge?.isOnlineAsync(companyId, userId, project.deviceId) === true,
+            project.origin === 'cloud'
+              ? true
+              : await deps.desktopBridge?.isOnlineAsync(companyId, userId, project.deviceId) === true,
             deviceNameOf(deps, companyId, userId, project.deviceId),
+            cloudProjectUsageOf(deps, companyId, userId, project),
           ),
         ),
       ),
@@ -165,6 +290,8 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
 
   app.post<{
     Body: {
+      /** cloud：在个人云空间建项目；缺省 local：在桌面电脑上登记目录。 */
+      origin?: 'local' | 'cloud'
       path?: string
       name?: string
       mode?: 'read_write' | 'read_only'
@@ -176,6 +303,37 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
   }>('/api/local-projects', async (req) => {
     const { actor, companyId, userId } = ownerOf(req)
     requireScope(actor.subject, SC.LOCAL_SPACE_WRITE)
+
+    // 云项目：只给名字，服务端在自己的个人云空间里建 projects/<名>/，不碰任何一台电脑的磁盘。
+    if (req.body?.origin === 'cloud') {
+      const { project, created } = createCloudProject(
+        deps.db,
+        companyId,
+        userId,
+        userScopeDir(deps, companyId, userId),
+        {
+          name: req.body?.name,
+          instructions: req.body?.instructions,
+          cloudRefs: req.body?.cloudRefs,
+        },
+      )
+      appendAudit(deps.db, {
+        companyId,
+        actorUserId: userId,
+        action: created ? 'cloud_project.create' : 'cloud_project.reuse',
+        resourceType: 'local_project',
+        resourceId: project.id,
+        result: 'success',
+        detail: { name: project.name, rootPath: project.rootPath, origin: 'cloud' },
+        ip: req.ip,
+      })
+      publishProjectListEvent(companyId, userId, project, created ? 'created' : 'updated')
+      return ok({
+        project: projectPublicView(project, true, ''),
+        created,
+      })
+    }
+
     assertDesktopOrigin(req.headers as Record<string, unknown>)
     const rawPath = String(req.body?.path ?? '').trim()
     if (!rawPath) throw new EabError(EC.VALIDATION, '需要项目文件夹路径')
@@ -208,6 +366,7 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       detail: { rootPath: project.rootPath, name: project.name, mode: project.mode, deviceId },
       ip: req.ip,
     })
+    publishProjectListEvent(companyId, userId, project, created ? 'created' : 'updated')
     return ok({
       project: projectPublicView(
         project,
@@ -247,6 +406,7 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       detail: { name: project.name, mode: project.mode, allowSensitive: project.allowSensitive },
       ip: req.ip,
     })
+    publishProjectListEvent(companyId, userId, project, 'updated')
     return ok({
       project: projectPublicView(
         project,
@@ -262,6 +422,7 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
     const project = getLocalProject(deps.db, companyId, userId, req.params.id)
     if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
     await assertChatPrimaryWritable(deps)
+    const recycled = project.origin === 'cloud' ? recycleCloudProjectFiles(deps, actor, project) : null
     deleteLocalProject(deps.db, companyId, userId, req.params.id, deps.backends?.chatTxStore)
     appendAudit(deps.db, {
       companyId,
@@ -270,10 +431,17 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       resourceType: 'local_project',
       resourceId: req.params.id,
       result: 'success',
-      detail: { rootPath: project.rootPath, note: '只解除绑定，不删除磁盘文件' },
+      detail: recycled
+        ? { origin: 'cloud', rootPath: project.rootPath, recycledFiles: recycled.files, skipped: recycled.skipped }
+        : { origin: 'local', rootPath: project.rootPath, note: '只解除绑定，不删除磁盘文件' },
       ip: req.ip,
     })
-    return ok({ deleted: true })
+    publishProjectListEvent(companyId, userId, project, 'deleted')
+    return ok({
+      deleted: true,
+      origin: project.origin,
+      ...(recycled ? { recycled: true, recycledFiles: recycled.files, skippedFiles: recycled.skipped } : {}),
+    })
   })
 
   app.get<{
@@ -335,8 +503,22 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
   }>('/api/local-projects/:id/preview/*', async (req, reply) => {
     const wantsHtml = String(req.headers.accept || '').includes('text/html')
     try {
-      const { actor, companyId, userId } = ownerOf(req)
+      const ticketOwner = ticketOwnerOf(req)
+      if (ticketOwner && ticketOwner.projectId !== req.params.id) {
+        throw new EabError(EC.FORBIDDEN, '预览票据与项目不匹配')
+      }
+      const owner = ticketOwner ?? ownerOf(req)
+      const { actor, companyId, userId } = owner
       requireScope(actor.subject, SC.LOCAL_SPACE_READ)
+      if (ticketOwner?.fromQuery) {
+        // 票据落成 path 级 Cookie，页面里的相对资源请求才带得上身份。
+        reply.header(
+          'set-cookie',
+          `eab_preview_ticket=${encodeURIComponent(
+            String(((req.query ?? {}) as Record<string, unknown>).pt ?? ''),
+          )}; Path=/api/local-projects/${req.params.id}/preview/; HttpOnly; SameSite=Lax; Max-Age=600`,
+        )
+      }
       const project = getLocalProject(deps.db, companyId, userId, req.params.id)
       if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
       if (!canReadProjectOnServer(deps, companyId, userId, project)) {

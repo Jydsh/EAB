@@ -26,7 +26,7 @@
     <script src="/brand.js?v=20261115c" defer></script>
     <link rel="stylesheet" href="/vendor/xterm/xterm.css?v=20261128term1" />
     <link rel="stylesheet" href="/app.css?v=20261125uiP29E" />
-    <link rel="stylesheet" href="/chat.css?v=20261206takeover3" />
+    <link rel="stylesheet" href="/chat.css?v=20261206proc1" />
     <link rel="stylesheet" href="/theme.css?v=20261204dark1" />
     <link rel="stylesheet" href="/ui-motion.css?v=20261124motionE" />
     <link rel="stylesheet" href="/ui-overlay.css?v=20261125uiP28A" />
@@ -686,6 +686,9 @@
                     <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 12.4v3.1A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5v-3.1M10 13.2V3.4M6.3 7.1 10 3.4l3.7 3.7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
                     <span>上传</span>
                   </button>
+                  <button class="btn ghost sm cloud-icon-btn" id="cloud-pane-recycle" type="button" title="回收区：删除的文件可在这里还原" aria-label="回收区">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4.2 6.2h11.6M8 6.2V4.4h4v1.8M5.6 6.2l.7 9.2a1.2 1.2 0 0 0 1.2 1.1h5a1.2 1.2 0 0 0 1.2-1.1l.7-9.2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>
+                  </button>
                   <button class="btn ghost sm cloud-icon-btn" id="cloud-pane-refresh" type="button" title="刷新" aria-label="刷新">
                     <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.2 10a6.2 6.2 0 1 1-1.8-4.4M16.2 3.8v4.2h-4.2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>
                   </button>
@@ -788,11 +791,6 @@
             <span class="queue-dot" aria-hidden="true"></span>
             <span id="queue-text">正在回复，你的新消息会按顺序排队</span>
             <button class="queue-stop" id="queue-stop" type="button">停止当前回复</button>
-          </div>
-          <div class="message-edit-bar" id="message-edit-bar" hidden>
-            <span class="message-edit-dot" aria-hidden="true"></span>
-            <span id="message-edit-text">正在编辑这条消息，发送后将替换原消息</span>
-            <button class="message-edit-cancel" id="message-edit-cancel" type="button">取消</button>
           </div>
           <button class="remote-live" id="remote-live" type="button" hidden>
             <span class="remote-live-dot" aria-hidden="true"></span>
@@ -1955,10 +1953,18 @@
     <script src="/ui-overlay.js?v=20261125uiP27G" defer></script>
     <script src="/vendor/xterm/xterm.js?v=20261128term1" defer></script>
     <script src="/vendor/xterm/addon-fit.js?v=20261128term1" defer></script>
-    <script src="/chat.js?v=20261206takeover3" defer></script>
-    <script src="/task-workspace.js?v=20261204taskdock2" defer></script>
+    <script src="/chat.js?v=20261206rec1" defer></script>
+    <script src="/task-workspace.js?v=20261206danger1" defer></script>
   </body>
 </html>
+
+
+
+
+
+
+
+
 
 
 

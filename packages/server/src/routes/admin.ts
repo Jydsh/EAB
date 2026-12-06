@@ -33,6 +33,7 @@ import { refreshDingTalkStream } from '../dingtalk-bot.js'
 import { createRuntimeBackup } from '../runtime-backup.js'
 import { recordSkillApprovalDecision } from '../skills.js'
 import { publishChatEvent } from '../chat-events.js'
+import { syncToolApprovalToDingTalk } from '../tool-approval-dingtalk.js'
 
 function requireConsole(req: FastifyRequest, deps: ServerDeps): void {
   if (!isConsoleRequest(req, deps.config)) {
@@ -2063,6 +2064,8 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
           },
         })
       }
+      // 控制台点完也要回到钉钉把同一张卡收口，三端结论保持一致。
+      void syncToolApprovalToDingTalk(deps, companyId, row.id, decision).catch(() => {})
       return ok({ id: row.id, status: decision })
     },
   )

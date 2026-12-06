@@ -13,6 +13,10 @@ export const COMPUTER_DEDUPE_WINDOW_MS = {
   type: 6_000,
   launch: 15_000,
   window: 10_000,
+  // 独立桌面（P2）：建/起/关都是「重复执行等于重复开一个」的动作，按同样口径拦一遍
+  virtualCreate: 15_000,
+  virtualLaunch: 15_000,
+  virtualClose: 10_000,
 }
 
 // 这些键只影响「怎么回传」，不影响「做了什么」，指纹里剔掉，否则 observe 一变去重就失效。
@@ -21,7 +25,7 @@ const FINGERPRINT_SKIP_KEYS = new Set([
 ])
 
 // 读动作没有副作用，瞬时失败可以安全重试一次。
-const READONLY_ACTIONS = new Set(['windows', 'status', 'clipboardRead', 'axSnapshot'])
+const READONLY_ACTIONS = new Set(['windows', 'status', 'clipboardRead', 'axSnapshot', 'virtualStatus', 'menuList'])
 
 const TRANSIENT_ERROR = /超时|timeout|忙|0x8001010A|RPC_E|目标应用|正在准备|稍后重试/i
 

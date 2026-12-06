@@ -39,9 +39,15 @@ const EXEC_TOOLS = new Set([
   'terminal',
 ])
 
+/**
+ * 常驻审批只留给「真的不可逆」和「会影响到别人」的动作。
+ *
+ * 个人云空间的删除（文件 workspace.delete、文件夹 workspace.folder action=delete）不在此列：
+ * 它只动本人数据、是软删进回收区可还原、且全程审计留痕，再让用户点一次「允许」
+ * 没有新的知情价值，只会把一次删除拖成两条消息三轮等待。
+ */
 const IRREVERSIBLE_TOOLS = new Set([
   'admin.password.reset',
-  'workspace.delete',
   'workspace.send_dingtalk',
 ])
 
@@ -157,9 +163,6 @@ export function requiresToolApprovalForArgs(tool: ToolRiskInput, args: Record<st
   }
   if (tool.id === 'office.versions') {
     return String(args.action ?? 'list').trim().toLowerCase() === 'restore'
-  }
-  if (tool.id === 'workspace.folder') {
-    return String(args.action ?? '').trim().toLowerCase() === 'delete'
   }
   if (tool.id === 'browser' || tool.id === 'browser.use') {
     // 读取当前页、列标签、截屏和滚动不产生外部副作用，不需要每次弹审批；

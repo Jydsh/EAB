@@ -52,6 +52,20 @@ const sessionEvent: ChatSessionEvent = {
   occurredAt: Date.now(),
 }
 
+const clarifyEvent: ChatLiveEventPayload = {
+  type: 'clarify',
+  companyId: 'c1',
+  userId: 'u1',
+  sessionId: 's1',
+  action: 'answered',
+  flowId: 'cf_msg_1',
+  messageId: 'msg_1',
+  rootMessageId: 'msg_1',
+  channel: 'dingtalk',
+  answerSummary: '部门 ID',
+  occurredAt: Date.now(),
+}
+
 afterEach(() => initChatEventBridge(null))
 
 describe('对话事件跨实例广播', () => {
@@ -91,6 +105,23 @@ describe('对话事件跨实例广播', () => {
     bridge.deliverForTest('chat', JSON.stringify(sessionEvent))
     expect(received).toHaveLength(1)
     expect(received[0]).toMatchObject({ type: 'session', action: 'deleted', sessionId: 's1' })
+    off()
+  })
+
+  it('题卡作答事件也走跨实例广播，别的实例的网页才能同步收卡', () => {
+    const bridge = new FakePubSub()
+    initChatEventBridge(bridge)
+    const received: ChatLiveEventPayload[] = []
+    const off = subscribeChatEvents((event) => received.push(event))
+
+    bridge.deliverForTest('chat', JSON.stringify(clarifyEvent))
+    expect(received).toHaveLength(1)
+    expect(received[0]).toMatchObject({
+      type: 'clarify',
+      action: 'answered',
+      flowId: 'cf_msg_1',
+      rootMessageId: 'msg_1',
+    })
     off()
   })
 

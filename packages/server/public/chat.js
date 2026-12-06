@@ -2395,6 +2395,8 @@ const state = {
   desktopInfo: null,
   /** 新建项目草稿：名称、工作目录、云端资源、指令 */
   projectDraft: { name: '', path: '', rootRealPath: '', cloudRefs: [], instructions: '' },
+  /** 正在新建的项目放在哪：local=某台电脑上的目录，cloud=个人云空间 projects/<名>/。 */
+  projectDraftOrigin: 'local',
   projectDraftBusy: false,
   /** 从输入区项目选择器进入新建项目时，创建成功后直接把当前对话归入该项目。 */
   projectDraftAssignOnCreate: false,
@@ -2431,6 +2433,11 @@ const state = {
   cloudSpacePath: '',
   cloudSpaceLoading: false,
   cloudSpaceError: '',
+  /** 云空间右侧面板的「回收区」视图：软删文件在这里还原或清空。 */
+  cloudRecycleOpen: false,
+  cloudRecycleLoading: false,
+  cloudRecycleError: '',
+  cloudRecycleItems: [],
   /** 桌面版本机终端：Web 形态没有终端会话，入口也不会显示。 */
   terminalOpen: false,
   terminalSessionId: '',
@@ -3439,6 +3446,14 @@ function updateKnownMessage(message, sessionId) {
   if (role === 'me') {
     bubble.textContent = String(message.text || '')
   } else {
+    // 另一端答完这道题后，服务端会把同一条 assistant 消息原地改写：clarify 变成 null、
+    // 正文换成判分结果。本端挂着的待答坞必须跟着收——否则手机答完了，桌面还停在第 1 题。
+    if (!message.meta?.clarify && state.clarifyFlow && !state.clarifyFlow.submitted) {
+      const owned = String(node.dataset.clarifyRoot || node.dataset.messageId || '').trim()
+      if (owned && clarifyDockMatches({ rootMessageId: owned, messageId: id })) {
+        clarifyAnsweredByOtherEnd({ channel: message.meta?.channel === 'dingtalk' ? 'dingtalk' : 'web' })
+      }
+    }
     // 后台唤醒后的原地更新会整块替换气泡；先记住用户展开的任务卡和侧枝，替换后再还原，
     // 不能因为一条终态消息把用户正在看的子 Agent 过程收回去。
     const oldPanel = node.querySelector('.run-panel')
@@ -3920,14 +3935,17 @@ function appendLiveMessage(message, sessionId, options = {}) {
   }
   // 多页引导的中间选择/追问只用于续跑，不进入聊天消息流。
   if (isHiddenClarifyStep(message)) {
-    // 同一会话另一个页面/客户端已经提交了这页答案时，本页立刻撤掉待答卡和计时器，
-    // 不能等自动选择再提交一次。
-    const flowId = String(message.meta?.clarifyFlowId || '').trim()
-    if (flowId && state.clarifyFlow?.id === flowId && !state.clarifyFlow.submitted) {
-      state.clarifyFlow.submitted = true
-      stopClarifyAuto(state.clarifyFlow)
-      state.pendingClarify = null
-      hideClarifyDockView()
+    // 同一会话另一个页面/客户端（或手机钉钉）已经提交了这页答案时，本页立刻撤掉待答卡和计时器，
+    // 不能等自动选择再提交一次。认领方式与 clarify 事件一致：流 id、根气泡、承载消息任一命中。
+    if (message.role === 'user' && state.clarifyFlow && !state.clarifyFlow.submitted) {
+      const flowId = String(message.meta?.clarifyFlowId || '').trim()
+      const rootId = String(message.meta?.clarifyRootMessageId || '').trim()
+      if (clarifyDockMatches({ flowId, rootMessageId: rootId, messageId: rootId })) {
+        clarifyAnsweredByOtherEnd({
+          channel: message.meta?.channel === 'dingtalk' ? 'dingtalk' : 'web',
+          silent: true,
+        })
+      }
     }
     return
   }
@@ -4301,6 +4319,16 @@ function setupChatEvents() {
     })
   }
 
+  source.addEventListener('project', (event) => {
+    let payload = null
+    try {
+      payload = JSON.parse(event.data)
+    } catch {
+      return
+    }
+    handleProjectEvent(payload)
+  })
+
   source.addEventListener('chat', (event) => {
     let payload = null
     try {
@@ -4575,6 +4603,13 @@ function setupChatEvents() {
       return
     }
 
+    // 题卡已在别的端答完（手机钉钉最常见）：本端挂着的这张必须自己收，
+    // 不能等到用户再点一次选项、或者刷新页面才发现。
+    if (payload.type === 'clarify') {
+      handleClarifyLiveEvent(payload)
+      return
+    }
+
     if (payload.type === 'approval' && payload.approval) {
       if (!payload.approval.status || payload.approval.status === 'pending') {
         notifyDesktopTask({
@@ -4747,12 +4782,16 @@ function setupChatEvents() {
     scheduleWorkspaceRefresh()
     // 首次连接或重连后对账一次会话列表：离线期间别的端可能删/改过会话。
     scheduleSessionRefresh()
+    // 断线期间可能刚好在手机上答完了题，重连后必须核对一次待答题卡是否还有效。
+    void reconcilePendingClarify()
   })
   if (!state.workspaceVisibilityBound) {
     state.workspaceVisibilityBound = true
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return
       scheduleSessionRefresh()
+      // 桌面端最小化时手机答完了题：回到前台的第一时间就要收卡，不能等下一次事件或刷新。
+      void reconcilePendingClarify()
       if (state.workspaceRefreshPending) {
         state.workspaceRefreshPending = false
         scheduleWorkspaceRefresh()
@@ -5156,6 +5195,32 @@ function startAgentTeamPolling(sessionId) {
   }, 4000)
 }
 
+/**
+ * 审批卡与 ask_user 同一套外观：一句问题 + 可点选项。
+ * 网页、桌面端、钉钉三处都按这个语义呈现，任一端确认后其他端同步收口。
+ */
+function approvalCardMarkup(request) {
+  const toolName = request?.toolName || request?.toolId || '这个操作'
+  const deadline = request?.expiresAt
+    ? `${new Date(Number(request.expiresAt)).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 前有效`
+    : ''
+  const note = [
+    String(request?.argsSummary || ''),
+    String(request?.toolId || '') === 'workspace.delete'
+      ? '本轮内同类删除会沿用这次批准'
+      : deadline,
+    '网页、桌面端、钉钉任一确认都会同步',
+  ].filter(Boolean).join(' · ')
+  return `<div class="clarify-chat">
+      <div class="clarify-chat-q">是否允许执行「${esc(toolName)}」？</div>
+      <div class="clarify-chat-options approval-actions">
+        <button class="clarify-chat-chip approval-allow" type="button" data-approval-decision="approved" aria-label="允许执行一次">允许一次</button>
+        <button class="clarify-chat-chip" type="button" data-approval-decision="rejected" data-approval-reject aria-label="拒绝执行">拒绝</button>
+      </div>
+      <div class="clarify-chat-note approval-state">${esc(note)}</div>
+    </div>`
+}
+
 /** 历史气泡没有实时 turn 对象时，把审批卡直接画进它的 approval-slot。 */
 function renderApprovalCard(slot, request) {
   const id = String(request?.id || '')
@@ -5165,11 +5230,7 @@ function renderApprovalCard(slot, request) {
     card = document.createElement('div')
     card.className = 'approval-card'
     card.dataset.approvalId = id
-    card.innerHTML = `<div class="approval-head"><span class="approval-badge">需批准</span><span>${esc(request.toolName || request.toolId || '工具执行')}</span></div>
-      <div class="approval-args">${esc(String(request.argsSummary || '等待审批参数…'))}</div>
-      <div class="approval-note">${request.expiresAt ? `请在 ${new Date(Number(request.expiresAt)).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 前处理；超时会自动取消。` : '审批通过后只执行这一次，不会记住长期授权。'}</div>
-      <div class="approval-actions"><button class="approval-allow" type="button">允许执行</button><button type="button" data-approval-reject>拒绝</button></div>
-      <div class="approval-state" hidden></div>`
+    card.innerHTML = approvalCardMarkup(request)
     const allow = card.querySelector('.approval-allow')
     const reject = card.querySelector('[data-approval-reject]')
     const stateLine = card.querySelector('.approval-state')
@@ -5499,13 +5560,16 @@ function ensureChatViewVisible() {
  */
 function enterBlankDraft({ mode = 'chat', spaceKind = 'cloud', spaceId = null, localProject = null, environment = null, deviceId = null } = {}) {
   const task = mode === 'task'
+  // 云空间项目的文件本来就在服务端，草稿默认在云上跑；本地项目默认在那台电脑上跑。
+  const projectIsCloud = localProject?.origin === 'cloud'
   const resolvedEnvironment = task
     ? (environment === 'local' || environment === 'cloud'
         ? environment
-        : localProject ? 'local' : desktopBrowserHost ? 'local' : 'cloud')
-    : localProject ? 'local' : 'none'
-  const effectiveProject = resolvedEnvironment === 'cloud' ? null : localProject
-  if (effectiveProject && resolvedEnvironment === 'local') spaceKind = 'local'
+        : projectIsCloud ? 'cloud' : localProject ? 'local' : desktopBrowserHost ? 'local' : 'cloud')
+    : 'none'
+  // 云电脑 + 本地项目：项目只留归属、文件走个人云空间；云空间项目则跟着云走，项目与文件都保留。
+  const effectiveProject = resolvedEnvironment === 'cloud' && !projectIsCloud ? null : localProject
+  if (effectiveProject) spaceKind = 'local'
   const resolvedDeviceId = resolvedEnvironment === 'local'
     ? String(deviceId || state.deviceId || state.desktopInfo?.deviceId || effectiveProject?.deviceId || '').trim() || null
     : null
@@ -5626,9 +5690,11 @@ async function openNewSession(mode = 'chat') {
       environment = 'cloud'
     }
   } else {
+    // 对话＝不派电脑：在项目里开新对话只继承项目（文件仍归项目），
+    // 真要在那台电脑上干活，去执行位置里选电脑，会话会升成工作任务。
     project = currentProject
-    environment = project ? 'local' : 'none'
-    deviceId = project?.deviceId ?? null
+    environment = 'none'
+    deviceId = null
   }
   enterBlankDraft({
     mode,
@@ -8333,26 +8399,83 @@ function removeDeletedMessageNodes(ids) {
   updateScrollBottomButton()
 }
 
-function renderMessageEditBar() {
-  const bar = $('#message-edit-bar')
-  if (!bar) return
-  bar.hidden = !state.messageEdit
+/**
+ * 编辑已发送消息。
+ *
+ * 对齐豆包：点“编辑”不是在底部输入框里改，而是在这条消息原来的位置就地编辑——
+ * 原文所在的蓝气泡换成一块灰底大圆角编辑块，原文整段待在里面可以直接改，
+ * 块下方右侧只有「取消 / 发送」两个文字按钮。底部输入卡保持原样，
+ * 用户没发出去的草稿不会因为编辑历史消息被打断。
+ */
+
+/** 按消息 id 找到当前页面的消息节点；找不到说明页面已经换过会话或消息被删。 */
+function messageNodeById(id) {
+  const thread = $('#thread')
+  const target = String(id || '').trim()
+  if (!thread || !target) return null
+  return Array.from(thread.querySelectorAll('.msg[data-message-id]')).find(
+    (node) => node.dataset.messageId === target,
+  ) || null
 }
 
-function cancelMessageEdit({ clearInput = false, silent = false } = {}) {
-  const had = Boolean(state.messageEdit)
-  state.messageEdit = null
-  renderMessageEditBar()
-  const input = $('#input')
-  if (had && clearInput && input) {
-    input.value = ''
-    input.style.height = '44px'
-    input.dispatchEvent(new Event('input', { bubbles: true }))
+/** 编辑块自动增高：跟着内容长，超过视口四成后内部滚动。 */
+function autosizeMessageEdit(input) {
+  if (!input) return
+  input.style.height = 'auto'
+  const cap = Math.max(120, Math.round(window.innerHeight * 0.42))
+  const next = Math.min(input.scrollHeight, cap)
+  input.style.height = `${Math.max(next, 26)}px`
+  input.style.overflowY = input.scrollHeight > next ? 'auto' : 'hidden'
+}
+
+function updateMessageEditSend(wrap, value) {
+  const button = wrap?.querySelector('[data-msg-edit="send"]')
+  if (button) button.disabled = !String(value || '').trim()
+}
+
+/** 收掉编辑块、把原气泡放回来；不动 state.messageEdit。 */
+function detachMessageEditDom(node) {
+  const target = node || null
+  for (const scope of target ? [target] : []) {
+    scope.classList.remove('is-editing')
+    scope.querySelector('.msg-edit')?.remove()
   }
+}
+
+/**
+ * 刷新编辑态。
+ *
+ * 只按 state.messageEdit 对齐“哪条消息该处于编辑态”，不再碰底部输入卡；
+ * 被取消或被替换的节点顺手把编辑块摘掉，避免页面上留下两份原文。
+ */
+function renderMessageEditBar() {
+  const editingId = state.messageEdit ? String(state.messageEdit.id || '') : ''
+  const thread = $('#thread')
+  if (thread) {
+    for (const node of thread.querySelectorAll('.msg.is-editing')) {
+      if (node.dataset.messageId === editingId) continue
+      const wrap = node.querySelector('.msg-edit')
+      node.classList.remove('is-editing')
+      wrap?.remove()
+    }
+  }
+  if (!editingId) return
+  const node = messageNodeById(editingId)
+  if (!node) return
+  node.classList.add('is-editing')
+  autosizeMessageEdit(node.querySelector('.msg-edit-input'))
+}
+
+function cancelMessageEdit({ silent = false } = {}) {
+  const had = Boolean(state.messageEdit)
+  const node = had ? messageNodeById(state.messageEdit.id) : null
+  state.messageEdit = null
+  if (node) detachMessageEditDom(node)
+  renderMessageEditBar()
   if (had && !silent) banner('已取消编辑')
 }
 
-function beginEditMessage(message) {
+function beginEditMessage(message, node = null) {
   const id = String(message?.id || '')
   const text = String(message?.text || '')
   if (!id) return
@@ -8360,15 +8483,91 @@ function beginEditMessage(message) {
     banner('回复结束后再编辑消息', 'warn')
     return
   }
-  state.messageEdit = { id, sessionId: state.sessionId, text }
-  const input = $('#input')
-  if (input) {
-    input.value = text
-    input.style.height = '44px'
-    input.dispatchEvent(new Event('input', { bubbles: true }))
-    input.focus()
-    input.setSelectionRange(text.length, text.length)
+  const target = node && node.dataset.messageId === id ? node : messageNodeById(id)
+  if (!target) {
+    banner('这条消息已不在当前页面，刷新后再试', 'warn')
+    return
   }
+  if (state.messageEdit && state.messageEdit.id !== id) cancelMessageEdit({ silent: true })
+  const body = target.querySelector('.msg-body') || target
+  const footer = body.querySelector('.msg-footer')
+  const previous = body.querySelector('.msg-edit')
+  // 同一条消息重复点编辑：保留用户已经敲进去的内容，只把焦点交回去。
+  if (previous && state.messageEdit?.id === id) {
+    const existing = previous.querySelector('.msg-edit-input')
+    existing?.focus()
+    existing?.setSelectionRange(existing.value.length, existing.value.length)
+    target.classList.add('is-editing')
+    return
+  }
+  previous?.remove()
+
+  state.messageEdit = { id, sessionId: state.sessionId, text }
+  const wrap = document.createElement('div')
+  wrap.className = 'msg-edit'
+  wrap.innerHTML = `
+    <div class="msg-edit-box"><textarea class="msg-edit-input" rows="1" spellcheck="false" aria-label="编辑这条消息"></textarea></div>
+    <div class="msg-edit-actions">
+      <button type="button" class="msg-edit-btn" data-msg-edit="cancel">取消</button>
+      <button type="button" class="msg-edit-btn is-primary" data-msg-edit="send" disabled>发送</button>
+    </div>`
+  body.insertBefore(wrap, footer || null)
+  const input = wrap.querySelector('.msg-edit-input')
+  input.value = text
+  autosizeMessageEdit(input)
+  updateMessageEditSend(wrap, text)
+  // 单独 Enter 换行（和豆包一致），Ctrl/⌘+Enter 直接发送，Esc 放弃。
+  input.addEventListener('input', () => {
+    autosizeMessageEdit(input)
+    updateMessageEditSend(wrap, input.value)
+  })
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      cancelMessageEdit()
+      return
+    }
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault()
+      void submitMessageEdit()
+    }
+  })
+  wrap.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-msg-edit]')
+    if (!button) return
+    event.preventDefault()
+    if (button.dataset.msgEdit === 'cancel') cancelMessageEdit()
+    else if (button.dataset.msgEdit === 'send') void submitMessageEdit()
+  })
+  renderMessageEditBar()
+  target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  input.focus()
+  input.setSelectionRange(text.length, text.length)
+}
+
+/**
+ * 提交就地编辑：先把编辑块收掉、原气泡放回来，再交给 send 的“编辑后重发”分支
+ * 统一做回退与替换。state.messageEdit 必须留着，send 靠它定位要删掉的旧消息。
+ */
+async function submitMessageEdit() {
+  const edit = state.messageEdit
+  if (!edit) return
+  const node = messageNodeById(edit.id)
+  const input = node?.querySelector('.msg-edit-input')
+  const text = String(input ? input.value : edit.text).trim()
+  if (!text) {
+    banner('消息内容不能为空', 'warn')
+    return
+  }
+  if (sessionReplyBusy()) {
+    banner('回复结束后再发送编辑后的消息', 'warn')
+    return
+  }
+  if (Array.isArray(node?.chatAttachments) && node.chatAttachments.length) {
+    banner('编辑重发只带文字，原消息的附件不会跟过来', 'warn')
+  }
+  if (node) detachMessageEditDom(node)
+  await send({ text, attachments: [] })
   renderMessageEditBar()
 }
 
@@ -8443,7 +8642,7 @@ async function deleteMessage(message) {
 function handleMessageAction(action, message, node = null) {
   const act = String(action || '')
   if (!message?.id || !act) return
-  if (act === 'edit') beginEditMessage(message)
+  if (act === 'edit') beginEditMessage(message, node)
   else if (act === 'recall') recallMessage(message)
   else if (act === 'delete') deleteMessage(message)
   else if (act === 'followup') beginFollowUpFromMessage(node)
@@ -8525,6 +8724,7 @@ function openDangerConfirm({
   title,
   message,
   confirmText = '删除',
+  cancelText = '取消',
   progressLabel = '',
   successLabel = '已完成',
   onConfirm = null,
@@ -8550,7 +8750,7 @@ function openDangerConfirm({
         : ''}
       <div class="session-delete-state modal-state" role="status" aria-live="polite"></div>
       <div class="session-delete-actions">
-        <button class="session-delete-btn is-ghost" type="button">取消</button>
+        <button class="session-delete-btn is-ghost" type="button">${esc(cancelText)}</button>
         <button class="session-delete-btn is-danger" type="button">${esc(confirmText)}</button>
       </div>
     </div>`
@@ -8909,6 +9109,36 @@ function handleSessionEvent(payload) {
   if (action === 'created' || action === 'updated' || action === 'read') {
     scheduleSessionRefresh()
   }
+}
+
+/**
+ * 项目列表变化（另一端新建/改名/删除项目）：本页无需刷新即可跟上。
+ * 删掉的如果正是当前对话归属的项目，把胶囊退回「未归属」，别让它指着一个不存在的目录。
+ */
+let projectRefreshTimer = 0
+function handleProjectEvent(payload) {
+  const projectId = String(payload?.projectId || '')
+  const action = String(payload?.action || '')
+  if (!projectId || !action) return
+  if (action === 'deleted') {
+    state.localProjects = state.localProjects.filter((item) => item.id !== projectId)
+    if (state.projectHomeProject?.id === projectId) closeProjectHome({ silent: true })
+    if (state.localProject?.id === projectId) {
+      state.localProject = null
+      if (state.spaceKind === 'local') state.spaceKind = 'none'
+      renderSpaceChip()
+      banner('项目已在其他端删除，当前对话的归属已清空', 'info')
+    }
+    renderLocalProjects()
+    renderLocalProjectSide()
+  }
+  if (projectRefreshTimer) window.clearTimeout(projectRefreshTimer)
+  projectRefreshTimer = window.setTimeout(() => {
+    projectRefreshTimer = 0
+    void loadLocalProjects()
+    // 会话列表里带着项目名，项目改名/删除后同一条会话的标题也会变。
+    scheduleSessionRefresh()
+  }, 400)
 }
 
 async function deleteSession(sessionId) {
@@ -9354,7 +9584,10 @@ function fillComposerProjectPicker(host) {
     event.stopPropagation()
     hideComposerProjectPanel()
     hideComposerMoreMenu()
-    void beginNewLocalProject({ assign: true })
+    void beginNewLocalProject({
+      assign: true,
+      origin: state.environment === 'cloud' ? 'cloud' : 'local',
+    })
   })
   host.querySelector('[data-space-action="no-project"]')?.addEventListener('click', (event) => {
     event.stopPropagation()
@@ -9426,11 +9659,20 @@ function isComposerItemVisible(element) {
   return Boolean(element && !element.hidden && getComputedStyle(element).display !== 'none')
 }
 
+/**
+ * 项目胶囊只在「有电脑」时出现：本项目归属和执行位置是两件事，
+ * 只要这次对话真落到某台电脑（本地电脑或云电脑）上，就允许顺手归到某个项目。
+ * 纯对话（不派任何电脑）不带项目胶囊。
+ */
+function projectPickerAvailable() {
+  return state.environment === 'local' || state.environment === 'cloud'
+}
+
 /** 菜单行只保留被收起的入口；已展开的二级面板跟随收起。 */
 function syncComposerMoreRows() {
   const menu = $('#composer-more-menu')
   if (!menu) return
-  const projectAvailable = state.projectMode === 'task'
+  const projectAvailable = projectPickerAvailable()
   let activeHidden = false
   for (const row of menu.querySelectorAll('[data-more-row]')) {
     const key = row.dataset.moreRow === 'projects' ? 'project' : 'approval'
@@ -9447,7 +9689,7 @@ function applyComposerOverflowState() {
   const projectPicker = $('.space-picker')
   const approvalPicker = $('.terminal-approval-picker')
   const more = $('#composer-overflow')
-  const projectAvailable = state.projectMode === 'task'
+  const projectAvailable = projectPickerAvailable()
   if (projectPicker) projectPicker.hidden = !projectAvailable || composerOverflowCollapsed.project
   if (approvalPicker) approvalPicker.hidden = composerOverflowCollapsed.approval
   const hasCollapsed = (projectAvailable && composerOverflowCollapsed.project) || composerOverflowCollapsed.approval
@@ -9469,7 +9711,7 @@ function syncComposerOverflowLayout() {
   const options = COMPOSER_OVERFLOW_OPTIONS.map((item) => {
     const element = $(item.selector)
     return { ...item, element, width: composerItemWidth(element) }
-  }).filter((item) => item.element && (item.key !== 'project' || state.projectMode === 'task'))
+  }).filter((item) => item.element && (item.key !== 'project' || projectPickerAvailable()))
   const optionElements = new Set(options.map((item) => item.element))
   const baseItems = [...left.children].filter(
     (item) => item !== more && !optionElements.has(item) && isComposerItemVisible(item),
@@ -9516,7 +9758,7 @@ function renderComposerMoreState() {
   const button = $('#composer-more')
   if (!button) return
   const projectName = state.spaceKind === 'local' ? state.localProject?.name || '' : ''
-  const projectVisible = state.projectMode === 'task'
+  const projectVisible = projectPickerAvailable()
   const approval = TERMINAL_APPROVAL_META[normalizeTerminalApprovalMode(state.terminalApprovalMode)]
   const parts = []
   if (projectVisible && composerOverflowCollapsed.project) {
@@ -9667,20 +9909,30 @@ const RUNTIME_TARGET_META = {
   },
 }
 
+/**
+ * 执行位置和「对话 / 工作任务」是两件事，一个芯片只回答"这条会话在哪执行"：
+ * - 绑了电脑（environment=local 且有设备）就是「电脑」，不管会话是对话还是工作任务；
+ * - 没绑电脑时，工作任务落在云电脑，其余是「对话」。
+ * 归属本地项目的会话也照这个来：项目文件走项目绑定，但电脑本身仍算绑着，避免芯片写「对话」
+ * 而实际能操作电脑，出现「对话 ✓」和「电脑 ✓」同时亮起来的矛盾。
+ */
 function currentRuntimeTarget() {
+  const boundDevice = String(state.deviceId || '').trim()
+  if (state.environment === 'local' && boundDevice) return 'local'
   if (state.projectMode !== 'task') return 'chat'
   return state.environment === 'local' ? 'local' : 'cloud'
 }
 
 function runtimeTargetOfSession(session) {
-  if (!session || session.projectMode !== 'task') return 'chat'
+  if (!session) return 'chat'
+  if (session.environment === 'local' && String(session.deviceId || '').trim()) return 'local'
+  if (session.projectMode !== 'task') return 'chat'
   return session.environment === 'local' ? 'local' : 'cloud'
 }
 
 function currentRuntimeDeviceId() {
-  return state.projectMode === 'task' && state.environment === 'local'
-    ? String(state.deviceId || '').trim() || null
-    : null
+  if (state.environment !== 'local') return null
+  return String(state.deviceId || '').trim() || null
 }
 
 function runtimeDeviceName(deviceId) {
@@ -9759,14 +10011,16 @@ function runtimeDeviceOption(device, currentDeviceId) {
   const online = device.online !== false
   const name = String(device.name || '').trim()
   const title = own ? '本地电脑' : name || '桌面电脑'
+  // 在对话里选电脑只换执行位置，不改变会话类型，所以这里的类型标签跟着当前模式走。
+  const kindLabel = state.projectMode === 'task' ? '工作任务' : '在电脑上执行'
   const desc = online
     ? own && name ? `在 ${name} 上执行` : '在线 · 在这台电脑上执行'
     : '当前离线 · 重新连接后可继续'
   const active = currentDeviceId === deviceId
-  return `<button class="runtime-option${active ? ' is-active' : ''}${online ? '' : ' is-offline'}" type="button" role="menuitemradio" aria-checked="${active ? 'true' : 'false'}" aria-label="${esc(`工作任务 · ${title}${online ? '' : ' · 离线'}${desc ? `，${desc}` : ''}`)}" title="${esc(desc)}" data-runtime-device="${esc(deviceId)}"${online ? '' : ' disabled'}>
+  return `<button class="runtime-option${active ? ' is-active' : ''}${online ? '' : ' is-offline'}" type="button" role="menuitemradio" aria-checked="${active ? 'true' : 'false'}" aria-label="${esc(`${kindLabel} · ${title}${online ? '' : ' · 离线'}${desc ? `，${desc}` : ''}`)}" title="${esc(desc)}" data-runtime-device="${esc(deviceId)}"${online ? '' : ' disabled'}>
     <span class="runtime-option-icon">${RUNTIME_TARGET_META.local.icon}</span>
     <span class="runtime-option-label">
-      <span class="runtime-option-kind">工作任务</span>
+      <span class="runtime-option-kind">${kindLabel}</span>
       <span class="runtime-option-status${online ? '' : ' is-offline'}" aria-hidden="true"></span>
       <span class="runtime-option-name">${esc(title)}</span>
     </span>
@@ -9862,6 +10116,7 @@ function renderRuntimeMenu() {
     </span>
     <span class="runtime-option-check" aria-hidden="true">${current === 'chat' ? '✓' : ''}</span>
   </button>`
+  // 执行位置和项目归属互不阻挡：任务在哪个电脑上跑，都能再切到云电脑（项目跟着走）。
   const cloudOption = `<button class="runtime-option${current === 'cloud' ? ' is-active' : ''}" type="button" role="menuitemradio" aria-checked="${current === 'cloud' ? 'true' : 'false'}" aria-label="工作任务 · 云电脑，${RUNTIME_TARGET_META.cloud.desc}" title="${RUNTIME_TARGET_META.cloud.desc}" data-runtime-target="cloud">
     <span class="runtime-option-icon">${RUNTIME_TARGET_META.cloud.icon}</span>
     <span class="runtime-option-label">
@@ -9946,6 +10201,9 @@ async function loadDesktopDevices(options = {}) {
           state.projectMode === 'task',
           projectOnlineState(state.localProject),
         )
+      } else if (changed) {
+        // 对话里绑了电脑时没有项目回调，掉线/上线要靠这里把头部徽标刷新。
+        renderChatContextBadges(null, state.projectMode === 'task', null)
       }
     }
     renderDeviceCard()
@@ -9999,18 +10257,18 @@ async function runtimeDeviceId() {
 
 function projectFitsRuntime(project, target, deviceId) {
   if (!project) return null
-  if (target === 'cloud') return null
-  if (target === 'local' && deviceId && project.deviceId && project.deviceId !== deviceId) return null
+  // 项目自带来源：本地项目只跟本地电脑走，云空间项目只跟云电脑走。
+  if (target === 'cloud') return project.origin === 'cloud' ? project : null
+  if (target === 'local') {
+    if (project.origin === 'cloud') return null
+    if (deviceId && project.deviceId && project.deviceId !== deviceId) return null
+  }
   return project
 }
 
 async function switchRuntimeTarget(target, requestedDeviceId = null) {
   if (target !== 'chat' && target !== 'local' && target !== 'cloud') return
   hideRuntimeMenu()
-  if (state.sessionId && state.projectMode === 'task' && state.spaceKind === 'local' && target === 'cloud') {
-    banner('这个任务会话已归入项目，不能切到云空间；请新建对话', 'warn')
-    return
-  }
   if (state.sessionId) {
     // 当前回复还没结束就切执行位置，历史能保留但新环境要下一条消息才生效；
     // 直接拦在前端，避免用户以为这条回复也跟着换了电脑。
@@ -10032,6 +10290,12 @@ async function switchRuntimeTarget(target, requestedDeviceId = null) {
     return
   }
   const project = projectFitsRuntime(state.localProject, target, deviceId)
+  // 语义：对话 = 不派电脑；在项目里选电脑就是干这件项目的活，升成工作任务；
+  // 没有项目的纯对话选电脑只换执行位置，仍是对话。
+  const keepTask = state.projectMode === 'task'
+  const nextMode = target === 'cloud'
+    ? 'task'
+    : target === 'local' ? (project || keepTask ? 'task' : 'chat') : 'chat'
   const sessionId = state.sessionId
   if (sessionId) {
     try {
@@ -10041,7 +10305,8 @@ async function switchRuntimeTarget(target, requestedDeviceId = null) {
         body: JSON.stringify({
           target,
           deviceId: target === 'local' ? deviceId : null,
-          projectId: target === 'cloud' ? null : project?.id ?? null,
+          projectId: project?.id ?? null,
+          ...(target === 'local' ? { projectMode: nextMode } : {}),
         }),
       })
       if (!result?.session) throw new Error('服务端没有返回新的会话状态')
@@ -10077,9 +10342,17 @@ async function switchRuntimeTarget(target, requestedDeviceId = null) {
       })
       const destination = target === 'chat'
         ? '已切换为对话，会话已移到「最近」'
-        : state.spaceKind === 'local' && state.localProject
-          ? `已切换为工作任务，归入「${state.localProject.name}」`
-          : `已切换为工作任务 · ${runtimeTargetLabel(target, deviceId)}`
+        : target === 'cloud'
+          ? state.spaceKind === 'local' && state.localProject?.origin === 'cloud'
+            ? `已切换为工作任务 · 云电脑，项目是云空间项目「${state.localProject.name}」`
+            : '已切换为工作任务 · 云电脑；本地项目留在那台电脑上，云端可另建云空间项目'
+          : nextMode === 'task'
+            ? state.spaceKind === 'local' && state.localProject
+              ? `已切换为工作任务，在「${state.localProject.name}」所在电脑上执行`
+              : `已切换为工作任务 · ${runtimeTargetLabel(target, deviceId)}`
+            : state.spaceKind === 'local' && state.localProject
+              ? `已切到「${state.localProject.name}」所在电脑上执行，仍在对话里`
+              : `已绑定「${runtimeTargetLabel(target, deviceId)}」，仍在对话里执行`
       banner(`${destination}，从下一条消息起生效`, 'ok')
       $('#input')?.focus()
     } catch (err) {
@@ -10088,11 +10361,12 @@ async function switchRuntimeTarget(target, requestedDeviceId = null) {
     return
   }
 
-  const task = target !== 'chat'
+  const task = nextMode === 'task'
   const nextSpaceKind = project ? 'local' : 'cloud'
-  state.projectMode = task ? 'task' : 'chat'
-  state.environment = task ? target : project ? 'local' : 'none'
-  state.deviceId = task && target === 'local' ? deviceId : project?.deviceId ?? null
+  state.projectMode = nextMode
+  // 「对话」不派给电脑：项目归属留着（文件还走项目），执行位置清空。
+  state.environment = target === 'local' ? 'local' : target === 'cloud' ? 'cloud' : 'none'
+  state.deviceId = target === 'local' ? deviceId : null
   if (task) {
     state.lastTaskEnvironment = target
     state.lastTaskDeviceId = target === 'local' ? deviceId : null
@@ -10132,7 +10406,14 @@ async function switchRuntimeTarget(target, requestedDeviceId = null) {
   } else {
     closeWorkspaceFile()
   }
-  banner(`已切换到「${runtimeTargetLabel(target, deviceId)}」`, 'ok')
+  banner(
+    target === 'chat'
+      ? '已切换到对话'
+      : task
+        ? `已切换到「${runtimeTargetLabel(target, deviceId)}」`
+        : `已绑定「${runtimeTargetLabel(target, deviceId)}」，仍在对话里执行`,
+    'ok',
+  )
   $('#input')?.focus()
 }
 
@@ -10146,29 +10427,33 @@ function renderSpaceChip() {
     state.spaceKind === 'none' ? 'none' : state.spaceKind === 'local' && state.localProject ? 'local' : 'cloud'
   state.spaceKind = kind
   state.spaceLabel = spaceLabelFor(kind)
-  // 项目胶囊只属于工作任务：普通对话的执行位置在“对话”胶囊里已经表达，不再单独选项目。
-  const showProjectPicker = state.projectMode === 'task'
+  // 项目胶囊跟着「这次对话归哪个项目」走：落在哪个电脑上都出现，纯对话不带。
+  const showProjectPicker = projectPickerAvailable()
   if (picker) picker.hidden = !showProjectPicker
   if (!showProjectPicker) hideSpaceMenu()
-  const cloudTask = showProjectPicker && state.environment === 'cloud'
-  // 普通对话也保留项目入口；云电脑固定以个人云空间作为项目，不再让用户改选本机项目。
-  label.textContent = cloudTask
-    ? '个人云空间'
-    : kind === 'local' ? state.localProject?.name || '项目' : '不适用项目'
-  if (icon) {
-    icon.innerHTML = cloudTask
-      ? '<svg viewBox="0 0 16 16"><path d="M4.5 11.5h7a2.4 2.4 0 0 0 .3-4.8A3.6 3.6 0 0 0 5 5.5a3 3 0 0 0-.5 6Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'
-      : spaceMenuFolderIcon()
-  }
+  label.textContent = kind === 'local' ? state.localProject?.name || '项目' : '选择项目'
+  if (icon) icon.innerHTML = spaceMenuFolderIcon()
   chip.classList.toggle('is-none', kind === 'none')
   chip.classList.toggle('is-local', kind === 'local')
-  chip.classList.toggle('is-cloud', cloudTask)
-  chip.title = cloudTask
-    ? '云电脑使用个人云空间作为项目；点击查看'
-    : kind === 'local'
-      ? `当前对话属于「${state.spaceLabel}」；点击可切换项目`
+  chip.classList.toggle('is-cloud', state.environment === 'cloud')
+  const onCloud = state.environment === 'cloud'
+  const cloudProject = kind === 'local' && state.localProject?.origin === 'cloud'
+  // 会话接口只回 name/rootPath；云空间项目没有 projectPath 时按目录名补，避免 title 露出半截路径。
+  const cloudProjectPrefixLabel = state.localProject?.projectPath
+    || (cloudProject ? `projects/${String(state.localProject?.rootPath || '').split(/[\\/]/).filter(Boolean).pop() || state.localProject?.name || ''}` : '')
+  chip.title = kind === 'local'
+    ? cloudProject
+      ? `云空间项目「${state.spaceLabel}」，文件在个人云空间 ${cloudProjectPrefixLabel}；点击可切换项目`
+      : onCloud
+        ? `云电脑执行，项目归属「${state.spaceLabel}」；点击可切换项目`
+        : `当前对话属于「${state.spaceLabel}」；点击可切换项目`
+    : onCloud
+      ? '云电脑执行，还没有归属项目；点击可归属项目'
       : '当前对话不属于任何项目；点击可归属项目'
-  chip.setAttribute('aria-label', cloudTask ? '项目：个人云空间' : kind === 'local' ? `项目：${state.spaceLabel}` : '项目：不适用项目')
+  chip.setAttribute(
+    'aria-label',
+    kind === 'local' ? `项目：${state.spaceLabel}` : '项目：未归属，点击选择项目',
+  )
   renderComposerMoreState()
   scheduleComposerOverflowLayout()
 }
@@ -10189,7 +10474,10 @@ function applySessionSpace(session) {
   if (!session?.environment) {
     state.environment = state.projectMode === 'task' ? (kind === 'local' ? 'local' : 'cloud') : kind === 'local' ? 'local' : 'none'
   }
-  state.deviceId = String(session?.deviceId ?? session?.project?.deviceId ?? '').trim() || null
+  // 设备只在本地电脑执行时才算数；云电脑带项目也不占用项目那台电脑。
+  state.deviceId = state.environment === 'local'
+    ? String(session?.deviceId ?? session?.project?.deviceId ?? '').trim() || null
+    : null
   if (state.projectMode === 'task') {
     state.lastTaskEnvironment = state.environment === 'local' ? 'local' : 'cloud'
     state.lastTaskDeviceId = state.environment === 'local' ? state.deviceId : null
@@ -10279,27 +10567,19 @@ function spaceMenuNoProjectIcon() {
   return '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.4 5.2h4l1.2 1.4h5.9v5.6a1.4 1.4 0 0 1-1.4 1.4H3.8a1.4 1.4 0 0 1-1.4-1.4V5.2Z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="m3.6 12.4 8.8-8.8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>'
 }
 
-/** 输入区「项目」入口：桌面端列出本机项目，网页端列出同账号的在线/离线桌面项目。云空间能力始终存在，不在这里选择。 */
+/** 输入区「项目」入口：按「项目文件放在哪」分源列项目。
+ *  - 云电脑：只列云空间项目（文件在个人云空间 projects/<名>/，不碰任何一台电脑的磁盘）；
+ *  - 本地电脑：只列这台电脑上的项目（过滤掉云项目和其它电脑的项目）。 */
 function renderSpaceMenu() {
   const menu = $('#space-menu')
   if (!menu) return
-  if (state.projectMode === 'task' && state.environment === 'cloud') {
-    menu.innerHTML = `<div class="space-menu-projects">
-      <button class="space-menu-project is-active" type="button" disabled>
-        <span class="space-menu-project-icon"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h7a2.4 2.4 0 0 0 .3-4.8A3.6 3.6 0 0 0 5 5.5a3 3 0 0 0-.5 6Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg></span>
-        <span class="space-menu-project-name">个人云空间</span>
-        <span class="space-menu-device">云电脑默认工作区</span>
-        <span class="space-menu-check" aria-hidden="true">✓</span>
-      </button>
-    </div>`
-    return
-  }
-  const projects = (state.localProjects || []).filter((project) => (
-    state.environment !== 'local'
-      || !state.deviceId
-      || !project.deviceId
-      || project.deviceId === state.deviceId
-  ))
+  const onCloud = state.environment === 'cloud'
+  const projects = (state.localProjects || []).filter((project) => {
+    if (onCloud) return project.origin === 'cloud'
+    if (state.environment !== 'local') return false
+    return project.origin !== 'cloud'
+      && (!state.deviceId || !project.deviceId || project.deviceId === state.deviceId)
+  })
   const activeProjectId = state.spaceKind === 'local' ? state.localProject?.id || '' : ''
   const cloudActive = state.spaceKind === 'cloud'
   const projectRows = projects.length
@@ -10307,12 +10587,16 @@ function renderSpaceMenu() {
         .map((project) => {
           const active = project.id === activeProjectId
           const online = project.deviceOnline !== false
-          const path = active && project.rootPath
-            ? `<span class="space-menu-project-path" title="${esc(project.rootPath)}">${esc(project.rootPath)}</span>`
+          const isCloudProject = project.origin === 'cloud'
+          const projectPath = isCloudProject ? project.projectPath || '' : project.rootPath || ''
+          const path = active && projectPath
+            ? `<span class="space-menu-project-path" title="${esc(projectPath)}">${esc(projectPath)}</span>`
             : ''
-          const device = desktopBrowserHost
-            ? ''
-            : `<span class="space-menu-device${online ? '' : ' is-offline'}">${online ? '桌面在线' : '桌面离线'}</span>`
+          const device = isCloudProject
+            ? '<span class="space-menu-device">云空间</span>'
+            : desktopBrowserHost
+              ? ''
+              : `<span class="space-menu-device${online ? '' : ' is-offline'}">${online ? '桌面在线' : '桌面离线'}</span>`
           return `<button class="space-menu-project${active ? ' is-active' : ''}" type="button" data-space-project="${esc(project.id)}" title="${esc(project.name)}">
             <span class="space-menu-project-icon">${spaceMenuFolderIcon()}</span>
             <span class="space-menu-project-name">${esc(project.name)}</span>
@@ -10322,18 +10606,18 @@ function renderSpaceMenu() {
           </button>`
         })
         .join('')
-    : `<div class="space-menu-empty">${desktopBrowserHost ? '还没有项目' : '同账号还没有桌面项目'}</div>`
+    : `<div class="space-menu-empty">${onCloud ? '云空间还没有项目，可以在下面创建一个' : desktopBrowserHost ? '这台电脑还没有项目' : '同账号还没有桌面项目'}</div>`
 
   menu.innerHTML = `
     <div class="space-menu-projects">${projectRows}</div>
     <div class="space-menu-actions">
-      ${desktopBrowserHost ? `<button class="space-menu-action" type="button" data-space-action="new-project">
+      <button class="space-menu-action" type="button" data-space-action="new-project">
         <span class="space-menu-action-icon">${spaceMenuPlusIcon()}</span>
-        <span>创建新项目</span>
-      </button>` : ''}
+        <span>${onCloud ? '在云空间创建项目' : '创建新项目'}</span>
+      </button>
       <button class="space-menu-action${cloudActive ? ' is-active' : ''}" type="button" data-space-action="no-project">
-        <span class="space-menu-action-icon is-muted">${spaceMenuNoProjectIcon()}</span>
-        <span>不使用项目</span>
+        <span class="space-menu-action-icon is-muted">${onCloud ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h7a2.4 2.4 0 0 0 .3-4.8A3.6 3.6 0 0 0 5 5.5a3 3 0 0 0-.5 6Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>' : spaceMenuNoProjectIcon()}</span>
+        <span>${onCloud ? '个人云空间' : '不使用项目'}</span>
         ${cloudActive ? '<span class="space-menu-check" aria-hidden="true">✓</span>' : ''}
       </button>
     </div>`
@@ -10346,7 +10630,7 @@ function renderSpaceMenu() {
   }
   menu.querySelector('[data-space-action="new-project"]')?.addEventListener('click', () => {
     hideSpaceMenu()
-    void beginNewLocalProject({ assign: true })
+    void beginNewLocalProject({ assign: true, origin: onCloud ? 'cloud' : 'local' })
   })
   menu.querySelector('[data-space-action="no-project"]')?.addEventListener('click', () => {
     void assignConversationSpace('cloud', null)
@@ -10356,13 +10640,6 @@ function renderSpaceMenu() {
 /** 当前对话直接归入某个本地项目，或退回云空间；已有会话同步回写服务端。 */
 async function assignConversationSpace(kind, project, options = {}) {
   hideSpaceMenu()
-  const taskProjectId = state.sessionId && state.projectMode === 'task' && state.spaceKind === 'local'
-    ? state.localProject?.id || state.spaceId || null
-    : null
-  if (taskProjectId && (kind !== 'local' || project?.id !== taskProjectId)) {
-    banner('这个任务会话已归入项目，不能切换到其他项目或云空间；请新建对话', 'warn')
-    return
-  }
   const sameProject = kind === 'local' && state.spaceKind === 'local' && state.localProject?.id === project?.id
   if (sameProject || (kind === 'cloud' && state.spaceKind === 'cloud')) {
     if (project) {
@@ -10397,12 +10674,10 @@ async function assignConversationSpace(kind, project, options = {}) {
       : movedSession.environment === 'cloud' ? 'cloud' : 'none'
     state.deviceId = movedSession.deviceId || null
   } else {
-    state.environment = kind === 'local'
-      ? 'local'
-      : state.projectMode === 'task'
-        ? (state.environment === 'local' ? 'local' : 'cloud')
-        : 'none'
-    state.deviceId = kind === 'local' ? project?.deviceId ?? null : state.environment === 'local' ? state.deviceId : null
+    // 归项目只改归属，不改「在哪跑」：云电脑上归项目仍是云电脑；纯对话归项目只留归属。
+    state.deviceId = state.environment === 'local'
+      ? (kind === 'local' ? project?.deviceId ?? state.deviceId : state.deviceId)
+      : null
   }
   if (!sessionId && state.draftSession) {
     state.draftSession.spaceKind = kind
@@ -10599,9 +10874,19 @@ function renderLocalProjects() {
       const active = state.projectHomeProject?.id === project.id
         || (state.localProject?.id === project.id && state.projectMode === 'task')
       const collapsed = projectIsCollapsed(project.id)
+      // 云空间项目的文件在服务端，不把服务器绝对路径露在侧栏里；用量只做提示，不参与配额。
+      const isCloudProject = project.origin === 'cloud'
+      const cloudUsageLabel = isCloudProject
+        ? project.fileCount > 0
+          ? ` · ${project.fileCount} 个文件 · ${fmtSize(project.fileBytes)}`
+          : ' · 空项目'
+        : ''
+      const projectRowTitle = isCloudProject
+        ? `云空间项目 · ${project.projectPath || project.name}${cloudUsageLabel}`
+        : project.rootPath || project.name
       return `<div class="project-group ${active ? 'is-active' : ''}" data-project-group="${esc(project.id)}">
         <div class="project-row">
-          <button class="project-row-main" type="button" data-project-toggle="${esc(project.id)}" title="${esc(project.rootPath || project.name)}" aria-expanded="${collapsed ? 'false' : 'true'}">
+          <button class="project-row-main" type="button" data-project-toggle="${esc(project.id)}" title="${esc(projectRowTitle)}" aria-expanded="${collapsed ? 'false' : 'true'}">
             <span class="project-avatar" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M2.4 5.2h4l1.2 1.4h5.9v5.6a1.4 1.4 0 0 1-1.4 1.4H3.8a1.4 1.4 0 0 1-1.4-1.4V5.2Z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M2.4 5.2V4.4A1.2 1.2 0 0 1 3.6 3.2h2.8l1.2 1.2h3.6A1.2 1.2 0 0 1 12.4 5.6v.8" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg></span>
             <span class="project-row-copy">
               <strong>${esc(project.name)}</strong>
@@ -10738,6 +11023,9 @@ async function syncDesktopProjectBindings() {
 }
 
 function projectDeviceLabel() {
+  if (state.projectDraftOrigin === 'cloud') {
+    return '文件保存在你的个人云空间（EAB 服务器）· projects/<项目名>/'
+  }
   if (!desktopBrowserHost) return '网页端不能访问本机文件夹，请在 EAB 桌面端创建项目'
   if (!state.desktopInfo) return '正在读取桌面设备…'
   return `${state.desktopInfo.deviceName || '本机'} · 项目目录保存在这台电脑上`
@@ -10745,10 +11033,14 @@ function projectDeviceLabel() {
 
 function syncProjectDraftUI() {
   const draft = state.projectDraft
+  const isCloud = state.projectDraftOrigin === 'cloud'
   const name = $('#project-name')
   if (name && name.value !== draft.name) name.value = draft.name
   const instructions = $('#project-instructions')
   if (instructions && instructions.value !== draft.instructions) instructions.value = draft.instructions
+  // 云项目的文件由服务端建在个人云空间里，不需要选本机文件夹。
+  const folderField = $('#project-folder-pick')?.closest('.project-field')
+  if (folderField) folderField.hidden = isCloud
   const label = $('#project-folder-label')
   if (label) label.textContent = draft.path ? localBaseName(draft.path) : '添加本地文件夹'
   const path = $('#project-folder-path')
@@ -10773,9 +11065,9 @@ function syncProjectDraftUI() {
   const deviceLabel = $('#project-device-label')
   if (deviceLabel) deviceLabel.textContent = projectDeviceLabel()
   const dot = $('#project-device-dot')
-  if (dot) dutchDot(dot, Boolean(desktopBrowserHost && state.desktopInfo))
+  if (dot) dutchDot(dot, isCloud || Boolean(desktopBrowserHost && state.desktopInfo))
   const create = $('#project-modal-create')
-  if (create) create.disabled = state.projectDraftBusy || !draft.path
+  if (create) create.disabled = state.projectDraftBusy || (isCloud ? !draft.name.trim() : !draft.path)
 }
 
 function dutchDot(dot, online) {
@@ -10784,15 +11076,24 @@ function dutchDot(dot, online) {
 }
 
 function openProjectModal(options = {}) {
-  if (!desktopBrowserHost) {
+  const origin = options.origin === 'cloud'
+    ? 'cloud'
+    : options.origin === 'local'
+      ? 'local'
+      : state.environment === 'cloud' ? 'cloud' : 'local'
+  // 云项目只给名字，网页端也能建；本机项目必须由桌面端选文件夹。
+  if (origin === 'local' && !desktopBrowserHost) {
     banner('本地项目只能在 EAB 桌面端创建。请打开桌面客户端，在安装它的电脑上选择文件夹。', 'warn')
     return
   }
   const modal = $('#project-modal')
   if (!modal) return
   state.projectDraft = { name: '', path: '', rootRealPath: '', cloudRefs: [], instructions: '' }
+  state.projectDraftOrigin = origin
   state.projectDraftBusy = false
   state.projectDraftAssignOnCreate = Boolean(options.assign)
+  const title = $('#project-modal-title')
+  if (title) title.textContent = origin === 'cloud' ? '新建云空间项目' : '新建项目'
   syncProjectDraftUI()
   modal.hidden = false
   void ensureDesktopInfo({ force: true }).then(() => syncProjectDraftUI())
@@ -10820,8 +11121,9 @@ async function submitNewLocalProject() {
   if (state.projectDraftBusy) return
   const draft = state.projectDraft
   const assignOnCreate = state.projectDraftAssignOnCreate
-  if (!draft.path) {
-    banner('请先选择项目工作目录', 'warn')
+  const isCloud = state.projectDraftOrigin === 'cloud'
+  if (isCloud ? !draft.name.trim() : !draft.path) {
+    banner(isCloud ? '请先给项目起个名字' : '请先选择项目工作目录', 'warn')
     return
   }
   const button = $('#project-modal-create')
@@ -10831,25 +11133,41 @@ async function submitNewLocalProject() {
     button.textContent = '创建中…'
   }
   try {
-    const info = await ensureDesktopInfo()
-    if (!info?.deviceId) throw new Error('桌面端还没有准备好，请稍后重试')
-    const data = await api(localApiUrl('/api/local-projects'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-eab-desktop': '1' },
-      body: JSON.stringify({
-        path: draft.path,
-        name: draft.name.trim() || undefined,
-        deviceId: info.deviceId,
-        instructions: draft.instructions.trim(),
-        cloudRefs: draft.cloudRefs,
-      }),
-    })
-    upsertLocalProject({ ...data.project, deviceOnline: true })
-    if (typeof desktopBrowserHost?.bindProject === 'function') {
-      try {
-        await desktopBrowserHost.bindProject(data.project.id, draft.path)
-      } catch (err) {
-        banner(`项目已创建，但本机目录绑定失败：${err.message || err}`, 'warn')
+    let data
+    if (isCloud) {
+      // 云项目：服务端在自己的个人云空间里建 projects/<名>/，与任何一台电脑的磁盘无关。
+      data = await api('/api/local-projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          origin: 'cloud',
+          name: draft.name.trim() || undefined,
+          instructions: draft.instructions.trim(),
+          cloudRefs: draft.cloudRefs,
+        }),
+      })
+      upsertLocalProject({ ...data.project, deviceOnline: true })
+    } else {
+      const info = await ensureDesktopInfo()
+      if (!info?.deviceId) throw new Error('桌面端还没有准备好，请稍后重试')
+      data = await api(localApiUrl('/api/local-projects'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-eab-desktop': '1' },
+        body: JSON.stringify({
+          path: draft.path,
+          name: draft.name.trim() || undefined,
+          deviceId: info.deviceId,
+          instructions: draft.instructions.trim(),
+          cloudRefs: draft.cloudRefs,
+        }),
+      })
+      upsertLocalProject({ ...data.project, deviceOnline: true })
+      if (typeof desktopBrowserHost?.bindProject === 'function') {
+        try {
+          await desktopBrowserHost.bindProject(data.project.id, draft.path)
+        } catch (err) {
+          banner(`项目已创建，但本机目录绑定失败：${err.message || err}`, 'warn')
+        }
       }
     }
     closeProjectModal()
@@ -10967,9 +11285,20 @@ async function handleProjectMenuAction(action) {
     return
   }
   if (action === 'delete') {
-    if (!window.confirm(`移除项目「${project.name}」？项目内的对话会一并删除，本机文件夹不会被删除。`)) return
+    const isCloud = project.origin === 'cloud'
+    const confirmed = await openConfirmCard({
+      eyebrow: isCloud ? '删除云空间项目' : '移除项目',
+      title: isCloud ? '删除这个云空间项目？' : '把项目从侧栏移除？',
+      targetLabel: '项目',
+      target: project.name,
+      message: isCloud
+        ? '项目里的文件会移到个人云空间的回收区，项目内的对话一并删除，个人云空间里这个项目文件夹会被清空。'
+        : '项目内的对话会一并删除；本机文件夹不做任何改动。',
+      confirmText: isCloud ? '删除项目' : '移除项目',
+    })
+    if (!confirmed) return
     try {
-      await api(localApiUrl(`/api/local-projects/${encodeURIComponent(project.id)}`), { method: 'DELETE' })
+      const deleted = await api(localApiUrl(`/api/local-projects/${encodeURIComponent(project.id)}`), { method: 'DELETE' })
       if (typeof desktopBrowserHost?.unbindProject === 'function') {
         void desktopBrowserHost.unbindProject(project.id).catch(() => {})
       }
@@ -10979,7 +11308,12 @@ async function handleProjectMenuAction(action) {
       if (state.projectHomeProject?.id === project.id) closeProjectHome({ silent: true })
       await loadSessions()
       renderLocalProjects()
-      banner(`已移除项目「${project.name}」；本机文件夹保持不变。`, 'ok')
+      if (isCloud) {
+        const freed = deleted?.recycledFiles ?? 0
+        banner(`已删除云空间项目「${project.name}」；${freed} 个文件已移到回收区。`, 'ok')
+      } else {
+        banner(`已移除项目「${project.name}」；本机文件夹保持不变。`, 'ok')
+      }
     } catch (err) {
       banner(err.message || '移除项目失败', 'bad')
     }
@@ -11124,6 +11458,15 @@ function renderProjectHome() {
     ? `${instructionText.replace(/\s+/g, ' ').slice(0, 92)}${instructionText.length > 92 ? '…' : ''}`
     : '未设置项目指令。补充背景信息，让项目内回答更贴合当前上下文。'
   const cloudRefs = Array.isArray(project.cloudRefs) ? project.cloudRefs : []
+  const isCloudProject = project.origin === 'cloud'
+  const homePathLabel = isCloudProject
+    ? project.projectPath || `projects/${project.name}`
+    : project.rootPath || '未绑定目录'
+  const homeUsage = isCloudProject
+    ? project.fileCount > 0
+      ? `${project.fileCount} 个文件 · ${fmtSize(project.fileBytes)}`
+      : '空项目'
+    : ''
 
   const configContent = `<form class="project-config project-config-list" id="project-config-form">
     <section class="project-config-row is-instructions">
@@ -11217,7 +11560,8 @@ function renderProjectHome() {
         <div class="project-home-title">
           <h2>${esc(project.name)}</h2>
           <div class="project-home-meta">
-            <span class="project-home-path" title="${esc(project.rootPath || '')}">${esc(project.rootPath || '未绑定目录')}</span>
+            <span class="project-home-path" title="${esc(homePathLabel)}">${esc(homePathLabel)}</span>
+            ${homeUsage ? `<i class="project-home-dot" aria-hidden="true"></i><span>${esc(homeUsage)}</span>` : ''}
             <i class="project-home-dot" aria-hidden="true"></i>
             <span>${sessions.length} 个对话</span>
             ${running ? `<i class="project-home-dot" aria-hidden="true"></i><span class="project-home-running">${running} 个运行中</span>` : ''}
@@ -11226,7 +11570,7 @@ function renderProjectHome() {
         </div>
       </div>
       <div class="project-home-actions">
-        <button class="project-home-action" type="button" data-project-open-folder>${folderActionLabel}</button>
+        ${isCloudProject ? '' : `<button class="project-home-action" type="button" data-project-open-folder>${folderActionLabel}</button>`}
         <button class="project-home-more" type="button" data-project-more="${esc(project.id)}" title="项目操作" aria-label="项目操作">⋯</button>
       </div>
     </div>
@@ -13827,6 +14171,9 @@ function clearWorkbenchShell() {
   state.cloudSpacePath = ''
   state.cloudSpaceLoading = false
   state.cloudSpaceError = ''
+  state.cloudRecycleOpen = false
+  state.cloudRecycleItems = []
+  state.cloudRecycleError = ''
   state.teamTabOpen = false
   state.teamTabDismissed = false
   state.permOpen = false
@@ -14299,24 +14646,21 @@ function summaryRecentFileRow(file) {
   </div>`
 }
 
-/** 从最近文件里删掉一个真实文件：先气泡确认，确认后走云空间删除接口，成功再刷新摘要。 */
+/** 从最近文件里删掉一个真实文件：与云空间删除共用同一套删除框，成功再刷新摘要。 */
 async function deleteSummaryFile(trigger) {
   if (!trigger) return
   const fileId = trigger.dataset.delSummaryFile
   if (!fileId) return
   const name = trigger.dataset.delSummaryName || '这个文件'
-  const confirmed = await window.EABOverlay?.popconfirm?.(trigger, {
-    title: '删除这个文件？',
-    message: `《${name}》`,
-    detail: '删除后进入回收站，可在云空间找回。',
-    confirmText: '删除',
-    cancelText: '取消',
-    tone: 'danger',
-    onConfirm: async () => {
-      await api(`/api/workspace/files/${encodeURIComponent(fileId)}${qs()}`, { method: 'DELETE' })
-    },
+  const deleted = await openDangerConfirm({
+    title: '确定删除这个文件？',
+    message: `「${name}」会移到云空间回收区并保留元数据，之后可以在回收区还原。`,
+    confirmText: '删除文件',
+    progressLabel: '正在删除…',
+    successLabel: '已移入回收区',
+    onConfirm: () => api(`/api/workspace/files/${encodeURIComponent(fileId)}${qs()}`, { method: 'DELETE' }),
   })
-  if (!confirmed) return
+  if (!deleted) return
   banner(`已删除《${name}》`)
   await loadWorkspaceFiles().catch(() => null)
   renderSessionSummary()
@@ -17714,12 +18058,12 @@ async function refreshFilePaneToCloudVersion() {
   const fileId = filePaneSyncFileId || String(state.filePreview?.id || '')
   if (!fileId) return
   const file = state.files.find((item) => item.id === fileId)
-  const name = file?.name ? `《${file.name}》` : '当前文档'
-  const confirmed = window.confirm(
-    `刷新到云端版本会关闭 ${name} 当前编辑器，编辑器里还没保存的修改不会合并，会直接丢失。\n\n` +
-      '请先点插件“保存到云空间”，或撤销未保存的修改，再刷新。\n\n' +
-      '确定现在放弃当前编辑内容并刷新到云端版本吗？',
-  )
+  const name = file?.name || '当前文档'
+  const confirmed = await openDangerConfirm({
+    title: '确定放弃未保存的修改？',
+    message: `刷新到云端版本会重新载入「${name}」，编辑器里还没保存的修改不会合并，会直接丢失。请先点插件「保存到云空间」，或撤销未保存的修改。`,
+    confirmText: '放弃并刷新',
+  })
   if (!confirmed) return
   const button = $('#file-pane-refresh')
   if (button) {
@@ -21198,6 +21542,31 @@ function deviceCardModel() {
   if (desktop) {
     const name = String(info.deviceName || info.name || '').trim() || '这台电脑'
     const platform = devicePlatformLabel(info.platform || 'win32')
+    // 桌面端也可能把这条会话派给另一台电脑；胶囊必须如实显示绑定对象和在线状态，
+    // 否则对方掉线后只有打开菜单才发现，用户会一直等一个跑不起来的回合。
+    const ownId = String(info.deviceId || '').trim()
+    const boundId = currentRuntimeDeviceId()
+    const remoteId = boundId && ownId && boundId !== ownId ? boundId : null
+    if (remoteId) {
+      const online = runtimeDeviceIsOnline(remoteId)
+      const remoteName = runtimeDeviceDisplayName(remoteId) || '另一台电脑'
+      return {
+        desktop,
+        online,
+        capsule: online ? remoteName : `${remoteName} · 离线`,
+        title: remoteName,
+        sub: online ? '桌面端 · 已连接' : '桌面端 · 当前离线',
+        stateLabel: online ? '在线' : '离线',
+        rows: [
+          ['执行环境', online ? '另一台电脑' : '另一台电脑（离线）'],
+          ['电脑接管', deviceControlText(cc)],
+          ['屏幕与操作', online ? (cc.enabled ? '可用' : '未授权') : '等它重新上线'],
+        ],
+        hint: online
+          ? ''
+          : '这台电脑掉线了：历史能看，操作电脑要先在它上面重新打开 EAB，或切到别的电脑。',
+      }
+    }
     return {
       desktop,
       online: true,
@@ -21217,6 +21586,25 @@ function deviceCardModel() {
   }
   const bound = currentRuntimeDeviceId()
   const boundDevice = devices.find((item) => item.deviceId === bound) || null
+  // 绑定的那台掉线时不在在线列表里：别把列表里随便一台当成“当前设备”。
+  const boundOffline = Boolean(bound && !boundDevice)
+  if (boundOffline) {
+    const offlineName = runtimeDeviceDisplayName(bound) || '已绑定的电脑'
+    return {
+      desktop,
+      online: false,
+      capsule: `${offlineName} · 离线`,
+      title: offlineName,
+      sub: '桌面端 · 当前离线',
+      stateLabel: '离线',
+      rows: [
+        ['执行环境', '这台电脑（离线）'],
+        ['在线桌面端', devices.length ? `${devices.length} 台` : '无'],
+        ['当前设备', offlineName],
+      ],
+      hint: '绑定的电脑掉线了：在它上面重新打开 EAB 客户端，或回到输入框换成别的电脑。',
+    }
+  }
   const primary = boundDevice || devices[0] || null
   return {
     desktop,
@@ -21241,8 +21629,15 @@ function deviceCardModel() {
 function renderDeviceCard() {
   const capsule = $('#chat-device-capsule')
   if (!capsule) return
-  bindDeviceCard()
   const model = deviceCardModel()
+  // 执行设备胶囊只属于桌面端：网页端不显示，也不留一张打不开的空浮层。
+  if (!model.desktop) {
+    capsule.hidden = true
+    const card = $('#chat-device-card')
+    if (card) card.hidden = true
+    return
+  }
+  bindDeviceCard()
   capsule.hidden = false
   capsule.classList.toggle('is-offline', !model.online)
   const nameEl = $('#chat-device-capsule-name')
@@ -21333,6 +21728,7 @@ function toggleDeviceCard(open) {
   const capsule = $('#chat-device-capsule')
   const card = $('#chat-device-card')
   if (!capsule || !card) return
+  if (!desktopBrowserHost) return
   const next = open === undefined ? card.hidden : Boolean(open)
   if (!next) {
     card.hidden = true
@@ -23821,7 +24217,14 @@ async function refreshCloudSpace() {
 
 function setCloudSpacePath(nextPath) {
   const path = workspaceNormalizePath(nextPath)
-  if (path === state.cloudSpacePath) return
+  if (state.cloudRecycleOpen) {
+    state.cloudRecycleOpen = false
+    state.cloudRecycleItems = []
+  }
+  if (path === state.cloudSpacePath) {
+    renderCloudSpacePane()
+    return
+  }
   state.cloudSpacePath = path
   renderCloudSpacePane()
   const box = $('#cloud-pane-body')
@@ -23852,9 +24255,128 @@ function cloudDragHasFiles(event) {
   return types.includes('Files') && !types.includes(WORKSPACE_DRAG_MIME)
 }
 
+async function loadCloudRecycle() {
+  state.cloudRecycleLoading = true
+  state.cloudRecycleError = ''
+  renderCloudSpacePane()
+  try {
+    const data = await api(`/api/workspace/recycle${qs()}`)
+    state.cloudRecycleItems = Array.isArray(data?.items) ? data.items : []
+  } catch (err) {
+    state.cloudRecycleItems = []
+    state.cloudRecycleError = err?.message || '回收区读取失败'
+  } finally {
+    state.cloudRecycleLoading = false
+    renderCloudSpacePane()
+  }
+}
+
+function openCloudRecycle() {
+  if (state.cloudRecycleOpen) return
+  state.cloudRecycleOpen = true
+  state.cloudRecycleItems = []
+  void loadCloudRecycle()
+}
+
+function closeCloudRecycle() {
+  if (!state.cloudRecycleOpen) return
+  state.cloudRecycleOpen = false
+  state.cloudRecycleError = ''
+  state.cloudRecycleItems = []
+  renderCloudSpacePane()
+}
+
+async function restoreCloudRecycleItem(id) {
+  if (!id) return
+  try {
+    const restored = await api(`/api/workspace/recycle/${encodeURIComponent(id)}/restore${qs()}`, { method: 'POST' })
+    banner(`已还原「${restored?.name || '文件'}」到云空间`, 'ok')
+    await Promise.all([refreshCloudSpace(), loadCloudRecycle()])
+  } catch (err) {
+    banner(err.message || '还原失败', 'bad')
+  }
+}
+
+async function purgeCloudRecycle() {
+  const items = state.cloudRecycleItems || []
+  if (!items.length) return
+  const bytes = items.reduce((sum, item) => sum + (Number(item.size) || 0), 0)
+  const confirmed = await openConfirmCard({
+    eyebrow: '清空回收区',
+    title: '把回收区里的文件全部删掉？',
+    targetLabel: '回收区',
+    target: `${items.length} 个文件 · ${fmtSize(bytes)}`,
+    message: '这些文件在云空间里已经删除了，清空后内容和历史版本都无法再还原。',
+    confirmText: '清空回收区',
+  })
+  if (!confirmed) return
+  try {
+    const purged = await api(`/api/workspace/recycle${qs()}`, { method: 'DELETE' })
+    banner(`已清空回收区，释放 ${fmtSize(purged?.bytes ?? 0)}`, 'ok')
+    await loadCloudRecycle()
+  } catch (err) {
+    banner(err.message || '清空回收区失败', 'bad')
+  }
+}
+
+function renderCloudRecyclePane(box) {
+  const items = state.cloudRecycleItems || []
+  const actions = document.querySelector('.cloud-pane-actions')
+  $('#cloud-pane-new-folder')?.setAttribute('hidden', '')
+  $('#cloud-pane-upload')?.setAttribute('hidden', '')
+  if (state.cloudRecycleLoading && items.length === 0) {
+    box.innerHTML = '<div class="cloud-pane-state">正在读取回收区…</div>'
+    return
+  }
+  if (state.cloudRecycleError) {
+    box.innerHTML = `<div class="cloud-pane-state is-bad"><strong>回收区加载失败</strong><span>${esc(state.cloudRecycleError)}</span><button class="btn ghost sm" type="button" data-recycle-retry>重试</button></div>`
+    box.querySelector('[data-recycle-retry]')?.addEventListener('click', () => void loadCloudRecycle())
+    return
+  }
+  if (items.length === 0) {
+    box.innerHTML = `<div class="cloud-pane-state"><strong>回收区是空的</strong><span>删除的云空间文件会先放到这里，${'30'} 天内都能还原。</span></div>`
+    return
+  }
+  const totalBytes = items.reduce((sum, item) => sum + (Number(item.size) || 0), 0)
+  const head = `<div class="cloud-recycle-head">
+      <span class="cloud-recycle-summary">${items.length} 个文件 · ${fmtSize(totalBytes)}</span>
+      <button class="btn ghost sm is-danger" type="button" data-recycle-purge>清空回收区</button>
+    </div>`
+  const rows = items
+    .map(
+      (item) => `<div class="cloud-row is-recycle" data-recycle-row="${esc(item.id)}">
+        <span class="cloud-row-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M5 2.4h6l4 4v11.2H5z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M11 2.4v4h4M7.4 10h5.2M7.4 12.6h4" fill="none" stroke="currentColor" stroke-width="1.05"/></svg></span>
+        <span class="cloud-row-main">
+          <span class="cloud-row-name">${esc(item.name)}</span>
+          <span class="cloud-row-meta">${esc(item.relPath && item.relPath !== item.name ? `${item.relPath} · ` : '')}${esc(fmtSize(item.size))} · 删除于 ${esc(workspaceFileDate(item.deletedAt))}</span>
+        </span>
+        <button class="cloud-row-action" type="button" data-recycle-restore="${esc(item.id)}">还原</button>
+      </div>`,
+    )
+    .join('')
+  box.innerHTML = head + rows
+  box.querySelector('[data-recycle-purge]')?.addEventListener('click', () => void purgeCloudRecycle())
+  for (const button of box.querySelectorAll('[data-recycle-restore]')) {
+    button.addEventListener('click', () => void restoreCloudRecycleItem(button.dataset.recycleRestore))
+  }
+}
+
 function renderCloudSpacePane() {
   const box = $('#cloud-pane-body')
   if (!box) return
+  if (state.cloudRecycleOpen) {
+    $('#cloud-pane-new-folder')?.setAttribute('hidden', '')
+    $('#cloud-pane-upload')?.setAttribute('hidden', '')
+    const pathBox = $('#cloud-pane-path')
+    if (pathBox) {
+      pathBox.innerHTML = `<span class="cloud-crumb-root">云空间</span><span class="cloud-crumb-sep" aria-hidden="true">/</span><button type="button" data-cloud-path="">全部文件</button><span class="cloud-crumb-sep" aria-hidden="true">/</span><span class="cloud-crumb-current">回收区</span>`
+      pathBox.querySelector('[data-cloud-path]')?.addEventListener('click', () => closeCloudRecycle())
+    }
+    renderCloudRecyclePane(box)
+    return
+  }
+  $('#cloud-pane-new-folder')?.removeAttribute('hidden')
+  $('#cloud-pane-upload')?.removeAttribute('hidden')
   if (state.cloudSpacePath && !workspacePathExists(state.files, state.cloudSpacePath)) {
     state.cloudSpacePath = ''
   }
@@ -23991,6 +24513,10 @@ function bindCloudSpaceActions() {
   if (!pane || !body) return
 
   $('#cloud-pane-new-folder')?.addEventListener('click', () => createWorkspaceFolder(state.cloudSpacePath))
+  $('#cloud-pane-recycle')?.addEventListener('click', () => {
+    if (state.cloudRecycleOpen) closeCloudRecycle()
+    else openCloudRecycle()
+  })
   $('#cloud-pane-upload')?.addEventListener('click', () => $('#cloud-upload-input')?.click())
   $('#cloud-upload-input')?.addEventListener('change', async (event) => {
     const files = Array.from(event.target.files || [])
@@ -24807,7 +25333,10 @@ function bindWorkbenchTabs() {
   })
   bindCloudSpaceActions()
   bindTerminalPane()
-  $('#cloud-pane-refresh')?.addEventListener('click', () => void refreshCloudSpace())
+  $('#cloud-pane-refresh')?.addEventListener('click', () => {
+    if (state.cloudRecycleOpen) void loadCloudRecycle()
+    else void refreshCloudSpace()
+  })
   try {
     const savedCollapsed = localStorage.getItem(WORKBENCH_COLLAPSED_KEY)
     state.workbenchCollapsed = savedCollapsed === null ? true : savedCollapsed === '1'
@@ -25425,7 +25954,8 @@ async function loadVoiceSettings() {
 function renderVoiceControls() {
   const modeButton = $('#voice-mode')
   if (modeButton) {
-    modeButton.hidden = !state.transcribeAvailable || !voiceSupported()
+    // 语音回复关掉之后，这个入口就没有意义了（语音对话只会转文字），按设置整体隐藏。
+    modeButton.hidden = !state.transcribeAvailable || !voiceSupported() || !state.voiceSettings.enabled
     modeButton.classList.toggle('is-active', state.voiceConversation.active)
     modeButton.classList.toggle(
       'is-wake-armed',
@@ -25473,7 +26003,7 @@ function renderVoiceSettings() {
       ? '还没有配置语音合成模型，暂时只回复文字'
       : voice.enabled
         ? '用语音对话时，回答会自动转成语音'
-        : '已关闭：语音对话只回复文字'
+        : '已关闭：输入区的语音对话按钮会隐藏，只回复文字'
   }
   const label = $('#settings-voice-label')
   if (label) {
@@ -26656,7 +27186,12 @@ async function showVoiceSettings() {
       const id = remove.dataset.voiceDelete
       const voice = voiceById(id)
       if (!voice) return
-      if (!window.confirm(`删除“${voice.name}”？删除后如果它正在使用，会自动回到系统默认。`)) return
+      const confirmed = await openDangerConfirm({
+        title: '确定删除这个声音？',
+        message: `删除「${voice.name}」后，如果它正在使用，会自动回到系统默认声音。`,
+        confirmText: '删除声音',
+      })
+      if (!confirmed) return
       remove.disabled = true
       try {
         const saved = await api(`/api/me/voice/presets/${encodeURIComponent(id)}`, { method: 'DELETE' })
@@ -33204,7 +33739,7 @@ function runLiveBarHtml(shownDuration, taskAnchor) {
   </div>`
 }
 
-function runPanelHtml(toolsInput, { plan = null, timeline = [], subflows = [], teamProgress = null, active = false, analysisDone = false, expanded = null, durationMs = 0, startedAt = 0, taskStartedAt = 0, status = '', error = '', openSubflows = null, livePhase = null, resumeSegments = [], resumeTimeline = [], resumeAnswer = '', teamWaitStartedAt = 0, teamWaitFinishedAt = 0, teamPendingCount = 0, teamReasoning = '' } = {}) {
+function runPanelHtml(toolsInput, { plan = null, timeline = [], subflows = [], teamProgress = null, active = false, analysisDone = false, expanded = null, durationMs = 0, startedAt = 0, taskStartedAt = 0, status = '', error = '', openSubflows = null, livePhase = null, resumeSegments = [], resumeTimeline = [], resumeAnswer = '', teamWaitStartedAt = 0, teamWaitFinishedAt = 0, teamPendingCount = 0, teamReasoning = '', headOnly = false } = {}) {
   const tools = normalizeRecoveredToolCalls(toolsInput).filter((trace) => !isRunPlanTool(trace))
   const planSteps = Array.isArray(plan?.steps) ? plan.steps : []
   const team = teamProgress && Number(teamProgress.total) > 0 ? teamProgress : null
@@ -33236,7 +33771,15 @@ function runPanelHtml(toolsInput, { plan = null, timeline = [], subflows = [], t
     : team
       ? Math.max(0, (Number(team.total) || 0) - (Number(team.completed) || 0) - (Number(team.failed) || 0))
       : Math.max(0, Number(teamPendingCount) || 0)
-  if (tools.length === 0 && planSteps.length === 0 && !hasFlow && subflows.length === 0 && !team && !hasResume) return ''
+  // 没有思考、没有工具的一轮（打招呼、一句话问答）也要留一条「已完成 · 用时」任务头：
+  // 这是每条 AI 回复的固定锚点，缺了它整条消息看起来像没接住。
+  const hasRunBody = tools.length > 0
+    || planSteps.length > 0
+    || hasFlow
+    || subflows.length > 0
+    || Boolean(team)
+    || hasResume
+  if (!hasRunBody && !headOnly) return ''
   const errorText = String(error || '').trim()
   const teamFailed = Number(team?.failed) > 0
     ? Number(team?.failed)
@@ -33329,25 +33872,34 @@ function runPanelHtml(toolsInput, { plan = null, timeline = [], subflows = [], t
   const collapsedPreviewHtml = active && !analysisDonePhase
     ? runCollapsedPreviewHtml(timeline, tools, plan, active, subflows, startedAt, livePhase)
     : (!active && hasError && errorText ? runErrorPreviewHtml(errorText) : '')
-  const headLabel = analysisDonePhase
-    ? `${isExpanded ? '收起' : '展开'}任务执行过程，${statusText}${errorText ? `；失败原因：${oneLinePreview(errorText, 100)}` : ''}`
-    : `${isExpanded ? '收起' : '展开'}任务执行过程，${statusText}，${durationPrefix} ${formatRunDuration(shownDuration)}${errorText ? `；失败原因：${oneLinePreview(errorText, 100)}` : ''}`
-  const headTip = `${isExpanded ? '收起任务执行过程' : '展开任务执行过程'}${errorText ? `；失败原因：${oneLinePreview(errorText, 160)}` : ''}`
-  return `<div class="run-panel${active ? ' is-active' : ''}${analysisDonePhase ? ' is-analysis-done' : ''}${hasError ? ' is-error' : ''}${status === 'partial' ? ' is-partial' : ''}${isExpanded ? '' : ' is-collapsed'}${runBodyHtml ? ' has-run-content' : ''}${collapsedPreviewHtml ? ' has-preview' : ''}" data-run-panel data-run-status="${esc(statusText)}">
-    <button class="run-head" type="button" data-tip="${esc(headTip)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-label="${esc(headLabel)}">
-      <span class="run-state">${esc(statusText)}</span>
-      ${analysisDonePhase ? '' : `<span class="run-sep is-state" aria-hidden="true">，</span>
-      <span class="run-meter"><span class="run-meter-prefix">${esc(durationPrefix)}</span><span class="run-duration-value" data-run-duration-value data-run-started-at="${active && taskAnchor ? Number(taskAnchor) : ''}" data-run-duration-base="${active ? Math.round(shownDuration) : ''}" data-run-active="${active ? 'true' : 'false'}">${esc(formatRunDuration(shownDuration))}</span></span>`}
-      ${!analysisDonePhase && title ? `<span class="run-sep" aria-hidden="true">·</span><span class="run-title">${esc(title)}</span>` : ''}
-      ${!analysisDonePhase && countText ? `<span class="run-count">${esc(countText)}</span>` : ''}
-      <span class="run-chevron" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M5 6.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></span>
-    </button>
+  const headLabel = !hasRunBody
+    ? `任务${statusText}${shownDuration > 0 ? `，${durationPrefix} ${formatRunDuration(shownDuration)}` : ''}`
+    : analysisDonePhase
+      ? `${isExpanded ? '收起' : '展开'}任务执行过程，${statusText}${errorText ? `；失败原因：${oneLinePreview(errorText, 100)}` : ''}`
+      : `${isExpanded ? '收起' : '展开'}任务执行过程，${statusText}，${durationPrefix} ${formatRunDuration(shownDuration)}${errorText ? `；失败原因：${oneLinePreview(errorText, 100)}` : ''}`
+  const headTip = hasRunBody
+    ? `${isExpanded ? '收起任务执行过程' : '展开任务执行过程'}${errorText ? `；失败原因：${oneLinePreview(errorText, 160)}` : ''}`
+    : ''
+  const showMeter = !analysisDonePhase && (active || shownDuration > 0)
+  // 没有可展开的过程时，这一行只是状态，不能是按钮：按钮即使 tabindex=-1、cursor:default，
+  // 仍会被读屏当成“可展开的任务卡”，用户点下去也只会以为坏了。
+  const headInner = `<span class="run-state">${esc(statusText)}</span>
+      ${showMeter ? `<span class="run-sep is-state" aria-hidden="true">，</span>
+      <span class="run-meter"><span class="run-meter-prefix">${esc(durationPrefix)}</span><span class="run-duration-value" data-run-duration-value data-run-started-at="${active && taskAnchor ? Number(taskAnchor) : ''}" data-run-duration-base="${active ? Math.round(shownDuration) : ''}" data-run-active="${active ? 'true' : 'false'}">${esc(formatRunDuration(shownDuration))}</span></span>` : ''}
+      ${hasRunBody && !analysisDonePhase && title ? `<span class="run-sep" aria-hidden="true">·</span><span class="run-title">${esc(title)}</span>` : ''}
+      ${hasRunBody && !analysisDonePhase && countText ? `<span class="run-count">${esc(countText)}</span>` : ''}
+      ${hasRunBody ? `<span class="run-chevron" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M5 6.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></span>` : ''}`
+  const headHtml = hasRunBody
+    ? `<button class="run-head" type="button" data-tip="${esc(headTip)}" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-label="${esc(headLabel)}">${headInner}</button>`
+    : `<div class="run-head is-static" role="status" aria-label="${esc(headLabel)}">${headInner}</div>`
+  return `<div class="run-panel${active ? ' is-active' : ''}${analysisDonePhase ? ' is-analysis-done' : ''}${hasError ? ' is-error' : ''}${status === 'partial' ? ' is-partial' : ''}${isExpanded ? '' : ' is-collapsed'}${hasRunBody ? '' : ' is-head-only'}${runBodyHtml ? ' has-run-content' : ''}${collapsedPreviewHtml ? ' has-preview' : ''}" data-run-panel data-run-status="${esc(statusText)}">
+    ${headHtml}
     <span class="run-rule" aria-hidden="true"></span>
     ${teamNote ? `<div class="run-team-note" data-run-team-note>${esc(oneLinePreview(teamNote, 180))}</div>` : ''}
     ${collapsedPreviewHtml}
-    <div class="run-body" aria-hidden="${isExpanded ? 'false' : 'true'}"${isExpanded ? '' : ' inert'}>
+    ${hasRunBody ? `<div class="run-body" aria-hidden="${isExpanded ? 'false' : 'true'}"${isExpanded ? '' : ' inert'}>
       <div class="run-body-inner">${runBodyHtml}</div>
-    </div>
+    </div>` : ''}
     ${active && !analysisDonePhase ? runLiveBarHtml(shownDuration, taskAnchor) : ''}
   </div>`
 }
@@ -33728,13 +34280,8 @@ function historyMetaText(meta, text = '', rich = {}) {
   if (typeof meta === 'number') return String(meta)
   const source = meta && typeof meta === 'object' ? meta : (rich && typeof rich === 'object' ? rich : {})
   const modelName = typeof meta === 'string' ? meta : source.modelName
-  return [
-    modelName,
-    tokenSpeedText(source.tokens, source.timing, `${source.reasoning || ''}${text || ''}`),
-    source.autoSelected ? '自动选择' : '',
-  ]
-    .filter(Boolean)
-    .join(' · ')
+  // 与实时回合一致：历史消息底部也只留模型名，速度和自动选择不常驻。
+  return modelName || ''
 }
 
 /**
@@ -33818,7 +34365,9 @@ function historyAiBubble(text, meta, rich, options = {}) {
     : ''
   const memoryCard = `${longTermMemorySourceHtml(rich?.longTermMemoryRecall)}${memorySourceHtml(rich?.memoryHits, rich?.memoryScope)}`
   const plan = rich?.plan && typeof rich.plan === 'object' ? rich.plan : null
-  const runDuration = Number(rich?.timing?.wallMs) || 0
+  const runDuration = Number(rich?.timing?.wallMs)
+    || (Number(rich?.timing?.ttftMs) || 0) + (Number(rich?.timing?.genMs) || 0)
+    || 0
   const teamRunning = teamProgressIsLive(progressValue) || String(rich?.turnState || '') === 'waiting_children'
   const storedPartial = Boolean(rich?.partial)
   const split = storedPartial
@@ -33860,6 +34409,8 @@ function historyAiBubble(text, meta, rich, options = {}) {
     teamWaitFinishedAt: Number(rich?.teamWaitFinishedAt) || 0,
     teamPendingCount: Number(rich?.teamPendingCount) || 0,
     teamReasoning: String(rich?.teamWakeReasoning || ''),
+    // 历史消息也要有「已完成 · 用时」任务头：没有思考/工具的那些轮次不能变成一条裸正文。
+    headOnly: true,
   })
   // 澄清的问题和状态收在时序节点里；但同一条气泡续跑完成后，最终正文仍要显示。
   // 之前用 !clarify 一刀切，导致合并后的根气泡只有时序链、正文为空。
@@ -34679,6 +35230,14 @@ function answerInterruptedStateHtml() {
   </div>`
 }
 
+/**
+ * 出题只是让用户答题，不存在推荐答案：quiz 卡一律不显示「推荐」徽标，
+ * 历史消息里留下的旧推荐标记也不再显示。引导（给方案/计划/方向）才显示。
+ */
+function clarifyRecommendVisible(clarify) {
+  return clarify?.mode !== 'quiz'
+}
+
 /** 对话式澄清：问题直接跟在 AI 气泡里，选项只作为可点的建议，不再做成必答表单。 */
 function clarifyChatHtml(clarify, options = {}) {
   if (!clarify || typeof clarify !== 'object') return ''
@@ -34706,7 +35265,7 @@ function clarifyChatHtml(clarify, options = {}) {
     const label = String(option?.label || '').trim()
     if (!label) return ''
     const description = String(option?.description || '').trim()
-    const recommended = option?.recommended === true
+    const recommended = clarifyRecommendVisible(clarify) && option?.recommended === true
     const picked = selectedLabels.includes(label)
     return `<button class="clarify-chat-chip${picked ? ' is-picked' : ''}${recommended ? ' is-recommended' : ''}" type="button"
       data-clarify-answer="${esc(label)}" aria-pressed="${picked ? 'true' : 'false'}"
@@ -34761,12 +35320,20 @@ function clarifySuggestHtml(clarify, options = {}) {
   const unit = isQuiz ? '题' : '步'
   const wizard = total > 1
   const last = wizard && index === total - 1
+  // 短选项（考试 A/B/C/D 这类）铺成整行会留下大片空白：
+  // 按 2/3/4 个一律两列、3 个三列排，长选项或有描述的仍走单列。
+  const plainLabels = optionsList.map((option) => String(option?.label || '').trim())
+  const compactCols = plainLabels.length >= 2
+    && optionsList.every((option) => !String(option?.description || '').trim())
+    && plainLabels.every((label) => label.length > 0 && label.length <= 12)
+    ? (plainLabels.length === 3 ? 3 : plainLabels.length % 2 === 0 ? 2 : 0)
+    : 0
   const optionHtml = optionsList.map((option, optionIndex) => {
     const label = String(option?.label || '').trim()
     if (!label) return ''
     const description = String(option?.description || '').trim()
     const picked = selectedLabels.includes(label)
-    const recommended = option?.recommended === true || option?.recommended === 'true'
+    const recommended = clarifyRecommendVisible(clarify) && (option?.recommended === true || option?.recommended === 'true')
     return `<button class="clarify-guide-option${picked ? ' is-picked' : ''}${recommended ? ' is-recommended' : ''}" type="button"
       data-clarify-answer="${esc(label)}" aria-pressed="${picked ? 'true' : 'false'}">
       <span class="clarify-guide-badge" aria-hidden="true">${picked ? '✓' : optionIndex + 1}</span>
@@ -34791,7 +35358,7 @@ function clarifySuggestHtml(clarify, options = {}) {
         <button class="clarify-guide-close" type="button" data-clarify-guide-close aria-label="退出这次引导">×</button>
       </div>
     </div>
-    ${optionHtml ? `<div class="clarify-guide-list">${optionHtml}</div>` : ''}
+    ${optionHtml ? `<div class="clarify-guide-list${compactCols ? ` is-compact cols-${compactCols}` : ''}">${optionHtml}</div>` : ''}
     <div class="clarify-guide-auto clarify-auto" id="clarify-auto" aria-live="polite" hidden></div>
     <div class="clarify-guide-compose">
       <input class="clarify-guide-text" type="text" maxlength="300" value="${esc(draftText)}"
@@ -35138,7 +35705,7 @@ function clarifyPanelHtml(clarify, options = {}) {
     return list.map((option) => {
       const label = String(option?.label || '').trim()
       const description = String(option?.description || '').trim()
-      const recommended = option?.recommended === true
+      const recommended = clarifyRecommendVisible(clarify) && option?.recommended === true
       if (!label) return ''
       const selected = picked.includes(label)
       return `<button class="clarify-option${questionKind === 'multiple' ? ' clarify-option-check' : ''}${recommended ? ' is-recommended' : ''}${selected ? ' is-selected' : ''}" type="button"
@@ -35437,6 +36004,11 @@ function buildClarifyAutoPlan(clarify) {
 function startClarifyAutoSelect(flow = state.clarifyFlow) {
   const clarify = state.pendingClarify
   if (!flow || !clarify || flow.busy || flow.submitted || flow.dismissed) return
+  // 出题/答题不是“拍板”，推荐项只是干扰项：绝不替用户作答。
+  if (clarify.mode === 'quiz') {
+    stopClarifyAuto(flow)
+    return
+  }
   const plan = buildClarifyAutoPlan(clarify)
   if (!plan) {
     stopClarifyAuto(flow)
@@ -35958,6 +36530,7 @@ function showClarifyDock(clarify, options = {}) {
   }
   const input = $('#input')
   if (input) input.placeholder = '也可以直接输入你的回答，Enter 发送…'
+  startClarifyReconcilePoll()
 }
 
 function showClarifyBusy(flow, answer, options = {}) {
@@ -35983,12 +36556,127 @@ function clearClarifyDock(options = {}) {
   if (options.abort && state.clarifyFlow?.controller) state.clarifyFlow.controller.abort()
   state.pendingClarify = null
   state.clarifyFlow = null
+  stopClarifyReconcilePoll()
   hideClarifyDockView()
   const input = $('#input')
   if (input) {
     input.placeholder = DEFAULT_INPUT_PLACEHOLDER
     if (options.focus) input.focus()
   }
+}
+
+/**
+ * 本端这张待答题卡的全部身份。服务端广播只用其中任意一个来认领，
+ * 所以三条 id（流 id / 根气泡 / 承载消息）都要收进来，缺一条就可能认不出。
+ */
+function clarifyDockIdentity() {
+  const flow = state.clarifyFlow
+  if (!flow) return []
+  const node = flow.turn?.node
+  return [
+    flow.id,
+    flow.rootMessageId,
+    node?.dataset?.clarifyFlow,
+    node?.dataset?.clarifyRoot,
+    node?.dataset?.messageId,
+  ].map((item) => String(item || '').trim()).filter(Boolean)
+}
+
+/** 广播事件里的这张卡，是不是本端正挂着的这张；任一路 id 命中即可。 */
+function clarifyDockMatches(info = {}) {
+  const mine = clarifyDockIdentity()
+  if (!mine.length) return false
+  const candidates = [info.flowId, info.rootMessageId, info.messageId]
+    .map((item) => String(item || '').trim())
+    .filter(Boolean)
+  if (!candidates.length) return false
+  return candidates.some((id) => mine.includes(id))
+}
+
+/**
+ * 另一端答完这道题：本端立刻收卡。
+ *
+ * 只收界面，不替用户再提交一次——同一道题答两遍会让模型收到两条答案。
+ * 收卡后给一句提示，说明为什么输入框从“也可以直接输入你的回答”恢复成正常占位。
+ */
+function clarifyAnsweredByOtherEnd(info = {}) {
+  const flow = state.clarifyFlow
+  if (!flow) return false
+  // 本端刚提交、正在等回复时也会收到自己触发的同一条事件，不能重复收口。
+  if (flow.submitted) return false
+  flow.submitted = true
+  stopClarifyAuto(flow)
+  if (flow.controller) flow.controller.abort()
+  const turn = flow.turn?.node?.isConnected ? flow.turn : null
+  setClarifyNodeState(turn?.node, 'answered')
+  turn?.clearClarifyPrompt?.()
+  state.pendingClarify = null
+  state.clarifyFlow = null
+  stopClarifyReconcilePoll()
+  hideClarifyDockView({ immediate: true })
+  const input = $('#input')
+  if (input) input.placeholder = DEFAULT_INPUT_PLACEHOLDER
+  if (info.silent !== true) {
+    banner(info.channel === 'dingtalk' ? '这道题已在钉钉上作答，这里已同步收起' : '这道题已在其它窗口作答，这里已同步收起')
+  }
+  return true
+}
+
+/**
+ * 题卡生命周期事件：手机钉钉答完，网页/桌面端挂着的题卡要自己收。
+ *
+ * 只在本会话内认领；事件没带任何 id 时不猜，交给消息回写与回前台对账兜底。
+ */
+function handleClarifyLiveEvent(payload) {
+  if (!payload || payload.action !== 'answered') return false
+  if (String(payload.sessionId || '') !== String(state.sessionId || '')) return false
+  if (!state.clarifyFlow || state.clarifyFlow.submitted) return false
+  if (!clarifyDockMatches(payload)) return false
+  return clarifyAnsweredByOtherEnd({ channel: payload.channel, answerSummary: payload.answerSummary })
+}
+
+/**
+ * 回前台/重连后的对账：网页在后台时 SSE 事件可能已经错过，
+ * 这时按根气泡的持久化状态判断——题卡所在消息已经不带 clarify，说明别端答过了。
+ */
+async function reconcilePendingClarify() {
+  const flow = state.clarifyFlow
+  if (!flow || flow.submitted || !state.pendingClarify) return
+  const sessionId = flow.sessionId || state.sessionId
+  if (!sessionId || sessionId !== state.sessionId) return
+  const rootId = String(
+    flow.rootMessageId || flow.turn?.node?.dataset?.clarifyRoot || flow.turn?.node?.dataset?.messageId || '',
+  ).trim()
+  if (!rootId) return
+  const assistants = await recentAssistantMessages(sessionId)
+  const root = assistants.get(rootId)
+  if (!root) return
+  if (root.meta?.clarify && typeof root.meta.clarify === 'object') return
+  clarifyAnsweredByOtherEnd({ channel: root.meta?.channel === 'dingtalk' ? 'dingtalk' : 'web' })
+}
+
+/**
+ * 待答期间定时对账：SSE 偶尔会漏事件（睡眠唤醒、网络抖动、旧页面没收到广播），
+ * 只靠 ready/回前台两个时机会让卡一直挂着。这里每 15 秒对一次库，
+ * 页面在后台时不跑，避免无谓请求；pending 清掉后自己停。
+ */
+const CLARIFY_RECONCILE_INTERVAL_MS = 15000
+let clarifyReconcileTimer = 0
+function stopClarifyReconcilePoll() {
+  if (!clarifyReconcileTimer) return
+  window.clearInterval(clarifyReconcileTimer)
+  clarifyReconcileTimer = 0
+}
+function startClarifyReconcilePoll() {
+  if (clarifyReconcileTimer) return
+  clarifyReconcileTimer = window.setInterval(() => {
+    if (!state.pendingClarify || !state.clarifyFlow) {
+      stopClarifyReconcilePoll()
+      return
+    }
+    if (document.visibilityState === 'hidden') return
+    void reconcilePendingClarify()
+  }, CLARIFY_RECONCILE_INTERVAL_MS)
 }
 
 
@@ -36595,6 +37283,8 @@ function bindToolToggles(node) {
     if (button.dataset.bound === 'true') continue
     button.dataset.bound = 'true'
     button.addEventListener('click', () => {
+      // 只有一行「已完成 · 用时」的任务头没有内容可展开，点了不该记账、也不该翻状态。
+      if (button.closest('.run-panel.is-head-only')) return
       const panel = button.closest('.tool-panel, .tool-card, .think-panel, .memory-panel, .kb-source-panel, .run-panel')
       if (!panel) return
       const isRunPanel = panel.classList.contains('run-panel')
@@ -37715,9 +38405,11 @@ function createAiTurn(options = {}) {
   const setStatus = (text, progressInput) => {
     if (!text) {
       status.hidden = true
+      status.classList.remove('is-done')
       return
     }
     status.hidden = false
+    status.classList.remove('is-done')
     statusText.textContent = text
     if (progressInput) setParentTeamProgress(progressInput)
   }
@@ -37743,7 +38435,14 @@ function createAiTurn(options = {}) {
     const planSteps = Array.isArray(planView?.steps) ? planView.steps.length : 0
     const flowCounts = runTimelineCounts(workTimeline, toolTraces)
     const hasFlow = flowCounts.reasoning > 0 || flowCounts.progress > 0 || flowCounts.clarify > 0 || flowCounts.tools > 0
-    if (toolTraces.length === 0 && planSteps === 0 && !hasFlow && subflowView.length === 0 && !parentTeamProgressView) {
+    const hasRunBody = toolTraces.length > 0
+      || planSteps > 0
+      || hasFlow
+      || subflowView.length > 0
+      || Boolean(parentTeamProgressView)
+    // 这一轮已经收口、也有真实耗时：即使没有任何思考/工具，也要留一条「已完成 · 用时」任务头。
+    const headOnly = !hasRunBody && runStatus !== 'running' && runDurationMs() > 0
+    if (!hasRunBody && !headOnly) {
       toolPanel.hidden = true
       toolPanel.innerHTML = ''
       stopRunClock()
@@ -37791,6 +38490,7 @@ function createAiTurn(options = {}) {
       teamWaitFinishedAt: Number(node.chatRich?.teamWaitFinishedAt) || 0,
       teamPendingCount: Number(node.chatRich?.teamPendingCount) || 0,
       teamReasoning: String(node.chatRich?.teamWakeReasoning || ''),
+      headOnly,
     })
     if (nextHtml) {
       const template = document.createElement('template')
@@ -37867,7 +38567,11 @@ function createAiTurn(options = {}) {
     // 首段思考出现时，旧 CoT 面板让位给同一条工作记录，避免同一段思考出现两次。
     if (hadPanel || toolPanel.querySelector('.run-panel')) think.hidden = true
   }
-  const hasRunRecord = () => toolTraces.length > 0 || Boolean(planView) || workTimeline.length > 0
+  // 一轮收口后即使没有思考/工具，也要有任务头（“已完成 · 用时”），所以把“已有真实耗时”也算作任务记录。
+  const hasRunRecord = () => toolTraces.length > 0
+    || Boolean(planView)
+    || workTimeline.length > 0
+    || (runStatus !== 'running' && runDurationMs() > 0)
   const setPlan = (nextPlan) => {
     if (!nextPlan || typeof nextPlan !== 'object') return
     planView = nextPlan
@@ -38463,15 +39167,7 @@ function createAiTurn(options = {}) {
         card = document.createElement('div')
         card.className = 'approval-card'
         card.dataset.approvalId = id
-        card.innerHTML = `<div class="approval-head"><span class="approval-badge">需批准</span><span>${esc(request.toolName || request.toolId || '工具执行')}</span></div>
-          <div class="approval-args">${esc(String(request.argsSummary || '等待审批参数…'))}</div>
-          <div class="approval-note">${String(request.toolId || '') === 'workspace.delete'
-            ? '同一轮里后续的同类删除会沿用这次批准，不再逐张询问。'
-            : request.expiresAt
-              ? `请在 ${new Date(Number(request.expiresAt)).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 前处理；超时会自动取消。`
-              : '审批通过后只执行这一次，不会记住长期授权。'}</div>
-          <div class="approval-actions"><button class="approval-allow" type="button">允许执行</button><button type="button" data-approval-reject>拒绝</button></div>
-          <div class="approval-state" hidden></div>`
+        card.innerHTML = approvalCardMarkup(request)
         const allow = card.querySelector('.approval-allow')
         const reject = card.querySelector('[data-approval-reject]')
         const stateLine = card.querySelector('.approval-state')
@@ -38639,8 +39335,17 @@ function createAiTurn(options = {}) {
       const citations = data.citations && data.citations.length ? ` · 引用 ${data.citations.length} 条` : ''
       const speed = tokenSpeedText(data.tokens, data.timing, `${data.reasoning || ''}${data.text || ''}`)
       const thinking = think.hidden ? '' : ` · 思考 ${formatElapsed((firstAnswerAt || Date.now()) - (reasoningStartedAt || startedAt))}`
+      // 没有思考/工具记录的回合也留一行完成态：模型这一步可能没写思考、
+      // 但工具照常跑过；完全没有过程记录时，至少让用户看到整轮用时，而不是一片空白。
+      if (!hasRunRecord() && !data?.clarify) {
+        status.hidden = false
+        status.classList.add('is-done')
+        statusText.textContent = `已完成 · 用时 ${formatElapsed(runFinishedDuration)}`
+      }
       metaLine.hidden = false
-      metaLine.innerHTML = `${channelTag(data.channel)}${esc(`${data.modelName || ''}${speed ? ` · ${speed}` : ''}${data.autoSelected ? ' · 自动选择' : ''}${thinking}${citations}`)}`
+      // 常驻只留渠道和模型名；速度、自动选择、思考耗时都收进悬停说明。
+      // 一条回答底下挂着“98.5 tok/s”像开发调试面板，不像成品对话。
+      metaLine.innerHTML = `${channelTag(data.channel)}${esc(data.modelName || '')}`
       metaLine.dataset.tip = [
         data.channel === 'dingtalk' ? '来自钉钉渠道，和网页工作台共用同一份历史' : '',
         data.modelName ? `模型：${data.modelName}` : '',
@@ -40414,7 +41119,18 @@ async function send(options = {}) {
   const retryAttachments = Array.isArray(options.attachments) ? options.attachments.slice() : null
   const draftAttachmentCount = retryAttachments ? retryAttachments.length : state.attachments.length
   if (!text && draftAttachmentCount === 0) return
-  if (!options.retryOf && handleModelCommand(text)) {
+  // 绑了电脑但电脑掉线：先拦在这一条，别等跑起来才失败。
+  // 归属本地项目的会话不受影响（文件工具失败不耽误聊别的内容）。
+  if (state.environment === 'local' && state.spaceKind !== 'local') {
+    const boundRuntimeDevice = String(state.deviceId || '').trim()
+    if (boundRuntimeDevice && !runtimeDeviceIsOnline(boundRuntimeDevice)) {
+      banner(`「${runtimeDeviceDisplayName(boundRuntimeDevice)}」当前离线，先切回对话或换一台电脑再发送`, 'warn')
+      void loadDesktopDevices({ force: true })
+      return
+    }
+  }
+  // 编辑重发时正文是用户原话，即使长得像 /model 这类命令也不能被当成命令吞掉。
+  if (!options.retryOf && !state.messageEdit && handleModelCommand(text)) {
     input.value = ''
     input.style.height = '44px'
     updateSendState()
@@ -41428,6 +42144,9 @@ function bindSettings() {
     const previous = state.voiceSettings.enabled
     state.voiceSettings.enabled = next
     renderVoiceSettings()
+    // 关掉时入口要一起收起；如果正说着，顺手结束这轮语音对话，避免按钮没了会话还挂着。
+    if (!next && state.voiceConversation.active) exitVoiceConversation({ silent: true })
+    renderVoiceControls()
     try {
       const saved = await api('/api/me/voice', {
         method: 'PATCH',
@@ -41436,10 +42155,12 @@ function bindSettings() {
       })
       state.voiceSettings = { ...state.voiceSettings, ...saved }
       renderVoiceSettings()
-      banner(next ? '已开启语音回复' : '已关闭语音回复，语音对话仍会转成文字', 'ok')
+      renderVoiceControls()
+      banner(next ? '已开启语音回复，输入区显示语音对话按钮' : '已关闭语音回复，输入区的语音对话按钮已隐藏', 'ok')
     } catch (err) {
       state.voiceSettings.enabled = previous
       renderVoiceSettings()
+      renderVoiceControls()
       banner(err.message || '保存失败，请重试', 'bad')
     }
   })
@@ -43146,6 +43867,8 @@ watchAnswerFilePeeks()
   })
   $('#project-name')?.addEventListener('input', (event) => {
     state.projectDraft.name = event.target.value
+    // 云项目只靠名字解锁「创建」，输入后必须重算按钮状态，否则按钮一直停用。
+    syncProjectDraftUI()
   })
   $('#project-instructions')?.addEventListener('input', (event) => {
     state.projectDraft.instructions = event.target.value
@@ -43292,7 +44015,8 @@ watchAnswerFilePeeks()
   $('#memory-popover').addEventListener('click', (event) => {
     if (event.target.closest('[data-memory-close]')) hideMemoryPopover()
   })
-  $('#message-edit-cancel').addEventListener('click', () => cancelMessageEdit({ clearInput: true }))
+  // 编辑已发送消息的「取消 / 发送」绑定在编辑块自己身上（见 beginEditMessage），
+  // 底部输入卡不参与编辑态，这里不再需要额外按钮。
   $('#thread').addEventListener('click', (event) => {
     const memoryButton = event.target.closest('[data-memory-reference]')
     if (memoryButton) {

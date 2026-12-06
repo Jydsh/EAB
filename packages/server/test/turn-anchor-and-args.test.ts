@@ -10,17 +10,21 @@ describe('turnChecklistAnchor', () => {
     expect(anchor).toContain('计划只在第一段写一次')
   })
 
-  it('不再重复取数细则：清单只剩两条，取数规则交给数据回合那 6 条', () => {
+  it('不再重复取数细则：取数规则交给数据回合那 6 条，锚点只留四条复核', () => {
     const anchor = turnChecklistAnchor('蒋平安本月加班数据分析一下')
-    expect(anchor.split('\n').filter((line) => /^\d\. /.test(line))).toHaveLength(2)
+    expect(anchor.split('\n').filter((line) => /^\d\. /.test(line))).toHaveLength(4)
+    // 思考语言不再强制中文：英文思考也要完整保留展示，只约束「先写思考再动手」。
+    expect(anchor).toContain('思考（reasoning）要先写再动手')
+    expect(anchor).toContain('英文都行')
+    expect(anchor).toContain('工区')
     expect(anchor).not.toContain('人名原样传')
     expect(anchor).not.toContain('接口清单')
-    expect(anchor.length).toBeLessThan(480)
+    expect(anchor.length).toBeLessThan(760)
   })
 
   it('原话过长时保留首尾，避免把整段历史塞进锚点', () => {
     const anchor = turnChecklistAnchor(`${'甲'.repeat(300)}结尾问题`)
-    expect(anchor.length).toBeLessThan(480)
+    expect(anchor.length).toBeLessThan(760)
     expect(anchor).toContain('结尾问题')
   })
 

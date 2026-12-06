@@ -1,14 +1,14 @@
 import { spawn } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
 import { startPluginToolInSandbox, runPluginToolInSandbox, pluginSandboxPoolStats, pluginSandboxWorkerStats, invalidatePluginSandboxWorkers, shutdownPluginSandboxWorkers, pluginSandboxOsMode } from '../src/plugin-sandbox.js'
 import { pluginSandboxPolicyForRecord, pluginSandboxPolicyObservation } from '../src/plugin-sandbox-policy.js'
 import { windowsJobWrapperPath, windowsPowerShellPath } from '../src/plugin-sandbox-job.js'
 import { clearPluginContributions, executePluginTool, pluginToolRegistration } from '../src/plugin-tools.js'
-import { makeContext, type HostInstance } from '../src/plugin-host.js'
+import { makeContext, startPluginHostForSandbox, stopPluginHosts, type HostInstance } from '../src/plugin-host.js'
 import type { PluginRecord } from '../src/plugins.js'
 
 const roots: string[] = []
@@ -737,6 +737,31 @@ describe('插件工具子进程隔离', () => {
     } finally {
       if (previous === undefined) delete process.env.EAB_PLUGIN_TOOL_SANDBOX
       else process.env.EAB_PLUGIN_TOOL_SANDBOX = previous
+    }
+  })
+
+  it('个人实例的沙箱 host 不会把 scope 拼两遍', { timeout: 20_000 }, async () => {
+    const fixture = fixturePlugin('export function apply() {}')
+    const dbPath = sandboxDb(fixture.root)
+    const db = openDatabase({ path: dbPath })
+    const base = join(fixture.root, 'dsh-home')
+    const dataRoot = join(base, 'scopes', 'users', 'c1', 'u_test')
+    mkdirSync(dataRoot, { recursive: true })
+    try {
+      const instance = await startPluginHostForSandbox({
+        db,
+        record: fixture.record,
+        companyId: 'c1',
+        scope: { kind: 'user', userId: 'u_test' },
+        dataRoot,
+        dbPath,
+      })
+      // spec 传的是实例根，host 必须落在同一目录；多拼一层会让插件读写另一份陈旧配置。
+      expect(resolve(instance.dataRoot)).toBe(resolve(dataRoot))
+      expect(existsSync(join(dataRoot, 'scopes'))).toBe(false)
+    } finally {
+      stopPluginHosts()
+      db.close()
     }
   })
 })

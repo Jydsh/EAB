@@ -29,10 +29,14 @@ describe('工作区文本按行读取', () => {
     expect(range.truncated).toBe(false)
   })
 
-  it('起始行超过总行数时明确报错', () => {
+  it('起始行超过总行数时夹到最后一页，不再报错', () => {
     const file = join(dir, 'short.txt')
     writeFileSync(file, 'only\n')
-    expect(() => readTextFileRange(file, { offset: 5, limit: 10 })).toThrow(/offset 5 超出文件总行数 1/)
+    const range = readTextFileRange(file, { offset: 5, limit: 10 })
+    expect(range.totalLines).toBe(1)
+    expect(range.startLine).toBe(1)
+    expect(range.text.trim()).toBe('only')
+    expect(range.note).toContain('超过文件总行数')
   })
 
   it('输出达到 50 KB 字节上限时提前截止并给出 nextOffset', () => {

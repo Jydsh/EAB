@@ -196,6 +196,37 @@ export interface ChatLiveApprovalEvent {
   }
 }
 
+/**
+ * 题卡（ask_user / clarify）生命周期。
+ *
+ * 同一个员工可能在手机钉钉上答完一道题，桌面端却还挂着一张同样的题卡：
+ * 答题本身只是一条隐藏的续跑用户消息，网页端不一定能收到、也不一定能认出它属于哪张卡。
+ * 这里显式广播“这张卡已经在某个端作答了”，客户端按 flowId / rootMessageId / messageId
+ * 三重身份认领后立刻收起，不必等刷新。
+ *
+ * 与 approval 事件同构：只带身份和一句摘要，不携带选项正文，也不参与上下文。
+ */
+export type ChatClarifyAction = 'answered' | 'cancelled'
+
+export interface ChatClarifyEvent {
+  type: 'clarify'
+  companyId: string
+  userId: string
+  sessionId: string
+  action: ChatClarifyAction
+  /** 引导流 id（cf_*）；老数据可能缺省。 */
+  flowId?: string
+  /** 承载这张题卡的 assistant 消息 id。 */
+  messageId?: string
+  /** 引导流根气泡 id；续跑时可能与承载消息不同。 */
+  rootMessageId?: string
+  /** 哪个端答的：网页/桌面共用 web，钉钉为 dingtalk。 */
+  channel: 'web' | 'dingtalk'
+  /** 已答内容的简短摘要，只用于一句状态文案。 */
+  answerSummary?: string
+  occurredAt: number
+}
+
 /** 管理后台修改助手身份：通知同一公司已打开的网页热更新名字、头像和语音唤醒词。 */
 export interface ChatAssistantChangedEvent {
   type: 'assistant'
@@ -229,10 +260,12 @@ export type ChatLiveEventPayload =
   | ChatLiveTeamReasoningEvent
   | ChatLiveTeamToolEvent
   | ChatLiveApprovalEvent
+  | ChatClarifyEvent
   | ChatModelsChangedEvent
   | ChatAssistantChangedEvent
   | ChatWorkspaceFilesEvent
   | ChatSessionEvent
+  | ChatProjectEvent
 
 /** 管理后台模型目录发生变化：通知同一公司已打开的网页重新拉取目录。 */
 export interface ChatModelsChangedEvent {
@@ -257,8 +290,23 @@ export interface ChatSessionEvent {
   occurredAt: number
 }
 
-type ChatEventListener = (event: ChatLiveEventPayload) => void
+/**
+ * 项目（本地项目 / 云项目）生命周期变化：桌面端删了项目，网页端不该等到刷新才消失。
+ * 与 session 事件同构——只发“失效通知”，客户端重拉 `/api/local-projects` 权威快照。
+ */
+export type ChatProjectEventAction = 'created' | 'updated' | 'deleted'
 
+export interface ChatProjectEvent {
+  type: 'project'
+  companyId: string
+  userId: string
+  projectId: string
+  origin: 'local' | 'cloud'
+  action: ChatProjectEventAction
+  occurredAt: number
+}
+
+type ChatEventListener = (event: ChatLiveEventPayload) => void
 const listeners = new Set<ChatEventListener>()
 
 /**
@@ -362,10 +410,12 @@ export function initChatEventBridge(pubsub: PubSubBackend | null): void {
             event.type === 'team_reasoning' ||
             event.type === 'team_tool' ||
             event.type === 'approval' ||
+            event.type === 'clarify' ||
             event.type === 'models' ||
             event.type === 'assistant' ||
             event.type === 'workspace' ||
-            event.type === 'session')
+            event.type === 'session' ||
+            event.type === 'project')
         ) {
           deliverLocal(event)
         }

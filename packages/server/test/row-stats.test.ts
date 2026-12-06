@@ -156,4 +156,84 @@ describe('业务工具结果的逐字段统计 rowStats', () => {
     expect(summarizeRowStats(payload)).toBeNull()
     expect(summarizeRowStats({ ok: true, text: 'done' })).toBeNull()
   })
+
+  it('没有数值列的排班表也给出各分类条数，模型不必自己数人头', () => {
+    const payload = {
+      ReturnData: {
+        data: [
+          { 日期: '2026/12/6', 站点: '贵阳北', 工种类型: '弱电', 姓名: '沈荣立', 当班类型: '白班' },
+          { 日期: '2026/12/6', 站点: '贵阳北', 工种类型: '弱电', 姓名: '代善嵩', 当班类型: '白班' },
+          { 日期: '2026/12/6', 站点: '贵阳北', 工种类型: '机电', 姓名: '姜松', 当班类型: '值守班' },
+          { 日期: '2026/12/6', 站点: '古路', 工种类型: '弱电', 姓名: '魏竣豪', 当班类型: '白班' },
+          { 日期: '2026/12/6', 站点: '古路', 工种类型: '弱电', 姓名: '曾鹏', 当班类型: '休息' },
+        ],
+      },
+    }
+    const stats = summarizeRowStats(payload)!
+    expect(stats.rows).toBe(5)
+    expect(stats.fields).toEqual({})
+    const duty = stats.categories?.find((item) => item.field === '当班类型')
+    expect(duty?.values).toEqual([
+      { value: '白班', count: 3 },
+      { value: '休息', count: 1 },
+      { value: '值守班', count: 1 },
+    ])
+    const brief = formatRowStatsBrief(stats)
+    expect(brief).toContain('整批 5 条')
+    expect(brief).toContain('按当班类型计数：5 条有值；白班 3 条、休息 1 条、值守班 1 条')
+    // 姓名每行都不同，属于身份列，不能被当成分类维度输出（否则模型会把它当“分组”）。
+    expect(stats.categories?.some((item) => item.field === '姓名')).toBe(false)
+  })
+
+  it('分类列里有空值也不整列注销，仍给出各分类条数', () => {
+    const payload = {
+      ReturnData: {
+        data: [
+          { 站点: '贵阳北', 工种类型: '弱电', 姓名: '沈荣立', 当班类型: '白班' },
+          { 站点: '贵阳北', 工种类型: '弱电', 姓名: '张锐', 当班类型: '' },
+          { 站点: '古路', 工种类型: '机电', 姓名: '曾鹏', 当班类型: '值守班' },
+          { 站点: '古路', 工种类型: '机电', 姓名: '魏竣豪', 当班类型: '白班' },
+        ],
+      },
+    }
+    const stats = summarizeRowStats(payload)!
+    const duty = stats.categories?.find((item) => item.field === '当班类型')
+    expect(duty?.values).toEqual([
+      { value: '白班', count: 2 },
+      { value: '值守班', count: 1 },
+    ])
+    const brief = formatRowStatsBrief(stats)
+    // 空值那一行不计入任何分类，但必须点名“另有 1 条为空”，模型才知道少了一条。
+    expect(brief).toContain('按当班类型计数：3 条有值，另有 1 条该字段为空、未填写')
+    expect(brief).toContain('白班 2 条、值守班 1 条')
+    // 站点只有一个空值都没有，正常出计数。
+    expect(stats.categories?.some((item) => item.field === '站点')).toBe(true)
+  })
+
+  it('站点×当班类型出交叉计数，模型回答“某工区几个人上班”不用自己挑子集', () => {
+    const payload = {
+      ReturnData: {
+        data: [
+          { 站点: '成都南', 工种类型: '弱电', 姓名: '张健', 当班类型: '白班' },
+          { 站点: '成都南', 工种类型: '机电', 姓名: '谢祥根', 当班类型: '值守班' },
+          { 站点: '眉山东', 工种类型: '弱电', 姓名: '李科', 当班类型: '白班' },
+          { 站点: '古路', 工种类型: '机电', 姓名: '魏竣豪', 当班类型: '休息' },
+          { 站点: '', 工种类型: '机电', 姓名: '李早杭', 当班类型: '休息' },
+          { 站点: '古路', 工种类型: '机电', 姓名: '张锐', 当班类型: '' },
+        ],
+      },
+    }
+    const stats = summarizeRowStats(payload)!
+    expect(stats.crosstab?.rowField).toBe('站点')
+    expect(stats.crosstab?.colField).toBe('当班类型')
+    expect(stats.crosstab?.rowEmpty).toBe(1)
+    expect(stats.crosstab?.colEmpty).toBe(1)
+    expect(stats.crosstab?.rows.find((item) => item.value === '成都南')?.cells).toEqual([
+      { value: '白班', count: 1 },
+      { value: '值守班', count: 1 },
+    ])
+    const brief = formatRowStatsBrief(stats)
+    expect(brief).toContain('按站点×当班类型交叉计数（站点为空 1 条、当班类型为空 1 条，不计入交叉）：')
+    expect(brief).toContain('- 成都南：白班 1 条、值守班 1 条')
+  })
 })

@@ -800,19 +800,14 @@
     }
     if (action === 'cancel') {
       void (async () => {
-        const trigger = q('#task-dock-cancel')
-        let confirmed = false
-        if (typeof window.EABOverlay?.popconfirm === 'function' && trigger) {
-          confirmed = await window.EABOverlay.popconfirm(trigger, {
-            title: '取消这个任务？',
-            message: '任务会立即停止继续执行，已经生成的产物会保留。',
-            confirmText: '取消任务',
-            cancelText: '继续执行',
-            tone: 'danger',
-          })
-        } else {
-          confirmed = window.confirm('取消后任务会停止继续执行，已生成的产物会保留。确定取消这个任务吗？')
-        }
+        const confirmed = typeof window.openDangerConfirm === 'function'
+          ? await window.openDangerConfirm({
+              title: '确定取消这个任务？',
+              message: '取消后任务会立即停止继续执行，已经生成的产物会保留。',
+              confirmText: '取消任务',
+              cancelText: '继续执行',
+            })
+          : window.confirm('取消后任务会停止继续执行，已生成的产物会保留。确定取消这个任务吗？')
         if (!confirmed) return
         try {
           await api(`/api/work-tasks/${encodeURIComponent(task.id)}/cancel`, { method: 'POST', body: { reason: '用户取消了任务' } })
@@ -841,20 +836,16 @@
     const task = state.boardResults.find((item) => item.id === taskId)
     if (!task) return
     const runActive = ['running', 'planning', 'waiting_user', 'waiting_approval'].includes(task.status)
-    let confirmed = false
-    if (typeof window.EABOverlay?.popconfirm === 'function' && trigger) {
-      confirmed = await window.EABOverlay.popconfirm(trigger, {
-        title: `删除「${shortText(task.title || '工作任务', 24)}」？`,
-        message: runActive
-          ? '任务会先停止运行再删除，已经生成的产物文件会保留。'
-          : '只删除这个任务，同会话其他任务和已生成的产物文件都会保留。',
-        confirmText: '删除任务',
-        cancelText: '保留',
-        tone: 'danger',
-      })
-    } else {
-      confirmed = window.confirm('只删除这个任务，其他任务和产物文件会保留。确定删除吗？')
-    }
+    const confirmed = typeof window.openDangerConfirm === 'function'
+      ? await window.openDangerConfirm({
+          title: runActive ? '确定停止并删除这个任务？' : '确定删除这个任务？',
+          message: runActive
+            ? '任务会先停止运行再删除，已经生成的产物文件会保留。'
+            : '只删除这个任务，同会话其他任务和已生成的产物文件都会保留。',
+          confirmText: '删除任务',
+          cancelText: '保留',
+        })
+      : window.confirm('只删除这个任务，其他任务和产物文件会保留。确定删除吗？')
     if (!confirmed) return
     if (trigger) trigger.disabled = true
     try {
