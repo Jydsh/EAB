@@ -829,11 +829,25 @@ export async function callPluginModel(
   else options.signal?.addEventListener('abort', onOuterAbort, { once: true })
   callOptions.signal = controller.signal
   let timedOut = false
+  let firstTokenTimedOut = false
+  let sawFirstChunk = false
   const timeoutTimer = setTimeout(() => {
     timedOut = true
     controller.abort(new Error(`插件模型调用超时（${Math.round(timeoutMs / 1000)} 秒）`))
   }, timeoutMs)
   timeoutTimer.unref?.()
+  // 首字超时单独一刀：插件模型默认总超时是 30 分钟，对话回合等不起。
+  // 到点还没有任何 chunk 就中止，让上层按既有逻辑切换备用模型。
+  const firstTokenMs = Math.max(0, Number(options.firstTokenMs) || 0)
+  let firstTokenTimer: ReturnType<typeof setTimeout> | null = null
+  if (firstTokenMs > 0) {
+    firstTokenTimer = setTimeout(() => {
+      if (sawFirstChunk) return
+      firstTokenTimedOut = true
+      controller.abort(new Error(`插件模型首字超时（${Math.round(firstTokenMs / 1000)} 秒）`))
+    }, firstTokenMs)
+    firstTokenTimer.unref?.()
+  }
   const abortPromise = new Promise<never>((_, reject) => {
     const onControllerAbort = () => {
       const reason = controller.signal.reason
@@ -845,6 +859,13 @@ export async function callPluginModel(
 
   const consumeStream = async (): Promise<void> => {
     for await (const raw of streamFn.call(target.adapter, callOptions)) {
+      if (!sawFirstChunk) {
+        sawFirstChunk = true
+        if (firstTokenTimer) {
+          clearTimeout(firstTokenTimer)
+          firstTokenTimer = null
+        }
+      }
       if (controller.signal.aborted) throw new Error('插件模型请求已取消')
       const chunk = asRecord(raw)
       const type = String(chunk.type ?? '')
@@ -902,6 +923,16 @@ export async function callPluginModel(
   try {
     await Promise.race([consumePromise, abortPromise])
   } catch (error) {
+    if (firstTokenTimedOut) {
+      throw new EabError(
+        EC.UPSTREAM,
+        `插件模型「${target.modelId}」${Math.round(firstTokenMs / 1000)} 秒没有输出首字，已中止`,
+        {
+          hint: '该插件模型这次没有响应；已按失败处理，换到下一个模型继续。',
+          details: { modelId: target.modelId, provider: target.provider, firstTokenMs },
+        },
+      )
+    }
     if (timedOut) {
       throw new EabError(
         EC.UPSTREAM,
@@ -916,6 +947,7 @@ export async function callPluginModel(
     throw pluginUpstreamError(target, error)
   } finally {
     clearTimeout(timeoutTimer)
+    if (firstTokenTimer) clearTimeout(firstTokenTimer)
     options.signal?.removeEventListener('abort', onOuterAbort)
   }
 

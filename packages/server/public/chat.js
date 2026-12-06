@@ -2265,6 +2265,7 @@ const state = {
     mode: 'off',
     enabled: false,
     sessionEnabled: false,
+    paused: false,
     expiresAt: 0,
     ttlHours: 8,
     confirmSensitive: true,
@@ -4560,6 +4561,8 @@ function setupChatEvents() {
           trace.durationMs = tool.durationMs
         }
       }
+      // 状态条跟着工具动作走：缩略点与“正在做什么”都要实时变，不能等整轮结束才刷新。
+      if (String(payload.sessionId || '') === String(state.sessionId || '')) renderTakeoverBar()
       if (payload.sessionId !== state.sessionId) return
       const entry = liveTurnForSnapshot(snapshot, { fromEvent: true })
       if (!entry) return
@@ -9945,6 +9948,7 @@ async function loadDesktopDevices(options = {}) {
         )
       }
     }
+    renderDeviceCard()
   }
 }
 
@@ -21159,6 +21163,198 @@ function formatComputerExpiry(value) {
   }
 }
 
+/* ---- 执行设备卡：把“这次对话落在哪台电脑”从一行文字变成一张卡 -------- */
+
+function devicePlatformLabel(platform) {
+  const key = String(platform || '').trim().toLowerCase()
+  if (!key) return '未知系统'
+  const labels = { win32: 'Windows', windows: 'Windows', darwin: 'macOS', macos: 'macOS', linux: 'Linux' }
+  return labels[key] || key
+}
+
+function deviceHeartbeatText(at) {
+  const ms = Number(at) || 0
+  if (!ms) return '未知'
+  const diff = Math.max(0, Date.now() - ms)
+  if (diff < 6000) return '刚刚'
+  if (diff < 60000) return `${Math.round(diff / 1000)} 秒前`
+  return `${Math.round(diff / 60000)} 分钟前`
+}
+
+function deviceControlText(cc) {
+  if (!cc || !cc.mode || cc.mode === 'off') return '未开启'
+  if (cc.mode === 'always') return '始终允许'
+  if (cc.enabled) return '本次对话'
+  return '本次对话（已过期）'
+}
+
+/** 桌面端说“本机”，网页端说“云端 + 在线桌面端有几台”，两边共用同一张卡。 */
+function deviceCardModel() {
+  const desktop = Boolean(desktopBrowserHost)
+  const info = state.desktopInfo || {}
+  const devices = (Array.isArray(state.desktopDevices) ? state.desktopDevices : [])
+    .filter((item) => item && item.deviceId)
+  const cc = state.computerControl || { mode: 'off', enabled: false }
+  if (desktop) {
+    const name = String(info.deviceName || info.name || '').trim() || '这台电脑'
+    const platform = devicePlatformLabel(info.platform || 'win32')
+    return {
+      desktop,
+      online: true,
+      capsule: '这台电脑',
+      title: name,
+      sub: `${platform} · 桌面端`,
+      stateLabel: '在线',
+      rows: [
+        ['执行环境', '本机'],
+        ['电脑接管', deviceControlText(cc)],
+        ['屏幕与操作', cc.enabled ? '可用' : '未授权'],
+      ],
+      hint: cc.enabled
+        ? ''
+        : '接管关着时 Agent 只能读写文件；要它看屏幕、点按钮，先在上面开启接管。',
+    }
+  }
+  const bound = currentRuntimeDeviceId()
+  const boundDevice = devices.find((item) => item.deviceId === bound) || null
+  const primary = boundDevice || devices[0] || null
+  return {
+    desktop,
+    online: Boolean(primary),
+    capsule: primary ? (primary.name || '桌面端在线') : '云端执行',
+    title: primary ? (primary.name || '桌面端') : '没有可用的桌面端',
+    sub: primary
+      ? `${devicePlatformLabel(primary.platform)} · 最近心跳 ${deviceHeartbeatText(primary.lastSeenAt)}`
+      : '当前对话在云端执行',
+    stateLabel: primary ? '在线' : '未连接',
+    rows: [
+      ['执行环境', '云端'],
+      ['在线桌面端', devices.length ? `${devices.length} 台` : '无'],
+      ['当前设备', primary ? (primary.name || '桌面端') : '无'],
+    ],
+    hint: primary
+      ? ''
+      : '在电脑上打开 EAB 客户端，这台机器就会出现在列表里，文件和屏幕操作都能接过去。',
+  }
+}
+
+function renderDeviceCard() {
+  const capsule = $('#chat-device-capsule')
+  if (!capsule) return
+  bindDeviceCard()
+  const model = deviceCardModel()
+  capsule.hidden = false
+  capsule.classList.toggle('is-offline', !model.online)
+  const nameEl = $('#chat-device-capsule-name')
+  if (nameEl) nameEl.textContent = model.capsule
+  capsule.title = model.desktop
+    ? `本次对话在这台电脑执行 · 电脑接管${deviceControlText(state.computerControl)}`
+    : model.online
+      ? `云端执行 · ${model.rows[1][1]}在线`
+      : '云端执行 · 没有在线桌面端'
+  const titleEl = $('#chat-device-card-title')
+  if (titleEl) titleEl.textContent = model.title
+  const subEl = $('#chat-device-card-sub')
+  if (subEl) subEl.textContent = model.sub
+  const stateEl = $('#chat-device-card-state')
+  if (stateEl) {
+    stateEl.classList.toggle('is-offline', !model.online)
+    const label = stateEl.querySelector('span')
+    if (label) label.textContent = model.stateLabel
+  }
+  const rowsEl = $('#chat-device-card-rows')
+  if (rowsEl) {
+    rowsEl.innerHTML = model.rows
+      .map(([key, value]) => `<div class="device-card-row"><dt>${esc(key)}</dt><dd>${esc(value)}</dd></div>`)
+      .join('')
+  }
+  const hintEl = $('#chat-device-card-hint')
+  if (hintEl) {
+    hintEl.hidden = !model.hint
+    hintEl.textContent = model.hint || ''
+  }
+  const actionsEl = $('#chat-device-card-actions')
+  if (actionsEl) {
+    if (model.desktop) {
+      const cc = state.computerControl || {}
+      const current = cc.mode === 'session' && !cc.enabled ? 'off' : (cc.mode || 'off')
+      actionsEl.innerHTML = [['off', '关闭'], ['session', '本次对话'], ['always', '始终允许']]
+        .map(([mode, label]) => `<button type="button" class="device-card-btn${current === mode ? ' is-primary' : ''}" data-device-mode="${mode}">${label}</button>`)
+        .join('')
+    } else {
+      actionsEl.innerHTML = '<button type="button" class="device-card-btn" data-device-refresh="1">刷新设备</button>'
+    }
+  }
+}
+
+var deviceCardBound = false
+
+function bindDeviceCard() {
+  if (deviceCardBound) return
+  const capsule = $('#chat-device-capsule')
+  const card = $('#chat-device-card')
+  if (!capsule || !card) return
+  deviceCardBound = true
+  capsule.addEventListener('click', (event) => {
+    event.stopPropagation()
+    toggleDeviceCard(card.hidden)
+  })
+  card.addEventListener('click', (event) => {
+    const modeBtn = event.target.closest('[data-device-mode]')
+    if (modeBtn) {
+      const mode = modeBtn.dataset.deviceMode
+      if (mode === 'off' || mode === 'session' || mode === 'always') {
+        // 切换后横幅会把浮层收掉；用户正在看这张卡，重新摊开让他直接看到新状态。
+        void updateComputerControl(mode).then(() => {
+          renderDeviceCard()
+          if (card.hidden) toggleDeviceCard(true)
+        })
+      }
+      return
+    }
+    if (event.target.closest('[data-device-refresh]')) {
+      void loadDesktopDevices({ force: true }).then(() => renderDeviceCard())
+    }
+  })
+  document.addEventListener('click', (event) => {
+    if (card.hidden) return
+    if (card.contains(event.target) || capsule.contains(event.target)) return
+    toggleDeviceCard(false)
+  })
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !card.hidden) toggleDeviceCard(false)
+  })
+  window.addEventListener('resize', () => {
+    if (!card.hidden) toggleDeviceCard(false)
+  })
+}
+
+function toggleDeviceCard(open) {
+  const capsule = $('#chat-device-capsule')
+  const card = $('#chat-device-card')
+  if (!capsule || !card) return
+  const next = open === undefined ? card.hidden : Boolean(open)
+  if (!next) {
+    card.hidden = true
+    capsule.setAttribute('aria-expanded', 'false')
+    return
+  }
+  renderDeviceCard()
+  const capsuleRect = capsule.getBoundingClientRect()
+  // 胶囊不在可见视图里（例如在设置页）时 rect 全是 0，别把卡甩到屏幕左上角。
+  if (capsuleRect.width < 1) {
+    card.hidden = true
+    capsule.setAttribute('aria-expanded', 'false')
+    return
+  }
+  card.hidden = false
+  capsule.setAttribute('aria-expanded', 'true')
+  const width = card.offsetWidth || 328
+  const left = Math.max(12, Math.min(capsuleRect.right - width, window.innerWidth - width - 12))
+  card.style.left = `${Math.round(left)}px`
+  card.style.top = `${Math.round(capsuleRect.bottom + 8)}px`
+}
+
 /** 电脑接管授权是客户端本地状态，服务端不保存；只允许用户手动切换。 */
 function renderComputerControl() {
   if (!desktopBrowserHost) return
@@ -21187,8 +21383,9 @@ function renderComputerControl() {
       hint.textContent = '允许 Agent 截屏、点击、输入和启动应用；默认关闭'
     }
   }
-  const badge = $('#chat-computer-badge')
-  if (badge) badge.hidden = cc.enabled !== true
+  // 接管状态只在输入框上方的状态条表达；头部徽标已下线，不再重复提示。
+  renderDeviceCard()
+  renderTakeoverBar()
 }
 
 async function refreshComputerControl() {
@@ -21196,7 +21393,12 @@ async function refreshComputerControl() {
   try {
     const next = await desktopBrowserHost.getComputerControl(state.sessionId || '')
     if (next && typeof next === 'object') {
-      state.computerControl = { ...state.computerControl, ...next }
+      // 老客户端不返回 paused 字段：按“未暂停”处理，别把上一轮的暂停态粘住。
+      state.computerControl = {
+        ...state.computerControl,
+        ...next,
+        paused: typeof next.paused === 'boolean' ? next.paused : false,
+      }
     }
   } catch {
     // 读取失败保留默认关闭
@@ -21228,6 +21430,198 @@ async function updateComputerControl(mode) {
     state.computerControl = previous
     renderComputerControl()
     banner(err.message || '保存电脑接管设置失败', 'bad')
+  }
+}
+
+/** 状态条：接管开着就钉在输入框上方，说清正在做什么、并可随时暂停或停止。 */
+function takeoverActionWord(action) {
+  const words = {
+    click: '点击',
+    axClick: '点控件',
+    type: '输入',
+    key: '按键',
+    launch: '打开应用',
+    move: '移动鼠标',
+    drag: '拖动',
+    scroll: '滚动',
+    screenshot: '看屏幕',
+    axSnapshot: '读取界面',
+    window: '窗口操作',
+    focus: '切换窗口',
+    observe: '看屏幕',
+  }
+  return words[String(action || '')] || ''
+}
+
+function takeoverCallLabel(call) {
+  const args = call && call.args && typeof call.args === 'object' ? call.args : {}
+  const word = takeoverActionWord(args.action)
+  if (!word) return String((call && call.name) || '执行中')
+  let target = ''
+  if (typeof args.target === 'string') target = args.target
+  else if (typeof args.name === 'string') target = args.name
+  else if (typeof args.text === 'string') target = args.text.slice(0, 16)
+  else if (typeof args.key === 'string') target = args.key
+  return target ? `${word}「${target.slice(0, 18)}」` : word
+}
+
+/** 取当前对话最近一轮里最近 5 个工具动作：缩略点和浮层共用这一份数据。 */
+function takeoverSteps() {
+  const snapshots = state.activeRunSnapshots instanceof Map ? [...state.activeRunSnapshots.values()] : []
+  const sessionId = String(state.sessionId || '')
+  const mine = snapshots.filter((item) => String((item && item.sessionId) || '') === sessionId)
+  const latest = mine.sort((a, b) => (Number(b && b.startedAt) || 0) - (Number(a && a.startedAt) || 0))[0]
+  if (!latest) return { calls: [], running: null }
+  const all = Array.isArray(latest.toolCalls) ? latest.toolCalls : []
+  const running = [...all].reverse().find((item) => item && item.status === 'running') || null
+  return { calls: all.slice(-5), running }
+}
+
+function takeoverStepClass(status) {
+  if (status === 'running') return 'is-running'
+  if (status === 'failed' || status === 'error' || status === 'denied') return 'is-bad'
+  if (status === 'ok' || status === 'success' || status === 'succeeded') return 'is-ok'
+  return ''
+}
+
+function hideTakeoverPop() {
+  const pop = $('#takeover-pop')
+  const summary = $('#takeover-summary')
+  if (pop && !pop.hidden) pop.hidden = true
+  if (summary) summary.setAttribute('aria-expanded', 'false')
+}
+
+function renderTakeoverPop() {
+  const list = $('#takeover-pop-list')
+  if (!list) return
+  const { calls } = takeoverSteps()
+  if (!calls.length) {
+    list.innerHTML = '<div class="takeover-pop-empty">这一轮还没有电脑动作</div>'
+    return
+  }
+  list.innerHTML = calls
+    .map((call) => {
+      const ms = Number(call && call.durationMs) || 0
+      const meta = call && call.status === 'running' ? '进行中' : ms > 0 ? `${(ms / 1000).toFixed(1)}s` : ''
+      return `<div class="takeover-pop-row"><span class="takeover-pop-name">${esc(takeoverCallLabel(call))}</span><span class="takeover-pop-meta">${esc(meta)}</span></div>`
+    })
+    .join('')
+}
+
+function toggleTakeoverPop(open) {
+  const pop = $('#takeover-pop')
+  const summary = $('#takeover-summary')
+  if (!pop) return
+  const next = open === undefined ? pop.hidden : Boolean(open)
+  if (!next) {
+    hideTakeoverPop()
+    return
+  }
+  renderTakeoverPop()
+  pop.hidden = false
+  if (summary) summary.setAttribute('aria-expanded', 'true')
+}
+
+function renderTakeoverBar() {
+  const bar = $('#takeover-bar')
+  if (!bar) return
+  bindTakeoverBar()
+  const cc = state.computerControl || {}
+  const show = Boolean(desktopBrowserHost) && cc.enabled === true
+  if (!show) {
+    bar.hidden = true
+    hideTakeoverPop()
+    return
+  }
+  const paused = cc.paused === true
+  bar.hidden = false
+  bar.classList.toggle('is-paused', paused)
+  const { calls, running } = takeoverSteps()
+  const textEl = $('#takeover-text')
+  if (textEl) {
+    const head = paused ? '已暂停' : '电脑接管中'
+    const detail = paused ? '点“继续”接着做' : running ? takeoverCallLabel(running) : '待命'
+    textEl.innerHTML = `<b>${esc(head)}</b> · ${esc(detail)}`
+  }
+  const stepsEl = $('#takeover-steps')
+  if (stepsEl) {
+    stepsEl.innerHTML = calls
+      .map((call) => {
+        const cls = takeoverStepClass(call && call.status)
+        return `<span class="takeover-step${cls ? ` ${cls}` : ''}"></span>`
+      })
+      .join('')
+    stepsEl.hidden = calls.length === 0
+  }
+  const pauseBtn = $('#takeover-pause')
+  if (pauseBtn) pauseBtn.textContent = paused ? '继续' : '暂停'
+  const pop = $('#takeover-pop')
+  if (pop && !pop.hidden) renderTakeoverPop()
+}
+
+var takeoverBarBound = false
+
+function bindTakeoverBar() {
+  if (takeoverBarBound) return
+  const bar = $('#takeover-bar')
+  if (!bar) return
+  takeoverBarBound = true
+  const summary = $('#takeover-summary')
+  if (summary) {
+    summary.addEventListener('click', (event) => {
+      event.stopPropagation()
+      const pop = $('#takeover-pop')
+      toggleTakeoverPop(pop && pop.hidden)
+    })
+  }
+  const pauseBtn = $('#takeover-pause')
+  if (pauseBtn) {
+    pauseBtn.addEventListener('click', (event) => {
+      event.stopPropagation()
+      void toggleComputerPause()
+    })
+  }
+  const stopBtn = $('#takeover-stop')
+  if (stopBtn) {
+    stopBtn.addEventListener('click', (event) => {
+      event.stopPropagation()
+      hideTakeoverPop()
+      void updateComputerControl('off')
+    })
+  }
+  document.addEventListener('click', (event) => {
+    const pop = $('#takeover-pop')
+    if (!pop || pop.hidden) return
+    if (bar.contains(event.target)) return
+    hideTakeoverPop()
+  })
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') hideTakeoverPop()
+  })
+}
+
+/** 暂停只挂起动作，不动授权档位；桥里会把下一条动作按 status=paused 拦下来。 */
+async function toggleComputerPause() {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.setComputerPause !== 'function') {
+    banner('桌面端还不支持暂停电脑接管，需要更新客户端', 'warn')
+    return
+  }
+  const cc = state.computerControl || {}
+  const paused = cc.paused !== true
+  const previous = { ...cc }
+  state.computerControl = { ...cc, paused }
+  renderComputerControl()
+  try {
+    const next = await desktopBrowserHost.setComputerPause({ sessionId: state.sessionId || '', paused })
+    if (next && typeof next === 'object') {
+      state.computerControl = { ...state.computerControl, ...next }
+    }
+    renderComputerControl()
+    banner(paused ? '已暂停电脑接管，下一条动作会等你点继续' : '已继续电脑接管', paused ? 'warn' : 'ok')
+  } catch (err) {
+    state.computerControl = previous
+    renderComputerControl()
+    banner(err.message || '暂停电脑接管失败', 'bad')
   }
 }
 
@@ -41062,6 +41456,8 @@ function bindSettings() {
       event.preventDefault()
       void updateComputerControl('off')
     })
+    // 头部「电脑接管中」徽标已移除：接管状态只由输入框上方的状态条表达，
+    // 这里保留兜底绑定，老 HTML 缓存里还有徽标时点它也能关掉接管。
     $('#settings-stage')?.addEventListener('click', (event) => {
       const computerButton = event.target.closest?.('[data-computer-mode]')
       if (computerButton && !computerButton.disabled) {

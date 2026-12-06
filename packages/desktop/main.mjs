@@ -12,6 +12,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DesktopLocalProjects } from './local-files.mjs'
 import { FileBridgeError, copyFileVerified, downloadToArtifact, resolveSourceFile } from './file-bridge.mjs'
 import { createLeaseGuard, scopeForChannel } from './lease-guard.mjs'
+import {
+  computerActionFingerprint,
+  createComputerActionTrace,
+  dedupeWindowFor,
+  isReadonlyComputerAction,
+  isTransientComputerError,
+} from './computer-idempotency.mjs'
 import { runDoctor, formatDoctorReport } from './doctor.mjs'
 import {
   ASR_MODEL_BYTES,
@@ -294,6 +301,8 @@ const activeNotifications = new Set()
 let trayUnreadCount = 0
 let activeTaskCount = 0
 let powerSaveBlockerId = null
+// 电脑接管期间的保持唤醒：接管开着时屏幕不能自己灭，否则截图是黑的、坐标点击也会打偏。
+let computerAwakeBlockerId = null
 let serviceHealth = { status: 'online', message: '' }
 let trayMenu = null
 
@@ -1667,6 +1676,25 @@ function releasePowerSaveBlocker() {
   powerSaveBlockerId = null
 }
 
+function syncComputerAwake(enabled) {
+  const want = enabled === true
+  if (want) {
+    if (computerAwakeBlockerId !== null) return
+    try {
+      computerAwakeBlockerId = powerSaveBlocker.start('prevent-display-sleep')
+    } catch (error) {
+      console.warn('[eab-desktop] computer awake blocker failed', error)
+    }
+  } else if (computerAwakeBlockerId !== null) {
+    try {
+      powerSaveBlocker.stop(computerAwakeBlockerId)
+    } catch {
+      // 系统已释放时忽略。
+    }
+    computerAwakeBlockerId = null
+  }
+}
+
 function applyServiceHealth(payload = {}) {
   serviceHealth = {
     status: payload.status === 'offline' ? 'offline' : 'online',
@@ -2054,7 +2082,15 @@ function computerControlConfig() {
     const expires = Number(expiresAt)
     if (Number.isFinite(expires) && expires > Date.now()) clean[sessionId] = expires
   }
-  return { mode, sessions: clean, confirmSensitive: value.confirmSensitive !== false }
+  // 暂停位跟着会话授权走：会话过期后暂停也一并作废，免得下次开新对话还停着。
+  const pausedRaw = value.paused && typeof value.paused === 'object' ? value.paused : {}
+  const paused = {}
+  for (const sessionId of Object.keys(pausedRaw)) {
+    if (pausedRaw[sessionId] !== true) continue
+    // always 档没有 sessions 条目，它的暂停位单独认；session 档只认还没过期的会话。
+    if (mode === 'always' || clean[sessionId]) paused[sessionId] = true
+  }
+  return { mode, sessions: clean, paused, confirmSensitive: value.confirmSensitive !== false }
 }
 
 function computerControlState(sessionId = '') {
@@ -2065,6 +2101,7 @@ function computerControlState(sessionId = '') {
     mode: config.mode,
     enabled: config.mode === 'always' || (config.mode === 'session' && expiresAt > Date.now()),
     sessionEnabled: expiresAt > Date.now(),
+    paused: Boolean(target && config.paused[target]),
     expiresAt: expiresAt || 0,
     sessionId: target,
     ttlHours: COMPUTER_SESSION_TTL_MS / 3_600_000,
@@ -2079,6 +2116,8 @@ function setComputerControl(payload = {}) {
   const next = {
     mode,
     sessions: mode === 'session' ? { ...previous.sessions } : {},
+    // 关掉接管时连暂停位一起清空；always 档也保留自己的暂停位。
+    paused: mode === 'off' ? {} : { ...previous.paused },
     confirmSensitive: typeof payload.confirmSensitive === 'boolean' ? payload.confirmSensitive : previous.confirmSensitive !== false,
   }
   if (mode === 'session') {
@@ -2086,6 +2125,43 @@ function setComputerControl(payload = {}) {
       throw new Error('当前对话还没有会话标识，无法开启本次对话接管')
     }
     next.sessions[sessionId] = Date.now() + COMPUTER_SESSION_TTL_MS
+    // 从「关闭」重新开本次对话接管时清掉暂停位：用户点的是“开”，不该顺手把刹车踩着。
+    if (previous.mode === 'off') delete next.paused[sessionId]
+  }
+  writeLocalConfig({ computerControl: next })
+  syncComputerAwake(computerControlState(sessionId).enabled)
+  try {
+    mainWindow?.webContents?.send('eab:computer-control-changed')
+  } catch {
+    // 窗口关闭时不广播
+  }
+  return computerControlState(sessionId)
+}
+
+/**
+ * 状态条上的「暂停 / 继续」。暂停只挂起动作，不改授权档位：
+ * 下一条电脑动作在桥里被拦下并返回 status=paused，模型据此停下来问用户。
+ */
+function setComputerPause(payload = {}) {
+  const sessionId = String(payload.sessionId || '').trim()
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(sessionId)) {
+    throw new Error('当前对话还没有会话标识，无法暂停电脑接管')
+  }
+  const paused = payload.paused === true
+  const previous = computerControlConfig()
+  const next = {
+    mode: previous.mode,
+    sessions: { ...previous.sessions },
+    paused: { ...previous.paused },
+    confirmSensitive: previous.confirmSensitive !== false,
+  }
+  if (paused) {
+    if (!previous.sessions[sessionId] && previous.mode !== 'always') {
+      throw new Error('这个对话还没有接管授权，先开启再暂停')
+    }
+    next.paused[sessionId] = true
+  } else {
+    delete next.paused[sessionId]
   }
   writeLocalConfig({ computerControl: next })
   try {
@@ -2097,7 +2173,10 @@ function setComputerControl(payload = {}) {
 }
 
 function isComputerControlAllowed(sessionId) {
-  return computerControlState(sessionId).enabled
+  const allowed = computerControlState(sessionId).enabled
+  // 真正要动手的那一刻再确保屏幕没睡，避免设备卡里开着接管但屏幕早灭了。
+  if (allowed) syncComputerAwake(true)
+  return allowed
 }
 
 function logComputerAction(sessionId, args, outcome) {
@@ -2119,6 +2198,8 @@ function logComputerAction(sessionId, args, outcome) {
       displayId: args?.displayId ?? null,
       observe: args?.observe === true,
       textChars: typeof args?.text === 'string' ? args.text.length : null,
+      duplicate: args?.duplicate === true || outcome?.duplicate === true,
+      retried: outcome?.retriedOnce === true,
       ok: outcome?.ok === true,
       error: outcome?.error
         ? String(outcome.error.message || outcome.error).slice(0, 300)
@@ -2210,10 +2291,15 @@ async function captureDesktopScreenshot(options = {}) {
   if (!source) throw new Error('没有可用的屏幕画面')
   const image = source.thumbnail
   const size = image.getSize()
+  // PNG 截屏带整屏 UI 文字，2560×1440 转 base64 能到 8MB；超过 1.2MB 就改 JPEG，
+  // 读屏对轻微压缩不敏感，但请求体大小和端到端时延差一大截。
+  const png = image.toPNG()
+  const asJpeg = png.length > 1_200_000
+  const encoded = asJpeg ? image.toJPEG(82) : png
   return {
     ok: true,
-    screenshotBase64: image.toPNG().toString('base64'),
-    screenshotMime: 'image/png',
+    screenshotBase64: encoded.toString('base64'),
+    screenshotMime: asJpeg ? 'image/jpeg' : 'image/png',
     screenshotWidth: size.width,
     screenshotHeight: size.height,
     physicalWidth,
@@ -2254,15 +2340,21 @@ function rememberComputerCapture(sessionId, capture) {
   }
 }
 
-function mapComputerPoint(args, xKey, yKey) {
+function mapComputerPoint(args, xKey, yKey, sessionId) {
   const capture = lastComputerCapture
   if (!capture) return
+  // 截图是按会话记的：另一个会话的画面比例不能拿来换算这个会话的坐标。
+  if (sessionId && capture.sessionId !== sessionId) return
   const x = Number(args[xKey])
   const y = Number(args[yKey])
   if (!Number.isFinite(x) || !Number.isFinite(y)) return
   args[xKey] = Math.round(capture.originX + (x * capture.displayWidth) / capture.screenshotWidth)
   args[yKey] = Math.round(capture.originY + (y * capture.displayHeight) / capture.screenshotHeight)
 }
+
+// ── 桌面动作幂等 ─────────────────────────────────────────
+// 规则全部放在 computer-idempotency.mjs（纯函数，可单测），这里只持有按会话隔离的短期记录。
+let computerActionTrace = createComputerActionTrace()
 
 function computerActionNeedsConfirmation(action, args) {
   if (action === 'launch') return true
@@ -2362,7 +2454,21 @@ async function executeComputerBridgeJob(job) {
     logComputerAction(sessionId, args, outcome)
     return outcome
   }
+  if (state.paused) {
+    // 用户在状态条上踩了刹车：动作一律不发到 helper，如实告诉模型别重试。
+    const outcome = {
+      ok: false,
+      error: {
+        status: 'paused',
+        message: '用户暂停了电脑接管',
+        hint: '先停下来问用户要不要继续；用户点「继续」后同一件事可以接着做，不要重试这条动作。',
+      },
+    }
+    logComputerAction(sessionId, args, outcome)
+    return outcome
+  }
   let outcome
+  let fingerprint = null
   try {
     if (action === 'screenshot') {
       outcome = await captureDesktopScreenshot({ displayId: args.displayId, maxDimension: args.maxDimension })
@@ -2383,16 +2489,59 @@ async function executeComputerBridgeJob(job) {
           return outcome
         }
       }
-      if (action === 'click' || action === 'move') {
-        mapComputerPoint(args, 'x', 'y')
-      } else if (action === 'drag') {
-        mapComputerPoint(args, 'fromX', 'fromY')
-        mapComputerPoint(args, 'toX', 'toY')
-      } else if (action === 'scroll' && args.x !== undefined && args.y !== undefined) {
-        mapComputerPoint(args, 'x', 'y')
+      // 坐标来自截图：没截过屏时 x/y 还是画面像素，换算比例未知，直接点会落到完全错误的位置。
+      const usesScreenPoint = (action === 'click' || action === 'drag')
+        && (args.x !== undefined || args.fromX !== undefined)
+      const hasCapture = Boolean(lastComputerCapture && lastComputerCapture.sessionId === sessionId)
+      if (usesScreenPoint && !hasCapture) {
+        outcome = {
+          ok: false,
+          error: {
+            status: 'invalid',
+            message: '还没有截过屏，坐标换算不到屏幕位置',
+            hint: '先 action=screenshot（或 observe）拿到画面，再按画面坐标点击；能拿到 ref 的话优先 axInvoke / axClick，不需要坐标。',
+          },
+        }
+        logComputerAction(sessionId, args, outcome)
+        return outcome
       }
-      // D11：UIA 快照要遍历整棵控件树，比普通动作慢，单独放宽到 30s。
-      outcome = await runComputerHelper({ ...args, sessionId }, action === 'axSnapshot' ? 30_000 : 20_000)
+      if (action === 'click' || action === 'move') {
+        mapComputerPoint(args, 'x', 'y', sessionId)
+      } else if (action === 'drag') {
+        mapComputerPoint(args, 'fromX', 'fromY', sessionId)
+        mapComputerPoint(args, 'toX', 'toY', sessionId)
+      } else if (action === 'scroll' && args.x !== undefined && args.y !== undefined) {
+        mapComputerPoint(args, 'x', 'y', sessionId)
+      }
+      // 坐标已在上面换算成 DIP，指纹要在换算之后算，否则同一处点击会因截图批次不同而指纹不一致。
+      const dedupeWindow = dedupeWindowFor(action, args)
+      if (dedupeWindow > 0) {
+        fingerprint = computerActionFingerprint(action, args)
+        const previous = computerActionTrace.find(sessionId, fingerprint, dedupeWindow)
+        if (previous?.ok) {
+          const seconds = Math.max(1, Math.round((Date.now() - previous.at) / 1000))
+          outcome = {
+            ok: true,
+            duplicate: true,
+            via: previous.summary?.via || action,
+            dedupedAfterMs: Date.now() - previous.at,
+            note: `这条动作 ${seconds} 秒前刚成功执行过，界面没变化，本次没有重复执行。直接看上一次的结果。`,
+            previous: previous.summary,
+          }
+        }
+      }
+      if (!outcome) {
+        // D11：UIA 快照要遍历整棵控件树，比普通动作慢，单独放宽到 30s。
+        const timeoutMs = action === 'axSnapshot' ? 30_000 : 20_000
+        outcome = await runComputerHelper({ ...args, sessionId }, timeoutMs)
+        // 读动作没有副作用：目标应用忙、RPC 忙、超时这类瞬时错误重试一次，避免整轮白跑。
+        if (outcome?.ok === false && isReadonlyComputerAction(action) && isTransientComputerError(outcome.error)) {
+          await new Promise((resolve) => setTimeout(resolve, 400))
+          const retried = await runComputerHelper({ ...args, sessionId }, timeoutMs)
+          if (retried?.ok === true) retried.retriedOnce = true
+          outcome = retried
+        }
+      }
       if (outcome?.ok === true && args.observe === true) {
         await new Promise((resolve) => setTimeout(resolve, 260))
         const observation = await captureDesktopScreenshot({ displayId: args.displayId, maxDimension: args.maxDimension })
@@ -2412,7 +2561,8 @@ async function executeComputerBridgeJob(job) {
   } catch (error) {
     outcome = { ok: false, error: { status: 'internal', message: String(error?.message || error) } }
   }
-  logComputerAction(sessionId, args, outcome)
+  computerActionTrace.note(sessionId, fingerprint, outcome)
+  logComputerAction(sessionId, { ...args, duplicate: outcome?.duplicate === true }, outcome)
   if (outcome?.ok === false) {
     const error = outcome.error
     if (error && typeof error === 'object') return { ok: false, error }
@@ -6224,6 +6374,12 @@ ipcMain.handle('eab:computer-control-set', (event, payload) => {
   }
   return setComputerControl(payload)
 })
+ipcMain.handle('eab:computer-control-pause', (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以暂停电脑接管')
+  }
+  return setComputerPause(payload)
+})
 ipcMain.handle('eab:desktop-notify', (_event, payload) => showTaskNotification(payload))
 ipcMain.on('eab:desktop-target-ready', (event) => {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return
@@ -8765,6 +8921,7 @@ async function exportDesktopDiagnostics(options = {}) {
         activeTaskCount,
         trayUnreadCount,
         powerSaveBlocker: Boolean(powerSaveBlockerId),
+        computerAwake: Boolean(computerAwakeBlockerId),
         windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
       },
       preferences: desktopPreferenceConfig(),
@@ -8886,6 +9043,8 @@ app.whenReady().then(async () => {
   // 老配置迁移必须在建窗口前完成：分区名与窗口态都按当前 Profile 计算。
   const migratedProfiles = migrateProfilesIfNeeded()
   console.log(`[eab-desktop] profiles ready migrated=${migratedProfiles} active=${activeProfileId()}`)
+  // 上次退出时如果接管还停在「始终允许」，这次一起启动就把屏幕保持唤醒接回来。
+  syncComputerAwake(computerControlConfig().mode === 'always')
   // 内置工具先进 PATH：终端宿主与各类子进程都继承 process.env，之后一律可直接调 ffmpeg。
   const bundledDirs = installBundledToolsPath()
   if (bundledDirs.length > 0) console.log(`[eab-desktop] bundled tools on PATH: ${bundledDirs.join(';')}`)

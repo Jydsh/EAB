@@ -93,6 +93,7 @@ import {
 import { createExecutionController, executionStopNotice, type ExecutionStop } from '../execution-controller.js'
 import { resolveRuntimePolicy, runtimePolicyForMeta, type RuntimePolicy } from '../runtime-policy.js'
 import { createProgressWatchdog } from '../progress-watchdog.js'
+import { isComputerIntent } from '../capability-route.js'
 import { classifyRuntimeError } from '../error-classifier.js'
 import { endSpan, finishTrace, startSpan, startTrace } from '../runtime-trace.js'
 import { breakerKey, runtimeBreaker } from '../breaker-registry.js'
@@ -1752,6 +1753,33 @@ function compileSystemPrompt(opts: {
   const checklistBlock = turnChecklistAnchor(userQuestion)
   // 非数据回合也要知道“现在有哪些图表”；数据回合由 dataTurnRules 给完整清单与写法。
   const chartCapabilityBlock = dataTurn ? '' : chartCatalogSummary(channel)
+  // 只有本轮真的下发了「电脑接管」才注入桌面配方，否则白占预算。
+  const hasComputerTool = opts.chatTools.some((tool) => tool.function?.name === 'computer')
+  // 常用应用的固定走法：这些应用靠模型自己试探要十几轮工具调用，把稳定路径写死更省。
+  const computerPlaybookBlock = hasComputerTool
+    ? [
+        '【常用应用配方】能套配方就套，不要从空白界面开始试。',
+        '计算器：action 传 launch、target 传 "calc"（target 是必填参数名，别写成 arguments）。输入算式优先 action=type、不带 ref、target 传 "计算器"、text 直接给 "137*268="，计算器认键盘，一步顶八次点击。要用按钮时按名字找：数字是「一…九」「零」，运算符是「加／减／乘以／除以」，等号是「等于」，结果在一个 Text 元素里，name 形如「显示为 36,716」；每次 axInvoke 的返回都带被点按钮的 name，name 和预期不一样就重新 axSnapshot 取 ref，不要接着点同一个 ref。',
+        '读界面优先 observe 或 axSnapshot；截图是只读动作，看一次够用，不要为了“刷新画面”反复截图，更不要随手点坐标把界面点乱。',
+        '同一窗口内的 ref 在一轮里可以反复用，只有返回 ref 失效才重新 axSnapshot；不要每点一下都重新快照，那会把一次简单操作拖成十几秒。',
+        '截图已经在结果里带好了，界面会自己把它挂在工具卡上；正文只写结论，不要粘贴图片语法、文件名或本地路径。',
+        'launch 的参数名是 target，写成 arguments 会直接报「需要 target」白跑一次；返回「不支持的按键」说明 key 拿到的不是组合键名，改 type 不要再重试 key。',
+        '记事本：action 传 launch、target 传 "notepad"。Win11 新版记事本编辑区不实现 Value/TextPattern，正文挂在那个 className=Edit 的 Pane 的 name 上（可读 400 字）；axSnapshot 返回 actionable=0、hint 说「没有可点控件」时，就只有键盘这条路：type 不带 ref 直接写，并在回复里如实说明是键盘输入。存盘用 key "ctrl+s"，保存对话框出来后 type 完整路径（带盘符）再 key "enter"。',
+        '资源管理器：key "win+e" 打开，key "ctrl+l" 聚焦地址栏，type 路径后 key "enter"。目录项先用 axSnapshot 取 ref；只有要打开才 axClick，单击只是选中。',
+        '系统设置：launch 传 "ms-settings:"（可带页名，如 "ms-settings:display"）。左侧导航和开关都先 axSnapshot 取 ref 再 axClick；开关多为 Toggle，返回值里的 pattern 会显示。',
+        'WPS / Office：优先快捷键（ctrl+o 打开、ctrl+s 保存、ctrl+f 查找、ctrl+h 替换）。正文编辑区一般不暴露 UIA，写入用 type 键盘直发；整段替换先 key "ctrl+a" 再 type，mode 传 replace。',
+        '浏览器：地址用 key "ctrl+l" + type + key "enter"；页面内点击先 axSnapshot 取 ref，确实找不到再截图按坐标点。',
+      ].join('\n\n')
+    : ''
+  // 桌面动作失败后的收敛规则：这条链路最容易出现“同一个动作原地重试”，必须写死在提示里。
+  const computerRetryBlock = hasComputerTool
+    ? [
+        '【桌面动作失败与重试】同一动作失败最多再试 2 次，每次必须换路子：ref 触发失败就换键盘或坐标，坐标点空就先 observe 重新定位；不要原样重复第三次。',
+        '保存、发送、删除、覆盖这类有副作用的动作失败后，先 observe 看真实状态再决定；状态不明就停下来问用户，宁可少做一次，也不要盲重试写出重复内容。',
+        '动作返回 duplicate=true（note 说「刚成功执行过」）时，说明同一件事几秒前已经落到界面上了，这次被桥层挡下没有重做；直接接着下一步，不要改个参数把同一件事再来一遍。',
+        '动作返回的 via（ax / value / focusType / input）是内部字段，说明这次有没有抢焦点：优先走 ax 与 value，input 只在 UIA 盲区兜底，这些字段不要念给用户。',
+      ].join('\n\n')
+    : ''
 
   // 装配按索引取块，索引必须跟上面 promptBlocks 的顺序严格对齐；插入/删除块时这三行要一起改。
   // identity 0-4；task 6 回答风格、7 文件空间、16 右侧文件、17 意图提示；tools 5 模型切换、
@@ -1772,6 +1800,8 @@ function compileSystemPrompt(opts: {
       promptBlocks[5],
       promptBlocks[18],
       ...promptBlocks.slice(19, 38),
+      computerPlaybookBlock,
+      computerRetryBlock,
       employeePiiRuleBlock,
       dataTurnBlock,
     ]),
@@ -9558,7 +9588,10 @@ export async function runAgentTurn(opts: {
       /(项目|工程|开发|代码|脚本|构建|编译|测试|部署|启动|运行|服务|终端|命令行|依赖|安装|依赖包|npm|pnpm|yarn|git|报错|错误|bug|修复|前端|后端|接口|数据库|脚手架)/i.test(
         turnUserText,
       )
-    const runtimeProfile = opts.runtimeProfile ?? (depth > 0 ? 'agent' : (projectIntent ? 'project' : 'chat'))
+    // 桌面动作和工程执行是两件事：电脑接管不依赖 EAB_PROJECT_EXEC，
+    // 只看本轮话术是不是在指挥鼠标键盘窗口应用。
+    const desktopIntent = isComputerIntent(turnUserText)
+    const runtimeProfile = opts.runtimeProfile ?? (depth > 0 ? 'agent' : (projectIntent ? 'project' : desktopIntent ? 'desktop' : 'chat'))
     const configIntent = runtimeProfile === 'project'
       ? {
           maxToolCalls: deps.config.chatProjectTurnMaxToolCalls ?? 160,
@@ -9568,7 +9601,7 @@ export async function runAgentTurn(opts: {
             : undefined,
           noProgressMs: deps.config.chatProjectNoProgressMs ?? 300_000,
         }
-      : runtimeProfile === 'chat'
+      : runtimeProfile === 'chat' || runtimeProfile === 'desktop'
         ? {
             maxToolCalls: deps.config.chatTurnMaxToolCalls ?? 48,
             maxDurationMs: deps.config.chatTurnTimeoutMs ?? 180_000,
@@ -9866,6 +9899,9 @@ export async function runAgentTurn(opts: {
           tools,
           signal: opts.signal,
           ...(opts.modelTimeoutMs ? { timeoutMs: opts.modelTimeoutMs } : {}),
+          // 插件模型通道默认 30 分钟总超时，交互回合必须给首字单独设上限，
+          // 否则一个挂死的免费模型就能把整轮拖到用户以为断了。
+          ...(runtimePolicy.firstTokenMs ? { firstTokenMs: runtimePolicy.firstTokenMs } : {}),
           ...(round === 0 && safeDirectToolChoice ? { toolChoice: safeDirectToolChoice } : {}),
           ...(callPlan.effort ? { reasoningEffort: callPlan.effort } : {}),
           ...(callPlan.wireEffort ? { reasoningWireEffort: callPlan.wireEffort } : {}),

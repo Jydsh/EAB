@@ -146,8 +146,11 @@ function argsOf(argv, start) {
   const positional = []
   for (const item of argv.slice(start)) {
     if (item.startsWith('--')) {
-      const [key, value] = item.slice(2).split('=')
-      flags[key] = value ?? true
+      // 只按第一个等号拆，避免路径里带 = 时被截断（如 --file=D:/a=b/EAB.zip）。
+      const raw = item.slice(2)
+      const at = raw.indexOf('=')
+      const key = at === -1 ? raw : raw.slice(0, at)
+      flags[key] = at === -1 ? true : raw.slice(at + 1)
     } else positional.push(item)
   }
   return { flags, positional }
@@ -566,6 +569,18 @@ async function update(flags, positional = []) {
     await listReleases(flags)
     return
   }
+  // 本地源码包：GitHub 直连不通时，用浏览器下载好的 zip 走同一套备份/替换/回滚流程。
+  const fileFlag = typeof flags.file === 'string' ? flags.file.trim()
+    : typeof flags.local === 'string' ? flags.local.trim() : ''
+  if (flags.file === true || flags.local === true) {
+    throw new Error('--file 需要源码包路径，例如 --file=C:/Users/jy/upd/EAB-2026.12.05.zip')
+  }
+  const positionalRaw = positional[0]?.trim() ?? ''
+  const localArg = fileFlag || (/\.zip$/i.test(positionalRaw) ? positionalRaw : '')
+  if (localArg) {
+    await updateFromLocalFile(flags, localArg)
+    return
+  }
   const current = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version
   if (positional.length > 1) throw new Error('只能指定一个版本号')
   const positionalVersion = positional[0]?.trim() ?? ''
@@ -626,6 +641,51 @@ async function update(flags, positional = []) {
         `--root=${ROOT}`,
         '--restart=1',
         ...digestArgs,
+      ],
+      { cwd: ROOT, stdio: 'inherit', env: { ...process.env } },
+    )
+    child.on('exit', (value) => resolvePromise(value ?? 1))
+  })
+  process.exitCode = code
+}
+
+/** 用本地下载好的 Release 源码包更新；备份、替换、装依赖、重启、回滚全部复用在线流程，只跳过下载。 */
+async function updateFromLocalFile(flags, localPath) {
+  const current = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version
+  const absolute = resolve(localPath)
+  if (!existsSync(absolute)) throw new Error(`本地源码包不存在：${absolute}`)
+  if (!/\.zip$/i.test(absolute)) throw new Error(`本地源码包必须是 .zip：${absolute}`)
+  const versionFlag = typeof flags.version === 'string' ? normalizeReleaseVersion(flags.version) : ''
+  const checkOnly = flags.check === true || flags.check === '1' || flags.check === 'true'
+    || flags['dry-run'] === true || flags['dry-run'] === '1' || flags['dry-run'] === 'true'
+
+  console.log(`当前版本：v${current}`)
+  console.log(`来源：本地源码包 ${absolute}`)
+  if (versionFlag) {
+    console.log(`目标版本：v${versionFlag}（安装前会与包内版本核对）`)
+  } else {
+    console.log('目标版本：以源码包内 package.json 为准')
+  }
+  if (checkOnly) {
+    console.log(`\n预览：将用本地包${versionFlag ? `更新到 v${versionFlag}` : '更新'}，未安装`)
+    console.log(`执行安装：eab update --file=${absolute}`)
+    return
+  }
+  console.log('正在停止服务并执行更新…')
+  await stopService()
+  const extra = []
+  if (versionFlag) extra.push(`--version=${versionFlag}`)
+  if (typeof flags.sha256 === 'string' && flags.sha256.trim()) extra.push(`--sha256=${flags.sha256.trim()}`)
+  const code = await new Promise((resolvePromise) => {
+    const child = spawn(
+      process.execPath,
+      [
+        join(ROOT, 'scripts', 'eab-update.mjs'),
+        '--apply',
+        `--file=${absolute}`,
+        `--root=${ROOT}`,
+        '--restart=1',
+        ...extra,
       ],
       { cwd: ROOT, stdio: 'inherit', env: { ...process.env } },
     )
@@ -899,6 +959,7 @@ function help() {
   eab update <版本> --force             同版本重装
   eab update --list [--limit=20]        列出 GitHub Release 版本
   eab update [<版本>] --check           只检查目标版本，不安装
+  eab update --file=<源码zip>           用浏览器下载好的源码包更新（GitHub 直连不通时用）
   eab update --apply                    兼容旧写法，等同 eab update
   eab install-cli
   eab init

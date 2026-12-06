@@ -53,18 +53,20 @@ export function registerDesktopBridgeRoutes(app: FastifyInstance, deps: ServerDe
     return ok({ job })
   })
 
+  // 电脑接管的截图是 PNG base64（2560×1440 约 6-9MB），默认 1MB 请求体会直接 413，
+  // 桌面端只会看到「系统异常」，模型白等 30s 超时。这里单独放宽到 24MB。
   app.post<{
     Params: { id: string }
     Body: {
       ok?: boolean
       result?: unknown
       error?: {
-        status?: 'not_found' | 'forbidden' | 'validation' | 'conflict' | 'internal'
+        status?: 'not_found' | 'forbidden' | 'validation' | 'conflict' | 'paused' | 'internal'
         message?: string
         hint?: string
       }
     }
-  }>('/api/desktop/bridge/jobs/:id/result', async (req) => {
+  }>('/api/desktop/bridge/jobs/:id/result', { bodyLimit: 24 * 1024 * 1024 }, async (req) => {
     assertDesktopOrigin(req.headers as Record<string, unknown>)
     const { actor, companyId, userId } = ownerOf(deps, req)
     requireScope(actor.subject, SC.LOCAL_SPACE_READ)

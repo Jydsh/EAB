@@ -23,6 +23,11 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       sessionId: String(payload?.sessionId || ''),
       confirmSensitive: typeof payload?.confirmSensitive === 'boolean' ? payload.confirmSensitive : undefined,
     }),
+  setComputerPause: (payload) =>
+    ipcRenderer.invoke('eab:computer-control-pause', {
+      sessionId: String(payload?.sessionId || ''),
+      paused: payload?.paused === true,
+    }),
   onComputerControlChanged: (callback) => {
     if (typeof callback !== 'function') return () => undefined
     const handler = () => callback()

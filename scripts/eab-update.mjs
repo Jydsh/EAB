@@ -3,14 +3,14 @@
  * EAB 源码更新器。
  *
  * 由 `eab update`、`eab update <版本>` 或控制台「一键更新」启动：
- * 1. 下载 Release 源码 zip；
+ * 1. 取得 Release 源码 zip（从 GitHub 下载，或用 --file 指定的本地包）；
  * 2. 校验 package.json 版本；
  * 3. 备份当前代码目录（不碰 .eab-dev 数据）；
  * 4. 替换代码并安装依赖；
  * 5. 失败自动回滚；
  * 6. 可选重启服务。
  */
-import { cpSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { join, resolve, dirname } from 'node:path'
@@ -81,8 +81,11 @@ function argsOf(argv) {
   const flags = {}
   for (const item of argv.slice(2)) {
     if (!item.startsWith('--')) continue
-    const [key, value] = item.slice(2).split('=')
-    flags[key] = value ?? true
+    // 只按第一个等号拆，避免路径里带 = 时被截断（如 --file=D:/a=b/EAB.zip）。
+    const raw = item.slice(2)
+    const at = raw.indexOf('=')
+    const key = at === -1 ? raw : raw.slice(0, at)
+    flags[key] = at === -1 ? true : raw.slice(at + 1)
   }
   return flags
 }
@@ -338,19 +341,22 @@ async function main() {
   const flags = argsOf(process.argv)
   const apply = flags.apply === true || flags.apply === '1'
   if (!apply) {
-    console.log('用法：node scripts/eab-update.mjs --apply --url=<源码zip> --version=<版本> --root=<项目根> [--sha256=<摘要>] [--restart=1]')
+    console.log('用法：node scripts/eab-update.mjs --apply (--url=<源码zip> | --file=<本地源码zip>) [--version=<版本>] --root=<项目根> [--sha256=<摘要>] [--restart=1]')
     return
   }
   const root = resolve(String(flags.root ?? process.cwd()))
-  const version = String(flags.version ?? '').replace(/^v/i, '')
+  let version = String(flags.version ?? '').replace(/^v/i, '')
   const url = String(flags.url ?? '')
+  const localFile = String(flags.file ?? '')
   const expectedDigest = String(flags.sha256 ?? '')
   const oldPid = Number(flags['old-pid'] ?? 0)
   const restart = flags.restart === '1' || flags.restart === true
-  if (!/^https:\/\/(github\.com|api\.github\.com|codeload\.github\.com)\//i.test(url)) {
+  if (!url && !localFile) throw new Error('缺少源码包来源：--url=<GitHub 地址> 或 --file=<本地 zip>')
+  if (url && localFile) throw new Error('--url 与 --file 只能给一个')
+  // 本地包只做文件校验，不限制来源域名；只有下载模式才需要白名单。
+  if (url && !/^https:\/\/(github\.com|api\.github\.com|codeload\.github\.com)\//i.test(url)) {
     throw new Error('只允许从 GitHub 下载更新包')
   }
-  if (!version) throw new Error('缺少 --version')
   if (!existsSync(join(root, 'package.json'))) throw new Error(`项目根目录不存在：${root}`)
 
   const previousVersion = readRootVersion(root)
@@ -367,11 +373,11 @@ async function main() {
   let dataBackupDir = null
   let rollbackOk = null
 
-  log(`开始更新：v${version}（当前 v${previousVersion}），项目根 ${root}`)
+  log(`开始更新：${version ? `v${version}` : '本地源码包'}（当前 v${previousVersion}），项目根 ${root}`)
   writeStatus({
     status: 'running',
     ok: null,
-    version,
+    version: version || null,
     previousVersion,
     startedAt,
     finishedAt: null,
@@ -384,20 +390,40 @@ async function main() {
     dataBackupDir: null,
     pid: null,
     updaterPid: process.pid,
-    sourceUrl: url,
+    sourceUrl: localFile ? `file:${resolve(localFile)}` : url,
     sourceDigest: expectedDigest || null,
   })
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(60000) })
-    if (!res.ok) throw new Error(`下载源码包失败：HTTP ${res.status}`)
-    writeFileSync(zipPath, Buffer.from(await res.arrayBuffer()))
-    log(`源码包已下载：${zipPath}`)
+    if (localFile) {
+      const absolute = resolve(localFile)
+      if (!existsSync(absolute)) throw new Error(`本地源码包不存在：${absolute}`)
+      if (!/\.zip$/i.test(absolute)) throw new Error(`本地源码包必须是 .zip：${absolute}`)
+      const size = statSync(absolute).size
+      if (size > 300 * 1024 * 1024) throw new Error(`本地源码包过大（${size} 字节），请确认选的是源码包而不是安装包`)
+      copyFileSync(absolute, zipPath)
+      log(`已使用本地源码包：${absolute}（${size} 字节）`)
+    } else {
+      let res
+      try {
+        res = await fetch(url, { signal: AbortSignal.timeout(60000) })
+      } catch (error) {
+        // 内网机器常见「浏览器能开 GitHub、命令行连不上」，这里把补救方式直接写进错误。
+        throw new Error(`下载源码包失败：${error.message}。若浏览器能打开 GitHub 但这里连不上，请用浏览器下载源码包后执行 eab update --file=<zip 路径>`)
+      }
+      if (!res.ok) throw new Error(`下载源码包失败：HTTP ${res.status}`)
+      writeFileSync(zipPath, Buffer.from(await res.arrayBuffer()))
+      log(`源码包已下载：${zipPath}`)
+    }
     verifyDigest(zipPath, expectedDigest)
     extractZip(zipPath, extracted)
     const source = sourceRoot(extracted)
     assertSourceTree(source)
     const found = readRootVersion(source)
-    if (found !== version) throw new Error(`源码包版本是 ${found}，不是 ${version}`)
+    if (version && found !== version) throw new Error(`源码包版本是 ${found}，不是 ${version}`)
+    if (!version) {
+      version = found
+      log(`未指定目标版本，以包内 package.json 为准：v${found}`)
+    }
     log(`源码包校验通过：v${found}`)
     log(`等待旧服务退出（端口 ${chatPort}）`)
     let free = await waitPortFree(chatPort)

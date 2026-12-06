@@ -160,6 +160,11 @@ export interface ModelCallOptions {
   maxTokensCap?: number
   /** 单次上游请求超时；批量分析的大输入需要比普通对话更长的等待。 */
   timeoutMs?: number
+  /**
+   * 首字超时：到这个时间还没有任何输出就中止本次调用。
+   * 插件模型通道默认总超时是 30 分钟，交互对话必须靠这一刀避免整轮挂死。
+   */
+  firstTokenMs?: number
   /** 本地 vLLM 上的 Qwen 清洗/抽取任务关闭思考，避免长输出被推理 token 拖到数分钟。 */
   disableThinking?: boolean
   /** 调用方中止（例如知识库文档清洗预算到点）。 */

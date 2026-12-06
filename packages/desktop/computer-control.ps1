@@ -30,12 +30,61 @@ public class EabWin {
   [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  // SetForegroundWindow 在「调用方不是前台进程」时会被系统拒绝，SwitchToThisWindow 限制更松。
+  [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
   [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+  // 坐标空间必须统一：UIA 的 BoundingRectangle、截图、SetCursorPos 全是物理像素，
+  // 进程不声明 DPI 感知的话 GetWindowRect/GetCursorPos 会被系统按缩放比虚拟化（125% → 0.8），
+  // 于是「坐标点击」和「控件坐标」差一截，点歪。
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+  // SendInput + KEYEVENTF_UNICODE：按字符直发 WM_CHAR，不碰剪贴板、不依赖输入法。
+  // 之前 type 走「写剪贴板 + ctrl+v」，会短暂占用用户的剪贴板（图片内容还会被清掉），
+  // 而且遇到禁用粘贴的输入框就整段丢失。
+  [StructLayout(LayoutKind.Sequential)]
+  public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Explicit)]
+  public struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct INPUT { public uint type; public INPUTUNION u; }
+
+  [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+  const uint INPUT_KEYBOARD = 1;
+  const uint KEYEVENTF_KEYUP2 = 0x0002;
+  const uint KEYEVENTF_UNICODE2 = 0x0004;
+
+  public static void SendUnicode(string text) {
+    if (string.IsNullOrEmpty(text)) return;
+    int size = Marshal.SizeOf(typeof(INPUT));
+    foreach (char ch in text) {
+      if (ch == '\r') continue;
+      ushort vk = 0;
+      ushort scan = 0;
+      uint extra = 0;
+      if (ch == '\n') { vk = 0x0D; }
+      else if (ch == '\t') { vk = 0x09; }
+      else { scan = ch; extra = KEYEVENTF_UNICODE2; }
+      INPUT[] pair = new INPUT[2];
+      pair[0].type = INPUT_KEYBOARD;
+      pair[0].u.ki.wVk = vk;
+      pair[0].u.ki.wScan = scan;
+      pair[0].u.ki.dwFlags = extra;
+      pair[1].type = INPUT_KEYBOARD;
+      pair[1].u.ki.wVk = vk;
+      pair[1].u.ki.wScan = scan;
+      pair[1].u.ki.dwFlags = extra | KEYEVENTF_KEYUP2;
+      SendInput(2, pair, size);
+      System.Threading.Thread.Sleep(2);
+    }
+  }
 
   public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr extraData);
@@ -58,6 +107,8 @@ public class EabWin {
 }
 '@
 
+  # 尽早声明 DPI 感知：之后窗口矩形 / 光标 / 鼠标坐标都是物理像素，和 UIA、截图同一坐标空间。
+  try { [void][EabWin]::SetProcessDPIAware() } catch { }
   $LEFTDOWN = 0x0002
   $LEFTUP = 0x0004
   $RIGHTDOWN = 0x0008
@@ -178,6 +229,7 @@ public class EabWin {
   # 再用 AutomationId / 名称在窗口里搜一次。这样模型可以跨调用稳定地点同一个控件。
   $script:UiaOk = $false
   try {
+    Add-Type -AssemblyName WindowsBase
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
     $script:AE = [System.Windows.Automation.AutomationElement]
@@ -312,7 +364,44 @@ public class EabWin {
           if ([bool]$holder.Current.IsPassword) { $valueText = '(密码)' }
         }
       } catch { $valueText = $null }
-      $displayName = if ($name.Length -gt 80) { $name.Substring(0, 80) } else { $name }
+      # 有些控件（记事本/写字板的编辑区、部分自绘文档）不实现 ValuePattern，内容只在 TextPattern 里。
+      # 拿不到值就用 TextPattern 读一段正文，否则模型只能看到「无名 Pane」，等于看不见界面。
+      if ($null -eq $valueText -and $typeName -match '^(Document|Edit|Text)$') {
+        try {
+          $textHolder = $null
+          if (Ax-PatternObject $element ([System.Windows.Automation.TextPattern]::Pattern) ([ref]$textHolder)) {
+            $textPattern = $textHolder -as [System.Windows.Automation.TextPattern]
+            if ($null -ne $textPattern) {
+              $docText = [string]$textPattern.DocumentRange.GetText(400)
+              if ($docText.Length -gt 0) {
+                if ($docText.Length -gt 400) { $docText = $docText.Substring(0, 400) }
+                $valueText = $docText
+              }
+            }
+          }
+        } catch { }
+      }
+      # 记事本这类 Win11 新版应用：编辑区被包成一个无 pattern 的 Pane，className=Edit，
+      # 正文既不进 Name 之外的结构也不实现 TextPattern。直接对底层 HWND 发 WM_GETTEXT 取正文。
+      if ($null -eq $valueText -and $className -match '(?i)^(Edit|RichEdit|RICHEDIT\d|Scintilla)') {
+        try {
+          $hwnd = [IntPtr]$element.Current.NativeWindowHandle
+          if ($hwnd -ne [IntPtr]::Zero) {
+            $buffer = [System.Text.StringBuilder]::new(4096)
+            [void][EabWin]::GetWindowText($hwnd, $buffer, 4096)
+            $native = [string]$buffer.ToString()
+            if ($native.Length -gt 0) {
+              if ($native.Length -gt 600) { $native = $native.Substring(0, 600) }
+              $valueText = $native
+            }
+          }
+        } catch { }
+      }
+      # 编辑区/文档区的内容常常就挂在 Name 上（Win11 记事本即如此），这类元素的 Name 放宽到 400 字，
+      # 否则长文档只剩前 80 个字，模型等于读不到正文。
+      $editLike = ($className -match '(?i)^(Edit|RichEdit|RICHEDIT\d|Scintilla)') -or ($typeName -match '^(Document|Edit)$')
+      $nameLimit = if ($editLike) { 400 } else { 80 }
+      $displayName = if ($name.Length -gt $nameLimit) { $name.Substring(0, $nameLimit) } else { $name }
       $items.Add([pscustomobject]@{
         ref = "e$($items.Count + 1)"
         path = $frame.path
@@ -439,6 +528,109 @@ public class EabWin {
     if (-not $script:UiaOk) { Reply @{ ok = $false; error = '这台机器没有可用的 UI 自动化组件（UIA），请改用截图 + 坐标操作' } }
   }
 
+  # ── 无焦点优先：按坐标找控件、按控件做事，而不是「移动鼠标 + 抢前台」 ──────
+  function Ax-HitTestPoint([int]$x, [int]$y) {
+    if (-not $script:UiaOk) { return $null }
+    try {
+      $point = New-Object System.Windows.Point($x, $y)
+      return $script:AE::FromPoint($point)
+    } catch {
+      return $null
+    }
+  }
+
+  function Restore-Foreground([IntPtr]$ptr) {
+    if ($ptr -eq [IntPtr]::Zero) { return $false }
+    try { if ([EabWin]::GetForegroundWindow() -eq $ptr) { return $true } } catch { }
+    try {
+      if ([EabWin]::SetForegroundWindow($ptr)) {
+        Start-Sleep -Milliseconds 50
+        if ([EabWin]::GetForegroundWindow() -eq $ptr) { return $true }
+      }
+    } catch { }
+    # 刚被别的窗口抢过前台时，系统会锁住 SetForegroundWindow；按一下 ALT 解锁是标准做法。
+    try {
+      [EabWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 20
+      [EabWin]::keybd_event(0x12, 0, $KEYUP, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 60
+      [void][EabWin]::SetForegroundWindow($ptr)
+      Start-Sleep -Milliseconds 60
+      if ([EabWin]::GetForegroundWindow() -eq $ptr) { return $true }
+      [EabWin]::SwitchToThisWindow($ptr, $true)
+      Start-Sleep -Milliseconds 60
+      return ([EabWin]::GetForegroundWindow() -eq $ptr)
+    } catch { return $false }
+  }
+
+  function Ax-Activate($element) {
+    if (-not $script:UiaOk -or $null -eq $element) { return '' }
+    $before = [EabWin]::GetForegroundWindow()
+    $holder = $null
+    try {
+      if (Ax-PatternObject $element ([System.Windows.Automation.InvokePattern]::Pattern) ([ref]$holder)) {
+        ($holder -as [System.Windows.Automation.InvokePattern]).Invoke()
+        $null = Restore-Foreground $before
+        return 'invoke'
+      }
+      if (Ax-PatternObject $element ([System.Windows.Automation.TogglePattern]::Pattern) ([ref]$holder)) {
+        ($holder -as [System.Windows.Automation.TogglePattern]).Toggle()
+        $null = Restore-Foreground $before
+        return 'toggle'
+      }
+      if (Ax-PatternObject $element ([System.Windows.Automation.SelectionItemPattern]::Pattern) ([ref]$holder)) {
+        ($holder -as [System.Windows.Automation.SelectionItemPattern]).Select()
+        $null = Restore-Foreground $before
+        return 'selectItem'
+      }
+      if (Ax-PatternObject $element ([System.Windows.Automation.ExpandCollapsePattern]::Pattern) ([ref]$holder)) {
+        $expand = $holder -as [System.Windows.Automation.ExpandCollapsePattern]
+        if ([string]$expand.Current.ExpandCollapseState -eq 'Expanded') { $expand.Collapse() } else { $expand.Expand() }
+        $null = Restore-Foreground $before
+        return 'expandCollapse'
+      }
+    } catch {
+      return ''
+    }
+    return ''
+  }
+
+  function Ax-SetText($element, [string]$text, [bool]$append) {
+    if (-not $script:UiaOk -or $null -eq $element) { return $false }
+    $holder = $null
+    try {
+      if (-not (Ax-PatternObject $element ([System.Windows.Automation.ValuePattern]::Pattern) ([ref]$holder))) { return $false }
+      $value = $holder -as [System.Windows.Automation.ValuePattern]
+      if ($value.Current.IsReadOnly) { return $false }
+      $current = ''
+      try { $current = [string]$value.Current.Value } catch { $current = '' }
+      $next = if ($append) { $current + $text } else { $text }
+      $before = [EabWin]::GetForegroundWindow()
+      $value.SetValue($next)
+      # WinForms 文本框的 UIA 提供程序写值时会把自己的窗口提到前台，这里立刻还原。
+      Start-Sleep -Milliseconds 30
+      $null = Restore-Foreground $before
+      return $true
+    } catch {
+      return $false
+    }
+  }
+
+  # 键盘类动作必须落在前台窗口；目标窗口不在前台时只能把它提上来，并如实标注 focused=true。
+  function Bring-Foreground([IntPtr]$handle) {
+    if ($handle -eq [IntPtr]::Zero) { return $false }
+    if ($handle -eq [EabWin]::GetForegroundWindow()) { return $false }
+    [void][EabWin]::ShowWindow($handle, 9)
+    [void][EabWin]::SetForegroundWindow($handle)
+    Start-Sleep -Milliseconds 240
+    return $true
+  }
+
+  function The-ForegroundElement {
+    if (-not $script:UiaOk) { return $null }
+    try { return $script:AE::FocusedElement } catch { return $null }
+  }
+
   switch ($action) {
     'windows' {
       $windows = Get-TopWindows
@@ -476,6 +668,14 @@ public class EabWin {
       if (-not $target.Trim()) { Reply @{ ok = $false; error = 'launch 需要 target' } }
       $args = [string]$request.arguments
       $cwd = [string]$request.cwd
+      # 协议地址（ms-settings:、shell:、控制面板 cpl、http…）Start-Process 认不出来，
+      # 一律报“找不到所需信息”。交给 cmd 的 start 解析，系统设置这类页面才打得开。
+      if ($target -match '^[a-zA-Z][a-zA-Z0-9+.\-]*:' -and -not [System.IO.Path]::IsPathRooted($target)) {
+        $quoted = '"' + ($target -replace '"', '') + '"'
+        $null = & cmd.exe /c "start `"`" $quoted" 2>&1
+        Start-Sleep -Milliseconds 260
+        Reply @{ ok = $true; target = $target; via = 'shell' }
+      }
       $startArgs = @{}
       if ($args.Trim()) { $startArgs['ArgumentList'] = $args }
       if ($cwd.Trim()) { $startArgs['WorkingDirectory'] = $cwd }
@@ -488,9 +688,54 @@ public class EabWin {
       Reply @{ ok = $true; x = [int]$request.x; y = [int]$request.y }
     }
     'click' {
-      if ($null -ne $request.x -and $null -ne $request.y) { Move-Cursor ([int]$request.x) ([int]$request.y) }
-      Click-Button ([string]$request.button) ([int]$request.count)
-      Reply @{ ok = $true; button = [string]$request.button; count = [Math]::Max(1, [Math]::Min(3, [int]$request.count)) }
+      $button = ([string]$request.button).Trim().ToLowerInvariant()
+      if (-not $button) { $button = 'left' }
+      $count = [Math]::Max(1, [Math]::Min(3, [int]$request.count))
+      $noFocus = ($request.noFocus -ne $false)
+      # 给了 ref 就直接走控件（等于 axClick），鼠标一动不动。
+      $ref = ([string]$request.ref).Trim()
+      if ($ref) {
+        Ax-RequireUia
+        $target = Ax-Target
+        $pattern = Ax-Activate $target.element
+        if ($pattern) {
+          Start-Sleep -Milliseconds 80
+          Reply (Ax-Result $target $pattern @{ requested = 'click'; noFocus = $true })
+        }
+        $rect = $target.element.Current.BoundingRectangle
+        if ($rect.IsEmpty -or $rect.Width -lt 2 -or $rect.Height -lt 2) {
+          Reply @{ ok = $false; error = "控件 $ref 没有可点区域，请先 axSnapshot 换一个 ref" }
+        }
+        $cx = [int]($rect.X + $rect.Width / 2)
+        $cy = [int]($rect.Y + $rect.Height / 2)
+        Move-Cursor $cx $cy
+        Click-Button $button $count
+        Start-Sleep -Milliseconds 120
+        Reply (Ax-Result $target 'coords' @{ fallback = $true; x = $cx; y = $cy })
+      }
+      $hasPoint = ($null -ne $request.x -and $null -ne $request.y)
+      $x = [int]$request.x
+      $y = [int]$request.y
+      # 坐标点击先做 UIA 命中测试：点中一个有 Invoke/Toggle/Select 模式的控件就原地触发它，
+      # 不移动鼠标、不激活窗口。自绘区域、文本区、双击、右键没有对应模式，退回真实输入。
+      if ($hasPoint -and $noFocus -and $button -eq 'left' -and $count -eq 1) {
+        $hit = Ax-HitTestPoint $x $y
+        if ($null -ne $hit) {
+          $hitType = 'Unknown'
+          $hitName = ''
+          try { $hitType = Ax-ControlName $hit } catch { $hitType = 'Unknown' }
+          try { $hitName = [string]$hit.Current.Name } catch { $hitName = '' }
+          $pattern = Ax-Activate $hit
+          if ($pattern) {
+            Start-Sleep -Milliseconds 80
+            Reply @{ ok = $true; via = 'ax'; pattern = $pattern; x = $x; y = $y; controlType = $hitType; name = $hitName; noFocus = $true }
+          }
+        }
+      }
+      if ($hasPoint) { Move-Cursor $x $y }
+      Click-Button $button $count
+      Start-Sleep -Milliseconds 60
+      Reply @{ ok = $true; via = 'input'; button = $button; count = $count; x = $x; y = $y; noFocus = $false }
     }
     'drag' {
       $fromX = [int]$request.fromX
@@ -521,35 +766,94 @@ public class EabWin {
     'key' {
       $combo = [string]$request.key
       if (-not $combo.Trim()) { Reply @{ ok = $false; error = 'key 需要按键组合' } }
+      # 快捷键只能落到前台窗口；目标窗口不在前台时明确把它提上来，并在结果里说实话。
+      $focused = Bring-Foreground (Find-Window)
       Send-Combo $combo
-      Reply @{ ok = $true; key = $combo }
+      Start-Sleep -Milliseconds 60
+      Reply @{ ok = $true; via = 'input'; key = $combo; focused = $focused }
     }
     'type' {
       $text = [string]$request.text
       if (-not $text) { Reply @{ ok = $false; error = 'type 需要 text' } }
-      $old = ''
-      $hadText = $false
-      try {
-        $old = [System.Windows.Forms.Clipboard]::GetText()
-        $hadText = $true
-      } catch {
-        $hadText = $false
+      $noFocus = ($request.noFocus -ne $false)
+      $mode = ([string]$request.mode).Trim().ToLowerInvariant()
+      $method = ([string]$request.inputMethod).Trim().ToLowerInvariant()
+      $append = ($mode -ne 'replace')
+      $needKeys = ($request.enter -eq $true)
+      $ref = ([string]$request.ref).Trim()
+      # ① 指定了 ref 且不需要回车：直接给控件写值（ValuePattern），不抢焦点、不碰剪贴板。
+      if ($ref -and $noFocus -and -not $needKeys -and $method -ne 'clipboard') {
+        Ax-RequireUia
+        $target = Ax-Target
+        if (Ax-SetText $target.element $text $append) {
+          Start-Sleep -Milliseconds 60
+          Reply (Ax-Result $target 'value' @{
+            chars = $text.Length
+            mode = $(if ($append) { 'append' } else { 'replace' })
+            noFocus = $true
+          })
+        }
+        # 控件不支持 ValuePattern（自绘输入框、网页画布）：聚焦它再打字，焦点会被抢走，如实标注。
+        try { $target.element.SetFocus() } catch { }
+        Start-Sleep -Milliseconds 100
+        [EabWin]::SendUnicode($text)
+        Start-Sleep -Milliseconds 120
+        if ($needKeys) { Send-Combo 'enter'; Start-Sleep -Milliseconds 60 }
+        Reply (Ax-Result $target 'focusType' @{ chars = $text.Length; focused = $true; note = '控件不支持直接写值，已聚焦后用键盘输入' })
       }
-      [System.Windows.Forms.Clipboard]::SetText($text)
-      Start-Sleep -Milliseconds 80
-      Send-Combo 'ctrl+v'
-      Start-Sleep -Milliseconds 650
-      if ($request.enter -eq $true) {
+      # ② 没有 ref：前台窗口就是输入目标，先试前台的焦点控件能不能直接写值。
+      if ($noFocus -and -not $needKeys -and $method -ne 'clipboard') {
+        $handle = Find-Window
+        $foreground = [EabWin]::GetForegroundWindow()
+        if ($handle -eq [IntPtr]::Zero -or $handle -eq $foreground) {
+          $element = The-ForegroundElement
+          if ($null -ne $element) {
+            if (Ax-SetText $element $text $append) {
+              Start-Sleep -Milliseconds 60
+              $type = 'Unknown'
+              $name = ''
+              try { $type = Ax-ControlName $element } catch { $type = 'Unknown' }
+              try { $name = [string]$element.Current.Name } catch { $name = '' }
+              Reply @{ ok = $true; via = 'value'; controlType = $type; name = $name; chars = $text.Length; mode = $(if ($append) { 'append' } else { 'replace' }); noFocus = $true }
+            }
+          }
+        }
+      }
+      # ③ 兜底：键盘输入。目标窗口不在前台时只能提上来，结果里标 focused=true。
+      $focused = Bring-Foreground (Find-Window)
+      # 键盘通道没有「替换」原语，用 ctrl+a 全选再打，让 mode=replace 和控件通道行为一致。
+      if (-not $append) {
+        Send-Combo 'ctrl+a'
+        Start-Sleep -Milliseconds 160
+      }
+      if ($method -eq 'clipboard') {
+        $old = ''
+        $hadText = $false
+        try {
+          $old = [System.Windows.Forms.Clipboard]::GetText()
+          $hadText = $true
+        } catch {
+          $hadText = $false
+        }
+        [System.Windows.Forms.Clipboard]::SetText($text)
+        Start-Sleep -Milliseconds 80
+        Send-Combo 'ctrl+v'
+        Start-Sleep -Milliseconds 650
+        try {
+          if ($hadText -and $old) { [System.Windows.Forms.Clipboard]::SetText($old) }
+          elseif ($hadText) { [System.Windows.Forms.Clipboard]::Clear() }
+        } catch {
+          # 剪贴板恢复失败不影响已完成的输入
+        }
+      } else {
+        [EabWin]::SendUnicode($text)
+        Start-Sleep -Milliseconds 150
+      }
+      if ($needKeys) {
         Send-Combo 'enter'
         Start-Sleep -Milliseconds 80
       }
-      try {
-        if ($hadText -and $old) { [System.Windows.Forms.Clipboard]::SetText($old) }
-        else { [System.Windows.Forms.Clipboard]::Clear() }
-      } catch {
-        # 剪贴板恢复失败不影响已完成的输入
-      }
-      Reply @{ ok = $true; chars = $text.Length; enter = ($request.enter -eq $true) }
+      Reply @{ ok = $true; via = 'input'; chars = $text.Length; enter = $needKeys; focused = $focused; method = $(if ($method -eq 'clipboard') { 'clipboard' } else { 'unicode' }) }
     }
     'clipboardRead' {
       $text = ''
@@ -579,14 +883,22 @@ public class EabWin {
       $elements = Ax-Snapshot $handle $maxElements $maxDepth
       $windowId = $handle.ToInt64()
       Ax-SaveCache $windowId $elements
+      # 一个能点/能写值的控件都没有时，说明这个窗口是自绘或不完整 UIA，直接告诉模型改用键盘，
+      # 免得它照着坐标盲点把界面点乱。
+      $actionable = @($elements | Where-Object { $_.patterns -or $_.focusable })
+      $hint = '优先用 axInvoke / axSetValue / axFocus / axSelect 按 ref 操作；ref 失效时重新 axSnapshot'
+      if ($actionable.Count -eq 0 -and @($elements).Count -gt 0) {
+        $hint = '这个窗口没有暴露可点/可写值的控件：正文看 name 或 value，输入用 action=type 走键盘（可带 target 指定窗口），不要用坐标盲点。'
+      }
       Reply @{
         ok = $true
         windowId = $windowId
         title = $title.ToString()
         count = @($elements).Count
+        actionable = $actionable.Count
         truncated = (@($elements).Count -ge $maxElements)
         maxDepth = $maxDepth
-        hint = '优先用 axInvoke / axSetValue / axFocus / axSelect 按 ref 操作；ref 失效时重新 axSnapshot'
+        hint = $hint
         elements = @($elements)
       }
     }
@@ -751,3 +1063,4 @@ public class EabWin {
 } catch {
   Reply @{ ok = $false; error = $_.Exception.Message }
 }
+

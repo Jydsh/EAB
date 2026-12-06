@@ -26,7 +26,7 @@
     <script src="/brand.js?v=20261115c" defer></script>
     <link rel="stylesheet" href="/vendor/xterm/xterm.css?v=20261128term1" />
     <link rel="stylesheet" href="/app.css?v=20261125uiP29E" />
-    <link rel="stylesheet" href="/chat.css?v=20261205ctx1r58" />
+    <link rel="stylesheet" href="/chat.css?v=20261206takeover3" />
     <link rel="stylesheet" href="/theme.css?v=20261204dark1" />
     <link rel="stylesheet" href="/ui-motion.css?v=20261124motionE" />
     <link rel="stylesheet" href="/ui-overlay.css?v=20261125uiP28A" />
@@ -291,11 +291,12 @@
             <div class="chat-head-subline" id="chat-head-subline"></div>
           </div>
           <div class="chat-head-right">
-            <button class="computer-takeover-badge" id="chat-computer-badge" type="button" title="电脑接管已开启，点击立即停止" aria-label="电脑接管已开启，点击立即停止" hidden>
-              <span class="computer-takeover-dot" aria-hidden="true"></span>
-              <span>电脑接管中</span>
-              <span class="computer-takeover-stop">停止</span>
+            <button class="chat-device-capsule" id="chat-device-capsule" type="button" title="查看本次对话在哪台电脑上执行" aria-label="执行设备" aria-haspopup="dialog" aria-expanded="false" hidden>
+              <span class="chat-device-capsule-dot" aria-hidden="true"></span>
+              <span class="chat-device-capsule-name" id="chat-device-capsule-name">这台电脑</span>
+              <svg class="chat-device-capsule-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 4.6 6 8l3.4-3.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
+            <!-- 接管状态只在输入框上方状态条显示，头部不再重复「电脑接管中」徽标。 -->
             <button class="chat-icon-btn" id="chat-more" type="button" title="更多" aria-label="更多" aria-haspopup="menu" aria-expanded="false">
               <svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><circle cx="3.2" cy="8" r="1.05"/><circle cx="8" cy="8" r="1.05"/><circle cx="12.8" cy="8" r="1.05"/></svg>
             </button>
@@ -840,6 +841,21 @@
                 </div>
               </div>
             </section>
+          <div class="takeover-bar" id="takeover-bar" hidden>
+            <button class="takeover-summary" id="takeover-summary" type="button" aria-expanded="false" aria-label="查看电脑接管轨迹">
+              <span class="takeover-dot" id="takeover-dot" aria-hidden="true"></span>
+              <span class="takeover-text" id="takeover-text">电脑接管中</span>
+              <span class="takeover-steps" id="takeover-steps" aria-hidden="true"></span>
+            </button>
+            <div class="takeover-actions">
+              <button class="takeover-action" id="takeover-pause" type="button">暂停</button>
+              <button class="takeover-action is-quiet" id="takeover-stop" type="button">停止</button>
+            </div>
+            <div class="takeover-pop" id="takeover-pop" hidden>
+              <div class="takeover-pop-head">最近步骤</div>
+              <div class="takeover-pop-list" id="takeover-pop-list"></div>
+            </div>
+          </div>
           <div class="composer-box" id="composer-box">
             <textarea
               id="input"
@@ -1906,6 +1922,23 @@
       </div>
     </div>
 
+    <!-- 执行设备卡：从头部胶囊浮出，说明这次对话落在哪台电脑、接管开没开 -->
+    <div class="device-card" id="chat-device-card" role="dialog" aria-label="执行设备" hidden>
+      <div class="device-card-head">
+        <span class="device-card-icon" aria-hidden="true">
+          <svg viewBox="0 0 20 20"><rect x="2.4" y="3.6" width="15.2" height="10.4" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M1.6 16.4h16.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </span>
+        <span class="device-card-titlewrap">
+          <span class="device-card-title" id="chat-device-card-title">这台电脑</span>
+          <span class="device-card-sub" id="chat-device-card-sub">Windows</span>
+        </span>
+        <span class="device-card-state" id="chat-device-card-state"><i aria-hidden="true"></i><span>在线</span></span>
+      </div>
+      <div class="device-card-rows" id="chat-device-card-rows"></div>
+      <div class="device-card-hint" id="chat-device-card-hint" hidden></div>
+      <div class="device-card-actions" id="chat-device-card-actions"></div>
+    </div>
+
     <!-- 登录页打开时不要让背后的对话空状态透出来，哪怕静态资源还没加载完 -->
     <script>
       if (new URLSearchParams(location.search).get('login') === '1') {
@@ -1922,9 +1955,10 @@
     <script src="/ui-overlay.js?v=20261125uiP27G" defer></script>
     <script src="/vendor/xterm/xterm.js?v=20261128term1" defer></script>
     <script src="/vendor/xterm/addon-fit.js?v=20261128term1" defer></script>
-    <script src="/chat.js?v=20261205ctx1r60" defer></script>
+    <script src="/chat.js?v=20261206takeover3" defer></script>
     <script src="/task-workspace.js?v=20261204taskdock2" defer></script>
   </body>
 </html>
+
 
 

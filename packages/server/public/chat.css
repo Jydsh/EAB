@@ -36225,40 +36225,7 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   line-height: 1.4;
 }
 
-/* 电脑接管状态：只在授权开启时出现，点击立即停止 */
-.computer-takeover-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 7px 0 8px;
-  margin-right: 4px;
-  border: 1px solid color-mix(in srgb, var(--brand, #0f7a5a) 22%, transparent);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--brand, #0f7a5a) 7%, transparent);
-  color: var(--brand, #0f7a5a);
-  font-size: 12px;
-  line-height: 1;
-  cursor: pointer;
-}
-.computer-takeover-badge:hover {
-  background: color-mix(in srgb, var(--brand, #0f7a5a) 12%, transparent);
-}
-.computer-takeover-badge[hidden] { display: none; }
-.computer-takeover-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #22a06b;
-  box-shadow: 0 0 0 3px color-mix(in srgb, #22a06b 14%, transparent);
-}
-.computer-takeover-stop {
-  margin-left: 2px;
-  padding-left: 7px;
-  border-left: 1px solid color-mix(in srgb, var(--brand, #0f7a5a) 20%, transparent);
-  color: var(--muted);
-}
-.computer-takeover-badge:hover .computer-takeover-stop { color: var(--danger, #d14343); }
+/* 电脑接管状态由输入框上方的状态条承担，头部的「电脑接管中」徽标已下线（2026-12-06）。 */
 
 /* ======================================================================
    2026-12-04 · 对话画布对齐 DSH
@@ -38123,4 +38090,251 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   margin-top: 12px;
   color: var(--muted);
   font-size: 11.5px;
+}
+
+/* ---- 执行设备卡（头部胶囊 + 浮层）--------------------------------- */
+.chat-device-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px 0 8px;
+  border: 1px solid var(--eab-line);
+  border-radius: 999px;
+  background: #f7f8f9;
+  color: var(--ink-2, #4c5651);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 160ms var(--eab-ease), border-color 160ms var(--eab-ease);
+}
+.chat-device-capsule:hover { background: #f0f2f1; border-color: var(--eab-line-strong); }
+.chat-device-capsule-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.12);
+  flex: none;
+}
+.chat-device-capsule.is-offline .chat-device-capsule-dot { background: #c3c8c6; box-shadow: none; }
+.chat-device-capsule-name { max-width: 132px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-device-capsule-caret { width: 11px; height: 11px; opacity: 0.55; flex: none; }
+.chat-device-capsule[aria-expanded="true"] .chat-device-capsule-caret { transform: rotate(180deg); }
+
+.device-card {
+  position: fixed;
+  z-index: 90;
+  width: 328px;
+  padding: 14px 14px 12px;
+  border: 1px solid var(--eab-line);
+  border-radius: 14px;
+  background: var(--eab-surface, #fff);
+  box-shadow: var(--eab-shadow-md, 0 12px 30px rgba(16, 48, 37, 0.12));
+  animation: deviceCardIn 160ms var(--eab-ease, ease-out);
+}
+@keyframes deviceCardIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+.device-card-head { display: flex; align-items: center; gap: 10px; }
+.device-card-icon {
+  width: 34px; height: 34px; border-radius: 10px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: #eef3ff; color: #3b6fe0;
+}
+.device-card-icon svg { width: 19px; height: 19px; }
+.device-card-titlewrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.device-card-title { font-size: 14px; font-weight: 600; color: var(--ink, #1b211e); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-card-sub { font-size: 11.5px; color: var(--muted, #7b8580); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-card-state { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--ink-2, #4c5651); flex: none; }
+.device-card-state i { width: 6px; height: 6px; border-radius: 50%; background: #22c55e; }
+.device-card-state.is-offline i { background: #c3c8c6; }
+.device-card-state.is-offline { color: var(--muted, #7b8580); }
+.device-card-rows { display: flex; flex-direction: column; gap: 7px; margin-top: 12px; }
+.device-card-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; }
+.device-card-row dt { color: var(--muted, #7b8580); }
+.device-card-row dd { color: var(--ink, #1b211e); margin: 0; text-align: right; }
+.device-card-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--eab-line); }
+.device-card-btn {
+  height: 28px; padding: 0 12px;
+  border: 1px solid var(--eab-line);
+  border-radius: 8px;
+  background: var(--eab-surface, #fff);
+  color: var(--ink-2, #4c5651);
+  font-size: 12px; cursor: pointer;
+  transition: background 160ms var(--eab-ease), border-color 160ms var(--eab-ease);
+}
+.device-card-btn:hover { background: #f7f8f9; border-color: var(--eab-line-strong); }
+.device-card-btn.is-primary { border-color: #d7e0db; background: #eff3f1; color: var(--ink, #1b211e); font-weight: 600; }
+.device-card-btn.is-primary:hover { background: #e7ecea; }
+.device-card-hint { margin-top: 10px; font-size: 11.5px; line-height: 1.55; color: var(--muted, #7b8580); }
+
+/* 电脑接管状态条：只在接管开着时出现，钉在输入框正上方。
+   左侧给“正在做什么”，中间给最近 5 步缩略，右侧两个刹车位（暂停 / 停止）。 */
+.takeover-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 2px 8px;
+  padding: 6px 8px 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--brand-soft, #eef7f4);
+  color: var(--ink-2, #40534f);
+  font-size: 12px;
+  line-height: 1.4;
+  animation: takeover-bar-in 180ms ease-out;
+}
+
+.takeover-bar[hidden] {
+  display: none;
+}
+
+@keyframes takeover-bar-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+.takeover-bar.is-paused {
+  background: #fdf6e7;
+  border-color: rgba(183, 121, 31, .28);
+}
+
+.takeover-summary {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.takeover-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--brand, #0f7a5a);
+  box-shadow: 0 0 0 3px rgba(15, 122, 90, .1);
+}
+
+.takeover-bar.is-paused .takeover-dot {
+  background: var(--warn, #b7791f);
+  box-shadow: 0 0 0 3px rgba(183, 121, 31, .12);
+}
+
+.takeover-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink, #16211f);
+}
+
+.takeover-text b {
+  font-weight: 600;
+}
+
+.takeover-steps {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.takeover-step {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(15, 122, 90, .18);
+}
+
+.takeover-step.is-ok { background: var(--ok, #17805f); }
+.takeover-step.is-bad { background: var(--danger, #b42318); }
+.takeover-step.is-running { background: var(--warn, #b7791f); animation: takeover-step-pulse 1.1s ease-in-out infinite; }
+
+@keyframes takeover-step-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .35; }
+}
+
+.takeover-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 2px;
+}
+
+.takeover-action {
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink-2, #40534f);
+  font: inherit;
+  cursor: pointer;
+}
+
+.takeover-action:hover { background: rgba(15, 122, 90, .08); }
+.takeover-action.is-quiet { color: var(--muted, #6b7b78); }
+.takeover-action.is-quiet:hover { color: var(--danger, #b42318); background: rgba(180, 35, 24, .07); }
+
+.takeover-summary:focus-visible,
+.takeover-action:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--brand, #0f7a5a);
+  border-radius: 6px;
+}
+
+.takeover-pop {
+  position: absolute;
+  left: 4px;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  width: min(320px, calc(100vw - 40px));
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface, #fff);
+  box-shadow: 0 10px 26px rgba(16, 32, 30, .12);
+}
+
+.takeover-pop[hidden] { display: none; }
+
+.takeover-pop-head {
+  margin-bottom: 4px;
+  color: var(--muted, #6b7b78);
+  font-size: 11px;
+  letter-spacing: .04em;
+}
+
+.takeover-pop-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+}
+
+.takeover-pop-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.takeover-pop-meta {
+  flex: 0 0 auto;
+  color: var(--muted, #6b7b78);
+  font-variant-numeric: tabular-nums;
+}
+
+.takeover-pop-empty {
+  padding: 6px 0;
+  color: var(--muted, #6b7b78);
 }

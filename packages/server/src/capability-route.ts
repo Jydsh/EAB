@@ -73,7 +73,7 @@ const BROWSER_TEXT =
  * “截图”单独出现时同时命中 browser 与 computer，最终谁被调用由模型按上下文决定。
  */
 const COMPUTER_TEXT =
-  /(电脑接管|操作电脑|控制电脑|接管电脑|本机电脑|桌面操作|操作桌面|鼠标|键盘|点击屏幕|移动鼠标|滚轮|截屏|桌面截图|电脑截图|窗口|启动[^。；;，,]{0,8}(?:应用|程序|软件|窗口|浏览器|记事本|exe)|打开[^。；;，,]{0,8}应用|关闭窗口|最小化|最大化|focus|computer|desktop control)/i
+  /(电脑接管|操作电脑|控制电脑|接管电脑|本机电脑|桌面操作|操作桌面|鼠标|键盘|点击屏幕|移动鼠标|滚轮|截屏|桌面截图|电脑截图|看一眼[^。；;，,]{0,6}屏幕|看[^。；;，,]{0,4}屏幕|当前屏幕|屏幕上有|看[^。；;，,]{0,4}界面|界面上有|窗口|启动[^。；;，,]{0,8}(?:应用|程序|软件|窗口|浏览器|记事本|exe)|打开[^。；;，,]{0,8}应用|关闭窗口|最小化|最大化|focus|computer|desktop control|(?:打开|启动|关掉|关闭|切到|切换到)[^。；;，,]{0,8}(?:计算器|记事本|画图|资源管理器|文件管理器|系统设置|控制面板|任务管理器|终端|cmd|powershell|wps|office|excel|word|ppt|outlook|微信|钉钉|飞书|截图工具|录音机|相机|播放器|邮件|压缩)|(?:在|用)计算器)/i
 const MEMORY_RULE_TEXT =
   /(以后|今后|从今以后|统一|始终|一律|都按|记住|规则|标准|规范)|(?:不要|别再)[^。；;]{0,12}(?:再|以后|下次|每次|都|统一|一律)/i
 const CONTENT_TEXT =
@@ -82,6 +82,14 @@ const VIDEO_TEXT =
   /(分析(?:一下)?(?:这个|这段|该)?视频|看看(?:这个|这段)?视频|视频(?:里|中)(?:讲了什么|说了什么|有什么|内容)|这段视频|视频理解|video analy(?:sis|ze)|analy[sz]e (?:this|the) video)/i
 const BUSINESS_TEXT =
   /(检查|整治|台账|记录|录入|统计|数量|几条|多少条|明细|报表|工单|数据|接口|汇总|填报)/i
+
+/**
+ * 本轮是不是在指挥本机电脑（鼠标键盘窗口应用）。
+ * 运行动态要用它换更长工具循环：一次桌面操作常要 10 轮以上，chat 默认 4 轮会中途断掉。
+ */
+export function isComputerIntent(text: string): boolean {
+  return COMPUTER_TEXT.test(String(text || ''))
+}
 
 function officeFile(name: string): boolean {
   return /\.(docx?|xlsx|xlsm|xls|pptx|ppt)$/i.test(name)

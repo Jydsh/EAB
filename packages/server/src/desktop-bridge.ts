@@ -69,7 +69,7 @@ export interface DesktopBrowserTabsSnapshot {
 }
 
 export interface DesktopJobErrorPayload {
-  status?: 'not_found' | 'forbidden' | 'validation' | 'conflict' | 'internal'
+  status?: 'not_found' | 'forbidden' | 'validation' | 'conflict' | 'paused' | 'internal'
   message?: string
   hint?: string
 }
@@ -1076,7 +1076,7 @@ export class DesktopBridgeHub {
       ? EC.NOT_FOUND
       : status === 'forbidden'
         ? EC.FORBIDDEN
-        : status === 'conflict'
+        : status === 'conflict' || status === 'paused'
           ? EC.CONFLICT
           : status === 'validation'
             ? EC.VALIDATION

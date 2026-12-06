@@ -7,7 +7,7 @@
  * 不允许下层把上层已经收紧的预算放宽。
  */
 
-export type RuntimeProfile = 'chat' | 'research' | 'project' | 'agent'
+export type RuntimeProfile = 'chat' | 'research' | 'project' | 'desktop' | 'agent'
 
 export type RuntimeContextPolicy = {
   readonly maxContextTokens: number
@@ -114,6 +114,22 @@ const PROFILE_DEFAULTS: Record<RuntimeProfile, RuntimePolicy> = {
     firstTokenMs: 90_000,
     noProgressMs: 300_000,
     sources: ['system:project'],
+  },
+  /**
+   * 操作本机电脑：一次任务通常是「打开应用 → 读界面 → 点若干个控件 → 截图确认」，
+   * chat 的 4 轮会在第三下按键就被截断。这里给到 24 轮，仍受工具次数与总时长约束。
+   */
+  desktop: {
+    ...BASE,
+    profile: 'desktop',
+    maxRounds: 24,
+    maxSteps: 32,
+    maxToolCalls: 48,
+    maxDurationMs: 300_000,
+    maxTokens: 500_000,
+    firstTokenMs: 60_000,
+    noProgressMs: 120_000,
+    sources: ['system:desktop'],
   },
   agent: {
     ...BASE,

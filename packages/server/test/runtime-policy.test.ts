@@ -2,6 +2,20 @@ import { describe, expect, it } from 'vitest'
 import { resolveRuntimePolicy } from '../src/runtime-policy.js'
 
 describe('RuntimePolicy', () => {
+  it('操作本机电脑拿到 24 轮，不会被 chat 的 4 轮在第三下按键就截断', () => {
+    const policy = resolveRuntimePolicy({ profile: 'desktop' })
+    expect(policy.maxRounds).toBe(24)
+    expect(policy.maxToolCalls).toBe(48)
+    expect(policy.maxDurationMs).toBe(300_000)
+    // 仍然受 chat 层的工具次数与时长配置收紧：桌面回合不能变成无限循环。
+    const tightened = resolveRuntimePolicy({
+      profile: 'desktop',
+      explicit: { maxToolCalls: 12, maxDurationMs: 60_000 },
+    })
+    expect(tightened.maxToolCalls).toBe(12)
+    expect(tightened.maxDurationMs).toBe(60_000)
+  })
+
   it('普通问答保持 4 轮、48 次工具和 400K token 的保守预算', () => {
     const policy = resolveRuntimePolicy({ profile: 'chat' })
     expect(policy.maxRounds).toBe(4)

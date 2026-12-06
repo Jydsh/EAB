@@ -17,6 +17,7 @@ import { safeJoin, isWithinRoot } from '@eab/workspace'
 import { parseTabularText } from '../delimited.js'
 import { buildXlsxFromTabular } from '../xlsx-create.js'
 import type { ServerDeps } from '../deps.js'
+import { observeDesktopScreenshot, renderUiSnapshotText, type UiSnapshotPayload } from '../desktop-observe.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor, type RequestActor } from '../session.js'
 import { hashPassword } from '../password.js'
@@ -735,7 +736,7 @@ export const TOOLS: readonly ToolDef[] = [
     id: 'computer',
     name: '电脑接管',
     description:
-      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用，且用户必须在设置 → 客户端开启“电脑接管”。优先走控件路径（AX-first）：action=axSnapshot 先取目标窗口的控件快照（每个元素带 ref（e1、e2…）、控件类型、名称、automationId、可用 patterns、当前状态和屏幕坐标），再用 axInvoke（按钮/菜单项）、axSetValue（输入框写值）、axToggle（勾选）、axSelect（下拉选项）、axFocus（聚焦）按 ref 操作；控件没有任何可用模式时这几个动作会自动退回点击它的中心（返回 via=coords、fallback=true）。ref 跨调用有效，失效时重新 axSnapshot。只有 UIA 覆盖不到（自绘、游戏、网页画布）才用 action=screenshot 看画面 + click 坐标兜底。action=status 检查授权并返回显示器、光标、前台窗口和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter）；action=clipboardRead / clipboardWrite 读写剪贴板；action=move 移动鼠标。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。',
+      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用，且用户必须在设置 → 客户端开启“电脑接管”。优先走控件路径（AX-first）：action=axSnapshot 先取目标窗口的控件快照（每个元素带 ref（e1、e2…）、控件类型、名称、automationId、可用 patterns、当前状态和屏幕坐标），再用 axInvoke（按钮/菜单项）、axSetValue（输入框写值）、axToggle（勾选）、axSelect（下拉选项）、axFocus（聚焦）按 ref 操作；控件没有任何可用模式时这几个动作会自动退回点击它的中心（返回 via=coords、fallback=true）。ref 跨调用有效，失效时重新 axSnapshot。只有 UIA 覆盖不到（自绘、游戏、网页画布）才用 action=screenshot 看画面 + click 坐标兜底。action=status 检查授权并返回显示器、光标、前台窗口和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击（传 ref 或坐标都行：坐标会先按 UIA 命中控件原地触发，不移动鼠标不激活窗口，返回 via=ax；控件没有可调用模式才用真实鼠标，返回 via=input）；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文，默认按字符直发、不占用剪贴板：给了 ref 就直接写控件 value，不给 ref 就写前台焦点控件，写不进去才聚焦目标窗口用键盘输入并返回 focused=true）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter，快捷键必须落在前台，目标窗口不在前台时会被提上来并返回 focused=true）；action=clipboardRead / clipboardWrite 读写剪贴板；action=move 移动鼠标。action=observe 看一眼当前屏幕，返回一段你看得懂的文字：有视觉模型时给「界面 / 前台窗口 / 可交互元素带坐标 / 建议」，没有视觉模型时自动退回 UIA 元素树给「可交互元素 ref + 名称 + 中心坐标」，两种情况都一定有结果，不要在失败后反复重试。拿不准界面上有什么、或者刚打开一个陌生窗口时，先用 observe 再动手。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。用户在输入框上方状态条点了「暂停」时，任何动作都会失败并返回错误信息里的「用户暂停了电脑接管」；这时不要重试，停下来问用户要不要继续（用户点「继续」后同一件事可以接着做）。',
     scope: SC.AGENT_TOOL_INVOKE,
     dangerous: false,
     concurrency: 'write',
@@ -747,7 +748,7 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       action: {
         type: 'string',
-        description: '推荐先 axSnapshot 再按 ref 操作：axSnapshot / axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick；坐标兜底：status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move',
+        description: '推荐先 axSnapshot 再按 ref 操作：axSnapshot / axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick；看一眼屏幕：observe（截图转文字）；坐标兜底：status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move',
         required: true,
       },
       ref: { type: 'string', description: 'axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick 要操作的元素编号（axSnapshot 返回的 ref，如 e3）；ref 失效时重新 axSnapshot' },
@@ -774,8 +775,11 @@ export const TOOLS: readonly ToolDef[] = [
       enter: { type: 'boolean', description: 'action=type 输入后是否按回车，默认 false' },
       delta: { type: 'number', description: 'action=scroll 滚轮格数，正数向上、负数向下，默认 3' },
       displayId: { type: 'number', description: 'action=screenshot/observe 要截取的显示器 id，来自 status 的 displays；省略截主屏' },
-      maxDimension: { type: 'number', description: 'action=screenshot 截图最长边像素，默认 2560，范围 960–3840' },
+      maxDimension: { type: 'number', description: 'action=screenshot/observe 截图最长边像素，默认 screenshot 2560、observe 1600，范围 960–3840' },
       observe: { type: 'boolean', description: '任意动作执行后是否自动截屏确认结果；返回 screenshot 文件，默认 false' },
+      mode: { type: 'string', description: 'action=type 写入方式：append（默认，追加到控件现有内容后）/ replace（整段替换）' },
+      inputMethod: { type: 'string', description: 'action=type 输入通道：unicode（默认，按字符直发，不碰剪贴板）/ clipboard（写剪贴板再粘贴，个别禁用直发的输入框才用）' },
+      noFocus: { type: 'boolean', description: '默认 true：click/type 优先走 UI 自动化（不移动鼠标、不激活窗口），只有控件没有可用模式时才退回真实输入并返回 via=input；传 false 强制真实输入' },
     },
   },
 
@@ -3487,6 +3491,8 @@ export async function executeTool(
         'click', 'drag', 'scroll', 'type', 'key', 'clipboardRead', 'clipboardWrite', 'move',
         // D11 AX-first：先 axSnapshot 拿元素编号，再按 ref 走控件动作，坐标只兜底
         'axSnapshot', 'axInvoke', 'axClick', 'axSetValue', 'axFocus', 'axToggle', 'axSelect',
+        // observe = 截一张图交给视觉模型转成文字，主模型不看图也知道界面上有什么
+        'observe',
       ])
       if (!allowed.has(action)) throw new EabError(EC.VALIDATION, `不支持的电脑接管操作：${action}`)
       if (action === 'launch' && !String(args.target ?? '').trim()) {
@@ -3516,8 +3522,10 @@ export async function executeTool(
         const parsed = Number(value)
         return Number.isFinite(parsed) ? parsed : undefined
       }
+      // observe 在桌面端没有同名动作：翻译成「截图」并强制补一张图，回来再交给视觉模型。
+      const bridgeAction = action === 'observe' ? 'screenshot' : action
       const payloadArgs: Record<string, unknown> = {
-        action,
+        action: bridgeAction,
         sessionId: context.sessionId ? String(context.sessionId) : '',
         x: numeric(args.x),
         y: numeric(args.y),
@@ -3543,8 +3551,11 @@ export async function executeTool(
         maxElements: numeric(args.maxElements),
         depth: numeric(args.depth),
         displayId: numeric(args.displayId),
-        maxDimension: numeric(args.maxDimension),
-        observe: args.observe === true,
+        mode: args.mode === undefined ? undefined : String(args.mode).slice(0, 20),
+        inputMethod: args.inputMethod === undefined ? undefined : String(args.inputMethod).slice(0, 20),
+        noFocus: args.noFocus === undefined ? undefined : args.noFocus === true,
+        maxDimension: numeric(args.maxDimension) ?? (action === 'observe' ? 1600 : undefined),
+        observe: args.observe === true || action === 'observe',
       }
       const raw = await deps.desktopBridge!.computerCall<Record<string, unknown>>(
         actor.subject.companyId,
@@ -3555,8 +3566,10 @@ export async function executeTool(
       )
       const payload = { ...raw }
       let screenshot: { fileId: string; name: string; relPath: string; size: number; mime: string } | null = null
+      let screenshotBuffer: Buffer | null = null
       if (typeof payload.screenshotBase64 === 'string' && payload.screenshotBase64) {
         const buffer = Buffer.from(payload.screenshotBase64, 'base64')
+        screenshotBuffer = buffer
         const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
         const saved = saveUserWorkspaceFile(deps, actor, {
           relPath: `电脑截图-${stamp}.png`,
@@ -3573,9 +3586,58 @@ export async function executeTool(
         }
       }
       delete payload.screenshotBase64
+      // observe：把这张图换成文字再交给主模型。主模型看不到图，坐标要能直接用于 click。
+      let observation: Record<string, unknown> | null = null
+      if (action === 'observe') {
+        const visual: Record<string, unknown> = !screenshotBuffer
+          ? { unavailable: '桌面端没有返回截图；请确认电脑接管已开启后重试，或改用 axSnapshot。' }
+          : { ...(await observeDesktopScreenshot(
+            deps.db,
+            deps.config.dbPath,
+            actor.subject.companyId,
+            screenshotBuffer,
+            {
+              width: Number(payload.screenshotWidth) || 0,
+              height: Number(payload.screenshotHeight) || 0,
+              userId: actor.person.id,
+            },
+          )) }
+        observation = visual
+        // 没有能看图的模型时退回 UIA：辅助功能树不依赖模型能力，是当前唯一稳的「看清楚界面」通道。
+        if (typeof visual.unavailable === 'string') {
+          try {
+            const snapshot = await deps.desktopBridge!.computerCall<Record<string, unknown>>(
+              actor.subject.companyId,
+              actor.person.id,
+              desktopDeviceId,
+              {
+                action: 'axSnapshot',
+                sessionId: context.sessionId ? String(context.sessionId) : '',
+                maxElements: 160,
+                depth: 12,
+              },
+              35_000,
+            )
+            const rendered = renderUiSnapshotText(snapshot as UiSnapshotPayload)
+            observation = {
+              source: 'uia',
+              text: rendered.text,
+              title: String(snapshot.title || ''),
+              count: Number(snapshot.count) || 0,
+              note: '这次没有能看图的模型，用系统控件树（UIA）描述界面：ref 可直接给 axInvoke / axSetValue / axFocus，坐标是元素中心点可给 click。',
+            }
+          } catch (err) {
+            observation = {
+              ...visual,
+              uiaError: String((err as Error)?.message || err).slice(0, 200),
+            }
+          }
+        }
+      }
       result = {
         ...payload,
         screenshot,
+        ...(observation ? { observation } : {}),
         surface: 'desktop',
         deviceId: desktopDeviceId,
       }
