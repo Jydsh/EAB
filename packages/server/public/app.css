@@ -3359,6 +3359,12 @@ table.data tr.clickable { cursor: pointer; }
 .callback-row code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .channel-config-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 .channel-test { font-size: 11px; flex-basis: 100%; }
+    .wecom-check { margin-top: 6px; padding: 10px 12px; border: 1px solid #cfe6e1; border-radius: 8px; background: #f7fbfa; font-size: 11.5px; line-height: 1.6; color: var(--ink-2); }
+    .wecom-check.is-bad { border-color: #f0d9a8; background: #fffaf0; }
+    .wecom-check-title { font-weight: 600; margin-bottom: 4px; }
+    .wecom-check ul { margin: 4px 0 0 16px; padding: 0; }
+    .wecom-check li + li { margin-top: 4px; }
+    .wecom-check li b { font-weight: 600; color: #8a5a12; }
 .ok-text { color: var(--ok); }
 .bad-text { color: var(--deny); }
 .channel-binding-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }

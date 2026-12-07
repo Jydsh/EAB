@@ -22291,13 +22291,18 @@ function channelConfigCard(item, options = {}) {
       </div>`
     : ''
   // 企业微信同样只在缺配置时给指引；凭证齐全后只保留状态和基础字段。
-  const wecomReady = Boolean(item.provider === 'wecom' && item.appSecretConfigured && (item.appId || item.corpId))
+  // 企微回调必须验签 + AES 解密，少 EncodingAESKey 就收不到任何消息，
+  // 所以“配好了”的判据必须包含它。
+  const wecomReady = Boolean(
+    item.provider === 'wecom' && item.corpId && item.appSecretConfigured && item.encodingAesKeyConfigured,
+  )
   const wecomGuide = item.provider === 'wecom' && !wecomReady
     ? `<div class="inline-note" style="margin-top:8px">
         <strong>企业微信接入检查</strong>
         <ul style="margin:6px 0 0 18px;padding:0">
-          <li>填写企业 CorpId 与应用 Secret；启用机器人消息时还需要 AgentId。</li>
-          <li>保存后点「测试连接」；要同步通讯录时，再补通讯录 Secret。</li>
+          <li>必填：企业 CorpId、自建应用 AgentId 与 Secret、EncodingAESKey（43 位）。</li>
+          <li>保存后点「测试连接」，会逐项告诉你哪一环还没通。</li>
+          <li>要同步通讯录时，再补通讯录 Secret。</li>
         </ul>
       </div>`
     : ''
@@ -22311,12 +22316,20 @@ function channelConfigCard(item, options = {}) {
     item.webhookUrl
       ? `<span class="pill ok">Webhook</span>`
       : `<span class="pill">Webhook 未配置</span>`,
+    item.provider === 'wecom'
+      ? `<span class="pill ${item.encodingAesKeyConfigured ? 'ok' : 'warn'}">${
+          item.encodingAesKeyConfigured ? 'AESKey 已保存' : 'AESKey 未配置'
+        }</span>`
+      : '',
     streamBadge,
   ].join('')
+  // 企微回调 URL 不带 EAB 的 token（靠 msg_signature 验签），所以只显示地址。
   const callback = item.callbackToken
-    ? `<div class="callback-row"><span>回调地址</span><code>${esc(item.callbackPath)}?token=${esc(
-        item.callbackToken.slice(0, 8),
-      )}…</code><button class="link-btn" type="button" data-copy-callback="${esc(item.provider)}">复制完整地址</button></div>`
+    ? item.provider === 'wecom'
+      ? `<div class="callback-row"><span>回调地址</span><code>${esc(item.callbackUrl)}</code><button class="link-btn" type="button" data-copy-callback="${esc(item.provider)}">复制地址</button></div>`
+      : `<div class="callback-row"><span>回调地址</span><code>${esc(item.callbackPath)}?token=${esc(
+          item.callbackToken.slice(0, 8),
+        )}…</code><button class="link-btn" type="button" data-copy-callback="${esc(item.provider)}">复制完整地址</button></div>`
     : ''
   return `<div class="channel-config${bound ? ' is-bound' : ''}${secondary ? ' is-secondary' : ''}">
     <div class="channel-config-head">
@@ -22604,14 +22617,32 @@ function renderSync(channels, data, bindings) {
   }
   for (const button of view.querySelectorAll('[data-test-channel]')) {
     button.addEventListener('click', async () => {
-      const box = view.querySelector(`#ch-test-${button.dataset.testChannel}`)
+      const provider = button.dataset.testChannel
+      const box = view.querySelector(`#ch-test-${provider}`)
       button.disabled = true
       if (box) box.textContent = '发送中…'
       try {
-        const result = await apiPost(`/api/console/channels/${button.dataset.testChannel}/test`, {
+        const result = await apiPost(`/api/console/channels/${provider}/test`, {
           text: `EAB 渠道测试 · ${new Date().toLocaleString('zh-CN')}`,
         })
-        if (box) box.innerHTML = `<span class="${result.ok ? 'ok-text' : 'bad-text'}">${esc(result.message)}</span>`
+        if (!box) return
+        // 企微自检：通过只留一行结论；有问题才逐条铺开“哪一环错了、该怎么改”。
+        const check = result.check
+        if (check?.items?.length) {
+          const failed = check.items.filter((item) => !item.ok)
+          box.innerHTML = check.ok
+            ? `<div class="wecom-check"><div class="wecom-check-title">✓ ${esc(check.message)}${
+                check.boundMembers ? `，已绑定 ${check.boundMembers} 人` : ''
+              }</div></div>`
+            : `<div class="wecom-check is-bad">
+                <div class="wecom-check-title">企业微信自检未通过 · ${failed.length} 项待处理</div>
+                <ul>${failed
+                  .map((item) => `<li><b>${esc(item.label)}</b>：${esc(item.detail)}</li>`)
+                  .join('')}</ul>
+              </div>`
+          return
+        }
+        box.innerHTML = `<span class="${result.ok ? 'ok-text' : 'bad-text'}">${esc(result.message)}</span>`
       } catch (err) {
         if (box) box.innerHTML = `<span class="bad-text">${esc(err.message)}</span>`
       } finally {
@@ -22623,7 +22654,10 @@ function renderSync(channels, data, bindings) {
     button.addEventListener('click', async () => {
       const item = list.find((entry) => entry.provider === button.dataset.copyCallback)
       if (!item) return
-      const url = `${location.origin}${item.callbackPath}?token=${item.callbackToken}`
+      const url =
+        item.provider === 'wecom'
+          ? item.callbackUrl
+          : `${location.origin}${item.callbackPath}?token=${item.callbackToken}`
       try {
         await navigator.clipboard.writeText(url)
         button.textContent = '已复制'

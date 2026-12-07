@@ -5316,6 +5316,10 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       members: number
       dingtalk_members: number
     }
+    // 回调挂在对话端口上（控制台开在管理端口），地址只能服务端拼。
+    const callbackBase = (
+      process.env.EAB_PUBLIC_URL?.trim() || `http://${req.hostname}:${deps.config.port}`
+    ).replace(/\/+$/, '')
     const organization = {
       departments: Number(org.departments),
       channelDepartments: Number(org.channel_departments),
@@ -5351,6 +5355,9 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         intervalMs: resolveOrgSyncIntervalMs(),
       },
       organization,
+      // 控制台开在管理端口（默认 8788），回调却挂在对话端口（默认 8787），
+      // 所以回调地址必须由服务端拼，不能用前端 location.origin。
+      callbackBase,
       channels: ['feishu', 'dingtalk', 'wecom'].map((provider) => {
         const row = byProvider.get(provider)
         return {
@@ -5368,6 +5375,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
           tenantId: row?.tenant_id ?? '',
           bound: Boolean(row?.tenant_id),
           callbackPath: `/api/channel/webhooks/${provider}`,
+          callbackUrl: `${callbackBase}/api/channel/webhooks/${provider}`,
           callbackToken: row?.callback_token ?? '',
           // 企微回调是加密模式，这条只回“配没配”，不回密钥本身。
           encodingAesKeyConfigured: secretConfigured(deps.config.dbPath, row?.encoding_aes_key_ref),
@@ -5594,7 +5602,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     return { tested: false, ok: false, message: '该渠道暂不支持凭证测试' }
   }
 
-  app.post<{ Params: { provider: string }; Body: { text?: string } }>(
+  app.post<{ Params: { provider: string }; Body: { text?: string; publicUrl?: string } }>(
     '/api/console/channels/:provider/test',
     async (req) => {
       requireConsole(req, deps)
@@ -5618,6 +5626,32 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         | undefined
 
       const appSecret = resolveSecret(deps.config.dbPath, row?.secret_ref)
+
+      /**
+       * 企微只发 access_token 探针太弱：_Secret、AgentId、EncodingAESKey、Token、
+       * 公网地址、成员绑定任何一项错，员工发消息都表现为“没反应”。
+       * 所以 wecom 的「测试连接」直接跑整套自检，逐项告诉管理员错在哪。
+       */
+      if (provider === 'wecom') {
+        const { checkWeComSetup } = await import('../wecom-check.js')
+        // 控制台在管理端口，回调在对话端口：前端给不出正确的公网地址，
+        // 只认显式传参（脚本/探针）或 EAB_PUBLIC_URL，否则按本机对话端口兜底。
+        const publicUrl =
+          String(req.body?.publicUrl ?? '').trim() ||
+          process.env.EAB_PUBLIC_URL?.trim() ||
+          `http://${req.hostname}:${deps.config.port}`
+        const check = await checkWeComSetup(deps, { publicUrl, force: true })
+        return ok({
+          ok: check.ok,
+          tested: true,
+          status: null,
+          message: check.message,
+          response: null,
+          credential: { tested: true, ok: check.ok, message: check.message },
+          check,
+        })
+      }
+
       const credential = await testChannelCredentials(provider, row?.app_id ?? null, appSecret, row?.corp_id ?? null)
       const text = String(req.body?.text ?? '').trim() || `EAB 渠道连通性测试 · ${new Date().toLocaleString('zh-CN')}`
 
