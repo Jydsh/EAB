@@ -152,6 +152,49 @@ describe('任务碰过的文件清单', () => {
     expect(result.truncated).toBe(true)
   })
 
+  it('同一文件读多次只占一行，次数累计、最后一个工具是最新的', async () => {
+    const task = await ensureWorkTask(ctx.store, {
+      companyId: 'c1',
+      userId: 'u1',
+      sessionId: 's1',
+      title: '反复读',
+      goal: '读同一份日志',
+      environment: 'local',
+      permissionMode: 'smart',
+    })
+    addStep(ctx, 1, 'fs.read', { path: 'C:\\日志\\app.log' }, task.createdAt + 10)
+    addStep(ctx, 2, 'fs.read', { path: 'C:\\日志\\app.log' }, task.createdAt + 20)
+    addStep(ctx, 3, 'fs.stat', { path: 'C:\\日志\\app.log' }, task.createdAt + 30)
+
+    const result = await listWorkTaskFiles(ctx.store, task.id)
+    expect(result.files).toHaveLength(1)
+    expect(result.files[0].reads).toBe(3)
+    expect(result.files[0].lastToolId).toBe('fs.stat')
+    expect(result.files[0].access).toBe('read')
+    expect(result.files[0].opId).toBeNull()
+  })
+
+  it('空任务回空清单，limit 传 0 也不会冒出 0 条以外的怪值', async () => {
+    const task = await ensureWorkTask(ctx.store, {
+      companyId: 'c1',
+      userId: 'u1',
+      sessionId: 's1',
+      title: '还没动手',
+      goal: '先聊聊',
+      environment: 'local',
+      permissionMode: 'smart',
+    })
+    const empty = await listWorkTaskFiles(ctx.store, task.id)
+    expect(empty.files).toEqual([])
+    expect(empty.total).toBe(0)
+    expect(empty.truncated).toBe(false)
+
+    addStep(ctx, 1, 'fs.read', { path: 'C:\\资料\\a.txt' }, task.createdAt + 10)
+    const clamped = await listWorkTaskFiles(ctx.store, task.id, { limit: 0 })
+    expect(clamped.files).toHaveLength(1)
+    expect(clamped.truncated).toBe(false)
+  })
+
   it('不在本会话运行里的步骤、以及没有 path 的调用都不进清单', async () => {
     const task = await ensureWorkTask(ctx.store, {
       companyId: 'c1',
