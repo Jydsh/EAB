@@ -5225,6 +5225,14 @@ function approvalCardMarkup(request) {
     </div>`
 }
 
+/** 允许后的收口文案：计划类共用一张批文，要说明后续步骤不再逐条问。 */
+function approvalAllowedText(toolId) {
+  const id = String(toolId || '')
+  if (id === 'plan.write' || id === 'plan.step') return '计划已确认，本轮后续步骤更新不再单独询问。'
+  if (id === 'workspace.delete') return '已允许，本轮内同类删除将自动放行。'
+  return '已允许，命令在后台执行。'
+}
+
 /** 历史气泡没有实时 turn 对象时，把审批卡直接画进它的 approval-slot。 */
 function renderApprovalCard(slot, request) {
   const id = String(request?.id || '')
@@ -5254,11 +5262,13 @@ function renderApprovalCard(slot, request) {
         })
         card.classList.add('is-decided')
         if (decision === 'approved' && data?.orphaned) {
+          card.querySelector('.approval-actions')?.setAttribute('hidden', '')
           stateLine.textContent = '审批已记录，但原回合已经中断，这次操作没有执行。请重新发送这条操作。'
           return
         }
+        if (decision === 'rejected') card.querySelector('.approval-actions')?.setAttribute('hidden', '')
         stateLine.textContent = decision === 'approved'
-          ? '已允许，命令在后台执行。'
+          ? approvalAllowedText(request.toolId)
           : '已拒绝，这条命令不会执行。'
       } catch (error) {
         stateLine.textContent = error?.message || '审批处理失败'
@@ -39316,10 +39326,9 @@ function createAiTurn(options = {}) {
               }),
             })
             card.classList.add('is-decided')
+            card.querySelector('.approval-actions')?.setAttribute('hidden', '')
             stateLine.textContent = decision === 'approved'
-              ? (String(request.toolId || '') === 'workspace.delete'
-                ? '已允许，本轮内同类删除将自动放行。'
-                : '已允许，命令在后台执行。')
+              ? approvalAllowedText(request.toolId)
               : '已拒绝，这条命令不会执行。'
           } catch (error) {
             stateLine.textContent = error?.message || '审批处理失败'

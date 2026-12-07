@@ -69,6 +69,11 @@ const APPROVAL_POLL_MS = 300
  * 终端命令不在此列——一条危险命令被批准，不代表下一条也该放行。
  */
 const BATCH_APPROVAL_TOOLS = new Set(['workspace.delete'])
+/**
+ * 计划类写入同属一个批文：`plan.write` 被批准后，本轮后续 `plan.step` 不再逐条问。
+ * 一次任务里计划与步骤更新会连着来三四次，逐条弹卡没有新的知情价值。
+ */
+const PLAN_APPROVAL_TOOLS = new Set(['plan.write', 'plan.step'])
 const BATCH_APPROVAL_WINDOW_MS = 10 * 60_000
 
 export interface ToolRiskInput {
@@ -373,20 +378,22 @@ function findApproval(
 function findApprovalInTurn(
   db: Db,
   subject: ToolApprovalSubject,
-  action: string,
+  action: string | readonly string[],
   runId: string,
   now: number,
 ): string | undefined {
+  const actions = Array.isArray(action) ? [...action] : [action as string]
+  if (!actions.length) return undefined
   const row = db.prepare(
     `SELECT id FROM approvals
-      WHERE company_id = ? AND requester_user_id = ? AND action = ?
+      WHERE company_id = ? AND requester_user_id = ? AND action IN (${actions.map(() => '?').join(', ')})
         AND status = 'approved' AND used_at IS NOT NULL AND used_at > ?
         AND payload_json LIKE ?
       ORDER BY used_at DESC LIMIT 1`,
   ).get(
     subject.companyId,
     subject.userId,
-    action,
+    ...actions,
     now - BATCH_APPROVAL_WINDOW_MS,
     `%"runId":"${runId}"%`,
   ) as { id: string } | undefined
@@ -611,6 +618,23 @@ export async function ensureToolApproval(
     if (covered) {
       audit(db, subject, 'tool.approval.batch_allowed', 'allow', {
         toolId: tool.id, risk, approvalId: covered, runId: options.runId,
+      }, options.traceId, options.channel)
+      return
+    }
+  }
+
+  // 计划与步骤更新共用一张批文：本轮计划已确认过，后面的步骤进度不再逐条弹卡。
+  if (PLAN_APPROVAL_TOOLS.has(tool.id) && options.runId) {
+    const covered = findApprovalInTurn(
+      db,
+      subject,
+      [...PLAN_APPROVAL_TOOLS].map((id) => approvalAction(id)),
+      options.runId,
+      now,
+    )
+    if (covered) {
+      audit(db, subject, 'tool.approval.batch_allowed', 'allow', {
+        toolId: tool.id, risk, approvalId: covered, runId: options.runId, scope: 'plan',
       }, options.traceId, options.channel)
       return
     }

@@ -350,6 +350,43 @@ describe('工具审批门禁', () => {
     expect(nextTurn.code).toBe(EC.APPROVAL_REQUIRED)
   })
 
+  it('同一轮计划批一次就够：plan.write 批准后，plan.step 不再逐条弹卡', async () => {
+    const db = testDb()
+    const planWrite = { id: 'plan.write', name: '写任务计划', risk: 'write' } as const
+    const planStep = { id: 'plan.step', name: '更新计划步骤', risk: 'write' } as const
+    const runId = 'run_plan_group_1'
+
+    const first = await ensureToolApproval(db, subject, planWrite, { title: '新建文件', steps: 2 }, {
+      mode: 'defer',
+      terminalApprovalMode: 'always',
+      runId,
+    }).catch((error) => error)
+    expect(first.code).toBe(EC.APPROVAL_REQUIRED)
+
+    db.prepare("UPDATE approvals SET status = 'approved', decided_by = 'u1', decided_at = ? WHERE id = ?")
+      .run(Date.now(), first.details.approvalId)
+    const claimed = claimApprovedToolApproval(
+      db, subject, 'plan.write', toolArgsDigest({ title: '新建文件', steps: 2 }), first.details.approvalId,
+    )
+    expect(claimed).toBe(true)
+
+    // 同轮步骤更新沿用这张批文
+    const step = await ensureToolApproval(db, subject, planStep, { status: 'running', seq: 1 }, {
+      mode: 'defer',
+      terminalApprovalMode: 'always',
+      runId,
+    }).catch((error) => error)
+    expect(step).toBeUndefined()
+
+    // 下一轮重新要审批
+    const nextTurn = await ensureToolApproval(db, subject, planStep, { status: 'running', seq: 1 }, {
+      mode: 'defer',
+      terminalApprovalMode: 'always',
+      runId: 'run_plan_group_2',
+    }).catch((error) => error)
+    expect(nextTurn.code).toBe(EC.APPROVAL_REQUIRED)
+  })
+
   it('批量放行不外溢到终端：批准过一次删除，危险命令仍然要审批', async () => {
     const db = testDb()
     const runId = 'run_batch_scope'
