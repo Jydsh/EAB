@@ -590,6 +590,50 @@ export async function readMachineTextFile(
   return data
 }
 
+/** 机器级：打包。输出路径必须在固定磁盘内，且不能放进被打包的目录。 */
+export async function archiveMachinePathEntry(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  from: string,
+  to: string,
+  options: { overwrite?: boolean; opId?: string } = {},
+): Promise<{ path: string; name: string; format: string; size: number; undoId?: string; undoable: boolean }> {
+  const device = assertMachineDevice(deviceId)
+  return bridge(deps).call(
+    companyId,
+    userId,
+    device,
+    'fsArchive',
+    '',
+    { from, to, overwrite: options.overwrite === true, opId: options.opId },
+    180_000,
+  )
+}
+
+/** 机器级：解压。条目路径逃逸由桌面端逐条校验，服务端不二次解释压缩包。 */
+export async function unpackMachineArchive(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  from: string,
+  to: string | undefined,
+  options: { opId?: string } = {},
+): Promise<{ path: string; archive: string; files: number; entries: number; undoId?: string; undoable: boolean }> {
+  const device = assertMachineDevice(deviceId)
+  return bridge(deps).call(
+    companyId,
+    userId,
+    device,
+    'fsUnpack',
+    '',
+    { from, to, opId: options.opId },
+    180_000,
+  )
+}
+
 /**
  * 机器级（项目外）绝对路径的读写。
  *

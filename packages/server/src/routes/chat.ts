@@ -3703,6 +3703,28 @@ export function summarizeFsBrowseToolResult(functionName: string, value: unknown
     if (record.truncated === true) parts.push('还有后续，可接着读')
     return parts.join('｜')
   }
+  if (functionName === 'fs_archive' || functionName === 'fs.archive') {
+    const path = String(record.path ?? '').trim()
+    if (!path) return null
+    const size = Math.max(0, Number(record.size) || 0)
+    const source = String(record.source ?? '').trim()
+    const total = Math.max(0, Number(record.totalBytes) || 0)
+    const ratio = total > 0 && size > 0 ? Math.round((size / total) * 100) : 0
+    const parts = [`打包 ${source || path}`, `→ ${path}`, `${size.toLocaleString('en-US')} B`]
+    if (ratio > 0) parts.push(`${ratio}%`)
+    if (record.undoable === false) parts.push('未留撤回记录')
+    return parts.join('｜')
+  }
+  if (functionName === 'fs_unpack' || functionName === 'fs.unpack') {
+    const path = String(record.path ?? '').trim()
+    if (!path) return null
+    const files = Math.max(0, Number(record.files) || 0)
+    const entries = Math.max(0, Number(record.entries) || 0)
+    const parts = [`解压 ${path}`, `${files} 个文件`]
+    if (entries > files) parts.push(`共 ${entries} 个条目`)
+    if (record.undoable === false) parts.push('条目过多，未留撤回记录')
+    return parts.join('｜')
+  }
   return null
 }
 

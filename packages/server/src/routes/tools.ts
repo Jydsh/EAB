@@ -148,6 +148,7 @@ import {
 } from '../local-project.js'
 import {
   applyMachineBatch,
+  archiveMachinePathEntry,
   deleteProjectEntry,
   editProjectText,
   listMachineDirEntries,
@@ -162,6 +163,7 @@ import {
   statProjectEntry,
   trashMachineEntry,
   undoDesktopChange,
+  unpackMachineArchive,
   writeMachineBinary,
   writeProjectBinary,
   writeProjectText,
@@ -1685,6 +1687,35 @@ export const TOOLS: readonly ToolDef[] = [
     },
   },
   {
+    id: 'fs.archive',
+    name: '把本机文件打包成压缩包',
+    description:
+      '把一个文件或整个文件夹压成一个压缩包，支持 .zip / .tar / .tar.gz（.tgz）。from 传本机绝对路径（项目外）或当前本地项目内的相对路径，to 传压缩包绝对路径（扩展名决定格式）；目标已存在默认不覆盖，覆盖请传 overwrite=true。压缩包不能放进被打包的文件夹里。生成的文件可撤回。7z / rar 不支持，请用 .zip。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    risk: 'write',
+    concurrency: 'write',
+    input: {
+      from: { type: 'string', description: '要打包的文件或文件夹（本机绝对路径，或本地项目内相对路径）', required: true },
+      to: { type: 'string', description: '压缩包路径，扩展名决定格式：.zip / .tar / .tar.gz', required: true },
+      overwrite: { type: 'boolean', description: '可选：目标已存在时是否覆盖，默认 false' },
+    },
+  },
+  {
+    id: 'fs.unpack',
+    name: '解压本机压缩包',
+    description:
+      '把 .zip / .tar / .tar.gz 解到指定文件夹（不传 to 就解到与压缩包同名的文件夹，已存在则合并）。解压前会先逐条校验包内路径，出现绝对路径、盘符或 .. 逃逸就整包拒绝，不会写到目标目录外。解出来的文件可撤回（`fs.undo` 删掉本次新增、原有文件按备份还原）；条目超过 2000 个时不留快照并如实说明。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    risk: 'write',
+    concurrency: 'write',
+    input: {
+      from: { type: 'string', description: '压缩包路径（.zip / .tar / .tar.gz）', required: true },
+      to: { type: 'string', description: '可选：解压到哪个文件夹；不传就解到压缩包同名的文件夹' },
+    },
+  },
+  {
     id: 'fs.undo',
     name: '撤回一次文件改动',
     description:
@@ -2647,6 +2678,8 @@ const TOOL_SEARCH_ALIASES: Record<string, string> = {
   'fs.search': '搜索本机文件 找文件 文件名搜索 找一下这个文件 在电脑里找 search file find locate',
   'fs.stat': '文件大小 修改时间 占用 文件状态 被占用 有没有被打开 stat size mtime locked',
   'fs.batch': '批量整理 批量移动 批量改名 批量删除 一次改多个 batch bulk organize',
+  'fs.archive': '打包 压缩 压缩包 打zip 打包成zip 打包文件夹 zip tar 归档 archive compress pack',
+  'fs.unpack': '解压 解压缩 解开压缩包 解到 提取压缩包 unzip extract untar expand',
   'admin.password.reset': '重置密码 改密码 成员密码 password reset',
 }
 
@@ -4377,6 +4410,78 @@ export async function executeTool(
         )),
         wrote: false,
       }
+      break
+    }
+    case 'fs.archive': {
+      const from = String(args.from ?? '').trim()
+      const to = String(args.to ?? '').trim()
+      if (!from || !to) throw new EabError(EC.VALIDATION, 'fs.archive 需要 from 和 to')
+      if (!looksLikeAbsolutePath(to)) {
+        throw new EabError(EC.VALIDATION, '压缩包必须落在本机绝对路径', {
+          hint: '输出路径请写绝对路径，例如 D:\\下载\\资料.zip。',
+        })
+      }
+      if (!/\.(zip|tar|tgz|tar\.gz)$/i.test(to)) {
+        throw new EabError(EC.VALIDATION, '只支持 .zip / .tar / .tar.gz', {
+          hint: '需要 7z、rar 请先用 7-Zip 转换；EAB 不假装支持这些格式。',
+        })
+      }
+      const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+      const sourcePath = looksLikeAbsolutePath(from)
+        ? from
+        : (() => {
+            if (space.kind !== 'local') {
+              throw new EabError(EC.VALIDATION, '相对路径只在本地项目里可用', {
+                hint: '云空间文件请传本机绝对路径，或切到本地项目。',
+              })
+            }
+            return join(localProjectForSpace(space).rootPath, from)
+          })()
+      result = await archiveMachinePathEntry(
+        deps,
+        actor.subject.companyId,
+        actor.person.id,
+        deviceId,
+        sourcePath,
+        to,
+        { overwrite: args.overwrite === true, opId: `op_${ulid()}` },
+      )
+      break
+    }
+    case 'fs.unpack': {
+      const from = String(args.from ?? '').trim()
+      if (!from) throw new EabError(EC.VALIDATION, 'fs.unpack 需要 from')
+      if (!looksLikeAbsolutePath(from)) {
+        throw new EabError(EC.VALIDATION, '解压需要压缩包的本机绝对路径', {
+          hint: '例如 D:\\下载\\资料.zip。',
+        })
+      }
+      const to = String(args.to ?? '').trim()
+      if (to && !looksLikeAbsolutePath(to)) {
+        throw new EabError(EC.VALIDATION, '解压目标必须是本机绝对路径', {
+          hint: '不传 to 时默认解到压缩包同名的文件夹。',
+        })
+      }
+      const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+      result = await unpackMachineArchive(
+        deps,
+        actor.subject.companyId,
+        actor.person.id,
+        deviceId,
+        from,
+        to || undefined,
+        { opId: `op_${ulid()}` },
+      )
       break
     }
     case 'fs.undo': {

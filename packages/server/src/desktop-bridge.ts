@@ -36,6 +36,9 @@ export type DesktopFileOp =
   /** 机器级浏览：列目录、读文本，只读不改，用来在动手前先看清现场。 */
   | 'fsList'
   | 'fsReadText'
+  /** 压缩与解压：走系统自带 tar，解压前逐条校验路径逃逸。 */
+  | 'fsArchive'
+  | 'fsUnpack'
   | 'fsMkdir'
   | 'fsCopy'
   | 'fsMove'
