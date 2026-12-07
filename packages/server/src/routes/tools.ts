@@ -146,6 +146,12 @@ import { analyzeWorkspaceFile } from '../workspace-analyze.js'
 import {
   type LocalProject,
 } from '../local-project.js'
+import { getWorkTask } from '../work-tasks.js'
+import {
+  getWorkTaskChangeByOp,
+  listWorkTaskChanges,
+  markWorkTaskChange,
+} from '../work-task-changes.js'
 import {
   applyMachineBatch,
   archiveMachinePathEntry,
@@ -1754,6 +1760,20 @@ export const TOOLS: readonly ToolDef[] = [
     },
   },
   {
+    id: 'task.rollback',
+    name: '撤回这个任务改过的文件',
+    description:
+      '按任务撤回桌面端文件改动。不传 opId 时，把这个任务里还没撤回的改动逐条撤回（一次工具调用一条），逐条返回成功或失败原因；传 opId 只撤那一条。只撤本机/本地项目文件，云空间文档请用 office.versions 恢复历史版本。桌面端没开、或快照已被清理时会如实报出来，不假装成功。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    risk: 'write',
+    concurrency: 'write',
+    input: {
+      opId: { type: 'string', description: '可选：只撤这一条（就是工具结果里的 undoId）' },
+      taskId: { type: 'string', description: '可选：默认撤当前会话绑定的任务' },
+    },
+  },
+  {
     id: 'plugin.dev',
     name: '自开发插件',
     description:
@@ -2680,6 +2700,7 @@ const TOOL_SEARCH_ALIASES: Record<string, string> = {
   'fs.batch': '批量整理 批量移动 批量改名 批量删除 一次改多个 batch bulk organize',
   'fs.archive': '打包 压缩 压缩包 打zip 打包成zip 打包文件夹 zip tar 归档 archive compress pack',
   'fs.unpack': '解压 解压缩 解开压缩包 解到 提取压缩包 unzip extract untar expand',
+  'task.rollback': '撤回任务改动 回滚任务 撤销本轮 恢复改过的文件 整批撤回 rollback revert task undo',
   'admin.password.reset': '重置密码 改密码 成员密码 password reset',
 }
 
@@ -3399,6 +3420,17 @@ function resolveTerminalApprovalMode(
     // 老库尚未跑迁移时按默认“按需确认”，不影响其它工具。
     return 'smart'
   }
+}
+
+/**
+ * 本地项目写入类工具统一回传撤回信息：桌面端按 opId 留了快照就能撤；
+ * 项目没绑电脑时是服务端直接落盘，没有快照，得如实说清楚。
+ */
+function projectUndoFields(project: LocalProject, undoId: string): Record<string, unknown> {
+  if (!project.deviceId) {
+    return { undoable: false, undoHint: '本地项目没有绑定电脑，这次改动没有留快照' }
+  }
+  return { undoId, undoable: true }
 }
 
 export async function executeTool(
@@ -4484,6 +4516,98 @@ export async function executeTool(
       )
       break
     }
+    case 'task.rollback': {
+      const store = relationalStoreFor(deps.db)
+      const taskId = String(args.taskId ?? context.workTaskId ?? '').trim()
+      if (!taskId) {
+        throw new EabError(EC.VALIDATION, '当前会话没有绑定任务，无法按任务撤回', {
+          hint: '可以直接传 opId 撤一条，或在工作任务会话里再试。',
+        })
+      }
+      const task = await getWorkTask(store, actor.subject.companyId, actor.person.id, taskId)
+      if (!task) throw new EabError(EC.NOT_FOUND, '工作任务不存在')
+      const opId = String(args.opId ?? '').trim()
+      let changes = []
+      if (opId) {
+        const one = await getWorkTaskChangeByOp(store, taskId, opId)
+        if (!one) throw new EabError(EC.NOT_FOUND, '这个任务里没有这条改动记录')
+        changes = [one]
+      } else {
+        changes = await listWorkTaskChanges(store, taskId, { status: 'active' })
+      }
+      if (!changes.length) {
+        // 已经撤过的要区分开：否则用户会以为系统没看见那批改动。
+        const undoneBefore = opId ? [] : await listWorkTaskChanges(store, taskId, { status: 'undone' })
+        result = {
+          taskId,
+          total: 0,
+          undone: 0,
+          failed: 0,
+          items: [],
+          alreadyUndone: undoneBefore.length,
+          summary: undoneBefore.length
+            ? `这个任务改过的 ${undoneBefore.length} 条文件改动已经撤回过，没有新的待撤回改动`
+            : '这个任务没有待撤回的文件改动',
+        }
+        break
+      }
+      const onlineDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      const items: Array<Record<string, unknown>> = []
+      let undone = 0
+      let failed = 0
+      for (const change of changes) {
+        const deviceId = change.deviceId || onlineDeviceId || ''
+        if (!deviceId) {
+          failed += 1
+          items.push({ opId: change.opId, path: change.path, status: 'failed', reason: '本机文件服务未连接' })
+          await markWorkTaskChange(store, change.id, 'failed', '本机文件服务未连接', null)
+          continue
+        }
+        try {
+          const undo = await undoDesktopChange(
+            deps,
+            actor.subject.companyId,
+            actor.person.id,
+            deviceId,
+            change.opId,
+          )
+          if (undo.failed.length > 0 || undo.undoable === false) {
+            failed += 1
+            const reason = undo.failed[0]?.reason ?? '有文件没能还原'
+            items.push({ opId: change.opId, path: change.path, status: 'failed', reason })
+            await markWorkTaskChange(store, change.id, 'failed', reason, null)
+            continue
+          }
+          undone += 1
+          items.push({
+            opId: change.opId,
+            path: change.path,
+            status: 'undone',
+            restored: undo.restored.length,
+          })
+          await markWorkTaskChange(store, change.id, 'undone', `恢复 ${undo.restored.length} 项`)
+        } catch (error) {
+          const code = error instanceof EabError ? error.code : EC.INTERNAL
+          const reason = error instanceof EabError ? error.message : String((error as Error)?.message ?? error)
+          failed += 1
+          items.push({ opId: change.opId, path: change.path, status: 'failed', reason })
+          await markWorkTaskChange(store, change.id, code === EC.NOT_FOUND ? 'expired' : 'failed', reason, null)
+        }
+      }
+      result = {
+        taskId,
+        total: changes.length,
+        undone,
+        failed,
+        items,
+        summary: `已撤回 ${undone} 条${failed ? `，${failed} 条没撤成` : ''}`,
+      }
+      break
+    }
     case 'fs.undo': {
       const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
         actor.subject.companyId,
@@ -5050,6 +5174,8 @@ export async function executeTool(
       if (project.mode === 'read_only') throw new EabError(EC.FORBIDDEN, '当前项目是只读模式')
       const rawPath = String(args.path ?? '').trim()
       const text = String(args.text ?? '')
+      // 每次写入一个 opId：桌面端按它留快照，面板和任务台账都靠它撤回。
+      const opId = `op_${ulid()}`
       const written = await writeProjectText(
         deps,
         project,
@@ -5057,6 +5183,7 @@ export async function executeTool(
         actor.subject.userId,
         rawPath,
         text,
+        { opId },
       )
       result = {
         project: project.name,
@@ -5064,6 +5191,7 @@ export async function executeTool(
         size: written.size,
         created: written.created,
         overwritten: written.overwritten,
+        ...projectUndoFields(project, written.undoId ?? opId),
       }
       break
     }
@@ -5100,6 +5228,7 @@ export async function executeTool(
           ...(value.occurrence === undefined ? {} : { occurrence: Number(value.occurrence) }),
         }
       })
+      const opId = `op_${ulid()}`
       const edited = await editProjectText(
         deps,
         project,
@@ -5107,6 +5236,7 @@ export async function executeTool(
         actor.subject.userId,
         rawPath,
         edits,
+        { opId },
       )
       result = {
         project: project.name,
@@ -5116,23 +5246,27 @@ export async function executeTool(
         matchedEdits: edited.matchedEdits,
         edited: true,
         diff: edited.diff,
+        ...projectUndoFields(project, edited.undoId ?? opId),
       }
       break
     }
     case 'project.delete': {
       const project = localProjectForSpace(space)
+      const opId = `op_${ulid()}`
       const deleted = await deleteProjectEntry(
         deps,
         project,
         actor.subject.companyId,
         actor.subject.userId,
         args.path,
+        { opId },
       )
       result = {
         project: project.name,
         path: deleted.path,
         deleted: true,
         size: deleted.size,
+        ...projectUndoFields(project, deleted.undoId ?? opId),
       }
       break
     }

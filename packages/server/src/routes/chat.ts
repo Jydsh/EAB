@@ -164,6 +164,7 @@ import {
   type WorkTask,
 } from '../work-tasks.js'
 import { requestWorkTaskCancel, takeWorkTaskStopIntent } from '../work-task-runtime.js'
+import { recordWorkTaskChange } from '../work-task-changes.js'
 import {
   buildAgentTimeline,
   type AgentTimelineItem,
@@ -11747,6 +11748,27 @@ export async function runAgentTurn(opts: {
         // 抄一份给界面，撤回按钮就不必再去猜是哪次操作。
         const undoInfo = toolUndoInfoOf(payload)
         if (undoInfo) trace.undo = undoInfo
+        // 任务维度台账：一次任务改过的东西要能整批找回，这里只记索引，备份仍在桌面端。
+        if (undoInfo && opts.workTaskId) {
+          const changeRecord = payload as Record<string, unknown>
+          const changePath = String(changeRecord.path ?? changeRecord.from ?? '')
+          try {
+            await recordWorkTaskChange(relationalStoreFor(deps.db), {
+              taskId: opts.workTaskId,
+              runId: opts.sessionId ? runId : null,
+              sessionId: opts.sessionId ?? '',
+              deviceId: opts.desktopDeviceId ?? '',
+              toolId: def?.id ?? toolId ?? '',
+              opId: undoInfo.undoId,
+              origin: /^[A-Za-z]:[\\/]|^\\\\/.test(changePath) ? 'machine' : 'project',
+              kind: 'write',
+              path: changePath,
+              summary: trace.summary ?? '',
+            })
+          } catch {
+            // 台账写失败不影响工具结果本身，撤回入口仍可按单条 undoId 使用。
+          }
+        }
         trace.view = buildWorkspaceToolView(functionName, payload) ?? buildBrowserToolView(functionName, payload) ?? buildComputerToolView(functionName, payload) ?? buildTerminalToolView(functionName, payload) ?? undefined
       } catch (error) {
         trace.status = 'error'

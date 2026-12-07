@@ -97,6 +97,8 @@ type OfficeSource =
 - 提供 `task.rollback`：按 opId 或整任务回滚，回滚本身也进审计。
 - 清理策略：任务完成 7 天后压缩，30 天后按配额清理（复用 `workspace-recycle` 思路）。
 
+> 落地差异（2026-12-07，见 §5.7）：没有再建 `task_workspace` 目录，也不在服务端复制文件快照。备份继续由桌面端 `<indexDir>/changes/<opId>/` 承担，服务端只维护「任务 → 文件 → opId」台账表 `work_task_changes`，撤回复用桌面 `undo`。清理策略暂未做（索引很小）。
+
 ### M4 结果区与变更集（解决 G5、G6）
 
 右栏改成四个视图，复用现有面板框架：
@@ -165,7 +167,7 @@ P0 的文档主链路已经跑通，`office.*` 不再只认云空间文件。
 | `fs.trash` 工具 | 已完成 | 新工具注册 + 执行分派，删除进回收站而非永久删除；`rename` 由既有 `fs.move` 覆盖，不重复造工具 |
 | 测试 | 已完成 | `packages/server/test/office-local-file.test.ts`（5 例：本地读改、只读拒写、versions 降级、缺文件提示、无设备提示）；office 全量 84 例通过；真机探针 `.eab-dev/probe-doc-io.mjs` |
 
-**未做（下一轮）**：M3 任务工作区快照、M4 四视图结果区、M5 独立文件浏览器、M6 审批三档；`office.create` 已在 §5.3 落地，`EAB.md` 注入与 `fs.stat` 已在 §5.4 落地。
+**未做（下一轮）**：M3 的 UI 部分（任务详情「本任务改动」列表）、M4 四视图结果区、M5 独立文件浏览器、M6 审批三档；`task.rollback` 服务端已在 §5.7 落地，`office.create` 已在 §5.3 落地，`EAB.md` 注入与 `fs.stat` 已在 §5.4 落地。
 
 **用法口径（写进工具描述，模型可见）**：同一个 `path` 参数承载三种语义——云空间相对路径、当前本地项目的相对路径、本机绝对路径（如 `D:\资料\周报.docx`）。不新增 `absPath`，避免改 12 个工具的 schema。
 
@@ -288,3 +290,13 @@ Codex 靠 `AGENTS.md` 让规矩跟着仓库走，WorkBuddy 靠文件体检避免
 - 安全：解压前 `tar -t` 逐条校验，绝对路径 / 盘符 / `..` 一律整包拒绝且不建目标目录；压缩包不许放进被打包的目录；目标已存在默认不覆盖。
 - 撤回：解压出来的新文件按条目登记为 `write`，撤回即删；同名被覆盖的先备份再还原；条目超过 2000 条不留快照，返回 `undoable:false` 并在工具行说明。
 - 踩坑：bsdtar 列目录输出的是 GBK 字节，必须按原始 buffer 收再解码，否则撤回路径全对不上（详见验收记录 §5.101.2）。
+
+### 5.7 任务改动台账与 `task.rollback`（2026-12-07，M3 服务端）
+
+- 数据：迁移 `0130_work_task_changes.sql` 建 `work_task_changes`（`task_id` / `run_id` / `session_id` / `device_id` / `tool_id` / `op_id` / `origin` / `kind` / `path` / `summary` / `status` / `undone_at` / `note`），`(task_id, op_id)` 唯一，重复登记幂等。
+- 记录点：`chat.ts` 工具循环里凡是结果带 `undoId` 且本轮属于某个工作任务，就记一条；路径是盘符/UNC 记 `machine`，否则 `project`。台账写失败不影响工具本身。
+- 工具：`task.rollback`（“撤回这个任务改过的文件”）——给 `opId` 只撤一条，不给就把 `active` 全撤；按 `change.deviceId` 找设备，离线记 `failed`，快照被清理记 `expired`，都如实报原因。
+- 关键修复：`project.write / project.edit / project.delete` 以前不传 opId、也不回 `undoId`，桌面端虽存了快照但编号丢了（面板没撤回按钮、台账也无从记）；现在三个分支统一生成 `op_<ulid>` 并在结果里回 `undoId / undoable`，项目没绑电脑时明确 `undoable:false`。
+- 已撤过的改动不再回“没有待撤回的文件改动”，改口“N 条已经撤回过”，避免模型误报“没找到改动”。
+- 覆盖范围：只覆盖工具循环里有 opId 的写入；脚本（`project.exec`）和终端命令改的文件不在台账内。
+- UI 未做：任务详情里的逐条撤回列表仍是下一轮（不做整任务一键大按钮、不弹二次确认）。
