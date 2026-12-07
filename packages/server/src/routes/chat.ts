@@ -11717,14 +11717,18 @@ export async function runAgentTurn(opts: {
         }
         trace.status = 'done'
         // 文件修改差异只给界面展示；从工具结果里摘掉，避免把整段 diff 再塞进模型上下文。
+        let changeDiff: WorkspaceEditDiff | undefined
         if (
-          (toolId === 'workspace.edit' || functionName === 'workspace.edit' || functionName === 'workspace_edit')
+          (toolId === 'workspace.edit' || toolId === 'project.edit'
+            || functionName === 'workspace.edit' || functionName === 'workspace_edit'
+            || functionName === 'project.edit' || functionName === 'project_edit')
           && payload
           && typeof payload === 'object'
         ) {
           const diff = (payload as { diff?: WorkspaceEditDiff }).diff
           if (diff && Array.isArray(diff.lines)) {
             trace.diff = diff
+            changeDiff = diff
             delete (payload as Record<string, unknown>).diff
           }
         }
@@ -11752,6 +11756,16 @@ export async function runAgentTurn(opts: {
         if (undoInfo && opts.workTaskId) {
           const changeRecord = payload as Record<string, unknown>
           const changePath = String(changeRecord.path ?? changeRecord.from ?? '')
+          // 台账只记事实：新建、覆盖、删除分开记，界面才能一眼看出这条改动是从无到有还是替换了原文。
+          const changeKind = changeRecord.deleted === true
+            ? 'delete'
+            : changeRecord.created === true
+              ? 'create'
+              : changeRecord.overwritten === true
+                ? 'overwrite'
+                : changeRecord.edited === true
+                  ? 'edit'
+                  : 'write'
           try {
             await recordWorkTaskChange(relationalStoreFor(deps.db), {
               taskId: opts.workTaskId,
@@ -11761,9 +11775,13 @@ export async function runAgentTurn(opts: {
               toolId: def?.id ?? toolId ?? '',
               opId: undoInfo.undoId,
               origin: /^[A-Za-z]:[\\/]|^\\\\/.test(changePath) ? 'machine' : 'project',
-              kind: 'write',
+              kind: changeKind,
               path: changePath,
               summary: trace.summary ?? '',
+              sizeAfter: Number(changeRecord.size) || 0,
+              diff: changeDiff ?? null,
+              beforeHash: String(changeRecord.beforeHash ?? ''),
+              afterHash: String(changeRecord.afterHash ?? ''),
             })
           } catch {
             // 台账写失败不影响工具结果本身，撤回入口仍可按单条 undoId 使用。

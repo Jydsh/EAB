@@ -167,7 +167,7 @@ P0 的文档主链路已经跑通，`office.*` 不再只认云空间文件。
 | `fs.trash` 工具 | 已完成 | 新工具注册 + 执行分派，删除进回收站而非永久删除；`rename` 由既有 `fs.move` 覆盖，不重复造工具 |
 | 测试 | 已完成 | `packages/server/test/office-local-file.test.ts`（5 例：本地读改、只读拒写、versions 降级、缺文件提示、无设备提示）；office 全量 84 例通过；真机探针 `.eab-dev/probe-doc-io.mjs` |
 
-**未做（下一轮）**：M3 的 UI 与 M4 前两步已落地（见 §5.103 / §5.104 / §5.105）；M4 剩余两小步（变更视图并入「改动」、预览定位）、M5 独立文件浏览器未开工；M6 三档已能真拦（`project.write / project.edit` 补了 `risk:'write'`，见 S1 记录 §5.106）。`task.rollback` 服务端已在 §5.7 落地，`office.create` 已在 §5.3 落地，`EAB.md` 注入与 `fs.stat` 已在 §5.4 落地。
+**未做（下一轮）**：M3 的 UI、M4 前三步（文件清单 / 产物来源 / 变更视图并入「改动」）已落地（见 §5.103 / §5.104 / §5.105 / §5.107）；M4 剩「预览定位」（从文件行点进来能定位到行）、M5 独立文件浏览器未开工；M6 三档已能真拦（`project.write / project.edit` 补了 `risk:'write'`，见 S1 记录 §5.106）。台账的 `before_hash / after_hash` 已建列留空，等桌面端下一版回传写前写后指纹。`task.rollback` 服务端已在 §5.7 落地，`office.create` 已在 §5.3 落地，`EAB.md` 注入与 `fs.stat` 已在 §5.4 落地。
 
 **用法口径（写进工具描述，模型可见）**：同一个 `path` 参数承载三种语义——云空间相对路径、当前本地项目的相对路径、本机绝对路径（如 `D:\资料\周报.docx`）。不新增 `absPath`，避免改 12 个工具的 schema。
 

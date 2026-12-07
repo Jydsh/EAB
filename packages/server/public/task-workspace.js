@@ -73,6 +73,8 @@
     context: null,
     tab: 'events',
     events: [],
+    // 改动页签里展开着的那一条（按 opId 记），换任务或收起时清空。
+    openChange: '',
     files: [],
     filesTaskId: null,
     filesLoaded: false,
@@ -336,6 +338,43 @@
     return ''
   }
 
+  const CHANGE_KIND_LABEL = {
+    create: '新建',
+    overwrite: '覆盖',
+    edit: '修改',
+    write: '写入',
+    delete: '删除',
+    move: '移动',
+    copy: '复制',
+  }
+
+  /** 大小只给一个粗粒度读数：改动台账回答「改了多少」，不需要字节级精度。 */
+  function changeSizeText(size) {
+    const value = Number(size) || 0
+    if (value <= 0) return ''
+    if (value < 1024) return `${value} B`
+    if (value < 1024 * 1024) return `${(value / 1024).toFixed(value < 10240 ? 1 : 0)} KB`
+    return `${(value / (1024 * 1024)).toFixed(1)} MB`
+  }
+
+  function changeDiffStat(diff) {
+    if (!diff || !Array.isArray(diff.lines) || diff.lines.length === 0) return ''
+    return `+${Number(diff.added) || 0} −${Number(diff.removed) || 0}`
+  }
+
+  function changeDiffHtml(diff) {
+    if (!diff || !Array.isArray(diff.lines) || diff.lines.length === 0) return ''
+    const rows = diff.lines.map((line) => {
+      const type = line.type === 'add' ? 'add' : 'del'
+      const sign = type === 'add' ? '+' : '−'
+      return `<div class="task-change-diff-line is-${type}"><span class="task-change-diff-sign">${sign}</span><span>${esc(line.text || '')}</span></div>`
+    }).join('')
+    const more = diff.truncated
+      ? '<div class="task-change-diff-more">只列出前 80 行，想看全文点上面的路径打开文件</div>'
+      : ''
+    return `<div class="task-change-diff" role="region" aria-label="这次改动的内容">${rows}${more}</div>`
+  }
+
   function changesHtml(detail) {
     const changes = Array.isArray(detail?.changes) ? detail.changes : []
     if (changes.length === 0) {
@@ -348,15 +387,25 @@
         const active = status === 'active'
         const tool = CHANGE_TOOL_LABEL[change.toolId] || change.toolId || '改动'
         const path = String(change.path || '')
-        const state = changeStatusText(change)
-        return `<div class="task-change is-${esc(status)}">
+        const statusText = changeStatusText(change)
+        const kindLabel = CHANGE_KIND_LABEL[String(change.kind || '')] || ''
+        const sizeText = changeSizeText(change.sizeAfter)
+        const diffStat = changeDiffStat(change.diff)
+        const diffHtml = changeDiffHtml(change.diff)
+        const open = Boolean(diffHtml) && statusText === '' && state.openChange === change.opId
+        const meta = [kindLabel || tool, sizeText, diffStat, timeLabel(change.createdAt)]
+          .filter((part) => Boolean(part))
+          .join(' · ')
+        return `<div class="task-change is-${esc(status)}${diffHtml && active ? ' is-diffable' : ''}${open ? ' is-open' : ''}"
+          ${diffHtml && active ? `data-change-toggle="${esc(change.opId)}" role="button" tabindex="0" aria-expanded="${open ? 'true' : 'false'}"` : ''}>
           <span class="task-change-main">
             <strong title="${esc(path)}">${esc(path || '未知路径')}</strong>
-            <span>${esc(tool)} · ${timeLabel(change.createdAt)}</span>
+            <span>${esc(meta)}</span>
           </span>
           ${active
             ? `<button class="task-change-undo" type="button" data-change-op="${esc(change.opId)}">撤回</button>`
-            : `<span class="task-change-state"${change.note ? ` title="${esc(change.note)}"` : ''}>${esc(state)}</span>`}
+            : `<span class="task-change-state"${change.note ? ` title="${esc(change.note)}"` : ''}>${esc(statusText)}</span>`}
+          ${open ? diffHtml : ''}
         </div>`
       }).join('')}
     </div>`
@@ -761,6 +810,7 @@
         state.files = []
         state.filesTaskId = null
         state.filesLoaded = false
+        state.openChange = ''
       }
       if (detail?.task && !state.tasks.some((item) => item.id === detail.task.id)) {
         state.tasks.push(detail.task)
@@ -980,6 +1030,7 @@
         toast('已撤回这条改动')
       }
       await loadDetail(task.id, { quiet: true })
+      state.openChange = ''
       if (state.tab === 'files') void loadFiles(task.id, { quiet: true })
       window.dispatchEvent(new CustomEvent('eab:task-updated', { detail: { taskId: task.id, sessionId: task.sessionId } }))
     } catch (error) {
@@ -1127,6 +1178,13 @@
         void rollbackChange(String(undo.dataset.changeOp || ''), undo)
         return
       }
+      const toggle = event.target.closest('[data-change-toggle]')
+      if (toggle) {
+        const opId = String(toggle.dataset.changeToggle || '')
+        state.openChange = state.openChange === opId ? '' : opId
+        renderPane()
+        return
+      }
       const fileRow = event.target.closest('[data-file-path]')
       if (fileRow && !fileRow.disabled) {
         openTaskFile(String(fileRow.dataset.filePath || ''), String(fileRow.dataset.fileScope || 'project'))
@@ -1146,6 +1204,16 @@
           detail: { relPath, projectId, opener: artifact },
         }))
       }
+    })
+
+    q('#task-pane-body')?.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return
+      const toggle = event.target.closest('[data-change-toggle]')
+      if (!toggle) return
+      event.preventDefault()
+      const opId = String(toggle.dataset.changeToggle || '')
+      state.openChange = state.openChange === opId ? '' : opId
+      renderPane()
     })
 
     const projectPanel = q('#project-task-panel')

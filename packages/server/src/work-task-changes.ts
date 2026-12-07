@@ -14,6 +14,51 @@ import type { RelationalStore } from './backends/relational-store.js'
 export type WorkTaskChangeOrigin = 'project' | 'machine' | 'cloud'
 export type WorkTaskChangeStatus = 'active' | 'undone' | 'expired' | 'failed'
 
+/** 一次改动的行级差异：只装在台账里给界面看，不参与撤回判断。 */
+export interface WorkTaskChangeDiffLine {
+  readonly type: 'add' | 'del'
+  readonly text: string
+}
+
+export interface WorkTaskChangeDiff {
+  readonly lines: readonly WorkTaskChangeDiffLine[]
+  readonly added: number
+  readonly removed: number
+  readonly truncated: boolean
+}
+
+const DIFF_MAX_LINES = 80
+const DIFF_MAX_LINE_CHARS = 240
+
+/**
+ * 工具结果里的 diff 直接进库前先收一刀：行数、单行长度都有上限，
+ * 免得一次改大文件把台账表撑成正文仓库。
+ */
+export function normalizeWorkTaskChangeDiff(value: unknown): WorkTaskChangeDiff | null {
+  if (!value || typeof value !== 'object') return null
+  const record = value as { lines?: unknown; added?: unknown; removed?: unknown; truncated?: unknown }
+  if (!Array.isArray(record.lines) || record.lines.length === 0) return null
+  const lines: WorkTaskChangeDiffLine[] = []
+  for (const item of record.lines.slice(0, DIFF_MAX_LINES)) {
+    if (!item || typeof item !== 'object') continue
+    const entry = item as { type?: unknown; text?: unknown }
+    if (entry.type !== 'add' && entry.type !== 'del') continue
+    lines.push({
+      type: entry.type,
+      text: String(entry.text ?? '').slice(0, DIFF_MAX_LINE_CHARS),
+    })
+  }
+  if (lines.length === 0) return null
+  const added = Number(record.added)
+  const removed = Number(record.removed)
+  return {
+    lines,
+    added: Number.isFinite(added) && added > 0 ? added : lines.filter((line) => line.type === 'add').length,
+    removed: Number.isFinite(removed) && removed > 0 ? removed : lines.filter((line) => line.type === 'del').length,
+    truncated: record.truncated === true || record.lines.length > DIFF_MAX_LINES,
+  }
+}
+
 export interface WorkTaskChange {
   readonly id: string
   readonly taskId: string
@@ -30,6 +75,10 @@ export interface WorkTaskChange {
   readonly undoneAt: number | null
   readonly note: string
   readonly createdAt: number
+  readonly sizeAfter: number
+  readonly diff: WorkTaskChangeDiff | null
+  readonly beforeHash: string
+  readonly afterHash: string
 }
 
 export interface RecordWorkTaskChangeInput {
@@ -43,6 +92,10 @@ export interface RecordWorkTaskChangeInput {
   kind?: string
   path?: string
   summary?: string
+  sizeAfter?: number
+  diff?: unknown
+  beforeHash?: string
+  afterHash?: string
   now?: number
 }
 
@@ -62,6 +115,20 @@ interface ChangeRow {
   undone_at: number | null
   note: string
   created_at: number
+  size_after?: number | null
+  diff_json?: string | null
+  before_hash?: string | null
+  after_hash?: string | null
+}
+
+function parseDiff(row: ChangeRow): WorkTaskChangeDiff | null {
+  const raw = String(row.diff_json ?? '').trim()
+  if (!raw) return null
+  try {
+    return normalizeWorkTaskChangeDiff(JSON.parse(raw))
+  } catch {
+    return null
+  }
 }
 
 function toChange(row: ChangeRow): WorkTaskChange {
@@ -81,6 +148,10 @@ function toChange(row: ChangeRow): WorkTaskChange {
     undoneAt: row.undone_at ?? null,
     note: row.note,
     createdAt: row.created_at,
+    sizeAfter: Number(row.size_after ?? 0) || 0,
+    diff: parseDiff(row),
+    beforeHash: String(row.before_hash ?? ''),
+    afterHash: String(row.after_hash ?? ''),
   }
 }
 
@@ -91,10 +162,12 @@ export async function recordWorkTaskChange(
 ): Promise<WorkTaskChange> {
   const now = input.now ?? Date.now()
   const id = `wtc_${randomUUID().replace(/-/g, '').slice(0, 24)}`
+  const diff = normalizeWorkTaskChangeDiff(input.diff)
   await store.execute(
     `INSERT INTO work_task_changes
-       (id, task_id, run_id, session_id, device_id, tool_id, op_id, origin, kind, path, summary, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+       (id, task_id, run_id, session_id, device_id, tool_id, op_id, origin, kind, path, summary, status, created_at,
+        size_after, diff_json, before_hash, after_hash)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
      ON CONFLICT (task_id, op_id) DO NOTHING`,
     [
       id,
@@ -109,6 +182,10 @@ export async function recordWorkTaskChange(
       input.path ?? '',
       input.summary ?? '',
       now,
+      Number(input.sizeAfter ?? 0) || 0,
+      diff ? JSON.stringify(diff) : '',
+      String(input.beforeHash ?? ''),
+      String(input.afterHash ?? ''),
     ],
   )
   const existing = await getWorkTaskChangeByOp(store, input.taskId, input.opId)

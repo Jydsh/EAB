@@ -30287,9 +30287,24 @@ html::-webkit-scrollbar-corner {
 .task-change {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   padding: 9px 2px;
   border-bottom: 1px dashed var(--line, #e4e7ec);
+}
+
+.task-change.is-diffable {
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.task-change.is-diffable:hover .task-change-main strong {
+  color: #0b7f6c;
+}
+
+.task-change.is-diffable:focus-visible {
+  outline: 1px solid rgba(11, 127, 108, .35);
+  outline-offset: 1px;
 }
 
 .task-change:last-child {
@@ -30358,6 +30373,49 @@ html::-webkit-scrollbar-corner {
   flex: 0 0 auto;
   color: var(--muted, #8a939c);
   font-size: 10px;
+}
+
+/* 改动行展开后的行级差异：只标加减，不画完整 diff 皮肤。 */
+.task-change-diff {
+  flex: 1 0 100%;
+  margin: 2px 0 4px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #f7f8f9;
+  max-height: 176px;
+  overflow: auto;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+.task-change-diff-line {
+  display: flex;
+  gap: 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.task-change-diff-sign {
+  flex: 0 0 auto;
+  width: 8px;
+  color: var(--muted, #8a939c);
+}
+
+.task-change-diff-line.is-add {
+  color: #0b7f6c;
+}
+
+.task-change-diff-line.is-del {
+  color: #a3423a;
+  opacity: .82;
+}
+
+.task-change-diff-more {
+  margin-top: 4px;
+  color: var(--muted, #8a939c);
+  font-size: 10px;
+  font-family: inherit;
 }
 
 /* 本任务碰过的文件：左侧一枚读/写/删标记，右侧「打开」。 */
