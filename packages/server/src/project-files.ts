@@ -515,6 +515,81 @@ export async function statMachineEntry(
   return { ...data, scope: 'machine' }
 }
 
+export interface MachineDirEntry {
+  name: string
+  path: string
+  type: 'dir' | 'file' | 'other'
+  size: number
+  updatedAt: number
+}
+
+export interface MachineDirListing {
+  path: string
+  parent: string | null
+  entries: MachineDirEntry[]
+  total: number
+  truncated: boolean
+  hiddenSensitive: number
+}
+
+export interface MachineTextRead {
+  path: string
+  name: string
+  size: number
+  text: string
+  encoding: string
+  offsetBytes: number
+  readBytes: number
+  truncated: boolean
+  nextOffsetBytes: number | null
+}
+
+/** 机器级（项目外）列目录：模型动手前先看清现场，比 fs.search 猜关键词可靠。 */
+export async function listMachineDirEntries(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  absPath: string,
+  options: { limit?: number } = {},
+): Promise<MachineDirListing> {
+  const device = assertMachineDevice(deviceId)
+  const data = await bridge(deps).call<MachineDirListing>(
+    companyId,
+    userId,
+    device,
+    'fsList',
+    '',
+    { path: absPath, limit: options.limit },
+    20_000,
+  )
+  if (!Array.isArray(data?.entries)) throw new EabError(EC.INTERNAL, '桌面端没有返回目录内容')
+  return data
+}
+
+/** 机器级（项目外）读文本：按字节窗口读，适合日志、csv 这类先看头部再决定要不要全读的文件。 */
+export async function readMachineTextFile(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  absPath: string,
+  options: { offsetBytes?: number; maxBytes?: number } = {},
+): Promise<MachineTextRead> {
+  const device = assertMachineDevice(deviceId)
+  const data = await bridge(deps).call<MachineTextRead>(
+    companyId,
+    userId,
+    device,
+    'fsReadText',
+    '',
+    { path: absPath, offsetBytes: options.offsetBytes, maxBytes: options.maxBytes },
+    30_000,
+  )
+  if (typeof data?.text !== 'string') throw new EabError(EC.INTERNAL, '桌面端读取结果缺少正文')
+  return data
+}
+
 /**
  * 机器级（项目外）绝对路径的读写。
  *

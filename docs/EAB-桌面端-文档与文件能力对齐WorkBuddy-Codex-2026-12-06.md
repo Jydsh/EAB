@@ -250,3 +250,33 @@ Codex 靠 `AGENTS.md` 让规矩跟着仓库走，WorkBuddy 靠文件体检避免
 - **只认项目根的一个文件**：不做多级目录递归找 `EAB.md`，避免同一项目里出现两套互相打架的规矩；读不到按“没有”处理，不打断对话。
 
 **验收口径**：`先看看 D:\资料\十月周报.docx 是不是被 Word 占着` 走 `fs.stat`；项目根放一份 `EAB.md` 写清产出目录与格式要求，之后的对话不用重复交代。
+
+
+### 5.5 `fs.list` / `fs.read`：本机“看得见、读得动”（2026-12-07 落地）
+
+§5 之前的工具面里有 search / mkdir / copy / move / trash / stat / undo / batch，唯独缺两件最基础的事：**列一个文件夹里有什么**、**读一个文本文件的内容**。模型面对「D:\下载 里有什么」「这个日志报什么错」只能靠 `fs.search` 猜关键词，或者反过来让用户自己看。这一轮补齐，都是只读工具，不落盘。
+
+| 能力 | 状态 | 落地位置 |
+| --- | --- | --- |
+| 列本机目录 | 已完成 | `local-files.mjs` 新增 `listMachineDir(path,{limit})`：目录在前、按 zh-CN 名称排序、带 `size/updatedAt`；上限 500 条，超了回 `truncated:true` 与 `total` |
+| 敏感文件不列 | 已完成 | 复用 `isSensitivePath`，`.env`、密钥这类默认不出现在条目里，只回 `hiddenSensitive` 计数——不静默吞掉，也不把文件名吐给模型 |
+| 读本机文本 | 已完成 | 新增 `readMachineText(path,{offsetBytes,maxBytes})`：默认读前 256 KB、上限 512 KB，回 `encoding / readBytes / truncated / nextOffsetBytes`，可续读 |
+| 编码识别 | 已完成 | 先按严格 UTF-8 解，失败回落 GBK（中文 Windows 记事本默认就是 GBK），都不行才标 `utf-8-lossy`；截断落在半个多字节字符上会去掉尾巴，不吐乱码 |
+| 二进制拦截 | 已完成 | 前 8 KB 出现 `0x00` 直接判二进制并给出替代做法（docx/xlsx 走 `office.*`，图片/PDF 走预览，压缩包先解压） |
+| 桥接作业类型 | 已完成 | `desktop-bridge.ts` 的 `DesktopFileOp` 增加 `'fsList' / 'fsReadText'`；桌面主进程 `execute(job)` 已按 `job.op` 泛化分发，真机探针直接调 `execute` 验证 |
+| 服务端封装 | 已完成 | `project-files.ts`：`MachineDirListing / MachineTextRead` 类型 + `listMachineDirEntries`（20 s 超时）/ `readMachineTextFile`（30 s 超时），必须经桥 |
+| 工具与分派 | 已完成 | `routes/tools.ts` 注册 `fs.list`（read 并发、`wrote:false`，`updatedAt` 换 ISO）与 `fs.read`；相对路径在本地项目空间内走既有的 `listProjectEntries / readProjectText`，云空间相对路径明确拒绝并指路 |
+| 工具发现 | 已完成 | `TOOL_SEARCH_ALIASES` 为 `fs.list / fs.read / fs.search / fs.stat / fs.batch` 补了口语别名（“看看文件夹里有什么”“读一下这个日志”），`tool.search` 能命中 |
+| 对话呈现 | 已完成 | `chat.ts` 新增 `summarizeFsBrowseToolResult`：列表回「列出 X｜N 个文件 · M 个文件夹（另有 K 个敏感文件未列出）」，读取回「读取 X｜大小（本次窗口）· 编码」；`fs.read` 另给 `files/read` 视图，右栏能点开预览 |
+| 测试 | 已完成 | `packages/server/test/fs-list-read.test.ts` 13 例全绿（目录排序、敏感计数、limit 截断、文件当目录、项目相对路径、云空间拒绝、无设备 CONFLICT、UTF-8/GBK、窗口续读、二进制拒绝）；相邻 fs 测试回归 28 例全绿；`tsc --noEmit` 干净 |
+
+**真机验证（Windows / D 盘）**：`.eab-dev/probe-fs-list-read.mjs` 直接跑真实实现，12 项行为全部符合预期——中文目录名排序、GBK 文件解出「你好」、5000 B 文件按 1024 B 窗口续读、`bin.dat` 被拒、`C:\Windows` 被 `assertMachinePath` 拦、`.env` 只计数；再经 `DesktopLocalProjects.execute({op:'fsList'})` 走一遍真实分发口，错误形状是 `{ok:false,error:{status,message,hint}}`，与桥接约定一致。
+
+**边界（如实交代）**：
+
+- **机器级路径仍需桌面客户端在线**：`/api/tools/fs.list/invoke` 这类直连 API 在 devAuth 下拿不到在线设备，本轮的真机证据来自「直接调桌面端模块 + 单测走真实实现」，不是整链路 HTTP 往返。
+- **列目录只列一层**：不做递归（避免一次吐几千条）；要递归找文件用 `fs.search`。
+- **读文件是字节窗口不是行区间**：与 `workspace.read / project.read` 的行模式不同，`fs.read` 适合日志、csv 这类“先看头部再决定”，按行精读仍走项目读工具。
+- **不跟着符号链接跑**：目录列表跳过 symlink，防止顺着链接列出系统目录。
+
+**验收口径**：`看看 D:\下载 里有什么` 走 `fs.list`；`读一下 D:\日志\app.log 开头` 走 `fs.read`，超了就按 `nextOffsetBytes` 续读；要改文件内容仍然走 `fs.write / fs.edit`，这两个工具只读不写。

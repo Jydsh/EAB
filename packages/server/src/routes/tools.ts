@@ -150,9 +150,11 @@ import {
   applyMachineBatch,
   deleteProjectEntry,
   editProjectText,
+  listMachineDirEntries,
   listProjectEntries,
   planMachineBatch,
   readMachineBinary,
+  readMachineTextFile,
   readProjectBinary,
   readProjectText,
   searchProjectText,
@@ -1656,6 +1658,33 @@ export const TOOLS: readonly ToolDef[] = [
     },
   },
   {
+    id: 'fs.list',
+    name: '看本机文件夹里有什么',
+    description:
+      '只读列出一个文件夹的直接内容：子文件夹在前、文件在后，带大小和修改时间。path 传本机绝对路径（如 D:\\下载）或当前本地项目内的相对路径；不知道盘符有哪些就先调 fs.drives。用户说「看看这个目录里有什么」「整理一下这个文件夹」时先列一遍再动手，不要凭文件名猜。.env、密钥这类敏感文件默认不列。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    concurrency: 'read',
+    input: {
+      path: { type: 'string', description: '本机绝对路径（如 D:\\下载），或当前本地项目内的相对路径', required: true },
+      limit: { type: 'number', description: '最多列多少条，默认 200，上限 500' },
+    },
+  },
+  {
+    id: 'fs.read',
+    name: '读本机文本文件',
+    description:
+      '只读打开一个文本文件并返回正文（自动识别 UTF-8 / GBK）。默认读前 256 KB，超了就回 truncated=true 和 nextOffsetBytes，接着传 offsetBytes 继续读。读代码、日志、csv、json、配置时用它；docx/xlsx/pptx 用 office.* 读，图片/PDF 用预览，压缩包先解压。二进制文件会被直接拒绝，不会吐乱码。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    concurrency: 'read',
+    input: {
+      path: { type: 'string', description: '本机绝对路径（如 D:\\日志\\app.log），或当前本地项目内的相对路径', required: true },
+      offsetBytes: { type: 'number', description: '从第几个字节开始读，默认 0；续读时用上次返回的 nextOffsetBytes' },
+      maxBytes: { type: 'number', description: '本次最多读多少字节，默认 262144，上限 524288' },
+    },
+  },
+  {
     id: 'fs.undo',
     name: '撤回一次文件改动',
     description:
@@ -2613,6 +2642,11 @@ const TOOL_SEARCH_ALIASES: Record<string, string> = {
   'workspace.rename': '重命名 改名 文件名 rename file',
   'workspace.delete': '删除文件 删掉 清理文件 delete file remove',
   'workspace.folder': '文件夹 目录 新建文件夹 创建文件夹 建目录 重命名文件夹 改名文件夹 删除文件夹 移除目录 folder directory mkdir rmdir rename folder delete folder',
+  'fs.list': '看看文件夹里有什么 列出目录 浏览文件夹 目录内容 文件列表 有哪些文件 桌面 下载 下载目录 整理文件夹 list directory ls dir browse folder',
+  'fs.read': '读文件内容 打开文本 看日志 读日志 读代码 读csv 读json 读配置 内容是什么 全文 text read cat log code config',
+  'fs.search': '搜索本机文件 找文件 文件名搜索 找一下这个文件 在电脑里找 search file find locate',
+  'fs.stat': '文件大小 修改时间 占用 文件状态 被占用 有没有被打开 stat size mtime locked',
+  'fs.batch': '批量整理 批量移动 批量改名 批量删除 一次改多个 batch bulk organize',
   'admin.password.reset': '重置密码 改密码 成员密码 password reset',
 }
 
@@ -4247,6 +4281,102 @@ export async function executeTool(
       result = describe(
         await statMachineEntry(deps, actor.subject.companyId, actor.person.id, deviceId, target),
       )
+      break
+    }
+    case 'fs.list': {
+      const target = String(args.path ?? '').trim()
+      if (!target) throw new EabError(EC.VALIDATION, 'fs.list 需要 path')
+      const limit = Number(args.limit ?? 0) > 0 ? Math.trunc(Number(args.limit)) : undefined
+      const asListing = (data: {
+        path: string
+        parent?: string | null
+        entries: unknown[]
+        total?: number
+        truncated: boolean
+        hiddenSensitive?: number
+      }) => ({
+        path: data.path,
+        parent: data.parent ?? null,
+        total: data.total ?? data.entries.length,
+        truncated: data.truncated,
+        hiddenSensitive: data.hiddenSensitive ?? 0,
+        entries: data.entries.map((raw) => {
+          const entry = raw as { name: string; path: string; type: string; size: number; updatedAt: number }
+          return {
+            ...entry,
+            updatedAt: entry.updatedAt ? new Date(entry.updatedAt).toISOString() : null,
+          }
+        }),
+        wrote: false,
+      })
+      if (!looksLikeAbsolutePath(target)) {
+        if (space.kind !== 'local') {
+          throw new EabError(EC.VALIDATION, 'fs.list 只用于本机文件夹或本地项目文件夹', {
+            hint: '云空间文件列表在前端已有视图；这里请传本机绝对路径，或当前本地项目内的相对路径。',
+          })
+        }
+        result = asListing(
+          await listProjectEntries(
+            deps,
+            localProjectForSpace(space),
+            actor.subject.companyId,
+            actor.person.id,
+            target,
+            { depth: 1, limit },
+          ),
+        )
+        break
+      }
+      const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+      result = asListing(
+        await listMachineDirEntries(deps, actor.subject.companyId, actor.person.id, deviceId, target, { limit }),
+      )
+      break
+    }
+    case 'fs.read': {
+      const target = String(args.path ?? '').trim()
+      if (!target) throw new EabError(EC.VALIDATION, 'fs.read 需要 path')
+      const maxBytes = Number(args.maxBytes ?? 0) > 0 ? Math.trunc(Number(args.maxBytes)) : undefined
+      const offsetBytes = Number(args.offsetBytes ?? 0) > 0 ? Math.trunc(Number(args.offsetBytes)) : 0
+      if (!looksLikeAbsolutePath(target)) {
+        if (space.kind !== 'local') {
+          throw new EabError(EC.VALIDATION, 'fs.read 只用于本机文本文件或本地项目文件', {
+            hint: '云空间文档用 office.* 系列工具读；这里请传本机绝对路径，或当前本地项目内的相对路径。',
+          })
+        }
+        const range = await readProjectText(
+          deps,
+          localProjectForSpace(space),
+          actor.subject.companyId,
+          actor.person.id,
+          target,
+          { offset: 1, limit: 2000 },
+        )
+        result = { ...range, encoding: 'utf-8', offsetBytes: 0, wrote: false }
+        break
+      }
+      const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+      result = {
+        ...(await readMachineTextFile(
+          deps,
+          actor.subject.companyId,
+          actor.person.id,
+          deviceId,
+          target,
+          { offsetBytes, maxBytes },
+        )),
+        wrote: false,
+      }
       break
     }
     case 'fs.undo': {

@@ -15,6 +15,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -730,6 +731,151 @@ function describeStat(target) {
 export function statMachinePath(rawPath) {
   const { target } = assertMachinePath(rawPath, { mustExist: true })
   return describeStat(target)
+}
+
+const MACHINE_LIST_LIMIT = 500
+const MAX_MACHINE_TEXT_BYTES = 512 * 1024
+
+/**
+ * 列本机目录（项目外绝对路径）。
+ *
+ * 模型处理「D:\下载 里有什么」时原先只能靠 fs.search 猜关键词，或者干脆让用户自己看。
+ * 这里给一个和资源管理器一致的即时视图：目录在前、按名称排序、带大小与修改时间。
+ * 敏感文件（.env、密钥）默认不列，只回一个计数——不静默吞掉，也不把名字吐给模型。
+ */
+export function listMachineDir(rawPath, options = {}) {
+  const { target } = assertMachinePath(rawPath, { mustExist: true })
+  if (!statSync(target).isDirectory()) fail('validation', 'fs.list 只能列出文件夹；看单个文件请用 fs.stat')
+  const limit = Math.min(MACHINE_LIST_LIMIT, Math.max(1, Math.trunc(Number(options.limit ?? 200))))
+  let list
+  try {
+    list = readdirSync(target, { withFileTypes: true })
+  } catch (error) {
+    fail('forbidden', `读不了这个文件夹：${error?.code ?? error?.message ?? 'unknown'}`)
+  }
+  const sorted = [...list].sort((left, right) => {
+    if (left.isDirectory() !== right.isDirectory()) return left.isDirectory() ? -1 : 1
+    return left.name.localeCompare(right.name, 'zh-CN')
+  })
+  const entries = []
+  let hiddenSensitive = 0
+  let limitHit = false
+  for (const item of sorted) {
+    if (entries.length >= limit) {
+      limitHit = true
+      break
+    }
+    if (item.isSymbolicLink()) continue
+    if (isSensitivePath(item.name)) {
+      hiddenSensitive += 1
+      continue
+    }
+    const abs = join(target, item.name)
+    const type = item.isDirectory() ? 'dir' : item.isFile() ? 'file' : 'other'
+    let size = 0
+    let updatedAt = 0
+    try {
+      const info = statSync(abs)
+      size = info.size
+      updatedAt = info.mtimeMs
+    } catch {
+      // 单个条目的元信息读不到不影响整张目录
+    }
+    entries.push({ name: item.name, path: abs, type, size, updatedAt })
+  }
+  const parent = dirname(target)
+  return {
+    path: target,
+    parent: parent === target ? null : parent,
+    entries,
+    total: sorted.length,
+    truncated: limitHit,
+    hiddenSensitive,
+  }
+}
+
+/** 文本解码：先按严格 UTF-8 试，失败再按 GBK（中文 Windows 的记事本默认就是 GBK）。 */
+function decodeMachineText(buffer) {
+  const body = buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf
+    ? buffer.subarray(3)
+    : buffer
+  try {
+    return { text: new TextDecoder('utf-8', { fatal: true }).decode(body), encoding: 'utf-8' }
+  } catch {
+    try {
+      return { text: new TextDecoder('gbk').decode(body), encoding: 'gbk' }
+    } catch {
+      return { text: new TextDecoder('utf-8').decode(body), encoding: 'utf-8-lossy' }
+    }
+  }
+}
+
+/** 截断落在多字节字符中间时，去掉末尾那半个字，别让模型读到乱码。 */
+function trimPartialUtf8(text) {
+  let cut = 0
+  for (let index = text.length - 1; index >= 0 && index >= text.length - 4; index -= 1) {
+    const code = text.charCodeAt(index)
+    if (code === 0xfffd) cut = text.length - index
+    else break
+  }
+  return cut ? text.slice(0, text.length - cut) : text
+}
+
+/**
+ * 读本机文本文件（项目外绝对路径）。
+ *
+ * 与 `fs.read` 的差别：这里不按行切，而是按字节窗口读，适合日志、csv、json 这类
+ * 「先看头部，再决定要不要全读」的场景；二进制文件直接拒绝，不吐乱码。
+ */
+export function readMachineText(rawPath, options = {}) {
+  const { target } = assertMachinePath(rawPath, { mustExist: true })
+  const info = statSync(target)
+  if (!info.isFile()) fail('validation', 'fs.read 只能读文件；看文件夹请用 fs.list')
+  const maxBytes = Math.min(
+    MAX_MACHINE_TEXT_BYTES,
+    Math.max(1024, Math.trunc(Number(options.maxBytes ?? 256 * 1024))),
+  )
+  const offset = Math.max(0, Math.trunc(Number(options.offsetBytes ?? 0)))
+  if (offset >= info.size && info.size > 0) fail('validation', `offsetBytes 超过文件大小 ${info.size}`)
+  const length = Math.max(0, Math.min(maxBytes, info.size - offset))
+  const buffer = Buffer.alloc(length)
+  if (length > 0) {
+    let fd = null
+    try {
+      fd = openSync(target, 'r')
+      readSync(fd, buffer, 0, length, offset)
+    } catch (error) {
+      fail('forbidden', `读不了这个文件：${error?.code ?? error?.message ?? 'unknown'}`)
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd)
+        } catch {
+          // 句柄关不掉不影响已经读到的内容
+        }
+      }
+    }
+  }
+  if (buffer.subarray(0, Math.min(length, 8192)).includes(0)) {
+    fail(
+      'validation',
+      '这是二进制文件，fs.read 只读文本',
+      'docx/xlsx/pptx 用 office.* 读；图片、PDF、视频用右侧预览或对应工具；压缩包先解压。',
+    )
+  }
+  const truncated = offset + length < info.size
+  const decoded = decodeMachineText(buffer)
+  return {
+    path: target,
+    name: basename(target),
+    size: info.size,
+    text: truncated && decoded.encoding === 'utf-8' ? trimPartialUtf8(decoded.text) : decoded.text,
+    encoding: decoded.encoding,
+    offsetBytes: offset,
+    readBytes: length,
+    truncated,
+    nextOffsetBytes: truncated ? offset + length : null,
+  }
 }
 
 /** 项目内文件/目录的体检：大小、时间、是否被 Office 占用。 */
@@ -1751,6 +1897,10 @@ export class DesktopLocalProjects {
           return { ok: true, result: { drives: listFixedDrives(), platform: process.platform } }
         case 'fsStat':
           return { ok: true, result: statMachinePath(args.path) }
+        case 'fsList':
+          return { ok: true, result: listMachineDir(args.path, args) }
+        case 'fsReadText':
+          return { ok: true, result: readMachineText(args.path, args) }
         case 'fsMkdir':
           return { ok: true, result: makeMachineDir(args.path) }
         case 'fsCopy':

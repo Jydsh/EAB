@@ -33,6 +33,9 @@ export type DesktopFileOp =
   /** 机器级文件能力：不绑定项目，路径限定在本机固定磁盘（排除系统目录）。 */
   | 'fsDrives'
   | 'fsStat'
+  /** 机器级浏览：列目录、读文本，只读不改，用来在动手前先看清现场。 */
+  | 'fsList'
+  | 'fsReadText'
   | 'fsMkdir'
   | 'fsCopy'
   | 'fsMove'

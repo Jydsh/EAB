@@ -3407,6 +3407,40 @@ export function buildWorkspaceToolView(functionName: string, value: unknown): Ag
       }).filter((item) => item.path),
     }
   }
+  if (functionName === 'fs_read' || functionName === 'fs.read') {
+    if (record.error) return null
+    const path = String(record.path ?? '').trim()
+    if (!path) return null
+    const absolute = /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith('\\\\')
+    const name = String(record.name || path.split(/[\\/]/).filter(Boolean).pop() || path)
+    const dot = name.lastIndexOf('.')
+    const ext = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase().slice(0, 12) : ''
+    return {
+      kind: 'files',
+      action: 'read',
+      origin: absolute ? 'machine' : 'project',
+      query: '',
+      scope: '',
+      count: 1,
+      total: 1,
+      scanned: 0,
+      elapsedMs: 0,
+      truncated: record.truncated === true,
+      timeLimitHit: false,
+      items: [
+        absolute
+          ? {
+              path,
+              name,
+              ext,
+              size: Math.max(0, Number(record.size) || 0),
+              updatedAt: 0,
+              type: 'file' as const,
+            }
+          : projectFileItem(path, Number(record.size) || 0, 0),
+      ],
+    }
+  }
   if (functionName === 'project.read' || functionName === 'project_read') {
     if (record.error) return null
     const path = String(record.path ?? '').trim()
@@ -3636,6 +3670,40 @@ export function summarizeFsSearchToolResult(functionName: string, value: unknown
     (seconds >= 0.1 ? `，用时 ${seconds.toFixed(1)}s` : '') +
     (record.timeLimitHit === true ? '（到时间预算上限，结果可能不全）' : '') +
     (record.truncated === true ? '（已达到条数上限）' : '')
+}
+
+export function summarizeFsBrowseToolResult(functionName: string, value: unknown): string | null {
+  if (!value || typeof value !== 'object') return null
+  const record = value as Record<string, unknown>
+  if (record.error) return null
+  if (functionName === 'fs_list' || functionName === 'fs.list') {
+    const path = String(record.path ?? '').trim()
+    if (!path) return null
+    const entries = Array.isArray(record.entries) ? record.entries : []
+    const dirs = entries.filter((item) => (item as { type?: unknown })?.type === 'dir').length
+    const files = entries.length - dirs
+    const total = Math.max(0, Number(record.total) || entries.length)
+    const parts = [`列出 ${path}`, `${files} 个文件${dirs ? ` · ${dirs} 个文件夹` : ''}`]
+    if (total > entries.length) parts.push(`共 ${total.toLocaleString('en-US')} 项，只展示了前 ${entries.length} 项`)
+    const hidden = Math.max(0, Number(record.hiddenSensitive) || 0)
+    if (hidden > 0) parts.push(`另有 ${hidden} 个敏感文件未列出`)
+    return parts.join('｜')
+  }
+  if (functionName === 'fs_read' || functionName === 'fs.read') {
+    const path = String(record.path ?? '').trim()
+    if (!path) return null
+    const size = Math.max(0, Number(record.size) || 0)
+    const readBytes = Math.max(0, Number(record.readBytes) || 0)
+    const encoding = String(record.encoding ?? '').trim()
+    const kb = (bytes: number) => (bytes >= 1024 * 1024
+      ? `${(bytes / 1024 / 1024).toFixed(1)} MB`
+      : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`)
+    const parts = [`读取 ${path}`, `${kb(size)}${readBytes < size ? `（本次 ${kb(readBytes)}）` : ''}`]
+    if (encoding && encoding !== 'utf-8') parts.push(encoding.toUpperCase())
+    if (record.truncated === true) parts.push('还有后续，可接着读')
+    return parts.join('｜')
+  }
+  return null
 }
 
 export function summarizeWorkspaceReadToolResult(functionName: string, value: unknown): string | null {
@@ -11646,6 +11714,7 @@ export async function runAgentTurn(opts: {
             ? switchMessage.trim().slice(0, 1_200)
             : summarizeBatchToolResult(functionName, payload) ??
               summarizeFsSearchToolResult(functionName, payload) ??
+              summarizeFsBrowseToolResult(functionName, payload) ??
               summarizeWorkspaceReadToolResult(functionName, payload) ??
               summarizeWorkspaceFileToolResult(functionName, payload) ??
               summarizeWebToolResult(functionName, payload) ??
