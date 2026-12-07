@@ -491,7 +491,7 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
    */
   app.put<{
     Params: { id: string }
-    Body: { path?: string; text?: string; baseUpdatedAt?: number; force?: boolean }
+    Body: { path?: string; text?: string; baseUpdatedAt?: number; force?: boolean; mustBeNew?: boolean }
   }>('/api/local-projects/:id/file', async (req) => {
     const { actor, companyId, userId } = ownerOf(req)
     requireScope(actor.subject, SC.LOCAL_SPACE_WRITE)
@@ -503,6 +503,8 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
     const text = String(req.body?.text ?? '')
     const baseUpdatedAt = Number(req.body?.baseUpdatedAt) || 0
     const force = req.body?.force === true
+    // 另存为要落地到一个「还不存在」的位置：已有同名文件就停下，让用户自己决定覆盖不覆盖。
+    const mustBeNew = req.body?.mustBeNew === true
 
     let current: { updatedAt: number; locked: boolean } | null = null
     try {
@@ -513,6 +515,9 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       // 文件不存在属于正常情况（新建），其余错误原样往上抛。
       if (String((error as { code?: string })?.code || '') !== EC.NOT_FOUND) throw error
       current = null
+    }
+    if (current && mustBeNew) {
+      throw new EabError(EC.CONFLICT, '目标位置已经有同名文件了，换个名字或者直接覆盖')
     }
     if (current?.locked) {
       throw new EabError(EC.CONFLICT, '文件正被其他程序占用，先关掉那个程序再保存')
@@ -543,6 +548,7 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
         created: written.created,
         overwritten: written.overwritten,
         forced: force,
+        mustBeNew,
       },
       ip: req.ip,
     })
@@ -553,6 +559,7 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       overwritten: written.overwritten,
       updatedAt,
       forced: force,
+      mustBeNew,
     })
   })
 

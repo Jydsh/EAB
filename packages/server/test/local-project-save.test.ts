@@ -161,4 +161,27 @@ describe('项目文件保存', () => {
     const response = await put(app, project.id, { text: 'x' })
     expect(response.statusCode).toBe(400)
   })
+
+  it('另存为落到新路径：200，created 为 true，原文件不动', async () => {
+    const { app, root, project } = makeApp()
+    await app.ready()
+    writeFileSync(join(root, '原稿.md'), '原稿内容', 'utf8')
+    const response = await put(app, project.id, { path: '原稿（副本）.md', text: '副本内容', mustBeNew: true })
+    expect(response.statusCode).toBe(200)
+    const data = (response.json() as { data: { created: boolean; mustBeNew: boolean } }).data
+    expect(data.created).toBe(true)
+    expect(data.mustBeNew).toBe(true)
+    expect(readFileSync(join(root, '原稿（副本）.md'), 'utf8')).toBe('副本内容')
+    expect(readFileSync(join(root, '原稿.md'), 'utf8')).toBe('原稿内容')
+  })
+
+  it('另存为撞上已有文件：409，且不动那个文件', async () => {
+    const { app, root, project } = makeApp()
+    await app.ready()
+    writeFileSync(join(root, '占位.md'), '别人的内容', 'utf8')
+    const response = await put(app, project.id, { path: '占位.md', text: '想盖掉', mustBeNew: true })
+    expect(response.statusCode).toBe(409)
+    expect((response.json() as { code: string }).code).toBe('EAB_CONFLICT')
+    expect(readFileSync(join(root, '占位.md'), 'utf8')).toBe('别人的内容')
+  })
 })

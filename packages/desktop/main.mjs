@@ -7308,6 +7308,36 @@ ipcMain.on('eab:file-browser-drag-start', (event, payload) => {
   }
 })
 
+/** 另存为：写到项目里另一个位置。默认不许盖已有文件，用户点「覆盖」才带 overwrite。 */
+ipcMain.handle('eab:file-browser-save-as', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  const relPath = String(payload?.path || '').trim().replace(/\\/g, '/')
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  if (!relPath) return { ok: false, error: '缺少文件路径' }
+  const overwrite = payload?.overwrite === true
+  try {
+    const saved = await fileBrowserApi(`/api/local-projects/${projectId}/file`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        path: relPath,
+        text: String(payload?.text ?? ''),
+        baseUpdatedAt: 0,
+        force: overwrite,
+        mustBeNew: !overwrite,
+      }),
+    })
+    return { ok: true, ...saved }
+  } catch (error) {
+    return {
+      ok: false,
+      code: String(error?.code || ''),
+      error: String(error?.message || '另存为失败'),
+    }
+  }
+})
+
 /** PDF：服务端一次渲染一页成 PNG，页面只拿图和页数，不碰原始字节。 */
 ipcMain.handle('eab:file-browser-pdf', async (event, payload) => {
   assertFileBrowserSender(event)

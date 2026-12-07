@@ -269,6 +269,13 @@
   .confirm-card p { margin: 0; font-size: 12.5px; line-height: 1.65; color: #5b636c; }
   .confirm-card .files { margin: 10px 0 0 0; font-size: 12px; color: #8a6416; word-break: break-all; }
   .confirm-card .acts { margin-top: 16px; display: flex; justify-content: flex-end; gap: 8px; }
+  .saveas-input {
+    width: 100%; margin-top: 12px; padding: 7px 10px; border: 1px solid #e3e6ea; border-radius: 8px;
+    background: #fff; color: #2f353c; font: 12.5px/1.5 Consolas, "Courier New", monospace;
+  }
+  .saveas-input:focus { outline: none; border-color: var(--accent); }
+  .saveas-error { min-height: 16px; margin-top: 8px; font-size: 12px; color: #a1443a; }
+  .saveas-error .btn { margin-left: 8px; padding: 1px 8px; }
 </style>
 </head>
 <body>
@@ -301,6 +308,18 @@
     <div class="acts">
       <button class="btn ghost" id="confirm-stay">留下来</button>
       <button class="btn" id="confirm-quit">放弃并关闭</button>
+    </div>
+  </div>
+</div>
+<div class="confirm-mask" id="saveas-mask" hidden>
+  <div class="confirm-card" role="dialog" aria-modal="true">
+    <h3>另存为</h3>
+    <p>写项目内的相对路径，目录不存在会自动建。</p>
+    <input class="saveas-input" id="saveas-path" spellcheck="false" />
+    <div class="saveas-error" id="saveas-error"></div>
+    <div class="acts">
+      <button class="btn ghost" id="saveas-cancel">取消</button>
+      <button class="btn" id="saveas-ok">另存为</button>
     </div>
   </div>
 </div>
@@ -613,7 +632,7 @@
           : ''
       }${
         isText && !editing ? fileAct('编辑', 'edit') : ''
-      }${editing ? fileAct('保存', 'save') + fileAct('取消', 'cancel-edit') : ''}` +
+      }${editing ? fileAct('保存', 'save') + fileAct('另存为', 'save-as') + fileAct('取消', 'cancel-edit') : ''}` +
       `${fileAct('在文件夹中显示', 'reveal')}${fileAct('用默认应用打开', 'external')}</span></div>`
     )
 
@@ -833,6 +852,83 @@
     }
   })
   window.eabFiles.onCloseRequest?.(askBeforeClose)
+
+  // ---------- 另存为 ----------
+  /** 默认名：同目录下「原名（副本）.后缀」，撞名就让用户自己改或选覆盖。 */
+  function defaultSaveAsName(relPath) {
+    const slash = relPath.lastIndexOf('/')
+    const dir = slash >= 0 ? relPath.slice(0, slash + 1) : ''
+    const name = relPath.slice(slash + 1)
+    const dot = name.lastIndexOf('.')
+    const base = dot > 0 ? name.slice(0, dot) : name
+    const ext = dot > 0 ? name.slice(dot) : ''
+    return `${dir}${base}（副本）${ext}`
+  }
+
+  let saveAsTarget = null
+  function openSaveAs(tab) {
+    saveAsTarget = tab
+    const input = el('saveas-path')
+    input.value = defaultSaveAsName(tab.path)
+    el('saveas-error').textContent = ''
+    el('saveas-mask').hidden = false
+    input.focus()
+    input.select()
+  }
+  function closeSaveAs() {
+    el('saveas-mask').hidden = true
+    saveAsTarget = null
+  }
+
+  async function doSaveAs(overwrite) {
+    const tab = saveAsTarget
+    if (!tab) return
+    const target = el('saveas-path').value.trim().replace(/^\/+/, '')
+    if (!target) {
+      el('saveas-error').textContent = '写个路径'
+      return
+    }
+    if (target.split('/').includes('..')) {
+      el('saveas-error').textContent = '路径里不能有 ..'
+      return
+    }
+    const editor = el('editor')
+    const text = editor ? editor.value : (tab.draft !== undefined ? tab.draft : tab.text || '')
+    const button = el('saveas-ok')
+    button.disabled = true
+    el('saveas-error').textContent = '正在写…'
+    const res = await window.eabFiles.saveAs(projectId, target, text, overwrite)
+    button.disabled = false
+    if (!res || res.ok === false) {
+      if (res && res.code === 'EAB_CONFLICT') {
+        el('saveas-error').innerHTML = '目标位置已经有同名文件了。<button class="btn" id="saveas-overwrite">覆盖它</button>'
+        el('saveas-overwrite').addEventListener('click', () => { void doSaveAs(true) })
+        return
+      }
+      el('saveas-error').textContent = (res && res.error) || '另存为失败'
+      return
+    }
+    const savedPath = String(res.path || target)
+    closeSaveAs()
+    setStatus(`已另存为 ${savedPath} · ${sizeOf(res.size)}`)
+    // 目标位置原来若开着标签（含草稿），先扔掉再按磁盘内容重开，免得界面还是旧稿。
+    const existing = state.tabs.findIndex((item) => item.path === savedPath)
+    if (existing >= 0) closeTab(existing)
+    await revealInTree(savedPath)
+    await openFile(savedPath)
+  }
+
+  el('saveas-ok').addEventListener('click', () => { void doSaveAs(false) })
+  el('saveas-cancel').addEventListener('click', closeSaveAs)
+  el('saveas-path').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      void doSaveAs(false)
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      closeSaveAs()
+    }
+  })
 
   // ---------- PDF ----------
   /** 取第 N 页：翻页只换图，不重建标签；失败就整个标签转成错误态并说清原因。 */
@@ -1139,6 +1235,7 @@
     if (act === 'save') { void saveTab(tab, false); return }
     if (act === 'force-save') { void saveTab(tab, true); return }
     if (act === 'reload') { void reloadTab(tab); return }
+    if (act === 'save-as') { openSaveAs(tab); return }
     if (act === 'reveal') {
       const res = await window.eabFiles.reveal(tab.absPath)
       if (res && res.ok === false) setStatus(res.error || '定位失败')
