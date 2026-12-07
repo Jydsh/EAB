@@ -15,7 +15,7 @@ import { resolveActor, actorFor, findActivePerson, type RequestActor } from '../
 import { verifyPreviewTicket } from '../preview-ticket.js'
 import { assertDesktopOrigin } from '../desktop-bridge.js'
 import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
-import { describeDesktopRoot, listProjectEntries, readProjectText } from '../project-files.js'
+import { describeDesktopRoot, listProjectEntries, readProjectText, statProjectEntry, writeProjectText } from '../project-files.js'
 import {
   cloudProjectPrefix,
   createCloudProject,
@@ -466,6 +466,79 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
         rootPath: project.rootPath,
       },
       ...content,
+    })
+  })
+
+  /**
+   * 保存文本：文件浏览器里「人」改完写回磁盘的唯一通道。
+   * 冲突口径照 WorkBuddy——文件被别的程序占用 → 直接拒绝并说清原因；
+   * 外部已经改过（mtime 对不上）→ 409，让界面问「重新加载 / 覆盖」；
+   * 只有带 force 才允许盖掉别人刚写进去的内容。
+   */
+  app.put<{
+    Params: { id: string }
+    Body: { path?: string; text?: string; baseUpdatedAt?: number; force?: boolean }
+  }>('/api/local-projects/:id/file', async (req) => {
+    const { actor, companyId, userId } = ownerOf(req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_WRITE)
+    const project = getLocalProject(deps.db, companyId, userId, req.params.id)
+    if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
+    if (project.mode === 'read_only') throw new EabError(EC.FORBIDDEN, '当前项目是只读模式')
+    const rawPath = String(req.body?.path ?? '').trim()
+    if (!rawPath) throw new EabError(EC.VALIDATION, '缺少文件路径')
+    const text = String(req.body?.text ?? '')
+    const baseUpdatedAt = Number(req.body?.baseUpdatedAt) || 0
+    const force = req.body?.force === true
+
+    let current: { updatedAt: number; locked: boolean } | null = null
+    try {
+      const stat = await statProjectEntry(deps, project, companyId, userId, rawPath)
+      if (stat.type !== 'file') throw new EabError(EC.VALIDATION, '目标路径不是文件')
+      current = { updatedAt: Number(stat.updatedAt) || 0, locked: Boolean(stat.locked) }
+    } catch (error) {
+      // 文件不存在属于正常情况（新建），其余错误原样往上抛。
+      if (String((error as { code?: string })?.code || '') !== EC.NOT_FOUND) throw error
+      current = null
+    }
+    if (current?.locked) {
+      throw new EabError(EC.CONFLICT, '文件正被其他程序占用，先关掉那个程序再保存')
+    }
+    // 允许 1 秒抖动：网络共享与桌面端回的 mtime 都到不了毫秒精度。
+    if (current && baseUpdatedAt > 0 && !force && Math.abs(current.updatedAt - baseUpdatedAt) > 1000) {
+      throw new EabError(EC.CONFLICT, '文件在别处已经改过了，先看一眼再决定要不要覆盖')
+    }
+
+    const written = await writeProjectText(deps, project, companyId, userId, rawPath, text)
+    let updatedAt = Date.now()
+    try {
+      const after = await statProjectEntry(deps, project, companyId, userId, written.path || rawPath)
+      updatedAt = Number(after.updatedAt) || updatedAt
+    } catch {
+      /* stat 失败不影响「已经写进去了」这个结论 */
+    }
+    appendAudit(deps.db, {
+      companyId,
+      actorUserId: userId,
+      action: 'local_project.file_save',
+      resourceType: 'local_project',
+      resourceId: project.id,
+      result: 'success',
+      detail: {
+        path: written.path,
+        size: written.size,
+        created: written.created,
+        overwritten: written.overwritten,
+        forced: force,
+      },
+      ip: req.ip,
+    })
+    return ok({
+      path: written.path,
+      size: written.size,
+      created: written.created,
+      overwritten: written.overwritten,
+      updatedAt,
+      forced: force,
     })
   })
 

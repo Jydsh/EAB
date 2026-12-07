@@ -153,6 +153,23 @@
   .media { padding: 24px; display: flex; justify-content: center; }
   .media img { max-width: 100%; max-height: calc(100vh - 190px); border-radius: 8px; box-shadow: 0 1px 10px rgba(20,30,40,.08); }
 
+  .editor {
+    display: block; width: 100%; min-height: calc(100vh - 150px);
+    padding: 12px 16px 40px 16px; border: 0; outline: none; resize: none;
+    background: #fff; color: #2f353c;
+    font: 12.5px/1.72 Consolas, "Courier New", monospace;
+    tab-size: 2;
+  }
+  .save-bar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 16px; background: #fdf7ec; border-bottom: 1px solid #f2e3c6;
+    color: #8a6416; font-size: 12px;
+  }
+  .save-bar .acts { margin-left: auto; display: flex; gap: 6px; }
+  .save-bar .btn { border-color: #eadbbc; background: #fff; color: #7a5913; }
+  .save-bar .btn:hover { background: #fffaf0; }
+  .tab .tab-dot { color: var(--accent); font-size: 14px; line-height: 1; }
+
   .status {
     flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
     height: 30px; padding: 0 16px; border-top: 1px solid var(--line);
@@ -203,9 +220,12 @@
     rootPath: '',
     nodes: new Map(),     // dirPath -> entries[]
     expanded: new Set(),  // dirPath
-    tabs: [],             // { path, name, absPath, kind, text, lines, size, dataUrl, error }
+    tabs: [],             // { path, name, absPath, kind, text, lines, size, updatedAt, dataUrl, error }
     active: -1,
     mdSource: new Set(),  // 强制看源码的 markdown 路径
+    editing: new Set(),   // 正在编辑的路径
+    dirty: new Set(),     // 有未保存改动的路径
+    conflict: new Map(),  // 路径 -> 服务端给的冲突原因
   }
 
   const TEXT_EXT = new Set(['md','markdown','txt','json','js','mjs','cjs','ts','tsx','jsx','css','html','htm','xml','yml','yaml','sql','py','sh','ps1','bat','log','csv','ini','toml','conf','env','vue','java','c','cpp','h','hpp','cs','go','rs','php','rb','kt','swift','dockerfile','gitignore'])
@@ -320,6 +340,7 @@
     tabs.innerHTML = state.tabs.map((tab, index) => (
       `<div class="tab${index === state.active ? ' active' : ''}" data-tab="${index}" title="${esc(tab.path)}">` +
       `<span class="tab-name">${esc(tab.name)}</span>` +
+      `${state.dirty.has(tab.path) ? '<span class="tab-dot" title="有未保存的改动">&#8226;</span>' : ''}` +
       `<button class="tab-x" data-close="${index}" title="关闭">&#215;</button>` +
       `</div>`
     )).join('')
@@ -334,7 +355,7 @@
     }
     const name = relPath.split('/').pop() || relPath
     const absPath = absOf(relPath)
-    const tab = { path: relPath, name, absPath, kind: '', text: '', lines: 0, size: 0, dataUrl: '', error: '' }
+    const tab = { path: relPath, name, absPath, kind: '', text: '', lines: 0, size: 0, updatedAt: 0, dataUrl: '', error: '' }
     state.tabs.push(tab)
     state.active = state.tabs.length - 1
     renderTabs(); renderTree(); renderPreview()
@@ -347,14 +368,100 @@
       tab.text = res.text || ''
       tab.lines = res.lines || 0
       tab.size = res.size || 0
+      tab.updatedAt = Number(res.updatedAt) || 0
       tab.dataUrl = res.dataUrl || ''
       tab.ext = res.ext || ''
     }
     if (state.tabs[state.active] === tab) { renderTabs(); renderPreview() }
   }
 
+  /** 编辑态：把文件原文放回 textarea；保存前不动磁盘。 */
+  function startEdit(tab) {
+    if (!tab || tab.kind !== 'text') return
+    state.editing.add(tab.path)
+    state.conflict.delete(tab.path)
+    tab.draft = tab.text
+    renderPreview()
+    const editor = document.getElementById('editor')
+    if (editor) {
+      editor.value = tab.draft
+      editor.focus()
+      editor.setSelectionRange(0, 0)
+      editor.scrollTop = 0
+    }
+  }
+
+  function cancelEdit(tab) {
+    if (!tab) return
+    state.editing.delete(tab.path)
+    state.dirty.delete(tab.path)
+    state.conflict.delete(tab.path)
+    delete tab.draft
+    renderTabs(); renderPreview()
+  }
+
+  /** 重新从磁盘读一遍（冲突时用），读回显式的 updatedAt 供下次保存比对。 */
+  async function reloadTab(tab) {
+    if (!tab) return
+    const res = await window.eabFiles.read(tab.absPath)
+    if (!res || res.ok === false) {
+      setStatus(res?.error || '读不到这个文件')
+      return
+    }
+    tab.kind = res.kind
+    tab.text = res.text || ''
+    tab.lines = res.lines || 0
+    tab.size = res.size || 0
+    tab.updatedAt = Number(res.updatedAt) || 0
+    tab.dataUrl = res.dataUrl || ''
+    tab.ext = res.ext || ''
+    state.dirty.delete(tab.path)
+    state.conflict.delete(tab.path)
+    delete tab.draft
+    renderTabs()
+    renderPreview()
+  }
+
+  /** 保存：冲突码交给界面决定「重新加载 / 覆盖」，绝不悄悄盖掉别人的改动。 */
+  async function saveTab(tab, force) {
+    if (!tab) return
+    const editor = document.getElementById('editor')
+    const text = editor ? editor.value : (tab.draft !== undefined ? tab.draft : tab.text)
+    setStatus('正在保存…')
+    const res = await window.eabFiles.save(projectId, tab.path, text, {
+      baseUpdatedAt: tab.updatedAt,
+      force: force === true,
+    })
+    if (!res || res.ok === false) {
+      const conflict = String(res?.code || '') === 'EAB_CONFLICT'
+      if (conflict) {
+        state.conflict.set(tab.path, String(res?.error || '文件在别处已经改过了'))
+        renderPreview()
+        return
+      }
+      setStatus(String(res?.error || '保存失败'))
+      return
+    }
+    tab.text = text
+    tab.size = Number(res.size) || tab.size
+    tab.lines = text ? text.split('\n').length : 0
+    tab.updatedAt = Number(res.updatedAt) || tab.updatedAt
+    state.editing.delete(tab.path)
+    state.dirty.delete(tab.path)
+    state.conflict.delete(tab.path)
+    delete tab.draft
+    renderTabs(); renderPreview()
+    setStatus(`${tab.path} · 已保存 · ${sizeOf(tab.size)}`)
+  }
+
   function closeTab(index) {
     if (index < 0 || index >= state.tabs.length) return
+    const removed = state.tabs[index]
+    if (removed) {
+      state.editing.delete(removed.path)
+      state.dirty.delete(removed.path)
+      state.conflict.delete(removed.path)
+    }
     state.tabs.splice(index, 1)
     if (state.active > index) state.active -= 1
     if (state.active >= state.tabs.length) state.active = state.tabs.length - 1
@@ -373,13 +480,18 @@
       setStatus(state.project ? `${state.project.name} · ${state.project.rootPath || ''}` : '')
       return
     }
+    const isText = tab.kind === 'text'
+    const editing = isText && (state.editing.has(tab.path) || state.conflict.has(tab.path))
     const head = (
       `<div class="file-head"><span class="path" title="${esc(tab.path)}">${esc(tab.path)}</span>` +
       `<span class="acts">${
-        MD_EXT.has(extOf(tab.path)) && tab.kind === 'text'
+        MD_EXT.has(extOf(tab.path)) && isText && !editing
           ? fileAct(state.mdSource.has(tab.path) ? '排版' : '源码', 'toggle-md')
           : ''
-      }${fileAct('在文件夹中显示', 'reveal')}${fileAct('用默认应用打开', 'external')}</span></div>`
+      }${
+        isText && !editing ? fileAct('编辑', 'edit') : ''
+      }${editing ? fileAct('保存', 'save') + fileAct('取消', 'cancel-edit') : ''}` +
+      `${fileAct('在文件夹中显示', 'reveal')}${fileAct('用默认应用打开', 'external')}</span></div>`
     )
 
     if (tab.kind === 'error') {
@@ -400,6 +512,20 @@
     if (tab.kind === 'page') {
       box.innerHTML = head + `<div class="notice-box">这是网页文件，预览区不会执行它。用默认浏览器打开才能看真实效果。<div class="acts">${fileAct('用默认应用打开', 'external')}</div></div>`
       setStatus(`${tab.path} · 网页 · ${sizeOf(tab.size)}`)
+      return
+    }
+    // 冲突条与编辑框一起出：冲突没解决之前不给「保存」的错觉，只给重新加载 / 覆盖。
+    const conflict = state.conflict.get(tab.path)
+    const bar = conflict
+      ? `<div class="save-bar"><span>${esc(conflict)}</span><span class="acts">${fileAct('重新加载', 'reload')}${fileAct('覆盖保存', 'force-save')}</span></div>`
+      : (editing
+        ? `<div class="save-bar"><span>${state.dirty.has(tab.path) ? '有未保存的改动' : '编辑中'} · Ctrl+S 保存</span></div>`
+        : '')
+    if (editing) {
+      box.innerHTML = head + bar + '<textarea class="editor" id="editor" spellcheck="false"></textarea>'
+      const editor = document.getElementById('editor')
+      if (editor) editor.value = tab.draft !== undefined ? tab.draft : tab.text
+      setStatus(`${tab.path} · 编辑中${state.dirty.has(tab.path) ? ' · 未保存' : ''} · ${tab.lines || 0} 行 · ${sizeOf(tab.size)}`)
       return
     }
     const isMd = MD_EXT.has(extOf(tab.path)) || tab.ext === 'md'
@@ -521,6 +647,11 @@
       renderPreview()
       return
     }
+    if (act === 'edit') { startEdit(tab); return }
+    if (act === 'cancel-edit') { cancelEdit(tab); return }
+    if (act === 'save') { void saveTab(tab, false); return }
+    if (act === 'force-save') { void saveTab(tab, true); return }
+    if (act === 'reload') { void reloadTab(tab); return }
     if (act === 'reveal') {
       const res = await window.eabFiles.reveal(tab.absPath)
       if (res && res.ok === false) setStatus(res.error || '定位失败')
@@ -529,6 +660,28 @@
     if (act === 'external') {
       const res = await window.eabFiles.openPath(tab.absPath)
       setStatus(res && res.ok === false ? (res.error || '打不开') : `已交给系统默认应用：${tab.name}`)
+    }
+  })
+
+  // 编辑时把内容留在 tab.draft 里：切到别的标签再切回来，未保存的改动不能丢。
+  el('preview').addEventListener('input', (event) => {
+    if (event.target.id !== 'editor') return
+    const tab = state.tabs[state.active]
+    if (!tab) return
+    tab.draft = event.target.value
+    if (!state.dirty.has(tab.path)) {
+      state.dirty.add(tab.path)
+      renderTabs()
+    }
+    el('status').textContent = `${tab.path} · 编辑中 · 未保存`
+  })
+
+  el('preview').addEventListener('keydown', (event) => {
+    if (event.target.id !== 'editor') return
+    if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === 's') {
+      event.preventDefault()
+      const tab = state.tabs[state.active]
+      if (tab) void saveTab(tab, false)
     }
   })
 

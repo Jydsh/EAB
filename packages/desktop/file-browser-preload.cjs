@@ -8,6 +8,14 @@ contextBridge.exposeInMainWorld('eabFiles', {
   bootstrap: (projectId) => call('eab:file-browser-bootstrap', { projectId: String(projectId || '') }),
   list: (projectId, path) => call('eab:file-browser-list', { projectId: String(projectId || ''), path: String(path || '') }),
   read: (absPath) => call('eab:file-browser-read', { absPath: String(absPath || '') }),
+  // 保存走服务端接口（项目根在桌面端，只有 bridge 知道真实磁盘位置）。
+  save: (projectId, relPath, text, options) => call('eab:file-browser-save', {
+    projectId: String(projectId || ''),
+    path: String(relPath || ''),
+    text: String(text ?? ''),
+    baseUpdatedAt: Number(options?.baseUpdatedAt) || 0,
+    force: options?.force === true,
+  }),
   openPath: (absPath) => call('eab:file-browser-open', { absPath: String(absPath || '') }),
   reveal: (absPath) => call('eab:file-browser-reveal', { absPath: String(absPath || '') }),
 })

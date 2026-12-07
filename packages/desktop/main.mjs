@@ -7140,12 +7140,16 @@ function createFileBrowserWindow(rawProjectId) {
   return { ok: true }
 }
 
-/** 文件浏览器的所有数据都来自服务端接口；失败把服务端那句中文原因带回去。 */
-async function fileBrowserApi(pathname) {
-  const response = await fetch(pathname, { headers: { accept: 'application/json' } })
+/** 文件浏览器的所有数据都来自服务端接口；失败把服务端那句中文原因和错误码一起带回去。 */
+async function fileBrowserApi(pathname, init) {
+  const options = { ...(init || {}) }
+  options.headers = { accept: 'application/json', ...((init && init.headers) || {}) }
+  const response = await fetch(pathname, options)
   const body = await response.json().catch(() => null)
   if (!response.ok || !body || body.ok === false) {
-    throw new Error(String(body?.message || `请求失败（${response.status}）`))
+    const error = new Error(String(body?.message || `请求失败（${response.status}）`))
+    error.code = String(body?.code || '')
+    throw error
   }
   return body.data ?? {}
 }
@@ -7237,11 +7241,40 @@ ipcMain.handle('eab:file-browser-read', async (event, payload) => {
       name,
       ext: info.ext,
       size: file.size,
+      updatedAt: Number(info.stat.mtimeMs) || 0,
       text: file.text,
       lines: file.text ? file.text.split('\n').length : 0,
     }
   } catch (error) {
     return { ok: false, error: String(error?.message || '无法读取') }
+  }
+})
+
+/** 保存：服务端按 mtime 判冲突，占用则直接拒绝；冲突码由页面决定「重新加载 / 覆盖」。 */
+ipcMain.handle('eab:file-browser-save', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  const relPath = String(payload?.path || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  if (!relPath) return { ok: false, error: '缺少文件路径' }
+  try {
+    const saved = await fileBrowserApi(`/api/local-projects/${projectId}/file`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        path: relPath,
+        text: String(payload?.text ?? ''),
+        baseUpdatedAt: Number(payload?.baseUpdatedAt) || 0,
+        force: payload?.force === true,
+      }),
+    })
+    return { ok: true, ...saved }
+  } catch (error) {
+    return {
+      ok: false,
+      code: String(error?.code || ''),
+      error: String(error?.message || '保存失败'),
+    }
   }
 })
 
