@@ -58,7 +58,7 @@ async function main() {
   signFileIfConfigured(electronExe)
 
   // 2. 应用代码（只复制运行所需文件，不带 devDependencies）
-  for (const file of ['main.mjs', 'preload.cjs', 'local-files.mjs', 'lease-guard.mjs', 'file-bridge.mjs', 'computer-idempotency.mjs', 'setup.html', 'recovery.html', 'launcher.html', 'launcher-preload.cjs', 'launcher-context.ps1', 'local-preview.html', 'local-preview-preload.cjs', 'terminal-host.mjs', 'computer-control.ps1', 'doctor.mjs', 'recorder.mjs', 'voice-input.html', 'voice-input.js', 'voice-input-preload.cjs', 'asr-model.mjs', 'asr-host.mjs', 'capability-sandbox.mjs', 'capability-run.mjs', 'local-tools.mjs']) {
+  for (const file of ['main.mjs', 'preload.cjs', 'local-files.mjs', 'lease-guard.mjs', 'file-bridge.mjs', 'computer-idempotency.mjs', 'setup.html', 'recovery.html', 'launcher.html', 'launcher-preload.cjs', 'launcher-context.ps1', 'local-preview.html', 'local-preview-preload.cjs', 'file-browser.html', 'file-browser-preload.cjs', 'terminal-host.mjs', 'computer-control.ps1', 'doctor.mjs', 'recorder.mjs', 'voice-input.html', 'voice-input.js', 'voice-input-preload.cjs', 'asr-model.mjs', 'asr-host.mjs', 'capability-sandbox.mjs', 'capability-run.mjs', 'local-tools.mjs']) {
     await cp(path.join(packageRoot, file), path.join(appResources, file))
   }
 
