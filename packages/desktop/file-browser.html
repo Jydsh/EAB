@@ -1,0 +1,573 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+<title>EAB 文件</title>
+<style>
+  :root {
+    --bg: #f7f8f9;
+    --panel: #ffffff;
+    --line: #eceef1;
+    --text: #1f2329;
+    --sub: #8a9099;
+    --accent: #0b7f6c;
+    --accent-weak: #eaf5f2;
+    --code-bg: #fbfcfd;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.6 "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font: inherit; color: inherit; }
+
+  .app { display: flex; flex-direction: column; height: 100%; }
+
+  .bar {
+    display: flex; align-items: center; gap: 12px;
+    height: 46px; padding: 0 14px; flex: 0 0 auto;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  .bar-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .bar-title .name { font-size: 13.5px; font-weight: 600; letter-spacing: .2px; }
+  .bar-title .root {
+    font-size: 11.5px; color: var(--sub); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; max-width: 46vw;
+  }
+  .bar-acts { margin-left: auto; display: flex; gap: 6px; }
+  .btn {
+    height: 26px; padding: 0 10px; border-radius: 7px; cursor: pointer;
+    border: 1px solid transparent; background: transparent; color: #4c5460;
+    font-size: 12px; transition: background .14s ease, border-color .14s ease, color .14s ease;
+  }
+  .btn:hover { background: #f1f3f5; color: var(--text); }
+  .btn:focus-visible { outline: none; border-color: #c8d3d0; }
+  .btn.ghost { border-color: #e3e6ea; background: #fff; }
+  .btn.ghost:hover { border-color: #d4d9de; background: #fafbfc; }
+
+  .body { display: flex; flex: 1 1 auto; min-height: 0; }
+
+  .tree {
+    width: 252px; flex: 0 0 auto; overflow: auto; padding: 8px 6px 24px 6px;
+    background: var(--panel); border-right: 1px solid var(--line);
+    user-select: none;
+  }
+  .tree-hint { padding: 10px 10px; color: var(--sub); font-size: 12px; }
+  .tree-empty { padding: 18px 12px; color: var(--sub); font-size: 12px; }
+
+  .row {
+    display: flex; align-items: center; gap: 6px;
+    height: 27px; padding-right: 8px; border-radius: 7px;
+    cursor: pointer; white-space: nowrap; color: #3d444d;
+  }
+  .row:hover { background: #f3f5f6; }
+  .row.active { background: var(--accent-weak); color: #0a6a5b; }
+  .row .caret {
+    width: 14px; flex: 0 0 14px; text-align: center; color: #a3aab2;
+    font-size: 10px; transition: transform .14s ease;
+  }
+  .row .caret.open { transform: rotate(90deg); }
+  .row .caret.leaf { visibility: hidden; }
+  .row .label { overflow: hidden; text-overflow: ellipsis; }
+  .row.dir .label { font-weight: 500; }
+  .row.file .label { color: #4b525c; }
+  .row.muted .label { color: #b7bdc4; }
+
+  .main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
+
+  .tabs {
+    display: flex; align-items: flex-end; gap: 2px; flex: 0 0 auto;
+    height: 38px; padding: 0 10px; overflow-x: auto;
+    background: var(--bg); border-bottom: 1px solid var(--line);
+  }
+  .tabs:empty { display: none; }
+  .tab {
+    display: flex; align-items: center; gap: 6px; height: 29px; max-width: 220px;
+    padding: 0 8px 0 11px; border-radius: 8px 8px 0 0; cursor: pointer;
+    color: #626a74; font-size: 12.5px; white-space: nowrap;
+    border: 1px solid transparent; border-bottom: none;
+  }
+  .tab:hover { background: #eef1f3; }
+  .tab.active { background: var(--panel); color: var(--text); border-color: var(--line); }
+  .tab .tab-name { overflow: hidden; text-overflow: ellipsis; }
+  .tab .tab-x {
+    width: 16px; height: 16px; flex: 0 0 16px; border: 0; border-radius: 5px;
+    background: transparent; color: #a0a7af; cursor: pointer; line-height: 1; font-size: 13px;
+  }
+  .tab .tab-x:hover { background: #e6e9ec; color: #4a515a; }
+
+  .preview { flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--panel); }
+
+  .file-head {
+    position: sticky; top: 0; z-index: 2;
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 16px; background: rgba(255,255,255,.94);
+    border-bottom: 1px solid var(--line); backdrop-filter: blur(6px);
+  }
+  .file-head .path { font-size: 12px; color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-head .acts { margin-left: auto; display: flex; gap: 4px; }
+
+  .doc { padding: 26px 34px 60px 34px; max-width: 860px; }
+  .doc h1, .doc h2, .doc h3, .doc h4 { margin: 22px 0 10px; line-height: 1.35; font-weight: 600; }
+  .doc h1 { font-size: 22px; }
+  .doc h2 { font-size: 17px; }
+  .doc h3 { font-size: 15px; }
+  .doc h4 { font-size: 13.5px; }
+  .doc p { margin: 10px 0; color: #333a42; }
+  .doc ul, .doc ol { margin: 10px 0 10px 2px; padding-left: 20px; }
+  .doc li { margin: 4px 0; }
+  .doc blockquote {
+    margin: 12px 0; padding: 2px 14px; border-left: 2px solid #d9dfe3; color: #6b727b;
+  }
+  .doc code {
+    padding: 1px 5px; border-radius: 4px; background: #f2f4f6;
+    font: 12px/1.5 Consolas, "Courier New", monospace; color: #41474f;
+  }
+  .doc pre {
+    margin: 12px 0; padding: 12px 14px; overflow: auto;
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px;
+  }
+  .doc pre code { padding: 0; background: transparent; }
+  .doc a { color: var(--accent); text-decoration: none; }
+  .doc a:hover { text-decoration: underline; }
+  .doc hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
+
+  .code-wrap { display: flex; align-items: flex-start; min-height: 100%; background: var(--panel); }
+  .code {
+    padding: 12px 0 40px 0; flex: 1 1 auto; overflow-x: auto;
+    font: 12.5px/1.72 Consolas, "Courier New", monospace; color: #2f353c;
+  }
+  .src-line { display: flex; }
+  .src-line:hover { background: #f7f9fa; }
+  .src-no {
+    flex: 0 0 52px; padding-right: 12px; text-align: right;
+    color: #b0b7bf; user-select: none;
+  }
+  .src-text { padding-right: 24px; white-space: pre; }
+
+  .media { padding: 24px; display: flex; justify-content: center; }
+  .media img { max-width: 100%; max-height: calc(100vh - 190px); border-radius: 8px; box-shadow: 0 1px 10px rgba(20,30,40,.08); }
+
+  .status {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+    height: 30px; padding: 0 16px; border-top: 1px solid var(--line);
+    background: var(--panel); color: var(--sub); font-size: 11.5px;
+    white-space: nowrap; overflow: hidden;
+  }
+
+  .empty {
+    flex: 1 1 auto; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 8px; color: #a6adb5; font-size: 12.5px;
+  }
+  .empty .glyph { font-size: 26px; color: #cfd5da; }
+  .error-box { margin: 26px; padding: 16px 18px; border-radius: 10px; background: #fdf5f4; border: 1px solid #f4dcd8; color: #a1443a; }
+  .error-box .acts { margin-top: 10px; display: flex; gap: 8px; }
+  .error-box .btn, .notice-box .btn { border-color: #e3e6ea; background: #fff; }
+  .notice-box { margin: 26px; padding: 16px 18px; border-radius: 10px; background: #fbfcfd; border: 1px solid var(--line); color: #4c5460; }
+  .notice-box .acts { margin-top: 10px; display: flex; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="bar">
+    <div class="bar-title">
+      <span class="name" id="proj-name">EAB 文件</span>
+      <span class="root" id="proj-root"></span>
+    </div>
+    <div class="bar-acts">
+      <button class="btn ghost" id="act-reveal-root">在资源管理器打开</button>
+      <button class="btn ghost" id="act-refresh">刷新</button>
+    </div>
+  </header>
+  <div class="body">
+    <aside class="tree" id="tree"><div class="tree-hint">加载中…</div></aside>
+    <main class="main">
+      <div class="tabs" id="tabs"></div>
+      <div class="preview" id="preview"></div>
+      <div class="status" id="status"></div>
+    </main>
+  </div>
+</div>
+<script>
+(() => {
+  const el = (id) => document.getElementById(id)
+  const projectId = new URLSearchParams(location.search).get('project') || ''
+
+  const state = {
+    project: null,
+    rootPath: '',
+    nodes: new Map(),     // dirPath -> entries[]
+    expanded: new Set(),  // dirPath
+    tabs: [],             // { path, name, absPath, kind, text, lines, size, dataUrl, error }
+    active: -1,
+    mdSource: new Set(),  // 强制看源码的 markdown 路径
+  }
+
+  const TEXT_EXT = new Set(['md','markdown','txt','json','js','mjs','cjs','ts','tsx','jsx','css','html','htm','xml','yml','yaml','sql','py','sh','ps1','bat','log','csv','ini','toml','conf','env','vue','java','c','cpp','h','hpp','cs','go','rs','php','rb','kt','swift','dockerfile','gitignore'])
+  const IMAGE_EXT = new Set(['png','jpg','jpeg','gif','webp','bmp','svg','ico','avif'])
+  const MD_EXT = new Set(['md','markdown'])
+
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+  const extOf = (p) => {
+    const base = String(p || '').split('/').pop() || ''
+    if (/^dockerfile$/i.test(base)) return 'dockerfile'
+    const i = base.lastIndexOf('.')
+    return i > 0 ? base.slice(i + 1).toLowerCase() : ''
+  }
+  const sizeOf = (n) => {
+    const v = Number(n) || 0
+    if (v < 1024) return v + ' B'
+    if (v < 1024 * 1024) return (v / 1024).toFixed(v < 10240 ? 1 : 0) + ' KB'
+    return (v / 1024 / 1024).toFixed(1) + ' MB'
+  }
+  const absOf = (rel) => {
+    const root = String(state.rootPath || '').replace(/[\\/]+$/, '')
+    if (!root) return ''
+    return root + '\\' + String(rel || '').split('/').join('\\')
+  }
+
+  // ---------- 目录树 ----------
+  function kindOfEntry(entry) {
+    return entry.type === 'dir' ? 'dir' : 'file'
+  }
+
+  function sortEntries(entries) {
+    return [...entries].sort((a, b) => {
+      const ad = a.type === 'dir' ? 0 : 1
+      const bd = b.type === 'dir' ? 0 : 1
+      if (ad !== bd) return ad - bd
+      return String(a.name).localeCompare(String(b.name), 'zh-Hans-CN')
+    })
+  }
+
+  // 服务端 list 回的是「从该目录往下若干层」的扁平列表（depth=1 也可能带出子层文件），
+  // 树只认直接子项，否则同一个文件会在父层和自身层各出现一次。
+  function directChildren(dir, entries) {
+    const prefix = dir ? `${dir}/` : ''
+    return entries.filter((entry) => {
+      const rel = String(entry.path || '')
+      if (!rel.startsWith(prefix)) return false
+      return rel.slice(prefix.length).indexOf('/') === -1
+    })
+  }
+
+  function rowsHtml(dir) {
+    const entries = sortEntries(directChildren(dir, state.nodes.get(dir) || []))
+    if (!entries.length) return dir === '' ? '<div class="tree-empty">这个项目还是空的</div>' : ''
+    return entries.map((entry) => {
+      const isDir = kindOfEntry(entry) === 'dir'
+      const open = isDir && state.expanded.has(entry.path)
+      const active = !isDir && state.tabs[state.active]?.path === entry.path
+      const depth = entry.path.split('/').length - 1
+      const pad = 8 + depth * 13
+      const caret = isDir
+        ? '<span class="caret' + (open ? ' open' : '') + '">&#9654;</span>'
+        : '<span class="caret leaf">&#9654;</span>'
+      return (
+        `<div class="row ${isDir ? 'dir' : 'file'}${active ? ' active' : ''}"` +
+        ` style="padding-left:${pad}px" data-path="${esc(entry.path)}" data-kind="${isDir ? 'dir' : 'file'}">` +
+        caret +
+        `<span class="label" title="${esc(entry.path)}">${esc(entry.name)}</span>` +
+        `</div>` +
+        (open ? rowsHtml(entry.path) : '')
+      )
+    }).join('')
+  }
+
+  function renderTree() {
+    el('tree').innerHTML = rowsHtml('')
+  }
+
+  async function ensureDir(dirPath) {
+    if (state.nodes.has(dirPath)) return
+    const res = await window.eabFiles.list(projectId, dirPath)
+    if (!res || res.ok === false) {
+      state.nodes.set(dirPath, [])
+      throw new Error(res?.error || '读不到目录')
+    }
+    state.nodes.set(dirPath, res.entries || [])
+  }
+
+  async function toggleDir(dirPath) {
+    if (state.expanded.has(dirPath)) {
+      state.expanded.delete(dirPath)
+      renderTree()
+      return
+    }
+    if (!state.nodes.has(dirPath)) {
+      const row = el('tree').querySelector(`.row[data-path="${CSS.escape(dirPath)}"]`)
+      if (row) row.classList.add('muted')
+      try {
+        await ensureDir(dirPath)
+      } catch (error) {
+        setStatus(String(error.message || '读不到目录'))
+        return
+      }
+    }
+    state.expanded.add(dirPath)
+    renderTree()
+  }
+
+  // ---------- 标签 ----------
+  function renderTabs() {
+    const tabs = el('tabs')
+    if (!state.tabs.length) { tabs.innerHTML = ''; return }
+    tabs.innerHTML = state.tabs.map((tab, index) => (
+      `<div class="tab${index === state.active ? ' active' : ''}" data-tab="${index}" title="${esc(tab.path)}">` +
+      `<span class="tab-name">${esc(tab.name)}</span>` +
+      `<button class="tab-x" data-close="${index}" title="关闭">&#215;</button>` +
+      `</div>`
+    )).join('')
+  }
+
+  async function openFile(relPath) {
+    const exist = state.tabs.findIndex((item) => item.path === relPath)
+    if (exist >= 0) {
+      state.active = exist
+      renderTabs(); renderTree(); renderPreview()
+      return
+    }
+    const name = relPath.split('/').pop() || relPath
+    const absPath = absOf(relPath)
+    const tab = { path: relPath, name, absPath, kind: '', text: '', lines: 0, size: 0, dataUrl: '', error: '' }
+    state.tabs.push(tab)
+    state.active = state.tabs.length - 1
+    renderTabs(); renderTree(); renderPreview()
+    const res = await window.eabFiles.read(absPath)
+    if (!res || res.ok === false) {
+      tab.kind = 'error'
+      tab.error = res?.error || '读不到这个文件'
+    } else {
+      tab.kind = res.kind
+      tab.text = res.text || ''
+      tab.lines = res.lines || 0
+      tab.size = res.size || 0
+      tab.dataUrl = res.dataUrl || ''
+      tab.ext = res.ext || ''
+    }
+    if (state.tabs[state.active] === tab) { renderTabs(); renderPreview() }
+  }
+
+  function closeTab(index) {
+    if (index < 0 || index >= state.tabs.length) return
+    state.tabs.splice(index, 1)
+    if (state.active > index) state.active -= 1
+    if (state.active >= state.tabs.length) state.active = state.tabs.length - 1
+    renderTabs(); renderTree(); renderPreview()
+  }
+
+  function fileAct(label, act, data) {
+    return `<button class="btn" data-act="${act}"${data ? ` data-arg="${esc(data)}"` : ''}>${label}</button>`
+  }
+
+  function renderPreview() {
+    const tab = state.tabs[state.active]
+    const box = el('preview')
+    if (!tab) {
+      box.innerHTML = '<div class="empty"><div class="glyph">&#128196;</div><div>从左侧选择一个文件</div></div>'
+      setStatus(state.project ? `${state.project.name} · ${state.project.rootPath || ''}` : '')
+      return
+    }
+    const head = (
+      `<div class="file-head"><span class="path" title="${esc(tab.path)}">${esc(tab.path)}</span>` +
+      `<span class="acts">${
+        MD_EXT.has(extOf(tab.path)) && tab.kind === 'text'
+          ? fileAct(state.mdSource.has(tab.path) ? '排版' : '源码', 'toggle-md')
+          : ''
+      }${fileAct('在文件夹中显示', 'reveal')}${fileAct('用默认应用打开', 'external')}</span></div>`
+    )
+
+    if (tab.kind === 'error') {
+      box.innerHTML = head + `<div class="error-box">${esc(tab.error)}<div class="acts">${fileAct('在文件夹中显示', 'reveal')}${fileAct('用默认应用打开', 'external')}</div></div>`
+      setStatus(`${tab.path} · 读不到`)
+      return
+    }
+    if (!tab.kind) {
+      box.innerHTML = head + '<div class="empty"><div>读取中…</div></div>'
+      setStatus(tab.path)
+      return
+    }
+    if (tab.kind === 'image') {
+      box.innerHTML = head + `<div class="media"><img src="${esc(tab.dataUrl)}" alt="${esc(tab.name)}" /></div>`
+      setStatus(`${tab.path} · 图片 · ${sizeOf(tab.size)}`)
+      return
+    }
+    if (tab.kind === 'page') {
+      box.innerHTML = head + `<div class="notice-box">这是网页文件，预览区不会执行它。用默认浏览器打开才能看真实效果。<div class="acts">${fileAct('用默认应用打开', 'external')}</div></div>`
+      setStatus(`${tab.path} · 网页 · ${sizeOf(tab.size)}`)
+      return
+    }
+    const isMd = MD_EXT.has(extOf(tab.path)) || tab.ext === 'md'
+    if (isMd && !state.mdSource.has(tab.path)) {
+      box.innerHTML = head + `<div class="doc">${mdToHtml(tab.text)}</div>`
+      setStatus(`${tab.path} · Markdown · ${tab.lines || 0} 行 · ${sizeOf(tab.size)}`)
+      return
+    }
+    box.innerHTML = head + codeHtml(tab.text)
+    setStatus(`${tab.path} · ${tab.lines || 0} 行 · ${sizeOf(tab.size)}`)
+  }
+
+  function codeHtml(text) {
+    const lines = String(text || '').replace(/\n$/, '').split('\n')
+    return '<div class="code-wrap"><div class="code">' + lines.map((line, index) => (
+      `<div class="src-line"><span class="src-no">${index + 1}</span><span class="src-text">${esc(line) || ' '}</span></div>`
+    )).join('') + '</div></div>'
+  }
+
+  // ---------- 极简 markdown ----------
+  function inlineMd(text) {
+    let html = esc(text)
+    html = html.replace(/`([^`]+)`/g, '<code>$1</code>')
+    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
+    return html
+  }
+
+  function mdToHtml(src) {
+    const out = []
+    const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n')
+    let inCode = false
+    let codeBuf = []
+    let listType = ''
+
+    const closeList = () => {
+      if (listType) { out.push(`</${listType}>`); listType = '' }
+    }
+
+    for (const raw of lines) {
+      const line = raw.replace(/\s+$/, '')
+      if (/^\s*```/.test(line)) {
+        closeList()
+        if (inCode) {
+          out.push(`<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`)
+          codeBuf = []
+          inCode = false
+        } else {
+          inCode = true
+        }
+        continue
+      }
+      if (inCode) { codeBuf.push(raw); continue }
+      if (!line.trim()) { closeList(); continue }
+
+      const heading = /^(#{1,6})\s+(.*)$/.exec(line)
+      if (heading) {
+        closeList()
+        const level = Math.min(heading[1].length, 4)
+        out.push(`<h${level}>${inlineMd(heading[2].trim())}</h${level}>`)
+        continue
+      }
+      if (/^\s*([-*_])\1{2,}\s*$/.test(line)) { closeList(); out.push('<hr />'); continue }
+      if (/^>\s?/.test(line)) {
+        closeList()
+        out.push(`<blockquote><p>${inlineMd(line.replace(/^>\s?/, ''))}</p></blockquote>`)
+        continue
+      }
+      const ul = /^\s*[-*+]\s+(.*)$/.exec(line)
+      if (ul) {
+        if (listType !== 'ul') { closeList(); out.push('<ul>'); listType = 'ul' }
+        out.push(`<li>${inlineMd(ul[1])}</li>`)
+        continue
+      }
+      const ol = /^\s*\d+[.)]\s+(.*)$/.exec(line)
+      if (ol) {
+        if (listType !== 'ol') { closeList(); out.push('<ol>'); listType = 'ol' }
+        out.push(`<li>${inlineMd(ol[1])}</li>`)
+        continue
+      }
+      closeList()
+      out.push(`<p>${inlineMd(line)}</p>`)
+    }
+    if (inCode && codeBuf.length) out.push(`<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`)
+    closeList()
+    return out.join('\n')
+  }
+
+  function setStatus(text) { el('status').textContent = String(text || '') }
+
+  // ---------- 事件 ----------
+  el('tree').addEventListener('click', (event) => {
+    const row = event.target.closest('.row')
+    if (!row) return
+    const relPath = row.dataset.path || ''
+    const kind = row.dataset.kind
+    if (kind === 'dir') void toggleDir(relPath)
+    else void openFile(relPath)
+  })
+
+  el('tabs').addEventListener('click', (event) => {
+    const close = event.target.closest('[data-close]')
+    if (close) { closeTab(Number(close.dataset.close)); return }
+    const tab = event.target.closest('[data-tab]')
+    if (!tab) return
+    state.active = Number(tab.dataset.tab)
+    renderTabs(); renderTree(); renderPreview()
+  })
+
+  el('preview').addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-act]')
+    if (!button) return
+    const tab = state.tabs[state.active]
+    if (!tab) return
+    const act = button.dataset.act
+    if (act === 'toggle-md') {
+      if (state.mdSource.has(tab.path)) state.mdSource.delete(tab.path)
+      else state.mdSource.add(tab.path)
+      renderPreview()
+      return
+    }
+    if (act === 'reveal') {
+      const res = await window.eabFiles.reveal(tab.absPath)
+      if (res && res.ok === false) setStatus(res.error || '定位失败')
+      return
+    }
+    if (act === 'external') {
+      const res = await window.eabFiles.openPath(tab.absPath)
+      setStatus(res && res.ok === false ? (res.error || '打不开') : `已交给系统默认应用：${tab.name}`)
+    }
+  })
+
+  el('act-reveal-root').addEventListener('click', async () => {
+    const root = String(state.rootPath || '')
+    if (!root) return
+    const res = await window.eabFiles.reveal(root)
+    if (res && res.ok === false) setStatus(res.error || '定位失败')
+  })
+
+  el('act-refresh').addEventListener('click', () => { void boot(true) })
+
+  async function boot(isRefresh) {
+    el('tree').innerHTML = '<div class="tree-hint">加载中…</div>'
+    const res = await window.eabFiles.bootstrap(projectId)
+    if (!res || res.ok === false) {
+      el('tree').innerHTML = `<div class="tree-empty">${esc(res?.error || '读不到项目目录')}</div>`
+      setStatus('打不开这个项目')
+      return
+    }
+    state.project = res.project || {}
+    state.rootPath = state.project.rootPath || ''
+    el('proj-name').textContent = state.project.name || 'EAB 文件'
+    el('proj-root').textContent = state.rootPath
+    state.nodes.clear()
+    state.nodes.set('', res.entries || [])
+    if (isRefresh) {
+      // 刷新等于「外面可能有人动过文件」：展开着的目录重新拉一遍，
+      // 收起着的等下次展开时按需重拉，否则新文件要等重启窗口才看得见。
+      for (const dir of [...state.expanded]) {
+        try { await ensureDir(dir) } catch { /* 单个目录失败不影响整棵树 */ }
+      }
+    }
+    renderTree()
+    renderPreview()
+  }
+
+  void boot(false)
+})()
+</script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+// M5 文件浏览器的桥：只暴露「列目录 / 读文件 / 用系统应用打开 / 在资源管理器定位」四个只读动作。
+// 真正的路径校验、cookie、请求服务端都在主进程做，页面拿不到任意文件读写能力。
+const { contextBridge, ipcRenderer } = require('electron')
+
+const call = (channel, payload) => ipcRenderer.invoke(channel, payload)
+
+contextBridge.exposeInMainWorld('eabFiles', {
+  bootstrap: (projectId) => call('eab:file-browser-bootstrap', { projectId: String(projectId || '') }),
+  list: (projectId, path) => call('eab:file-browser-list', { projectId: String(projectId || ''), path: String(path || '') }),
+  read: (absPath) => call('eab:file-browser-read', { absPath: String(absPath || '') }),
+  openPath: (absPath) => call('eab:file-browser-open', { absPath: String(absPath || '') }),
+  reveal: (absPath) => call('eab:file-browser-reveal', { absPath: String(absPath || '') }),
+})

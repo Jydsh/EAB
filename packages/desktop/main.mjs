@@ -7077,6 +7077,200 @@ ipcMain.handle('eab:preview-local-file', async (event, payload) => {
   return { ok: true, external: true, path: target.absPath }
 })
 
+/**
+ * M5 文件浏览器：独立窗口，左文件树 + 中预览 + 顶部多标签。
+ * 页面只拿到「相对路径 + 只读文本」，路径归一化和敏感路径拦截都留在主进程，
+ * 目录/文件内容一律走服务端接口（桌面端 bridge 才知道项目根在哪台机器上）。
+ */
+let fileBrowserWindow = null
+
+function createFileBrowserWindow(rawProjectId) {
+  const projectId = String(rawProjectId || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) throw new Error('项目编号无效')
+  const href = `${pathToFileURL(path.join(here, 'file-browser.html')).href}?project=${encodeURIComponent(projectId)}`
+  if (fileBrowserWindow && !fileBrowserWindow.isDestroyed()) {
+    if (fileBrowserWindow.__eabProjectId !== projectId) {
+      fileBrowserWindow.__eabProjectId = projectId
+      void fileBrowserWindow.loadURL(href).catch((error) => {
+        console.warn('[eab-desktop] reload file browser failed', error)
+      })
+    }
+    if (fileBrowserWindow.isMinimized()) fileBrowserWindow.restore()
+    fileBrowserWindow.show()
+    fileBrowserWindow.focus()
+    return { ok: true, reused: true }
+  }
+  const win = new BrowserWindow({
+    width: 1200,
+    height: 800,
+    minWidth: 880,
+    minHeight: 560,
+    backgroundColor: '#f7f8f9',
+    title: 'EAB 文件',
+    show: false,
+    frame: true,
+    autoHideMenuBar: true,
+    icon: trayIconPath() || undefined,
+    webPreferences: {
+      session: webSession(),
+      preload: path.join(here, 'file-browser-preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  })
+  fileBrowserWindow = win
+  win.__eabProjectId = projectId
+  win.setMenuBarVisibility(false)
+  // 页面里的标题只描述当前文件，原生标题栏固定成「EAB 文件」，避免窗口名来回跳。
+  win.on('page-title-updated', (event) => {
+    event.preventDefault()
+    win.setTitle('EAB 文件')
+  })
+  win.once('ready-to-show', () => win.show())
+  win.on('closed', () => {
+    if (fileBrowserWindow === win) fileBrowserWindow = null
+  })
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+    return { action: 'deny' }
+  })
+  void win.loadURL(href).catch((error) => console.warn('[eab-desktop] file browser load failed', error))
+  return { ok: true }
+}
+
+/** 文件浏览器的所有数据都来自服务端接口；失败把服务端那句中文原因带回去。 */
+async function fileBrowserApi(pathname) {
+  const response = await fetch(pathname, { headers: { accept: 'application/json' } })
+  const body = await response.json().catch(() => null)
+  if (!response.ok || !body || body.ok === false) {
+    throw new Error(String(body?.message || `请求失败（${response.status}）`))
+  }
+  return body.data ?? {}
+}
+
+function assertFileBrowserSender(event) {
+  if (!fileBrowserWindow || fileBrowserWindow.isDestroyed() || event.sender !== fileBrowserWindow.webContents) {
+    throw new Error('只有 EAB 文件窗口可以读取文件')
+  }
+}
+
+ipcMain.handle('eab:file-browser-open-window', (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    return { ok: false, error: '只有 EAB 工作台可以打开文件浏览器' }
+  }
+  try {
+    return createFileBrowserWindow(payload?.projectId)
+  } catch (error) {
+    console.warn('[eab-desktop] open file browser rejected', error)
+    return { ok: false, error: String(error?.message || '打不开文件浏览器') }
+  }
+})
+
+ipcMain.handle('eab:file-browser-bootstrap', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  try {
+    const listing = await fileBrowserApi(`/api/local-projects/${projectId}/files?path=&depth=1&limit=400`)
+    return {
+      ok: true,
+      project: listing.project || {},
+      entries: Array.isArray(listing.entries) ? listing.entries : [],
+      truncated: Boolean(listing.truncated),
+      total: Number(listing.total) || 0,
+    }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || '读不到项目目录') }
+  }
+})
+
+ipcMain.handle('eab:file-browser-list', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  const dirPath = String(payload?.path || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  try {
+    const query = new URLSearchParams({ path: dirPath, depth: '1', limit: '400' })
+    const listing = await fileBrowserApi(`/api/local-projects/${projectId}/files?${query.toString()}`)
+    return {
+      ok: true,
+      path: String(listing.path ?? dirPath),
+      entries: Array.isArray(listing.entries) ? listing.entries : [],
+      truncated: Boolean(listing.truncated),
+      total: Number(listing.total) || 0,
+    }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || '读不到目录') }
+  }
+})
+
+/** 读一个文件给预览区：图片给 dataURL（限 8 MB），文本给源码，其余交给默认应用。 */
+ipcMain.handle('eab:file-browser-read', async (event, payload) => {
+  assertFileBrowserSender(event)
+  let info
+  try {
+    info = assertLocalPreviewPath(String(payload?.absPath || ''))
+  } catch (error) {
+    return { ok: false, error: String(error?.message || '无法读取') }
+  }
+  const name = path.basename(info.absPath)
+  try {
+    if (info.kind === 'image') {
+      if (info.stat.size > 8 * 1024 * 1024) return { ok: false, error: '图片超过 8 MB，请用默认应用打开' }
+      const mime = info.ext === 'svg' ? 'image/svg+xml' : `image/${info.ext === 'jpg' ? 'jpeg' : info.ext}`
+      return {
+        ok: true,
+        kind: 'image',
+        name,
+        ext: info.ext,
+        size: info.stat.size,
+        dataUrl: `data:${mime};base64,${readFileSync(info.absPath).toString('base64')}`,
+      }
+    }
+    if (info.kind === 'page') return { ok: true, kind: 'page', name, ext: info.ext, size: info.stat.size }
+    const file = readPreviewFile(info.absPath)
+    return {
+      ok: true,
+      kind: 'text',
+      name,
+      ext: info.ext,
+      size: file.size,
+      text: file.text,
+      lines: file.text ? file.text.split('\n').length : 0,
+    }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || '无法读取') }
+  }
+})
+
+ipcMain.handle('eab:file-browser-open', async (event, payload) => {
+  assertFileBrowserSender(event)
+  try {
+    const info = assertLocalPreviewPath(String(payload?.absPath || ''))
+    if (info.kind === 'page') {
+      await shell.openExternal(pathToFileURL(info.absPath).href)
+      return { ok: true }
+    }
+    const failure = await shell.openPath(info.absPath)
+    return failure ? { ok: false, error: failure } : { ok: true }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || '打不开') }
+  }
+})
+
+ipcMain.handle('eab:file-browser-reveal', (event, payload) => {
+  assertFileBrowserSender(event)
+  try {
+    const info = assertLocalPreviewPath(String(payload?.absPath || ''))
+    shell.showItemInFolder(info.absPath)
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || '定位失败') }
+  }
+})
+
 /** 卡片摘要：只读前 256 KB，绝不为了一张卡把整份大文件读进内存。 */
 const LOCAL_PEEK_MAX_BYTES = 256 * 1024
 ipcMain.handle('eab:file-peek', async (event, payload) => {

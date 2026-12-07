@@ -441,12 +441,17 @@
   }
 
   function filesHtml() {
+    // 整个项目的入口放在清单上方：清单只列「这个任务碰过的」，想翻全量得靠文件浏览器。
+    const projectId = String(state.detail?.task?.projectId || '')
+    const browser = projectId
+      ? `<div class="task-files-head"><span>这个任务碰过的文件</span><button class="task-files-browser" type="button" data-task-file-browser="${esc(projectId)}">打开文件浏览器</button></div>`
+      : ''
     if (!state.filesLoaded || state.filesTaskId !== state.activeId) {
-      return `<div class="task-empty">${state.filesLoading ? '正在整理这个任务碰过的文件…' : '还没有加载文件清单。'}</div>`
+      return `${browser}<div class="task-empty">${state.filesLoading ? '正在整理这个任务碰过的文件…' : '还没有加载文件清单。'}</div>`
     }
     const files = Array.isArray(state.files) ? state.files : []
     if (files.length === 0) {
-      return '<div class="task-empty">这个任务还没有碰过文件。读过、写过、删过的文件都会列在这里，点一下就能打开。</div>'
+      return `${browser}<div class="task-empty">这个任务还没有碰过文件。读过、写过、删过的文件都会列在这里，点一下就能打开。</div>`
     }
     const body = files.map((file) => {
       const access = String(file.access || 'read')
@@ -465,7 +470,23 @@
     const note = state.filesTruncated
       ? `<div class="task-files-note">只显示最近 ${files.length} 个文件，共 ${Number(state.filesTotal) || files.length} 个。</div>`
       : ''
-    return `<div class="task-file-list" aria-label="本任务碰过的文件">${body}</div>${note}`
+    return `${browser}<div class="task-file-list" aria-label="本任务碰过的文件">${body}</div>${note}`
+  }
+
+  /** 文件浏览器是桌面端能力：网页端没有桥时只说清「在哪能用」，不弄个假按钮。 */
+  function openProjectFileBrowser(projectId) {
+    const id = String(projectId || '')
+    if (!id) return
+    const host = window.eabDesktop
+    if (!host?.isDesktop || typeof host.openFileBrowser !== 'function') {
+      notify('文件浏览器只在 EAB 桌面端可用')
+      return
+    }
+    Promise.resolve(host.openFileBrowser(id))
+      .then((res) => {
+        if (res && res.ok === false) notify(res.error || '打不开文件浏览器')
+      })
+      .catch((error) => notify(error?.message || '打不开文件浏览器'))
   }
 
   async function loadFiles(taskId, { quiet = false } = {}) {
@@ -1179,6 +1200,11 @@
     })
 
     q('#task-pane-body')?.addEventListener('click', (event) => {
+      const browserBtn = event.target.closest('[data-task-file-browser]')
+      if (browserBtn && !browserBtn.disabled) {
+        openProjectFileBrowser(String(browserBtn.dataset.taskFileBrowser || ''))
+        return
+      }
       const undo = event.target.closest('[data-change-op]')
       if (undo && !undo.disabled) {
         void rollbackChange(String(undo.dataset.changeOp || ''), undo)
