@@ -1476,6 +1476,7 @@ export const TOOLS: readonly ToolDef[] = [
       '在当前本地项目里创建或覆盖文本文件。path 相对项目根，父目录不存在会自动创建；返回 path、size、created。只接受文本内容，二进制 Office 文件请用对应工具或在项目里运行构建命令；单个文件最大 5 MB。敏感文件（.env、私钥、凭据）默认拒绝，需要用户在项目设置里显式开启。',
     scope: SC.LOCAL_SPACE_WRITE,
     dangerous: false,
+    risk: 'write',
     input: {
       path: { type: 'string', description: '相对项目根的文件路径，例如 src/index.ts', required: true },
       text: { type: 'string', description: '完整文件内容', required: true },
@@ -1488,6 +1489,7 @@ export const TOOLS: readonly ToolDef[] = [
       '用精确 find/replace 局部修改当前本地项目里的文本文件，不重写整个文件。edits 是数组，每项包含 find、replace，可选 occurrence；所有 find 必须命中，任何一处失败整次修改不落盘。改完返回 changes、matchedEdits 和 diff。',
     scope: SC.LOCAL_SPACE_WRITE,
     dangerous: false,
+    risk: 'write',
     input: {
       path: { type: 'string', description: '相对项目根的文本文件路径', required: true },
       edits: {

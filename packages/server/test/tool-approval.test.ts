@@ -14,6 +14,8 @@ import {
   type ToolApprovalRequest,
 } from '../src/tool-approval.js'
 
+import { TOOLS } from '../src/routes/tools.js'
+
 const dbs: Db[] = []
 
 afterEach(() => {
@@ -59,6 +61,14 @@ describe('工具风险分级', () => {
     expect(requiresToolApprovalForArgs({ id: 'browser', risk: 'exec' }, { action: 'list' })).toBe(false)
     expect(requiresToolApprovalForArgs({ id: 'browser', risk: 'exec' }, { action: 'click' })).toBe(true)
     expect(requiresToolApprovalForArgs({ id: 'browser', risk: 'exec' }, { action: 'type' })).toBe(true)
+  })
+
+  it('目录里写本地项目的工具不会被兜成只读', () => {
+    for (const id of ['project.write', 'project.edit']) {
+      const tool = TOOLS.find((item) => item.id === id)
+      expect(tool, id).toBeTruthy()
+      expect(toolRisk(tool!), id).toBe('write')
+    }
   })
 })
 
