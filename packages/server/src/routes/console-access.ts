@@ -212,26 +212,53 @@ async function loginMemberByPassword(
 }
 
 export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDeps): void {
+  /** 取反代头里的第一个值（多级代理会写成逗号分隔的一串）。 */
+  function firstHeader(value: unknown): string {
+    const raw = Array.isArray(value) ? value[0] : value
+    return String(raw ?? '').split(',')[0]?.trim() ?? ''
+  }
+
+  /** IP / localhost 说明是「本机 + 端口」部署；域名（含内网 DNS）才可能是同源反代。 */
+  function isLoopbackOrIp(hostname: string): boolean {
+    const host = hostname.toLowerCase()
+    if (!host || host === 'localhost' || host === '::1') return true
+    return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.startsWith('[')
+  }
+
   /**
-   * 对话页和后台分端口部署，入口必须使用后台端口；只换相对 /admin 会落到对话端口。
+   * 对话页「管理后台」的落点地址。
+   *
+   * 两种部署形态，判定顺序固定：
+   * 1. 同源域名部署（推荐，也是用户要的口径）：一个域名一个入口，`/` 或 `/chat` 是工作台、
+   *    `/admin` 是后台，由反代把两段分别转给对话端口和后台端口。此时必须回同源 `/admin`，
+   *    协议以反代声明的 `X-Forwarded-Proto` 为准——http 反代也一样，不能假设只有 https。
+   * 2. 本机 / 内网 IP + 端口部署：后台在独立端口，回 `host:adminPort/admin`。
+   *
+   * 旧实现只在「转发了 Host 且请求是 https」时才用同源，于是 http 反代、以及只转发 Host
+   * 不转发 Proto 的反代都会掉到 `host:adminPort`；而那个端口通常没对外暴露，桌面端开出来的
+   * 后台窗口连不上，浏览器里却因为手输 /admin 走反代而是好的。
    */
   function consoleEntryHref(req: FastifyRequest): string {
-    // 同源 /admin 反代时，公网入口由部署配置决定，不能再按当前请求 host + 内部端口拼。
+    // 显式配置优先：跨域部署时由部署方决定唯一入口。
     if (deps.config.adminPublicUrl) return deps.config.adminPublicUrl
-    // 没配显式入口时，只要反代声明了 HTTPS 和公网 Host，就按同源 /admin 推导。
-    const forwardedHost = String(req.headers['x-forwarded-host'] ?? '').split(',')[0]?.trim()
-    if (
-      forwardedHost &&
-      requestIsSecure(req.headers as Record<string, unknown>, req.protocol)
-    ) {
-      try {
-        return `${new URL(`https://${forwardedHost}`).origin}/admin`
-      } catch {
-        /* 非法 Host 头退回下面的内部端口推导 */
-      }
+
+    const forwardedHost = firstHeader(req.headers['x-forwarded-host'])
+    const forwardedProto = firstHeader(req.headers['x-forwarded-proto'])
+    const publicHost = forwardedHost || String(req.headers.host ?? '').trim()
+    const secure = forwardedProto
+      ? forwardedProto.toLowerCase() === 'https'
+      : requestIsSecure(req.headers as Record<string, unknown>, req.protocol)
+    const proto = secure ? 'https' : 'http'
+    const hostname = publicHost.replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1')
+
+    // 同源部署：经过了反代（有 X-Forwarded-Host），或 Host 自身就是域名而不是 IP/localhost。
+    if (publicHost && (forwardedHost || !isLoopbackOrIp(hostname))) {
+      return `${proto}://${publicHost}/admin`
     }
+
+    // 本机 / 内网 IP 直连：后台在独立端口。
     const host = String(req.headers.host ?? '127.0.0.1').split(':')[0]
-    return `${req.protocol}://${host}:${deps.config.adminPort}/admin`
+    return `${proto}://${host}:${deps.config.adminPort}/admin`
   }
 
   /**

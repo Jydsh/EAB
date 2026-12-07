@@ -1,6 +1,6 @@
 {
   "name": "eab",
-  "version": "2026.12.06",
+  "version": "2026.12.07",
   "private": true,
   "type": "module",
   "description": "EAB 企业智能体基座（Enterprise Agent Base）",

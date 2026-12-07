@@ -4,8 +4,8 @@
  * 新项目绑定桌面设备，所有文件操作经 desktopBridge 派给客户端电脑执行；
  * 未绑定设备的历史项目继续使用服务端本机目录，保持兼容。
  */
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, extname } from 'node:path'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, extname } from 'node:path'
 import { EC, EabError } from '@eab/domain'
 import type { ServerDeps } from './deps.js'
 import type { LocalProject } from './local-project.js'
@@ -165,7 +165,8 @@ export async function writeProjectText(
   userId: string,
   rawPath: string,
   text: string,
-): Promise<{ path: string; size: number; created: boolean; overwritten: boolean }> {
+  options: { opId?: string } = {},
+): Promise<{ path: string; size: number; created: boolean; overwritten: boolean; undoId?: string }> {
   assertWritableTextFile(rawPath, text)
   if (project.deviceId) {
     return bridge(deps).call(
@@ -179,6 +180,7 @@ export async function writeProjectText(
         text,
         mode: project.mode,
         allowSensitive: project.allowSensitive,
+        opId: options.opId,
       },
       30_000,
     )
@@ -206,6 +208,7 @@ export async function editProjectText(
   userId: string,
   rawPath: string,
   edits: readonly WorkspaceTextEdit[],
+  options: { opId?: string } = {},
 ): Promise<{
   path: string
   size: number
@@ -213,9 +216,10 @@ export async function editProjectText(
   matchedEdits: number
   edited: true
   diff: WorkspaceEditDiff
+  undoId?: string
 }> {
   if (project.deviceId) {
-    const data = await bridge(deps).call<{ path: string; size: number; changes: number; matchedEdits: number; edited: true }>(
+    const data = await bridge(deps).call<{ path: string; size: number; changes: number; matchedEdits: number; edited: true; undoId?: string }>(
       companyId,
       userId,
       assertBridgeProject(project, companyId, userId),
@@ -226,6 +230,7 @@ export async function editProjectText(
         edits,
         mode: project.mode,
         allowSensitive: project.allowSensitive,
+        opId: options.opId,
       },
       30_000,
     )
@@ -256,7 +261,8 @@ export async function deleteProjectEntry(
   companyId: string,
   userId: string,
   rawPath: unknown,
-): Promise<{ path: string; deleted: true; size: number }> {
+  options: { opId?: string } = {},
+): Promise<{ path: string; deleted: true; size: number; undoId?: string }> {
   const value = String(rawPath ?? '').trim()
   if (!value) throw new EabError(EC.VALIDATION, 'path 不能为空')
   if (project.deviceId) {
@@ -270,6 +276,7 @@ export async function deleteProjectEntry(
         path: value,
         mode: project.mode,
         allowSensitive: project.allowSensitive,
+        opId: options.opId,
       },
       30_000,
     )
@@ -283,6 +290,412 @@ export async function deleteProjectEntry(
   return { path: localProjectRelPath(project, target), deleted: true, size: info.size }
 }
 
+/** 二进制文档：Office 内核要的是完整字节，不能按 utf8 读。 */
+export interface ProjectBinary {
+  path: string
+  name: string
+  size: number
+  updatedAt: number
+  buffer: Buffer
+}
+
+const MAX_BINARY_BYTES = 50 * 1024 * 1024
+
+/**
+ * 读项目内的二进制文件。
+ *
+ * 绑定设备时经桌面桥（`readBinary`）读那台电脑上的真实字节；未绑定设备的
+ * 历史项目直接读服务端本机目录，保持与 `readProjectText` 一致的双路径。
+ */
+export async function readProjectBinary(
+  deps: ServerDeps,
+  project: LocalProject,
+  companyId: string,
+  userId: string,
+  rawPath: string,
+  options: { preferLocalDisk?: boolean } = {},
+): Promise<ProjectBinary> {
+  if (project.deviceId && !options.preferLocalDisk) {
+    const data = await bridge(deps).call<{
+      path: string
+      name: string
+      size: number
+      updatedAt: number
+      base64: string
+    }>(
+      companyId,
+      userId,
+      assertBridgeProject(project, companyId, userId),
+      'readBinary',
+      project.id,
+      { path: rawPath, allowSensitive: project.allowSensitive },
+      60_000,
+    )
+    if (!data?.path) throw new EabError(EC.INTERNAL, '桌面端二进制读取结果缺少路径')
+    return { ...data, buffer: Buffer.from(data.base64 ?? '', 'base64') }
+  }
+  const target = resolveLocalProjectPath(project, rawPath)
+  if (!existsSync(target)) throw new EabError(EC.NOT_FOUND, `项目文件不存在：${rawPath}`)
+  const info = statSync(target)
+  if (!info.isFile()) throw new EabError(EC.VALIDATION, '只能读取文件')
+  if (info.size > MAX_BINARY_BYTES) throw new EabError(EC.VALIDATION, '文件超过 50 MB，请改用下载或分段工具')
+  return {
+    path: localProjectRelPath(project, target),
+    name: basename(target),
+    size: info.size,
+    updatedAt: info.mtimeMs,
+    buffer: readFileSync(target),
+  }
+}
+
+/** 写回项目内的二进制文件；先落临时文件再原子改名，避免半个文档。 */
+export async function writeProjectBinary(
+  deps: ServerDeps,
+  project: LocalProject,
+  companyId: string,
+  userId: string,
+  rawPath: string,
+  buffer: Buffer,
+  options: { opId?: string } = {},
+): Promise<{ path: string; name: string; size: number; created: boolean; overwritten: boolean; updatedAt: number; undoId?: string }> {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new EabError(EC.VALIDATION, '写回内容为空，拒绝覆盖原文件')
+  }
+  if (buffer.length > MAX_BINARY_BYTES) throw new EabError(EC.VALIDATION, '文件超过 50 MB，暂不支持直接写回')
+  if (project.mode === 'read_only') throw new EabError(EC.FORBIDDEN, '当前项目是只读模式')
+  if (project.deviceId) {
+  return bridge(deps).call(
+      companyId,
+      userId,
+      assertBridgeProject(project, companyId, userId),
+      'writeBinary',
+      project.id,
+      {
+        path: rawPath,
+        base64: buffer.toString('base64'),
+        mode: project.mode,
+        allowSensitive: project.allowSensitive,
+        opId: options.opId,
+      },
+      60_000,
+    )
+  }
+  const target = resolveLocalProjectPath(project, rawPath)
+  if (existsSync(target) && !statSync(target).isFile()) {
+    throw new EabError(EC.VALIDATION, '目标路径已经是目录')
+  }
+  const existed = existsSync(target)
+  mkdirSync(dirname(target), { recursive: true })
+  const temp = `${target}.part-${process.pid}-${Date.now()}`
+  try {
+    writeFileSync(temp, buffer)
+    renameSync(temp, target)
+  } catch (error) {
+    try {
+      if (existsSync(temp)) unlinkSync(temp)
+    } catch {
+      // 临时文件残留不影响原文件。
+    }
+    const code = String((error as NodeJS.ErrnoException)?.code ?? '')
+    if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+      throw new EabError(EC.CONFLICT, `文件正被其他程序占用，写回失败：${rawPath}`, {
+        hint: '请先在 Word / Excel / WPS 里关闭这个文件再试。',
+      })
+    }
+    throw new EabError(EC.INTERNAL, `写回失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+  return {
+    path: localProjectRelPath(project, target),
+    name: basename(target),
+    size: buffer.length,
+    created: !existed,
+    overwritten: existed,
+    updatedAt: statSync(target).mtimeMs,
+  }
+}
+
+/** 文件体检结果：大小、时间、是否被 Office 占着。 */
+export interface EntryStat {
+  path: string
+  name: string
+  type: 'file' | 'dir'
+  size: number
+  updatedAt: number
+  createdAt: number
+  /** 被其他程序占用（Word/Excel 开着）时为 true——这时候强写会失败。 */
+  locked: boolean
+  scope: 'project' | 'machine'
+  relPath?: string
+}
+
+/**
+ * 判断文件是否被占用：以读写方式抢一次句柄，抢不到才算被占。
+ *
+ * 只用于「先看一眼再动手」的体检，不参与任何写入决策；真正的写入仍然靠
+ * `writeProjectBinary` / `writeMachineBinary` 自己的 EPERM/EBUSY 报错兜底。
+ */
+function isPathLocked(target: string): boolean {
+  let fd: number | null = null
+  try {
+    fd = openSync(target, 'r+')
+    return false
+  } catch (error) {
+    const code = String((error as NodeJS.ErrnoException)?.code ?? '')
+    return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES'
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // 探测句柄关不掉不影响结论。
+      }
+    }
+  }
+}
+
+/** 项目内文件/目录的体检；绑定设备时由桌面端算，路径不会离开那台电脑。 */
+export async function statProjectEntry(
+  deps: ServerDeps,
+  project: LocalProject,
+  companyId: string,
+  userId: string,
+  rawPath: unknown,
+): Promise<EntryStat> {
+  if (project.deviceId) {
+    const data = await bridge(deps).call<Omit<EntryStat, 'scope'>>(
+      companyId,
+      userId,
+      assertBridgeProject(project, companyId, userId),
+      'stat',
+      project.id,
+      { path: String(rawPath ?? ''), allowSensitive: project.allowSensitive },
+      20_000,
+    )
+    return { ...data, scope: 'project' }
+  }
+  if (isSensitiveLocalPath(String(rawPath ?? ''))) {
+    throw new EabError(EC.FORBIDDEN, `敏感文件默认不可访问：${String(rawPath ?? '')}`)
+  }
+  const target = resolveLocalProjectPath(project, rawPath)
+  if (!existsSync(target)) {
+    throw new EabError(EC.NOT_FOUND, `项目文件不存在：${String(rawPath ?? '')}`)
+  }
+  const info = statSync(target)
+  return {
+    path: target,
+    name: basename(target),
+    type: info.isDirectory() ? 'dir' : 'file',
+    size: info.size,
+    updatedAt: info.mtimeMs,
+    createdAt: info.birthtimeMs || info.mtimeMs,
+    locked: info.isFile() ? isPathLocked(target) : false,
+    scope: 'project',
+    relPath: localProjectRelPath(project, target),
+  }
+}
+
+/** 机器级（项目外）绝对路径的体检，必须经桌面端。 */
+export async function statMachineEntry(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  absPath: string,
+): Promise<EntryStat> {
+  const device = assertMachineDevice(deviceId)
+  const data = await bridge(deps).call<Omit<EntryStat, 'scope'>>(
+    companyId,
+    userId,
+    device,
+    'fsStat',
+    '',
+    { path: absPath },
+    20_000,
+  )
+  return { ...data, scope: 'machine' }
+}
+
+/**
+ * 机器级（项目外）绝对路径的读写。
+ *
+ * 路径边界由桌面端的 `assertMachinePath` 判定：只允许固定磁盘、排除系统目录。
+ * 服务端永远不直接读本机绝对路径 —— 那会把网页用户的文件暴露给服务端进程。
+ */export async function readMachineBinary(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  absPath: string,
+): Promise<ProjectBinary> {
+  const device = assertMachineDevice(deviceId)
+  const data = await bridge(deps).call<{
+    path: string
+    name: string
+    size: number
+    updatedAt: number
+    base64: string
+  }>(companyId, userId, device, 'fsReadBinary', '', { path: absPath }, 60_000)
+  return { ...data, buffer: Buffer.from(data.base64 ?? '', 'base64') }
+}
+
+export async function writeMachineBinary(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  absPath: string,
+  buffer: Buffer,
+  options: { opId?: string } = {},
+): Promise<{ path: string; name: string; size: number; created: boolean; overwritten: boolean; updatedAt: number; undoId?: string }> {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new EabError(EC.VALIDATION, '写回内容为空，拒绝覆盖原文件')
+  }
+  if (buffer.length > MAX_BINARY_BYTES) throw new EabError(EC.VALIDATION, '文件超过 50 MB，暂不支持直接写回')
+  const device = assertMachineDevice(deviceId)
+  return bridge(deps).call(
+    companyId,
+    userId,
+    device,
+    'fsWriteBinary',
+    '',
+    { path: absPath, base64: buffer.toString('base64'), opId: options.opId },
+    60_000,
+  )
+}
+
+/** 改名/移动；默认不覆盖同名文件。 */
+export async function renameMachineEntry(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  from: string,
+  to: string,
+  options: { overwrite?: boolean } = {},
+): Promise<{ from: string; to: string; name: string; type: string; renamed: true }> {
+  const device = assertMachineDevice(deviceId)
+  return bridge(deps).call(
+    companyId,
+    userId,
+    device,
+    'fsRename',
+    '',
+    { from, to, overwrite: options.overwrite === true },
+    60_000,
+  )
+}
+
+/** 删除到 EAB 回收站（桌面端本地），不是永久删除。 */
+export async function trashMachineEntry(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  absPath: string,
+  options: { opId?: string } = {},
+): Promise<{ path: string; trashed: true; size: number; trashPath: string; manifestPath: string; undoId?: string }> {
+  const device = assertMachineDevice(deviceId)
+  return bridge(deps).call(
+    companyId,
+    userId,
+    device,
+    'fsTrash',
+    '',
+    { path: absPath, opId: options.opId },
+    60_000,
+  )
+}
+
+/**
+ * 撤回一次桌面端改动。
+ *
+ * 只认桌面端记下的变更编号：那里的备份文件才是真实内容，
+ * 服务端没有任何可用来“假装恢复”的副本。
+ */
+export async function undoDesktopChange(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  opId: string,
+): Promise<{
+  opId: string
+  restored: Array<{ kind: string; path: string; note?: string }>
+  failed: Array<{ kind: string; path: string; reason: string }>
+  alreadyUndone: boolean
+  undoable?: boolean
+}> {
+  const device = assertMachineDevice(deviceId)
+  const value = String(opId ?? '').trim()
+  if (!value) throw new EabError(EC.VALIDATION, '撤回需要 opId（就是写入结果里的 undoId）')
+  return bridge(deps).call(companyId, userId, device, 'undo', '', { opId: value }, 60_000)
+}
+
+/** 批量操作预演：只校验与列清单，不动磁盘。 */
+export async function planMachineBatch(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  ops: unknown[],
+  options: { overwrite?: boolean } = {},
+): Promise<{
+  items: Array<Record<string, unknown>>
+  total: number
+  ready: number
+  conflicts: number
+  preview: true
+  wrote: false
+}> {
+  const device = assertMachineDevice(deviceId)
+  return bridge(deps).call(
+    companyId,
+    userId,
+    device,
+    'fsPlan',
+    '',
+    { ops, overwrite: options.overwrite === true },
+    120_000,
+  )
+}
+
+/** 批量落盘：一条失败自动回滚整批，整批共用一个 undoId。 */
+export async function applyMachineBatch(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  ops: unknown[],
+  options: { overwrite?: boolean; opId?: string } = {},
+): Promise<{
+  applied: Array<Record<string, unknown>>
+  total: number
+  undoId?: string
+  undoable: boolean
+  wrote: true
+}> {
+  const device = assertMachineDevice(deviceId)
+  return bridge(deps).call(
+    companyId,
+    userId,
+    device,
+    'fsBatch',
+    '',
+    { ops, overwrite: options.overwrite === true, opId: options.opId },
+    300_000,
+  )
+}
+
+function assertMachineDevice(deviceId: string): string {
+  const value = String(deviceId ?? '').trim()
+  if (!value) {
+    throw new EabError(EC.CONFLICT, '当前对话没有绑定桌面电脑，读不了项目外的本机文件', {
+      hint: '请在 EAB 桌面端打开这个对话，或把文件放进当前本地项目后再操作。',
+    })
+  }
+  return value
+}
+
 export function assertWritableTextFile(rawPath: string, text: string): void {
   const value = String(rawPath ?? '').trim()
   if (!value) throw new EabError(EC.VALIDATION, 'path 不能为空')
@@ -292,7 +705,7 @@ export function assertWritableTextFile(rawPath: string, text: string): void {
   const ext = extname(value).toLowerCase()
   if (['.doc', '.docx', '.docm', '.xls', '.xlsx', '.xlsm', '.ppt', '.pptx', '.pptm'].includes(ext)) {
     throw new EabError(EC.VALIDATION, `project.write 不支持直接生成二进制 ${ext} 文件`, {
-      hint: '请使用文本格式，或在项目里用 project.exec 运行生成脚本。',
+      hint: '改已有文档用 office.read_outline / office.replace 传项目相对路径；新建文档请用文本格式，或用 office.insert 在模板副本上补内容。',
     })
   }
 }

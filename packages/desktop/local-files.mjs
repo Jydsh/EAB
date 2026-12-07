@@ -7,10 +7,12 @@
  */
 import {
   accessSync,
+  closeSync,
   constants,
   copyFileSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -29,6 +31,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 
 const MAX_PATH_LENGTH = 500
 const MAX_LIST_LIMIT = 1000
+const MAX_BINARY_BYTES = 50 * 1024 * 1024
 const MAX_WRITE_BYTES = 5 * 1024 * 1024
 const MAX_EDIT_ITEMS = 50
 const MAX_READ_LINES = 2000
@@ -431,6 +434,8 @@ export function writeText(rootRealPath, rawPath, text, options = {}) {
   const { target, root } = resolveInRoot(rootRealPath, value, allowSensitive)
   if (existsSync(target) && !statSync(target).isFile()) fail('validation', '目标路径已经是目录')
   const existed = existsSync(target)
+  const changeSet = openChangeSet(options)
+  recordBeforeWrite(changeSet, target, 'write')
   mkdirSync(dirname(target), { recursive: true })
   writeFileSync(target, source, 'utf8')
   return {
@@ -438,6 +443,7 @@ export function writeText(rootRealPath, rawPath, text, options = {}) {
     size: Buffer.byteLength(source, 'utf8'),
     created: !existed,
     overwritten: existed,
+    ...undoPayload(changeSet),
   }
 }
 
@@ -450,8 +456,87 @@ export function deleteText(rootRealPath, rawPath, options = {}) {
   if (!existsSync(target)) fail('not_found', `项目文件不存在：${value}`)
   const info = statSync(target)
   if (!info.isFile()) fail('validation', 'project.delete 只能删除文件，目录请手动处理')
+  const changeSet = openChangeSet(options)
+  recordBeforeWrite(changeSet, target, 'write')
   unlinkSync(target)
-  return { path: toRel(root, target), deleted: true, size: info.size }
+  return { path: toRel(root, target), deleted: true, size: info.size, ...undoPayload(changeSet) }
+}
+
+/**
+ * 二进制文档读原字节。
+ *
+ * docx/xlsx/pptx/pdf 这类文件不能按文本读，服务端的 Office 内核要的是完整字节。
+ * 这里只做边界与大小校验，不猜格式；解析与校验交给调用方。
+ */
+export function readBinary(rootRealPath, rawPath, options = {}) {
+  const allowSensitive = Boolean(options.allowSensitive)
+  const { target, root } = resolveInRoot(rootRealPath, rawPath, allowSensitive)
+  if (!existsSync(target)) fail('not_found', `项目文件不存在：${String(rawPath ?? '')}`)
+  const info = statSync(target)
+  if (!info.isFile()) fail('validation', '只能读取文件')
+  if (info.size > MAX_BINARY_BYTES) fail('validation', '文件超过 50 MB，请改用下载或分段工具')
+  return {
+    path: toRel(root, target),
+    name: basename(target),
+    size: info.size,
+    updatedAt: info.mtimeMs,
+    base64: readFileSync(target).toString('base64'),
+  }
+}
+
+/**
+ * 二进制文档写回。
+ *
+ * 先写 `<目标>.part-<pid>-<时间戳>` 再原子改名：中途失败不会留下半个文件。
+ * Word/Excel/WPS 打开着的文件在 Windows 上改名会 EPERM/EBUSY，统一报“被占用”，
+ * 提示用户关掉再试，而不是把文件写坏。
+ */
+export function writeBinary(rootRealPath, rawPath, base64, options = {}) {
+  const allowSensitive = Boolean(options.allowSensitive)
+  if (options.mode === 'read_only') fail('forbidden', '当前项目是只读模式')
+  const value = String(rawPath ?? '').trim()
+  if (!value) fail('validation', 'path 不能为空')
+  const buffer = Buffer.from(String(base64 ?? ''), 'base64')
+  if (buffer.length === 0) fail('validation', '文件内容为空，拒绝覆盖原文件')
+  if (buffer.length > MAX_BINARY_BYTES) fail('validation', '文件超过 50 MB，暂不支持直接写回')
+  const { target, root } = resolveInRoot(rootRealPath, value, allowSensitive)
+  if (existsSync(target) && !statSync(target).isFile()) fail('validation', '目标路径已经是目录')
+  const changeSet = openChangeSet(options)
+  recordBeforeWrite(changeSet, target, 'write')
+  return {
+    ...writeBinaryAtomic(target, buffer, { root, relPath: toRel(root, target) }),
+    ...undoPayload(changeSet),
+  }
+}
+
+/** 原子写：临时文件 → 改名；占用或失败时清掉临时文件并给出可读原因。 */
+function writeBinaryAtomic(target, buffer, info = {}) {
+  const existed = existsSync(target)
+  mkdirSync(dirname(target), { recursive: true })
+  const temp = `${target}.part-${process.pid}-${Date.now()}`
+  try {
+    writeFileSync(temp, buffer)
+    renameSync(temp, target)
+  } catch (error) {
+    try {
+      if (existsSync(temp)) unlinkSync(temp)
+    } catch {
+      // 临时文件清不掉不影响结论：原文件没被改动。
+    }
+    const code = String(error?.code ?? '')
+    if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+      fail('conflict', `文件正被其他程序占用，写回失败：${info.relPath ?? target}`, '请先在 Word / Excel / WPS 里关闭这个文件再试。')
+    }
+    fail('internal', `写回失败：${String(error?.message || error)}`)
+  }
+  return {
+    path: info.relPath ?? target,
+    name: basename(target),
+    size: buffer.length,
+    created: !existed,
+    overwritten: existed,
+    updatedAt: statSync(target).mtimeMs,
+  }
 }
 
 export function editText(rootRealPath, rawPath, edits, options = {}) {
@@ -497,6 +582,8 @@ export function editText(rootRealPath, rawPath, edits, options = {}) {
     }
     changes += count
   }
+  const changeSet = openChangeSet(options)
+  recordBeforeWrite(changeSet, target, 'write')
   writeFileSync(target, text, 'utf8')
   return {
     path: toRel(root, target),
@@ -504,6 +591,7 @@ export function editText(rootRealPath, rawPath, edits, options = {}) {
     changes,
     matchedEdits: edits.length,
     edited: true,
+    ...undoPayload(changeSet),
   }
 }
 
@@ -600,8 +688,33 @@ export function assertMachinePath(rawPath, options = {}) {
   return { target: real ?? target }
 }
 
-export function statMachinePath(rawPath) {
-  const { target } = assertMachinePath(rawPath, { mustExist: true })
+/**
+ * 判断文件是否被别人占着（Word/Excel 打开就是这种状态）。
+ *
+ * 用「以读写方式抢一下句柄」来判断：能抢到就立刻关掉，抢不到（EPERM/EBUSY/EACCES）
+ * 才认为被占用。只对文件做，目录不做这个探测。
+ */
+function isPathLocked(target, stat) {
+  if (!stat.isFile()) return false
+  let fd = null
+  try {
+    fd = openSync(target, 'r+')
+    return false
+  } catch (error) {
+    const code = String(error?.code ?? '')
+    return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES'
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // 关不掉不放眼里，文件已经探测过。
+      }
+    }
+  }
+}
+
+function describeStat(target) {
   const info = statSync(target)
   return {
     path: target,
@@ -610,7 +723,22 @@ export function statMachinePath(rawPath) {
     size: info.size,
     updatedAt: info.mtimeMs,
     createdAt: info.birthtimeMs || info.mtimeMs,
+    locked: isPathLocked(target, info),
   }
+}
+
+export function statMachinePath(rawPath) {
+  const { target } = assertMachinePath(rawPath, { mustExist: true })
+  return describeStat(target)
+}
+
+/** 项目内文件/目录的体检：大小、时间、是否被 Office 占用。 */
+export function statProjectEntry(rootRealPath, rawPath, options = {}) {
+  const value = String(rawPath ?? '').trim() || '.'
+  if (isSensitivePath(value)) fail('forbidden', `敏感文件默认不可访问：${value}`)
+  const { target, root } = resolveInRoot(rootRealPath, value, Boolean(options.allowSensitive))
+  if (!existsSync(target)) fail('not_found', `项目文件不存在：${value}`)
+  return { ...describeStat(target), relPath: toRel(root, target) }
 }
 
 export function makeMachineDir(rawPath) {
@@ -682,10 +810,12 @@ export function moveMachinePath(fromRaw, toRaw, options = {}) {
     else if (targetInfo.isFile()) unlinkSync(target)
   }
   mkdirSync(dirname(target), { recursive: true })
+  const changeSet = openChangeSet(options)
   if (sameDrive) {
     try {
       renameSync(source, target)
-      return { from: source, to: target, type: info.isDirectory() ? 'dir' : 'file', moved: true, mode: 'rename' }
+      recordChangeEntry(changeSet, { kind: 'move', from: source, to: target })
+      return { from: source, to: target, type: info.isDirectory() ? 'dir' : 'file', moved: true, mode: 'rename', ...undoPayload(changeSet) }
     } catch (error) {
       if (error?.code !== 'EXDEV' && error?.code !== 'EPERM') throw error
     }
@@ -694,8 +824,404 @@ export function moveMachinePath(fromRaw, toRaw, options = {}) {
   copyMachinePath(source, target, { overwrite: true })
   if (info.isDirectory()) rmSync(source, { recursive: true, force: true })
   else unlinkSync(source)
-  return { from: source, to: target, type: info.isDirectory() ? 'dir' : 'file', moved: true, mode: 'copy' }
+  recordChangeEntry(changeSet, { kind: 'move', from: source, to: target })
+  return { from: source, to: target, type: info.isDirectory() ? 'dir' : 'file', moved: true, mode: 'copy', ...undoPayload(changeSet) }
 }
+
+/** 机器级二进制读：不绑定项目，路径同样限定在固定磁盘内并排除系统目录。 */
+export function readMachineBinary(rawPath) {
+  const { target } = assertMachinePath(rawPath, { mustExist: true })
+  const info = statSync(target)
+  if (!info.isFile()) fail('validation', '只能读取文件')
+  if (info.size > MAX_BINARY_BYTES) fail('validation', '文件超过 50 MB，请改用下载或分段工具')
+  return {
+    path: target,
+    name: basename(target),
+    size: info.size,
+    updatedAt: info.mtimeMs,
+    base64: readFileSync(target).toString('base64'),
+  }
+}
+
+/** 机器级二进制写：原子改名；文件被 Office 占用时明确报错。 */
+export function writeMachineBinary(rawPath, base64, options = {}) {
+  const { target } = assertMachinePath(rawPath)
+  const buffer = Buffer.from(String(base64 ?? ''), 'base64')
+  if (buffer.length === 0) fail('validation', '文件内容为空，拒绝覆盖原文件')
+  if (buffer.length > MAX_BINARY_BYTES) fail('validation', '文件超过 50 MB，暂不支持直接写回')
+  if (existsSync(target) && !statSync(target).isFile()) fail('validation', '目标路径已经是目录')
+  const changeSet = openChangeSet(options)
+  recordBeforeWrite(changeSet, target, 'write')
+  return {
+    ...writeBinaryAtomic(target, buffer, { relPath: target }),
+    ...undoPayload(changeSet),
+  }
+}
+
+/** 改名：同目录改名或移动；默认不覆盖，避免整理文件时把同名文件盖掉。 */
+export function renameMachinePath(fromRaw, toRaw, options = {}) {
+  const overwrite = options.overwrite === true
+  const { target: source } = assertMachinePath(fromRaw, { mustExist: true })
+  const { target } = assertMachinePath(toRaw)
+  if (source === target) fail('validation', '源和目标相同，不需要改名')
+  if (pathInside(source, target)) fail('validation', '不能把文件夹改名到它自己的子目录里')
+  const info = statSync(source)
+  if (existsSync(target) && !overwrite) {
+    fail('conflict', `目标已存在：${target}`, '改名默认不覆盖；需要覆盖请传 overwrite=true')
+  }
+  mkdirSync(dirname(target), { recursive: true })
+  const changeSet = openChangeSet(options)
+  try {
+    renameSync(source, target)
+  } catch (error) {
+    const code = String(error?.code ?? '')
+    if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+      fail('conflict', `文件正被其他程序占用，改名失败：${basename(source)}`, '请先关闭占用它的程序再试。')
+    }
+    if (code === 'EXDEV') fail('conflict', '跨磁盘改名请改用移动工具', 'rename 只在同一磁盘内生效。')
+    fail('internal', `改名失败：${String(error?.message || error)}`)
+  }
+  recordChangeEntry(changeSet, { kind: 'move', from: source, to: target })
+  return {
+    from: source,
+    to: target,
+    name: basename(target),
+    type: info.isDirectory() ? 'dir' : 'file',
+    renamed: true,
+    ...undoPayload(changeSet),
+  }
+}
+
+/**
+ * 删除到 EAB 回收站（不是永久删除）。
+ *
+ * 文件移到 `<indexDir>/trash/<时间戳>-<随机>-<原名>`，并写一条 manifest 记录原路径；
+ * 用户误删时能照 manifest 挪回去。整目录删除暂不支持，避免一次误删整棵目录树。
+ */
+export function trashMachinePath(rawPath, options = {}) {
+  const { target } = assertMachinePath(rawPath, { mustExist: true })
+  const info = statSync(target)
+  if (!info.isFile()) fail('validation', '暂不支持删除整个文件夹，请先清空目录或逐个删除')
+  const trashDir = join(indexDirFor(options.indexDir), 'trash')
+  mkdirSync(trashDir, { recursive: true })
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  const stored = join(trashDir, `${stamp}-${Math.random().toString(36).slice(2, 8)}-${basename(target)}`)
+  renameSync(target, stored)
+  const manifest = `${stored}.json`
+  writeFileSync(
+    manifest,
+    JSON.stringify({ originalPath: target, size: info.size, deletedAt: Date.now() }, null, 2),
+    'utf8',
+  )
+  const changeSet = openChangeSet(options)
+  recordChangeEntry(changeSet, { kind: 'trash', path: target, trashPath: stored, manifestPath: manifest })
+  return {
+    path: target,
+    trashed: true,
+    size: info.size,
+    trashPath: stored,
+    manifestPath: manifest,
+    ...undoPayload(changeSet),
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 变更集：每次写盘前留一份可撤回的快照
+ *
+ * 结构：`<indexDir>/changes/<opId>/manifest.json` + 同目录 `N-<原名>` 备份。
+ * 一次工具调用一个 opId（服务端生成，同一批操作用同一个 id），
+ * `undoChangeSet` 按 manifest 逆序还原，彼此独立、可重复撤回。
+ * 不记录内容摘要不参与校验：撤回只看“当时有没有原文件”。
+ * ------------------------------------------------------------------ */
+
+const CHANGE_KEEP_MAX = 200
+
+function newChangeOpId() {
+  return `chg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+}
+
+function changeRoot(indexDir) {
+  return join(indexDir, 'changes')
+}
+
+/** 打开（或创建）一个变更集；没有索引目录时返回 null，调用方按“不可撤回”处理。 */
+function openChangeSet(options = {}) {
+  const indexDir = indexDirFor(options.indexDir)
+  if (!indexDir) return null
+  const raw = String(options.opId ?? '').trim()
+  const opId = /^[\w-]{3,64}$/.test(raw) ? raw : newChangeOpId()
+  const dir = join(changeRoot(indexDir), opId)
+  mkdirSync(dir, { recursive: true })
+  const manifestPath = join(dir, 'manifest.json')
+  if (!existsSync(manifestPath)) {
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({ opId, createdAt: Date.now(), undoneAt: null, entries: [] }, null, 2),
+      'utf8',
+    )
+  }
+  pruneChangeSets(indexDir)
+  return { indexDir, opId, dir, manifestPath }
+}
+
+function readChangeManifest(manifestPath) {
+  try {
+    const raw = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    if (!raw || typeof raw !== 'object') return null
+    if (!Array.isArray(raw.entries)) raw.entries = []
+    return raw
+  } catch {
+    return null
+  }
+}
+
+function writeChangeManifest(manifestPath, manifest) {
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8')
+}
+
+/** 只保留最近的若干批，避免半年后索引目录被备份吃满。 */
+function pruneChangeSets(indexDir) {
+  try {
+    const dir = changeRoot(indexDir)
+    if (!existsSync(dir)) return
+    const items = readdirSync(dir, { withFileTypes: true })
+      .filter((item) => item.isDirectory())
+      .map((item) => ({ name: item.name, at: statSync(join(dir, item.name)).mtimeMs }))
+      .sort((a, b) => b.at - a.at)
+    for (const item of items.slice(CHANGE_KEEP_MAX)) {
+      rmSync(join(dir, item.name), { recursive: true, force: true })
+    }
+  } catch {
+    // 清理失败不影响本次写入。
+  }
+}
+
+/**
+ * 写文件之前调用：有原文件就复制一份进变更集，返回本次条目。
+ * 目标不存在时返回 `kind` 相同但 `existed:false` 的条目，撤回时改为删除。
+ */
+function recordBeforeWrite(changeSet, target, kind = 'write') {
+  if (!changeSet) return null
+  const manifest = readChangeManifest(changeSet.manifestPath) ?? { opId: changeSet.opId, entries: [] }
+  const existed = existsSync(target)
+  const entry = {
+    kind,
+    path: target,
+    existed,
+    size: existed ? statSync(target).size : 0,
+    at: Date.now(),
+  }
+  if (existed) {
+    const backupName = `${manifest.entries.length}-${basename(target)}`
+    try {
+      copyFileSync(target, join(changeSet.dir, backupName))
+      entry.backup = backupName
+    } catch (error) {
+      // 备份失败就不声称可撤回：宁可没有撤回，也不能撤回出半个文件。
+      fail('internal', `无法创建撤回快照：${String(error?.message || error)}`)
+    }
+  }
+  manifest.entries.push(entry)
+  writeChangeManifest(changeSet.manifestPath, manifest)
+  return entry
+}
+
+/** 移动/改名/回收站这类“换位置”的操作，直接记前后路径。 */
+function recordChangeEntry(changeSet, entry) {
+  if (!changeSet) return null
+  const manifest = readChangeManifest(changeSet.manifestPath) ?? { opId: changeSet.opId, entries: [] }
+  manifest.entries.push({ ...entry, at: Date.now() })
+  writeChangeManifest(changeSet.manifestPath, manifest)
+  return entry
+}
+
+/**
+ * 撤回一批改动：按记录逆序还原。
+ *
+ * 逐条独立尝试，一条失败不阻断其它条；返回 restored / failed 两列表，
+ * 由调用方如实告诉用户哪几条没恢复，不假装全成功。
+ */
+export function undoChangeSet(indexDirRaw, opIdRaw) {
+  const indexDir = indexDirFor(indexDirRaw)
+  if (!indexDir) fail('conflict', '桌面端没有保存变更记录，无法撤回')
+  const opId = String(opIdRaw ?? '').trim()
+  if (!/^[\w-]{3,64}$/.test(opId)) fail('validation', '撤回需要有效的变更编号')
+  const dir = join(changeRoot(indexDir), opId)
+  const manifestPath = join(dir, 'manifest.json')
+  if (!existsSync(manifestPath)) fail('not_found', '找不到这次改动记录，可能已被清理')
+  const manifest = readChangeManifest(manifestPath)
+  if (!manifest) fail('internal', '改动记录已损坏，无法撤回')
+  if (manifest.undoneAt) {
+    return { opId, restored: [], failed: [], alreadyUndone: true, undoneAt: manifest.undoneAt }
+  }
+  const restored = []
+  const failed = []
+  const entries = [...manifest.entries].reverse()
+  for (const entry of entries) {
+    try {
+      const kind = String(entry.kind ?? '')
+      if (kind === 'write') {
+        if (entry.existed && entry.backup) {
+          const backupPath = join(dir, entry.backup)
+          if (!existsSync(backupPath)) throw new Error('备份文件已丢失')
+          mkdirSync(dirname(entry.path), { recursive: true })
+          copyFileSync(backupPath, entry.path)
+        } else if (existsSync(entry.path)) {
+          unlinkSync(entry.path)
+        }
+        restored.push({ kind, path: entry.path })
+      } else if (kind === 'move') {
+        if (!existsSync(entry.to) && existsSync(entry.from)) {
+          restored.push({ kind, path: entry.from, note: '已经在原位置' })
+          continue
+        }
+        if (!existsSync(entry.to)) throw new Error('目标文件已不在，无法移回')
+        mkdirSync(dirname(entry.from), { recursive: true })
+        renameSync(entry.to, entry.from)
+        restored.push({ kind, path: entry.from })
+      } else if (kind === 'trash') {
+        if (!entry.trashPath || !existsSync(entry.trashPath)) throw new Error('回收站里的副本已被清空')
+        mkdirSync(dirname(entry.path), { recursive: true })
+        renameSync(entry.trashPath, entry.path)
+        if (entry.manifestPath && existsSync(entry.manifestPath)) unlinkSync(entry.manifestPath)
+        restored.push({ kind, path: entry.path })
+      } else {
+        failed.push({ kind, path: entry.path, reason: `不认识的改动类型：${kind}` })
+      }
+    } catch (error) {
+      failed.push({ kind: String(entry.kind ?? ''), path: entry.path ?? entry.to ?? '', reason: String(error?.message || error) })
+    }
+  }
+  manifest.undoneAt = Date.now()
+  manifest.failed = failed
+  writeChangeManifest(manifestPath, manifest)
+  return { opId, restored, failed, alreadyUndone: false, undoable: failed.length === 0 }
+}
+
+/** 给工具结果附上可撤回信息；没有变更集时返回空对象，不编造 undoId。 */
+function undoPayload(changeSet, extra = {}) {
+  if (!changeSet) return {}
+  return { undoId: changeSet.opId, undoable: true, ...extra }
+}
+
+/**
+ * 一批操作的预演：只校验路径与冲突，不动磁盘。
+ *
+ * 批量整理动辄几十个文件，“先看清单再落盘”是避免误伤的唯一稳妥做法；
+ * 这里返回逐条 ok/reason，让模型把冲突一次性报给用户。
+ */
+export function planMachineOps(ops, options = {}) {
+  if (!Array.isArray(ops) || ops.length === 0) fail('validation', 'ops 不能为空')
+  if (ops.length > MAX_BATCH_OPS) fail('validation', `单批最多 ${MAX_BATCH_OPS} 条，请分批`)
+  const overwrite = options.overwrite === true
+  const items = []
+  const targets = new Map()
+  const sources = new Map()
+  for (const [index, raw] of ops.entries()) {
+    const op = String(raw?.op ?? 'move').trim().toLowerCase()
+    try {
+      if (op === 'trash') {
+        const { target } = assertMachinePath(raw.path, { mustExist: true })
+        const info = statSync(target)
+        if (!info.isFile()) fail('validation', '回收站只收文件，目录请先清空或逐个删')
+        const sourceKey = target.toLowerCase()
+        const takenBy = sources.get(sourceKey)
+        if (takenBy !== undefined) fail('conflict', `和第 ${takenBy + 1} 条动的是同一个文件`)
+        sources.set(sourceKey, index)
+        items.push({ index, op, ok: true, path: target, type: 'file', size: info.size, action: '移到 EAB 回收站' })
+        continue
+      }
+      if (op !== 'move') fail('validation', `不支持的操作：${op || '(空)'}`)
+      const { target: source } = assertMachinePath(raw.from, { mustExist: true })
+      const sourceKey = source.toLowerCase()
+      const takenBy = sources.get(sourceKey)
+      if (takenBy !== undefined) fail('conflict', `和第 ${takenBy + 1} 条动的是同一个文件`)
+      let { target } = assertMachinePath(raw.to)
+      if (source === target) fail('validation', '源和目标相同')
+      if (pathInside(source, target)) fail('validation', '不能把目录移到它自己的子目录里')
+      const info = statSync(source)
+      if (existsSync(target)) {
+        const targetInfo = statSync(target)
+        if (targetInfo.isDirectory() && info.isFile()) target = join(target, basename(source))
+        else if (!overwrite) fail('conflict', `目标已存在：${target}`)
+      }
+      const key = target.toLowerCase()
+      const duplicated = targets.get(key)
+      if (duplicated !== undefined) fail('conflict', `和第 ${duplicated + 1} 条写到同一个目标`)
+      targets.set(key, index)
+      sources.set(sourceKey, index)
+      items.push({
+        index,
+        op,
+        ok: true,
+        from: source,
+        to: target,
+        type: info.isDirectory() ? 'dir' : 'file',
+        size: info.isDirectory() ? 0 : info.size,
+        action: `移到 ${target}`,
+      })
+    } catch (error) {
+      items.push({
+        index,
+        op,
+        ok: false,
+        from: String(raw?.from ?? raw?.path ?? ''),
+        to: String(raw?.to ?? ''),
+        reason: String(error?.message || error),
+      })
+    }
+  }
+  const failed = items.filter((item) => item.ok !== true)
+  return {
+    items,
+    total: items.length,
+    ready: items.length - failed.length,
+    conflicts: failed.length,
+    preview: true,
+    wrote: false,
+  }
+}
+
+/**
+ * 按预演清单落盘。任意一条失败就撤回本批已执行的部分，保证“要么整批成，要么原样”。
+ * 整批共用一个 opId，用户点一次撤回能全部还原。
+ */
+export function applyMachineOps(ops, options = {}) {
+  if (!Array.isArray(ops) || ops.length === 0) fail('validation', 'ops 不能为空')
+  if (ops.length > MAX_BATCH_OPS) fail('validation', `单批最多 ${MAX_BATCH_OPS} 条，请分批`)
+  const changeSet = openChangeSet(options)
+  const applied = []
+  for (const [index, raw] of ops.entries()) {
+    const op = String(raw?.op ?? 'move').trim().toLowerCase()
+    const shared = { indexDir: options.indexDir, opId: changeSet?.opId }
+    try {
+      if (op === 'trash') {
+        applied.push({ index, op, ...trashMachinePath(raw.path, shared) })
+        continue
+      }
+      applied.push({ index, op, ...moveMachinePath(raw.from, raw.to, { ...shared, overwrite: options.overwrite === true }) })
+    } catch (error) {
+      const rollback = changeSet ? undoChangeSet(options.indexDir, changeSet.opId) : { restored: [] }
+      const reason = String(error?.message || error)
+      fail(
+        'conflict',
+        `第 ${index + 1} 条失败：${reason}；已回滚 ${rollback.restored?.length ?? 0} 条`,
+        rollback.restored?.length
+          ? '整批已恢复原状，修正后重新预演再执行。'
+          : '这一条失败前没有产生改动，修正后重新预演。',
+      )
+    }
+  }
+  return {
+    applied,
+    total: applied.length,
+    undoId: changeSet?.opId,
+    undoable: Boolean(changeSet),
+    wrote: true,
+  }
+}
+
+const MAX_BATCH_OPS = 200
 
 function nameMatcher(query) {
   const raw = String(query ?? '').trim()
@@ -1230,9 +1756,30 @@ export class DesktopLocalProjects {
         case 'fsCopy':
           return { ok: true, result: copyMachinePath(args.from, args.to, { overwrite: args.overwrite === true }) }
         case 'fsMove':
-          return { ok: true, result: moveMachinePath(args.from, args.to, { overwrite: args.overwrite === true }) }
+          return { ok: true, result: moveMachinePath(args.from, args.to, { overwrite: args.overwrite === true, indexDir: this.indexDir, opId: args.opId }) }
+        case 'fsRename':
+          return { ok: true, result: renameMachinePath(args.from, args.to, { overwrite: args.overwrite === true, indexDir: this.indexDir, opId: args.opId }) }
+        case 'fsTrash':
+          return { ok: true, result: trashMachinePath(args.path, { indexDir: this.indexDir, opId: args.opId }) }
+        case 'fsReadBinary':
+          return { ok: true, result: readMachineBinary(args.path) }
+        case 'fsWriteBinary':
+          return { ok: true, result: writeMachineBinary(args.path, args.base64, { indexDir: this.indexDir, opId: args.opId }) }
         case 'fsSearch':
           return { ok: true, result: await searchMachineByName({ ...args, indexDir: this.indexDir }) }
+        case 'fsPlan':
+          return { ok: true, result: planMachineOps(args.ops, { overwrite: args.overwrite === true }) }
+        case 'fsBatch':
+          return {
+            ok: true,
+            result: applyMachineOps(args.ops, {
+              indexDir: this.indexDir,
+              opId: args.opId,
+              overwrite: args.overwrite === true,
+            }),
+          }
+        case 'undo':
+          return { ok: true, result: undoChangeSet(this.indexDir, args.opId) }
         default:
           break
       }
@@ -1242,7 +1789,12 @@ export class DesktopLocalProjects {
         fail('conflict', '这个项目还没有在这台电脑上绑定工作目录，请重新创建项目并选择文件夹')
       }
       if (!existsSync(root)) fail('not_found', '项目目录不存在或已被移动，请重新创建项目并选择文件夹')
-      const common = { mode: String(args.mode ?? 'read_write'), allowSensitive: Boolean(args.allowSensitive) }
+      const common = {
+        mode: String(args.mode ?? 'read_write'),
+        allowSensitive: Boolean(args.allowSensitive),
+        indexDir: this.indexDir,
+        opId: args.opId,
+      }
       let result
       switch (job?.op) {
         case 'list':
@@ -1254,6 +1806,9 @@ export class DesktopLocalProjects {
         case 'search':
           result = searchText(root, args.path, { ...args, allowSensitive: common.allowSensitive })
           break
+        case 'stat':
+          result = statProjectEntry(root, args.path, { allowSensitive: common.allowSensitive })
+          break
         case 'write':
           result = writeText(root, args.path, args.text, common)
           break
@@ -1262,6 +1817,12 @@ export class DesktopLocalProjects {
           break
         case 'delete':
           result = deleteText(root, args.path, common)
+          break
+        case 'readBinary':
+          result = readBinary(root, args.path, { allowSensitive: common.allowSensitive })
+          break
+        case 'writeBinary':
+          result = writeBinary(root, args.path, args.base64, common)
           break
         default:
           fail('validation', `不支持的文件操作：${String(job?.op ?? '')}`)

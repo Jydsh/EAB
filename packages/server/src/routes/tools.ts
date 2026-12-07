@@ -15,7 +15,8 @@ import type { Db } from '@eab/storage'
 import type { ToolParameterSchema } from '../llm.js'
 import { safeJoin, isWithinRoot } from '@eab/workspace'
 import { parseTabularText } from '../delimited.js'
-import { buildXlsxFromTabular } from '../xlsx-create.js'
+import { buildXlsx, buildXlsxFromTabular, type XlsxSheet } from '../xlsx-create.js'
+import { buildDocxFromMarkdown, tablesFromMarkdown } from '../docx-create.js'
 import type { ServerDeps } from '../deps.js'
 import { observeDesktopScreenshot, renderUiSnapshotText, type UiSnapshotPayload } from '../desktop-observe.js'
 import { ok, requireScope } from '../http.js'
@@ -73,7 +74,7 @@ import {
   workspaceCapacity,
   workspaceUsedBytes,
 } from '../workspace-quota.js'
-import { CAPABILITY_TOOL_GROUPS, isSingleFileOfficeEdit, officeToolIdsForQuery, routeCapabilities } from '../capability-route.js'
+import { CAPABILITY_TOOL_GROUPS, OFFICE_BASE_TOOL_IDS, isSingleFileOfficeEdit, officeToolIdsForQuery, routeCapabilities } from '../capability-route.js'
 import { getWeather } from '../weather.js'
 import { webFetch } from '../web-fetch.js'
 import { searchWeb } from '../web-search.js'
@@ -146,11 +147,21 @@ import {
   type LocalProject,
 } from '../local-project.js'
 import {
+  applyMachineBatch,
   deleteProjectEntry,
   editProjectText,
   listProjectEntries,
+  planMachineBatch,
+  readMachineBinary,
+  readProjectBinary,
   readProjectText,
   searchProjectText,
+  statMachineEntry,
+  statProjectEntry,
+  trashMachineEntry,
+  undoDesktopChange,
+  writeMachineBinary,
+  writeProjectBinary,
   writeProjectText,
 } from '../project-files.js'
 import {
@@ -1620,6 +1631,69 @@ export const TOOLS: readonly ToolDef[] = [
     },
   },
   {
+    id: 'fs.trash',
+    name: '删除本机文件到回收站',
+    description:
+      '把本机文件或文件夹移进 EAB 回收站（不做永久删除，可从 .eab-dev 回收目录还原）。整理桌面、清理临时文件时优先用它而不是永久删除。系统目录不允许作为目标。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    risk: 'write',
+    concurrency: 'write',
+    input: {
+      path: { type: 'string', description: '要删除的绝对路径', required: true },
+    },
+  },
+  {
+    id: 'fs.stat',
+    name: '查看本机文件状态',
+    description:
+      '只读查看一个文件或文件夹的大小、创建/修改时间、是否被其他程序占用（Word/Excel 开着就是 locked=true）。动文件前先看一眼：大于 50 MB 的不能走二进制读写，locked=true 的写回会失败，得先让用户关掉。path 传本机绝对路径或当前本地项目内的相对路径；不改任何东西，也不落盘。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    concurrency: 'read',
+    input: {
+      path: { type: 'string', description: '本机绝对路径（如 D:\\资料\\十月周报.docx），或当前本地项目内的相对路径', required: true },
+    },
+  },
+  {
+    id: 'fs.undo',
+    name: '撤回一次文件改动',
+    description:
+      '撤回上一轮对本机或本地项目文件的一次写入/改名/移动/删除。参数 opId 就是那次操作结果里的 undoId（等于 operationId）；同一批操作共用一个编号，撤回一次整批还原。只认桌面端留下的快照，撤回不了就如实报失败原因，不假装成功。云空间文件请用 office.versions 的 restore 恢复历史版本。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    risk: 'write',
+    concurrency: 'write',
+    input: {
+      opId: { type: 'string', description: '要撤回的改动编号（写入结果里的 undoId）', required: true },
+    },
+  },
+  {
+    id: 'fs.batch',
+    name: '批量整理本机文件',
+    description:
+      '一次处理多个文件的移动/改名/删除，两段式：action=plan 只预演并返回逐条清单与冲突（不落盘），把 conflicts 报给用户确认后再 action=apply；apply 需要带 planId，任意一条失败会自动回滚整批，成功时返回一个 undoId 可一键全撤。action=rollback 用 undoId 撤回整批。单批最多 200 条，系统目录不允许。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    risk: 'write',
+    concurrency: 'write',
+    input: {
+      action: {
+        type: 'string',
+        description: 'plan 预演；apply 按预演清单落盘；rollback 撤回整批',
+        enum: ['plan', 'apply', 'rollback'],
+        required: true,
+      },
+      ops: {
+        type: 'array',
+        description: '操作清单：[{op:"move",from:"D:\\旧名.docx",to:"D:\\资料\\新名.docx"} 或 {op:"trash",path:"D:\\临时.txt"}]',
+      },
+      planId: { type: 'string', description: 'apply 时必填，plan 返回的令牌' },
+      undoId: { type: 'string', description: 'rollback 时必填，apply 返回的撤销编号' },
+      overwrite: { type: 'boolean', description: '可选：目标已存在时是否覆盖，默认 false' },
+    },
+  },
+  {
     id: 'plugin.dev',
     name: '自开发插件',
     description:
@@ -1694,7 +1768,7 @@ export const TOOLS: readonly ToolDef[] = [
     dangerous: false,
     input: {
       fileId: { type: 'string', description: '云空间文件 id；和 path 二选一' },
-      path: { type: 'string', description: '云空间相对路径；和 fileId 二选一' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       maxElements: { type: 'number', description: '最多返回多少个顶层元素，默认 200，范围 1-500' },
     },
   },
@@ -1707,7 +1781,7 @@ export const TOOLS: readonly ToolDef[] = [
     dangerous: false,
     input: {
       fileId: { type: 'string', description: '文件 id（与 path 二选一）' },
-      path: { type: 'string', description: '相对路径（与 fileId 二选一）' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       elementId: { type: 'string', description: 'docx 的 pN、tN、tN-rN、tN-cN 或 tN-rN-cN', required: true },
       start: { type: 'number', description: '起始字符偏移，默认 0' },
       end: { type: 'number', description: '结束字符偏移，默认文本末尾' },
@@ -1723,7 +1797,7 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       query: { type: 'string', description: '要查找的文本或正则表达式', required: true },
       fileId: { type: 'string', description: '云空间文件 id；和 path 二选一' },
-      path: { type: 'string', description: '云空间相对路径；和 fileId 二选一' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       regex: { type: 'boolean', description: '是否把 query 当正则，默认 false' },
       limit: { type: 'number', description: '最多返回多少条命中，默认 20，范围 1-100' },
     },
@@ -1737,7 +1811,7 @@ export const TOOLS: readonly ToolDef[] = [
     dangerous: false,
     input: {
       fileId: { type: 'string', description: '云空间文件 id；和 path 二选一' },
-      path: { type: 'string', description: '云空间相对路径；和 fileId 二选一' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       action: {
         type: 'string',
         description: 'read（默认）、enable、disable、accept 或 reject',
@@ -1759,7 +1833,7 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       elementId: { type: 'string', description: 'docx pN/tN-rN-cN；xlsx sN-rN-cN；pptx sN-pM（office.find 获取）', required: true },
       fileId: { type: 'string', description: '文件 id（与 path 二选一）' },
-      path: { type: 'string', description: '相对路径（与 fileId 二选一）' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       oldText: { type: 'string', description: '命中原文；docx/xlsx 非空目标必填，仅空段落/空单元格可省略' },
       newText: { type: 'string', description: '新文本；空=删除', required: true },
       occurrence: { type: 'number', description: '1 起；0=全部（仅 xlsx）；默认 1' },
@@ -1779,7 +1853,7 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       elementId: { type: 'string', description: 'docx 段落 pN 或表格单元格 tN-rN-cN', required: true },
       fileId: { type: 'string', description: '文件 id（与 path 二选一）' },
-      path: { type: 'string', description: '相对路径（与 fileId 二选一）' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       newText: { type: 'string', description: '整段新文本；空=清空该元素', required: true },
       bold: { type: 'boolean', description: '统一加粗；false=统一不加粗' },
       italic: { type: 'boolean', description: '统一斜体；false=统一不斜体' },
@@ -1802,10 +1876,36 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       elementId: { type: 'string', description: 'insert/delete/split 的 docx 段落 pN、表格 tN、表格单元格 tN-rN-cN、表格行 tN-rN、表格列 tN-cN；action=merge 时传合并范围 tN-rA-cA:tN-rB-cB；xlsx 行 sN-rN / 列 sN-cN（也可传该行任意单元格 sN-rN-cN）；xlsx 追加工作表用 workbook，删除工作表用 sN', required: true },
       fileId: { type: 'string', description: '云空间文件 id；和 path 二选一' },
-      path: { type: 'string', description: '云空间相对路径；和 fileId 二选一' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       action: { type: 'string', description: 'insert（默认）、delete、merge 或 split；split 用 elementId=tN 拆分整张表的合并单元格，merge 用 elementId=tN-rA-cA:tN-rB-cB 合并矩形区域；xlsx 删除工作表用 action=delete + elementId=sN' },
       text: { type: 'string', description: 'action=insert 时必填：docx 新段落文本，可包含换行和制表符；docx 表格行用制表符分隔多列、表格列用换行分隔各行值；xlsx 行用制表符分隔多列，列用换行分隔各行值，空字符串表示空行/空列；xlsx 追加工作表时为新工作表名称' },
       position: { type: 'string', description: 'action=insert 时的 before 或 after，默认 after' },
+    },
+  },
+  {
+    id: 'office.create',
+    name: '新建 docx / xlsx',
+    description:
+      '从零生成一份 Office 文件并落到目标路径，不再靠手写 OOXML。docx 用 Markdown 写内容：# / ## / ### 是一二三级标题，普通行是段落，- 是无序列表，1. 是有序列表，| 表格 | 用第二行 |---| 分隔，**加粗** 生效，> 是引用。xlsx 用 sheets 传多张工作表（每张 name + rows 二维数组，首行当表头），也可以只在 content 里放 Markdown 表格自动识别。path 支持本机绝对路径（如 D:\\资料\\十月周报.docx）或当前本地项目内的相对路径；目标已存在时默认拒绝，要覆盖必须传 overwrite=true（覆盖会留撤回快照，可通过右栏撤回或 fs.undo 还原）。pptx 暂不支持新建；云空间新建请先落到本机或本地项目。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    concurrency: 'write',
+    lockKey: (deps, actor, args) => workspaceFileLockKey(deps, actor, args),
+    input: {
+      path: {
+        type: 'string',
+        description: '目标路径：本机绝对路径（如 D:\\资料\\十月周报.docx）或当前本地项目内的相对路径（如 文档/十月周报.docx）；扩展名决定生成 docx 还是 xlsx',
+        required: true,
+      },
+      content: { type: 'string', description: 'docx：Markdown 正文；xlsx：可放 Markdown 表格代替 sheets' },
+      title: { type: 'string', description: 'docx 文档属性里的标题；不传则留空' },
+      sheets: {
+        type: 'array',
+        description: 'xlsx 多工作表：[{ name: "台账", rows: [["姓名","日期"],["何工","2026-10-01"]] }]，rows 首行当表头',
+        items: { type: 'object' },
+      },
+      headerRow: { type: 'boolean', description: 'xlsx 首行是否按表头加粗填底色，默认 true' },
+      overwrite: { type: 'boolean', description: '目标已存在时是否覆盖；默认 false，覆盖会留撤回快照' },
     },
   },
   {
@@ -1820,7 +1920,7 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       elementId: { type: 'string', description: 'office.read_outline / office.find 返回的 pN、tN-rN-cN；xlsx 单元格 sN-rN-cN，列宽 sN-cN 或 sN-c2:c4，行高 sN-rN 或 sN-r2:r4', required: true },
       fileId: { type: 'string', description: '云空间文件 id；和 path 二选一' },
-      path: { type: 'string', description: '云空间相对路径；和 fileId 二选一' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       bold: { type: 'boolean', description: '是否加粗；false 表示清除' },
       italic: { type: 'boolean', description: '是否斜体；false 表示清除' },
       underline: { type: 'string', description: 'true/false，或 single/double/dotted/wave 等下划线样式；false 表示清除' },
@@ -1861,7 +1961,7 @@ export const TOOLS: readonly ToolDef[] = [
         description: 'docx reply/resolve/delete 的批注 id；xlsx list 返回的序号，可用于 delete；list 时返回全部',
       },
       fileId: { type: 'string', description: '云空间文件 id；和 path 二选一' },
-      path: { type: 'string', description: '云空间相对路径；和 fileId 二选一' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       text: { type: 'string', description: 'add/reply 的批注正文' },
       author: { type: 'string', description: '批注作者，默认 EAB Agent' },
       oldText: { type: 'string', description: 'docx add 时锚定短语；和 start/end 二选一；xlsx 不支持' },
@@ -1883,7 +1983,7 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       action: { type: 'string', description: 'list（默认）、snapshot 或 restore' },
       fileId: { type: 'string', description: '云空间文件 id；和 path 二选一' },
-      path: { type: 'string', description: '云空间相对路径或文件名；和 fileId 二选一' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       versionId: { type: 'string', description: 'restore 时的版本 id，来自 action=list 返回的 id' },
     },
   },
@@ -1897,7 +1997,7 @@ export const TOOLS: readonly ToolDef[] = [
     concurrency: 'write',
     input: {
       fileId: { type: 'string', description: '云空间文件 id；和 path 二选一' },
-      path: { type: 'string', description: '云空间相对路径或文件名；和 fileId 二选一' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       format: { type: 'string', description: '导出格式，当前只支持 pdf，默认 pdf' },
     },
   },
@@ -1913,7 +2013,7 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       action: { type: 'string', description: 'prepare（默认）、status 或 report' },
       fileId: { type: 'string', description: '云空间文件 id；和 path 二选一' },
-      path: { type: 'string', description: '云空间相对路径或文件名；和 fileId 二选一' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。本地项目或绝对路径直接读写本机原文件，改完原地保存。' },
       guiAction: { type: 'string', description: '白名单动作：print、macro、export 或 dialog；prepare 必填' },
       dialog: { type: 'string', description: 'guiAction=dialog 时必填：page_setup 或 header_footer，仅 docx' },
       format: { type: 'string', description: 'guiAction=export 时的目标格式提示：pdf、docx、xlsx、pptx 或 csv' },
@@ -2641,7 +2741,12 @@ export function toolSpecsForAgent(
   if (route.office) routedIds.push(...officeToolIdsForQuery(query))
   if (route.project) routedIds.push(...CAPABILITY_TOOL_GROUPS.project)
   // 本地项目空间把文件工具常驻，不依赖关键词命中：用户可能只说“继续做”。
-  if (space.kind === 'local') routedIds.push(...CAPABILITY_TOOL_GROUPS.projectFiles)
+  if (space.kind === 'local') {
+    routedIds.push(...CAPABILITY_TOOL_GROUPS.projectFiles)
+    // 桌面端的主力场景就是改本地 Office 文档；基础读取三件套常驻，
+    // 否则用户只说“看看这份周报”时模型手里没有 office.*，只能拿 project.read 读乱码。
+    routedIds.push(...OFFICE_BASE_TOOL_IDS)
+  }
   if (route.pluginDev) routedIds.push(...CAPABILITY_TOOL_GROUPS.pluginDev)
   if (route.skillDev) routedIds.push(...CAPABILITY_TOOL_GROUPS.skillDev)
   if (route.schedule) routedIds.push(...CAPABILITY_TOOL_GROUPS.schedule)
@@ -2759,7 +2864,10 @@ function spaceScopedPath(space: ActiveSpace, rawPath: string): string {
 function toolAllowedInSpace(toolId: string, space: ActiveSpace): boolean {
   if (toolId === 'plugin.dev') return space.kind === 'cloud'
   if (toolId === 'skill.dev') return space.kind === 'cloud'
-  if (toolId.startsWith('workspace.') || toolId.startsWith('office.')) return space.kind === 'cloud'
+  if (toolId.startsWith('workspace.')) return space.kind === 'cloud'
+  // office.* 内核是纯 OOXML 处理，不依赖 OnlyOffice；云空间和本地项目都能用，
+  // 具体读哪份文件由 resolveOfficeFile 按 fileId / 相对路径 / 绝对路径判定。
+  if (toolId.startsWith('office.')) return space.kind === 'cloud' || space.kind === 'local'
   // 本地文件工具只在本地项目空间出现；云空间继续使用 workspace.*。
   if (toolId.startsWith('project.') && !['project.exec', 'project.job'].includes(toolId)) {
     return space.kind === 'local'
@@ -2835,11 +2943,16 @@ function parsePlanStepsArgument(raw: unknown): AgentPlanStepInput[] {
 }
 
 interface OfficeFileRef {
+  /** 文件来自哪：云空间、当前本地项目、项目外的本机绝对路径。 */
+  source: 'cloud' | 'project' | 'machine'
   fileId: string
   name: string
   relPath: string
   version: string
   buffer: Buffer
+  /** 解析时的空间与设备，写回时据此回到同一个位置。 */
+  space: ActiveSpace
+  deviceId: string
 }
 
 /** xlsx 与 xlsm 共用 OOXML 内容层；xlsm 只多一个 vbaProject 部件，局部改 XML 不会丢宏。 */
@@ -2851,14 +2964,153 @@ function isPptxFileName(name: string): boolean {
   return /\.pptx$/i.test(name)
 }
 
-/** 解析 office 工具的 fileId/path 参数；docx 与 xlsx 共用这段定位逻辑。 */
-function resolveOfficeFile(
+/** Windows 盘符绝对路径或 POSIX 绝对路径；用来判断模型是不是把本机路径塞进了 path。 */
+function looksLikeAbsolutePath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\') || value.startsWith('/')
+}
+
+/** 本轮可用的桌面设备：优先当前本地项目绑定的电脑，其次发起对话的桌面客户端。 */
+function officeDeviceId(space: ActiveSpace, context: ToolExecutionContext): string {
+  if (space.kind === 'local' && space.deviceId) return space.deviceId
+  return String(context.desktopDeviceId ?? '').trim()
+}
+
+/** `office.create` 的 sheets 参数：容忍 JSON 字符串，单元格非原始值统一转字符串。 */
+function parseCreateSheets(raw: unknown): XlsxSheet[] {
+  let value: unknown = raw
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      value = JSON.parse(value)
+    } catch {
+      throw new EabError(EC.VALIDATION, 'sheets 必须是数组，或按 schema 直接传数组')
+    }
+  }
+  if (!Array.isArray(value)) return []
+  return value.slice(0, 255).map((sheet, index) => {
+    if (!sheet || typeof sheet !== 'object') {
+      throw new EabError(EC.VALIDATION, `第 ${index + 1} 张工作表必须是对象`)
+    }
+    const record = sheet as Record<string, unknown>
+    const rows = Array.isArray(record.rows) ? record.rows : []
+    if (rows.length === 0) throw new EabError(EC.VALIDATION, `第 ${index + 1} 张工作表没有 rows`)
+    return {
+      name: String(record.name ?? `Sheet${index + 1}`),
+      rows: rows.map((row) => {
+        if (!Array.isArray(row)) throw new EabError(EC.VALIDATION, `第 ${index + 1} 张工作表的每一行必须是数组`)
+        return row.map((cell) => {
+          if (cell === null || cell === undefined) return null
+          if (typeof cell === 'number' || typeof cell === 'string') return cell
+          if (typeof cell === 'boolean') return cell ? '是' : '否'
+          return String(cell)
+        })
+      }),
+    }
+  })
+}
+
+/** 批量文件操作的预演令牌：只在内存里活 10 分钟，防止“预演过后环境变了还照旧执行”。 */
+const fsBatchPlans = new Map<
+  string,
+  { ops: Array<Record<string, unknown>>; overwrite: boolean; userId: string; companyId: string; expiresAt: number }
+>()
+const FS_BATCH_PLAN_TTL_MS = 10 * 60_000
+const FS_BATCH_MAX_OPS = 200
+
+function pruneFsBatchPlans(): void {
+  const now = Date.now()
+  for (const [id, plan] of fsBatchPlans) {
+    if (plan.expiresAt < now) fsBatchPlans.delete(id)
+  }
+}
+
+/** 批量清单只收 move / trash：复制与建目录不涉及“撤错”风险，单独调用即可。 */
+function normalizeFsBatchOps(raw: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new EabError(EC.VALIDATION, 'ops 不能为空：每条形如 {op:"move",from,to} 或 {op:"trash",path}')
+  }
+  if (raw.length > FS_BATCH_MAX_OPS) {
+    throw new EabError(EC.VALIDATION, `单批最多 ${FS_BATCH_MAX_OPS} 条，请分批处理`)
+  }
+  return raw.map((item, index) => {
+    if (!item || typeof item !== 'object') {
+      throw new EabError(EC.VALIDATION, `第 ${index + 1} 条不是对象`)
+    }
+    const op = String((item as Record<string, unknown>).op ?? 'move').trim().toLowerCase()
+    if (op === 'trash') {
+      const path = String((item as Record<string, unknown>).path ?? '').trim()
+      if (!path) throw new EabError(EC.VALIDATION, `第 ${index + 1} 条 trash 需要 path`)
+      return { op, path }
+    }
+    if (op !== 'move') throw new EabError(EC.VALIDATION, `第 ${index + 1} 条操作不支持：${op}`)
+    const from = String((item as Record<string, unknown>).from ?? '').trim()
+    const to = String((item as Record<string, unknown>).to ?? '').trim()
+    if (!from || !to) throw new EabError(EC.VALIDATION, `第 ${index + 1} 条 move 需要 from 和 to`)
+    return { op, from, to }
+  })
+}
+
+/**
+ * 解析 office 工具的 fileId / path。
+ *
+ * 三路来源，模型只需要记住「传哪个路径」：
+ * - `fileId` 或云空间相对 `path` → 云空间（原有行为，不变）；
+ * - 当前在本地项目里且 `path` 是相对路径 → 该项目目录里的真实文件；
+ * - `path` 是绝对路径（`D:\资料\周报.docx`）→ 本机固定磁盘上的文件。
+ * 判定顺序保证老调用不受影响：只有本地空间或绝对路径才会走新通道。
+ */
+async function resolveOfficeFile(
   deps: ServerDeps,
   actor: RequestActor,
   args: Record<string, unknown>,
-): OfficeFileRef {
+  options: { space?: ActiveSpace; context?: ToolExecutionContext } = {},
+): Promise<OfficeFileRef> {
   const fileIdArg = String(args.fileId ?? '').trim()
   const pathArg = String(args.path ?? '').trim()
+  const space = options.space ?? { kind: 'cloud' as const }
+  const context = options.context ?? {}
+
+  if (!fileIdArg && pathArg) {
+    if (looksLikeAbsolutePath(pathArg)) {
+      const deviceId = officeDeviceId(space, context)
+      const binary = await readMachineBinary(deps, actor.subject.companyId, actor.subject.userId, deviceId, pathArg)
+      return {
+        source: 'machine',
+        fileId: '',
+        name: binary.name,
+        relPath: binary.path,
+        version: String(binary.updatedAt),
+        buffer: binary.buffer,
+        space,
+        deviceId,
+      }
+    }
+    if (space.kind === 'local') {
+      const project = localProjectForSpace(space)
+      try {
+        const binary = await readProjectBinary(
+          deps,
+          project,
+          actor.subject.companyId,
+          actor.subject.userId,
+          pathArg,
+        )
+        return {
+          source: 'project',
+          fileId: '',
+          name: binary.name,
+          relPath: binary.path,
+          version: String(binary.updatedAt),
+          buffer: binary.buffer,
+          space,
+          deviceId: officeDeviceId(space, context),
+        }
+      } catch (error) {
+        // 本地项目里找不到时再回云空间找一次：老会话经常把云文件挂在本地项目下改。
+        if (!(error instanceof EabError) || error.code !== EC.NOT_FOUND) throw error
+      }
+    }
+  }
+
   let row: { id: string; name: string; rel_path: string; updated_at: string } | undefined
   if (fileIdArg) {
     row = deps.db
@@ -2879,27 +3131,88 @@ function resolveOfficeFile(
   } else {
     throw new EabError(EC.VALIDATION, 'fileId 和 path 至少提供一个')
   }
-  if (!row) throw new EabError(EC.NOT_FOUND, '云空间里没有找到该文件')
+  if (!row) {
+    throw new EabError(EC.NOT_FOUND, space.kind === 'local' ? '本地项目和云空间里都没有找到该文件' : '云空间里没有找到该文件', {
+      hint: '本机文件可以直接传绝对路径（例如 D:\\资料\\周报.docx），项目文件传项目内的相对路径。',
+    })
+  }
   const file = readUserWorkspaceFile(deps, actor, row.id)
   return {
+    source: 'cloud',
     fileId: file.id,
     name: file.name,
     relPath: file.relPath,
     version: row.updated_at,
     buffer: file.buffer,
+    space,
+    deviceId: officeDeviceId(space, context),
   }
 }
 
-function resolveOfficeDocx(
+async function resolveOfficeDocx(
   deps: ServerDeps,
   actor: RequestActor,
   args: Record<string, unknown>,
-): OfficeFileRef {
-  const file = resolveOfficeFile(deps, actor, args)
+  options: { space?: ActiveSpace; context?: ToolExecutionContext } = {},
+): Promise<OfficeFileRef> {
+  const file = await resolveOfficeFile(deps, actor, args, options)
   if (!/\.docx$/i.test(file.name)) {
     throw new EabError(EC.VALIDATION, `${file.name} 不是 docx；xlsx/xlsm/pptx 请用 office.find/office.replace 做局部替换`)
   }
   return file
+}
+
+/**
+ * 把 Office 内核改完的字节写回去。
+ *
+ * 云空间走原来的版本快照 + 审计；本地项目/本机文件走原子覆盖，并回传新的
+ * mtime 当版本号，前端据此判断“文件确实变了”。
+ */
+async function saveOfficeBuffer(
+  deps: ServerDeps,
+  actor: RequestActor,
+  file: OfficeFileRef,
+  buffer: Buffer,
+  meta: {
+    baseVersion: number
+    source: string
+    operationId: string
+    elementId?: string
+    replacements?: number
+    [key: string]: unknown
+  },
+): Promise<{ updatedAt: number | string; path: string; undoId?: string }> {
+  const opId = String(meta.operationId ?? '').trim() || undefined
+  if (file.source === 'cloud') {
+    const saved = editUserWorkspaceFile(deps, actor, file.fileId, buffer, meta)
+    return { updatedAt: saved.updatedAt, path: file.relPath, undoId: opId }
+  }
+  if (file.source === 'project') {
+    const space = file.space
+    if (space.kind !== 'local') {
+      throw new EabError(EC.CONFLICT, '本地项目的写入上下文丢失，请重新发起这次修改')
+    }
+    const saved = await writeProjectBinary(
+      deps,
+      localProjectForSpace(space),
+      actor.subject.companyId,
+      actor.subject.userId,
+      file.relPath,
+      buffer,
+      { opId },
+    )
+    return { updatedAt: saved.updatedAt, path: saved.path, undoId: saved.undoId ?? opId }
+  }
+  const saved = await writeMachineBinary(
+    deps,
+    actor.subject.companyId,
+    actor.subject.userId,
+    file.deviceId,
+    file.relPath,
+    buffer,
+    { opId },
+  )
+  return { updatedAt: saved.updatedAt, path: saved.path, undoId: saved.undoId ?? opId }
 }
 
 /** 取当前对话对应的钉钉机器人单聊 openConversationId；网页会话或旧会话可能为空。 */
@@ -3886,6 +4199,166 @@ export async function executeTool(
       )
       break
     }
+    case 'fs.trash': {
+      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!desktopDeviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+      const target = String(args.path ?? '').trim()
+      if (!target) throw new EabError(EC.VALIDATION, 'fs.trash 需要 path')
+      result = await trashMachineEntry(
+        deps,
+        actor.subject.companyId,
+        actor.person.id,
+        desktopDeviceId,
+        target,
+      )
+      break
+    }
+    case 'fs.stat': {
+      const target = String(args.path ?? '').trim()
+      if (!target) throw new EabError(EC.VALIDATION, 'fs.stat 需要 path')
+      const describe = (info: Awaited<ReturnType<typeof statProjectEntry>>) => ({
+        ...info,
+        // 秒级时间戳模型读不懂，工具出口统一换成 ISO；内部字段仍是毫秒数。
+        updatedAt: new Date(info.updatedAt).toISOString(),
+        createdAt: new Date(info.createdAt).toISOString(),
+        wrote: false,
+      })
+      if (!looksLikeAbsolutePath(target)) {
+        if (space.kind !== 'local') {
+          throw new EabError(EC.VALIDATION, 'fs.stat 只用于本机文件或本地项目文件', {
+            hint: '云空间文件的大小与时间在文件列表里；这里请传本机绝对路径，或当前本地项目内的相对路径。',
+          })
+        }
+        result = describe(
+          await statProjectEntry(deps, localProjectForSpace(space), actor.subject.companyId, actor.person.id, target),
+        )
+        break
+      }
+      const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+      result = describe(
+        await statMachineEntry(deps, actor.subject.companyId, actor.person.id, deviceId, target),
+      )
+      break
+    }
+    case 'fs.undo': {
+      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!desktopDeviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+      const opId = String(args.opId ?? '').trim()
+      if (!opId) throw new EabError(EC.VALIDATION, 'fs.undo 需要 opId（写入结果里的 undoId）')
+      const undone = await undoDesktopChange(
+        deps,
+        actor.subject.companyId,
+        actor.person.id,
+        desktopDeviceId,
+        opId,
+      )
+      result = {
+        ...undone,
+        wrote: true,
+        summary: undone.alreadyUndone
+          ? '这批改动之前已经撤回过了，没有重复执行'
+          : `已恢复 ${undone.restored.length} 项${undone.failed.length ? `，${undone.failed.length} 项没恢复` : ''}`,
+      }
+      break
+    }
+    case 'fs.batch': {
+      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
+        actor.subject.companyId,
+        actor.person.id,
+        context.desktopDeviceId,
+      )
+      if (!desktopDeviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+      const action = (String(args.action ?? 'plan').trim().toLowerCase() || 'plan')
+      const overwrite = args.overwrite === true
+      if (action === 'plan') {
+        const ops = normalizeFsBatchOps(args.ops)
+        const planned = await planMachineBatch(
+          deps,
+          actor.subject.companyId,
+          actor.person.id,
+          desktopDeviceId,
+          ops,
+          { overwrite },
+        )
+        const planId = `bp_${ulid()}`
+        pruneFsBatchPlans()
+        fsBatchPlans.set(planId, {
+          ops,
+          overwrite,
+          userId: actor.subject.userId,
+          companyId: actor.subject.companyId,
+          expiresAt: Date.now() + FS_BATCH_PLAN_TTL_MS,
+        })
+        result = {
+          ...planned,
+          planId,
+          expiresAt: Date.now() + FS_BATCH_PLAN_TTL_MS,
+          hint:
+            planned.conflicts > 0
+              ? `有 ${planned.conflicts} 条冲突，先把原因告诉用户，改完清单重新 plan，不要直接 apply`
+              : '清单无冲突；把要动的文件数报给用户确认后，带 planId 执行 action=apply',
+        }
+        break
+      }
+      if (action === 'apply') {
+        const planId = String(args.planId ?? '').trim()
+        if (!planId) throw new EabError(EC.VALIDATION, 'apply 需要 planId；先 action=plan 拿清单')
+        const plan = fsBatchPlans.get(planId)
+        if (!plan || plan.companyId !== actor.subject.companyId || plan.userId !== actor.subject.userId) {
+          throw new EabError(EC.NOT_FOUND, '预演清单不存在或已失效，请重新 plan', {
+            hint: '预演清单只保留 10 分钟，且只能被发起人执行。',
+          })
+        }
+        if (plan.expiresAt < Date.now()) {
+          fsBatchPlans.delete(planId)
+          throw new EabError(EC.CONFLICT, '预演清单已过期，请重新 plan 后再执行')
+        }
+        const applied = await applyMachineBatch(
+          deps,
+          actor.subject.companyId,
+          actor.person.id,
+          desktopDeviceId,
+          plan.ops,
+          { overwrite: plan.overwrite, opId: `op_${ulid()}` },
+        )
+        fsBatchPlans.delete(planId)
+        result = { ...applied, planId, wrote: true }
+        break
+      }
+      if (action === 'rollback') {
+        const undoId = String(args.undoId ?? '').trim()
+        if (!undoId) throw new EabError(EC.VALIDATION, 'rollback 需要 undoId（apply 结果里的那个）')
+        const undone = await undoDesktopChange(
+          deps,
+          actor.subject.companyId,
+          actor.person.id,
+          desktopDeviceId,
+          undoId,
+        )
+        result = {
+          ...undone,
+          wrote: true,
+          summary: undone.alreadyUndone
+            ? '这批改动之前已经撤回过了'
+            : `整批回滚：恢复 ${undone.restored.length} 项${undone.failed.length ? `，${undone.failed.length} 项失败` : ''}`,
+        }
+        break
+      }
+      throw new EabError(EC.VALIDATION, 'action 只能是 plan、apply 或 rollback')
+    }
     case 'terminal': {
       const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
         actor.subject.companyId,
@@ -4764,7 +5237,7 @@ export async function executeTool(
       break
     }
     case 'office.read_outline': {
-      const file = resolveOfficeFile(deps, actor, args)
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
       const operationId = `op_${ulid()}`
       if (isXlsxFileName(file.name)) {
         const maxCells = args.maxElements === undefined ? 200 : Number(args.maxElements)
@@ -4804,7 +5277,7 @@ export async function executeTool(
         }
         break
       }
-      const docx = resolveOfficeDocx(deps, actor, args)
+      const docx = await resolveOfficeDocx(deps, actor, args, { space, context })
       const maxElements = args.maxElements === undefined ? 200 : Number(args.maxElements)
       const outline = readDocxOutline(docx.buffer, Number.isFinite(maxElements) ? maxElements : 200)
       outline.fileName = docx.name
@@ -4825,7 +5298,7 @@ export async function executeTool(
     case 'office.read_range': {
       const elementId = String(args.elementId ?? '').trim()
       if (!elementId) throw new EabError(EC.VALIDATION, 'elementId 不能为空')
-      const file = resolveOfficeFile(deps, actor, args)
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
       if (isXlsxFileName(file.name)) {
         throw new EabError(EC.VALIDATION, 'office.read_range 暂只支持 docx；xlsx/xlsm 请先用 office.read_outline 或 office.find', {
           hint: 'xlsx 单元格读取请用 sN-rN-cN；行列范围目前由 read_outline 的 cells 覆盖。',
@@ -4836,7 +5309,7 @@ export async function executeTool(
           hint: 'pptx 段落读取请用 sN-pM。',
         })
       }
-      const docx = resolveOfficeDocx(deps, actor, args)
+      const docx = await resolveOfficeDocx(deps, actor, args, { space, context })
       const start = args.start === undefined ? undefined : Number(args.start)
       const end = args.end === undefined ? undefined : Number(args.end)
       if (start !== undefined && !Number.isFinite(start)) throw new EabError(EC.VALIDATION, 'start 必须是数字')
@@ -4868,7 +5341,7 @@ export async function executeTool(
     case 'office.find': {
       const query = String(args.query ?? '').trim()
       if (!query) throw new EabError(EC.VALIDATION, 'query 不能为空')
-      const file = resolveOfficeFile(deps, actor, args)
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
       const operationId = `op_${ulid()}`
       if (isXlsxFileName(file.name)) {
         const limit = args.limit === undefined ? 20 : Number(args.limit)
@@ -4914,7 +5387,7 @@ export async function executeTool(
         }
         break
       }
-      const docx = resolveOfficeDocx(deps, actor, args)
+      const docx = await resolveOfficeDocx(deps, actor, args, { space, context })
       const outline = readDocxOutline(docx.buffer, 500, { includeTableRows: true })
       outline.fileName = docx.name
       const limit = args.limit === undefined ? 20 : Number(args.limit)
@@ -4942,7 +5415,7 @@ export async function executeTool(
       if (!['read', 'enable', 'disable', 'accept', 'reject'].includes(action)) {
         throw new EabError(EC.VALIDATION, 'action 只能是 read、enable、disable、accept 或 reject')
       }
-      const file = resolveOfficeFile(deps, actor, args)
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
       if (!/\.docx$/i.test(file.name)) {
         throw new EabError(EC.VALIDATION, 'office.revisions 只支持 docx；xlsx/pptx 暂不支持修订和修订开关')
       }
@@ -4998,7 +5471,7 @@ export async function executeTool(
           }
           break
         }
-        const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+        const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
           baseVersion: Number(file.version),
           source: 'office.revisions',
           operationId,
@@ -5052,7 +5525,7 @@ export async function executeTool(
         }
         break
       }
-      const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+      const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
         baseVersion: Number(file.version),
         source: 'office.revisions',
         operationId,
@@ -5117,7 +5590,7 @@ export async function executeTool(
       ) {
         throw new EabError(EC.VALIDATION, '至少指定一个统一格式属性：bold、italic、underline、color、fontSize、fontFamily 或 align')
       }
-      const docx = resolveOfficeDocx(deps, actor, args)
+      const docx = await resolveOfficeDocx(deps, actor, args, { space, context })
       const operationId = `op_${ulid()}`
       let edit
       try {
@@ -5137,7 +5610,7 @@ export async function executeTool(
           hint: '整段重写只用于用户明确要求覆盖整个段落/单元格并统一格式；保留原格式的局部修改请改用 office.replace 并把 oldText 收窄到单个 run。',
         })
       }
-      const saved = editUserWorkspaceFile(deps, actor, docx.fileId, edit.buffer, {
+      const saved = await saveOfficeBuffer(deps, actor, docx, edit.buffer, {
         baseVersion: Number(docx.version),
         source: 'office.rewrite',
         operationId,
@@ -5164,6 +5637,103 @@ export async function executeTool(
       }
       break
     }
+    case 'office.create': {
+      const rawPath = String(args.path ?? '').trim()
+      if (!rawPath) throw new EabError(EC.VALIDATION, 'path 不能为空')
+      const ext = extname(rawPath).toLowerCase()
+      if (ext !== '.docx' && ext !== '.xlsx') {
+        throw new EabError(EC.VALIDATION, `office.create 目前只能新建 docx 和 xlsx，收到 ${ext || '没有扩展名的路径'}`, {
+          hint: 'pptx 需要母版和版式，排在模板库那一段；云空间新建请先写成本机或本地项目文件。',
+        })
+      }
+      const overwrite = args.overwrite === true
+      let buffer: Buffer
+      let meta: Record<string, unknown>
+      if (ext === '.docx') {
+        const content = typeof args.content === 'string' ? args.content : ''
+        if (!content.trim()) throw new EabError(EC.VALIDATION, '新建 docx 需要 content（Markdown 文本）')
+        buffer = buildDocxFromMarkdown(content, { title: String(args.title ?? '').trim() })
+        meta = { kind: 'docx', blocks: content.split('\n').filter((line) => line.trim()).length }
+      } else {
+        const sheets = parseCreateSheets(args.sheets)
+        const parsed = sheets.length > 0 ? sheets : tablesFromMarkdown(String(args.content ?? ''))
+        if (!parsed || parsed.length === 0) {
+          throw new EabError(EC.VALIDATION, '新建 xlsx 需要 sheets 数组，或 content 里的 Markdown 表格', {
+            hint: 'sheets 形如 [{"name":"台账","rows":[["姓名","日期"],["何工","2026-10-01"]]}]。',
+          })
+        }
+        buffer = buildXlsx(parsed, { headerRow: args.headerRow !== false })
+        meta = { kind: 'xlsx', sheets: parsed.map((sheet) => sheet.name) }
+      }
+      const operationId = `op_${ulid()}`
+      let saved: { path: string; name: string; size: number; created?: boolean; overwritten?: boolean; updatedAt: number | string; undoId?: string }
+      if (looksLikeAbsolutePath(rawPath)) {
+        const deviceId = officeDeviceId(space, context)
+        if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
+        let existed = true
+        try {
+          await readMachineBinary(deps, actor.subject.companyId, actor.subject.userId, deviceId, rawPath)
+        } catch (error) {
+          if (error instanceof EabError && error.code === EC.NOT_FOUND) existed = false
+          else throw error
+        }
+        if (existed && !overwrite) {
+          throw new EabError(EC.CONFLICT, `目标文件已存在：${rawPath}`, {
+            hint: '要覆盖请传 overwrite=true；覆盖会留撤回快照，能用右栏撤回或 fs.undo 还原。',
+          })
+        }
+        saved = await writeMachineBinary(
+          deps,
+          actor.subject.companyId,
+          actor.subject.userId,
+          deviceId,
+          rawPath,
+          buffer,
+          { opId: operationId },
+        )
+      } else {
+        if (space.kind !== 'local') {
+          throw new EabError(EC.VALIDATION, '云空间暂不支持直接新建 Office 文件', {
+            hint: '给本机绝对路径（如 D:\\资料\\十月周报.docx），或在本地项目里用相对路径。',
+          })
+        }
+        const project = localProjectForSpace(space)
+        let existed = true
+        try {
+          await readProjectBinary(deps, project, actor.subject.companyId, actor.subject.userId, rawPath)
+        } catch (error) {
+          if (error instanceof EabError && error.code === EC.NOT_FOUND) existed = false
+          else throw error
+        }
+        if (existed && !overwrite) {
+          throw new EabError(EC.CONFLICT, `项目里已有同名文件：${rawPath}`, {
+            hint: '要覆盖请传 overwrite=true；覆盖会留撤回快照，能用右栏撤回或 fs.undo 还原。',
+          })
+        }
+        saved = await writeProjectBinary(
+          deps,
+          project,
+          actor.subject.companyId,
+          actor.subject.userId,
+          rawPath,
+          buffer,
+          { opId: operationId },
+        )
+      }
+      result = {
+        ...meta,
+        path: saved.path,
+        name: saved.name,
+        bytes: buffer.length,
+        created: saved.created === true,
+        overwritten: saved.overwritten === true,
+        version: saved.updatedAt,
+        operationId,
+        wrote: true,
+        saved: true,
+      }
+      break
+    }
     case 'office.insert': {
       const elementId = String(args.elementId ?? '').trim()
       if (!elementId) throw new EabError(EC.VALIDATION, 'elementId 不能为空')
@@ -5179,7 +5749,7 @@ export async function executeTool(
       if (position !== 'before' && position !== 'after') {
         throw new EabError(EC.VALIDATION, 'position 只能是 before 或 after')
       }
-      const file = resolveOfficeFile(deps, actor, args)
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
       const operationId = `op_${ulid()}`
       if (isXlsxFileName(file.name)) {
         if (action === 'insert' && elementId === 'workbook') {
@@ -5191,7 +5761,7 @@ export async function executeTool(
               hint: '追加工作表用 elementId=workbook，text 传新工作表名称；名称不能超过 31 个字符，不能包含 \\ / ? * [ ] :，也不能与已有工作表重名。',
             })
           }
-          const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+          const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
             baseVersion: Number(file.version),
             source: 'office.insert',
             operationId,
@@ -5225,7 +5795,7 @@ export async function executeTool(
               hint: '删除工作表用 action=delete + elementId=sN；至少保留一个工作表。其他工作表公式或命名区域引用目标表时会拒绝删除，请先改引用。',
             })
           }
-          const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+          const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
             baseVersion: Number(file.version),
             source: 'office.insert',
             operationId,
@@ -5275,7 +5845,7 @@ export async function executeTool(
             hint: '先用 office.read_outline 确认工作表 sN、目标行号 rN 或列号 cN；行 text 用制表符分隔多列，列 text 用换行分隔各行值。含公式或数据验证的工作表会拒绝结构插入。',
           })
         }
-        const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+        const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
           baseVersion: Number(file.version),
           source: 'office.insert',
           operationId,
@@ -5304,7 +5874,7 @@ export async function executeTool(
       if (isPptxFileName(file.name)) {
         throw new EabError(EC.VALIDATION, 'pptx 暂不支持结构插入、删除、合并或拆分；请用 office.replace 替换指定段落文本')
       }
-      const docx = resolveOfficeDocx(deps, actor, args)
+      const docx = await resolveOfficeDocx(deps, actor, args, { space, context })
       const tableStructure = /^t\d+-r\d+$/i.test(elementId) || /^t\d+-c\d+$/i.test(elementId)
       if (action === 'split') {
         let split
@@ -5315,7 +5885,7 @@ export async function executeTool(
             hint: 'action=split 的 elementId 必须是整张表 tN；拆分后表格每行单元格数等于 gridCol 数。',
           })
         }
-        const saved = editUserWorkspaceFile(deps, actor, docx.fileId, split.buffer, {
+        const saved = await saveOfficeBuffer(deps, actor, docx, split.buffer, {
           baseVersion: Number(docx.version),
           source: 'office.insert',
           operationId,
@@ -5351,7 +5921,7 @@ export async function executeTool(
             hint: 'action=merge 用 elementId=tN-rA-cA:tN-rB-cB；区域必须无合并单元格，且除左上角外不能有文本。',
           })
         }
-        const saved = editUserWorkspaceFile(deps, actor, docx.fileId, merged.buffer, {
+        const saved = await saveOfficeBuffer(deps, actor, docx, merged.buffer, {
           baseVersion: Number(docx.version),
           source: 'office.insert',
           operationId,
@@ -5392,7 +5962,7 @@ export async function executeTool(
             hint: '先用 office.read_outline 确认 tN-rN 或 tN-cN；表格至少保留一行/一列；删除列按 grid 列号计算，含 gridSpan/vMerge 的表会直接缩减或移除对应网格单元格。',
           })
         }
-        const saved = editUserWorkspaceFile(deps, actor, docx.fileId, deletion.buffer, {
+        const saved = await saveOfficeBuffer(deps, actor, docx, deletion.buffer, {
           baseVersion: Number(docx.version),
           source: 'office.insert',
           operationId,
@@ -5430,7 +6000,7 @@ export async function executeTool(
           hint: '先用 office.read_outline 确认 pN、tN、tN-rN-cN、tN-rN 或 tN-cN；行 text 用制表符分隔多列，列 text 用换行分隔各行值；目标行含纵向合并或表格含合并单元格时，请先 action=split。',
         })
       }
-      const saved = editUserWorkspaceFile(deps, actor, docx.fileId, edit.buffer, {
+      const saved = await saveOfficeBuffer(deps, actor, docx, edit.buffer, {
         baseVersion: Number(docx.version),
         source: 'office.insert',
         operationId,
@@ -5530,7 +6100,7 @@ export async function executeTool(
       ) {
         throw new EabError(EC.VALIDATION, '至少指定一个格式属性：bold、italic、underline、color、highlight、fill、fontSize、fontFamily、numberFormat、align、lineSpacing、spaceBefore、spaceAfter、columnWidth 或 rowHeight')
       }
-      const file = resolveOfficeFile(deps, actor, args)
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
       const operationId = `op_${ulid()}`
       if (isXlsxFileName(file.name)) {
         if (highlight !== undefined) {
@@ -5569,7 +6139,7 @@ export async function executeTool(
               hint: 'xlsx 列宽用 elementId=sN-cN 或 sN-c2:c4 + columnWidth（列号 1-16384）；行高用 elementId=sN-rN 或 sN-r2:r4 + rowHeight（行号 1-1048576，单次最多 20000 行）。',
             })
           }
-          const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+          const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
             baseVersion: Number(file.version),
             source: 'office.format',
             operationId,
@@ -5613,7 +6183,7 @@ export async function executeTool(
             hint: 'xlsx 单元格用 sN-rN-cN；空单元格请先用 office.replace 写入内容，再设置格式。',
           })
         }
-        const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+        const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
           baseVersion: Number(file.version),
           source: 'office.format',
           operationId,
@@ -5664,7 +6234,7 @@ export async function executeTool(
           hint: '先用 office.find 确认 pN 或 tN-rN-cN；只给目标元素设置格式，不要整篇重排。',
         })
       }
-      const saved = editUserWorkspaceFile(deps, actor, docx.fileId, edit.buffer, {
+      const saved = await saveOfficeBuffer(deps, actor, docx, edit.buffer, {
         baseVersion: Number(docx.version),
         source: 'office.format',
         operationId,
@@ -5692,7 +6262,7 @@ export async function executeTool(
       if (!['add', 'list', 'reply', 'resolve', 'delete'].includes(action)) {
         throw new EabError(EC.VALIDATION, 'action 只能是 add、list、reply、resolve 或 delete')
       }
-      const file = resolveOfficeFile(deps, actor, args)
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
       if (/\.(xlsx|xlsm)$/i.test(file.name)) {
         if (action === 'reply' || action === 'resolve') {
           throw new EabError(EC.VALIDATION, 'xlsx 单元格批注是扁平批注，不支持 reply 或 resolve；请用 add/list/delete')
@@ -5739,7 +6309,7 @@ export async function executeTool(
               hint: '先用 office.find 或 office.read_outline 确认 xlsx 的 sN-rN-cN；同一单元格只能有一条批注。',
             })
           }
-          const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+          const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
             baseVersion: Number(file.version),
             source: 'office.comment',
             operationId,
@@ -5791,7 +6361,7 @@ export async function executeTool(
             hint: '先用 action=list 确认单元格和 commentId；删除最后一个批注会同时清理 comments、VML 和关系项。',
           })
         }
-        const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+        const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
           baseVersion: Number(file.version),
           source: 'office.comment',
           operationId,
@@ -5821,7 +6391,7 @@ export async function executeTool(
         }
         break
       }
-      const docx = resolveOfficeDocx(deps, actor, args)
+      const docx = await resolveOfficeDocx(deps, actor, args, { space, context })
       const operationId = `op_${ulid()}`
       if (action === 'list') {
         const comments = readDocxComments(docx.buffer)
@@ -5872,7 +6442,7 @@ export async function executeTool(
             ...(start === undefined ? {} : { start }),
             ...(end === undefined ? {} : { end }),
           })
-          const saved = editUserWorkspaceFile(deps, actor, docx.fileId, edit.buffer, {
+          const saved = await saveOfficeBuffer(deps, actor, docx, edit.buffer, {
             baseVersion: Number(docx.version),
             source: 'office.comment',
             operationId,
@@ -5925,7 +6495,7 @@ export async function executeTool(
               : '先用 action=list 确认 commentId；删除会连同回复和锚点一起移除。',
         })
       }
-      const saved = editUserWorkspaceFile(deps, actor, docx.fileId, edit.buffer, {
+      const saved = await saveOfficeBuffer(deps, actor, docx, edit.buffer, {
         baseVersion: Number(docx.version),
         source: 'office.comment',
         operationId,
@@ -5955,7 +6525,7 @@ export async function executeTool(
       const elementId = String(args.elementId ?? '').trim()
       if (!elementId) throw new EabError(EC.VALIDATION, 'elementId 不能为空')
       if (typeof args.newText !== 'string') throw new EabError(EC.VALIDATION, 'newText 必须是字符串')
-      const file = resolveOfficeFile(deps, actor, args)
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
       const operationId = `op_${ulid()}`
       const occurrenceArg = args.occurrence === undefined ? undefined : Number(args.occurrence)
       const commonOptions = {
@@ -5973,7 +6543,7 @@ export async function executeTool(
             hint: '先用 office.find 确认 xlsx 单元格 ID（sN-rN-cN）、工作表名和原文，再只替换目标单元格；不要整表覆盖。',
           })
         }
-        const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+        const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
           baseVersion: Number(file.version),
           source: 'office.replace',
           operationId,
@@ -6010,7 +6580,7 @@ export async function executeTool(
             hint: '先用 office.find 确认 pptx 段落 ID（sN-pM）和原文；跨 run 时新文本沿用第一个 run 的格式。',
           })
         }
-        const saved = editUserWorkspaceFile(deps, actor, file.fileId, edit.buffer, {
+        const saved = await saveOfficeBuffer(deps, actor, file, edit.buffer, {
           baseVersion: Number(file.version),
           source: 'office.replace',
           operationId,
@@ -6035,7 +6605,7 @@ export async function executeTool(
         }
         break
       }
-      const docx = resolveOfficeDocx(deps, actor, args)
+      const docx = await resolveOfficeDocx(deps, actor, args, { space, context })
       let edit
       try {
         edit = replaceDocxText(docx.buffer, {
@@ -6048,7 +6618,7 @@ export async function executeTool(
           hint: '先用 office.find 确认 elementId 与原文，再只替换目标片段；不要整篇重写。需要保留修订标记时传 trackChanges=true。',
         })
       }
-      const saved = editUserWorkspaceFile(deps, actor, docx.fileId, edit.buffer, {
+      const saved = await saveOfficeBuffer(deps, actor, docx, edit.buffer, {
         baseVersion: Number(docx.version),
         source: 'office.replace',
         operationId,
@@ -6074,7 +6644,22 @@ export async function executeTool(
       break
     }
     case 'office.versions': {
-      const file = resolveOfficeFile(deps, actor, args)
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
+      if (file.source !== 'cloud') {
+        // 本地文件不存历史版本：覆盖前由桌面端原子写兜底，版本能力降级返回而不是硬查云表。
+        result = {
+          fileId: '',
+          name: file.name,
+          relPath: file.relPath,
+          version: Number(file.version) || 0,
+          count: 0,
+          versions: [],
+          supported: false,
+          wrote: false,
+          hint: '本地文件暂不保留历史版本；需要对比或回滚时，先把它复制一份到云空间。',
+        }
+        break
+      }
       const action = String(args.action ?? 'list').trim().toLowerCase() || 'list'
       if (action === 'list') {
         const versions = listWorkspaceFileVersions(deps, actor, file.fileId)
@@ -6128,9 +6713,17 @@ export async function executeTool(
       throw new EabError(EC.VALIDATION, 'action 只能是 list、snapshot 或 restore')
     }
     case 'office.export': {
-      const file = resolveOfficeFile(deps, actor, args)
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
       const format = (String(args.format ?? 'pdf').trim().toLowerCase() || 'pdf')
       if (format !== 'pdf') throw new EabError(EC.VALIDATION, '当前只支持导出 PDF')
+      if (file.source !== 'cloud') {
+        // PDF 转换走 OnlyOffice，它只认云空间文件；本地文件先落到云空间再转。
+        throw new EabError(
+          EC.CONFLICT,
+          '导出 PDF 目前只支持云空间文件',
+          { hint: '本地文件想转 PDF，先说一句“把这个文件传到云空间再导出 PDF”，我先把文件上传再转换。' },
+        )
+      }
       let exported: Awaited<ReturnType<typeof exportWorkspaceFileToPdf>>
       try {
         exported = await exportWorkspaceFileToPdf(deps, actor, file.fileId)
@@ -6946,6 +7539,28 @@ export async function executeTool(
   }
     if (webAudit) {
       auditWebTool(deps, actor, webAudit.toolId, webAudit.detail, 'success', startedAt, context)
+    }
+    // 写入类工具统一补撤回入口：撤回编号就是本次操作的 operationId，
+    // 桌面端按同一编号记录备份；本地项目没有绑定电脑时如实标记为不可撤回。
+    if (result && typeof result === 'object' && !Array.isArray(result)) {
+      const payload = result as Record<string, unknown>
+      if (
+        payload.wrote === true &&
+        typeof payload.operationId === 'string' &&
+        payload.undoable === undefined
+      ) {
+        const isCloudFile = typeof payload.fileId === 'string' && payload.fileId !== ''
+        const localWithoutDevice = space.kind === 'local' && !space.deviceId
+        if (isCloudFile) {
+          // 云空间文件有版本快照但没有桌面快照，撤回要走 office.versions 的 restore。
+          payload.undoable = false
+          payload.undoHint = '云空间文件回滚用 office.versions 的 restore 选历史版本'
+        } else {
+          payload.undoId = payload.operationId
+          payload.undoable = !localWithoutDevice
+          if (localWithoutDevice) payload.undoHint = '本地项目没有绑定电脑，这次改动没有留快照'
+        }
+      }
     }
     if (operationId) completeToolOperation(deps.db, operationId, result)
     runtimeBreaker.noteSuccess(toolKey)

@@ -96,7 +96,7 @@ function officeFile(name: string): boolean {
 }
 
 /** Office 基础读取工具：任何文档问题都先给“看结构、读范围、找内容”。 */
-const OFFICE_BASE_TOOL_IDS = [
+export const OFFICE_BASE_TOOL_IDS = [
   'office.read_outline',
   'office.read_range',
   'office.find',
@@ -149,6 +149,11 @@ export function officeToolIdsForQuery(query: string): string[] {
     ids.add('office.rewrite')
   }
   add('office.export', /导出|下载|pdf|另存/i)
+  // “做一份周报/建个台账”是从零新建，不是改现有文件；不放开的话模型只能自己拼 XML。
+  add(
+    'office.create',
+    /(新建|创建|生成|做一份|做一个|写一份|写个|出一份|出个|整一份|建个|建一份)[^。；;，,]{0,12}(文档|表格|周报|日报|月报|报告|汇报|台账|清单|纪要|记录表|报价单|方案|docx|xlsx)|(?:做成|整理成|转成|导出成|存成|生成)[^。；;，,]{0,6}(?:docx|xlsx|word|excel)/i,
+  )
   add('office.gui', /打印|宏|页面设置|页眉|页脚|导出选项/i)
   return Array.from(ids)
 }

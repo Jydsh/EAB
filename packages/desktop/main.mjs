@@ -971,14 +971,57 @@ function mainWindowForEvent(event) {
   return event?.sender === mainWindow.webContents ? mainWindow : null
 }
 
+/**
+ * 工作台当前真实的 origin。
+ *
+ * 以 `mainWindow` 已加载的地址为准，而不是配置里的 `chatUrl`：用户可能改过默认环境，
+ * 也可能被服务端 301 到 https（配置里还写着 http），此时窗口里能用的 origin 和配置
+ * 里的已经不是一个东西。配置只在窗口还没加载出来时兜底。
+ */
+function workbenchOrigin() {
+  try {
+    const current = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.getURL() : ''
+    if (current) {
+      const url = new URL(current)
+      if (url.protocol === 'http:' || url.protocol === 'https:') return url.origin
+    }
+  } catch {
+    /* 回退到配置 */
+  }
+  try {
+    return chatUrl ? new URL(chatUrl).origin : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 校验并归整服务端给出的后台入口。
+ *
+ * 部署口径是「域名直接进工作台，域名 + /admin 进管理后台」，所以后台地址的权威来源
+ * 就是当前工作台所在的那个 origin。服务端按反代头推导，推错（http/https 不一致、
+ * 或退回内部端口）时这里按下面的规则纠回来：
+ * - 路径必须是 /admin；
+ * - 主机名必须和工作台一致（不允许把任意站点塞进后台窗口）；
+ * - 同主机同端口但协议不同 → 跟随工作台的协议（反代把 http 升成 https 的常见情况）；
+ * - 同主机不同端口 → 视为「本机 + 端口分离」部署，保留服务端给的后台端口。
+ */
 function normalizeConsoleEntryUrl(raw) {
   const text = String(raw || '').trim()
   if (!text) throw new Error('管理后台地址为空')
-  const target = new URL(text)
+  const home = workbenchOrigin()
+  if (!home) throw new Error('工作台地址未知，无法定位管理后台')
+  const base = new URL(home)
+  const target = new URL(text, base)
   if (!['http:', 'https:'].includes(target.protocol)) throw new Error('管理后台地址协议不受支持')
-  const chat = new URL(chatUrl)
-  if (target.hostname !== chat.hostname) throw new Error('管理后台地址不属于当前服务')
   if (!/^\/admin(?:\/|$)/.test(target.pathname)) throw new Error('管理后台地址路径无效')
+  if (target.hostname !== base.hostname) {
+    throw new Error(`管理后台地址不属于当前服务（${target.hostname}）`)
+  }
+  if (target.port === base.port && target.protocol !== base.protocol) {
+    // 同源部署下协议必须跟着地址栏走，否则会被反代直接拒掉。
+    target.protocol = base.protocol
+  }
   return target
 }
 
@@ -1066,9 +1109,9 @@ async function promptConsoleLoadFailure(win, target, detail) {
       title: 'EAB 管理后台',
       message: '管理后台连接失败',
       detail: `${detail || '无法连接到管理后台服务。'}\n\n工作台仍可正常使用。`,
-      buttons: ['重试', '关闭'],
+      buttons: ['重试', '用浏览器打开', '关闭'],
       defaultId: 0,
-      cancelId: 1,
+      cancelId: 2,
       noLink: true,
     })
     // 先释放对话框互斥，重试再次失败时 did-fail-load 才能继续提示，
@@ -1076,6 +1119,12 @@ async function promptConsoleLoadFailure(win, target, detail) {
     consoleFailureDialogOpen = false
     if (result.response === 0 && !win.isDestroyed() && !isQuitting) {
       await win.loadURL(target)
+      return
+    }
+    if (result.response === 1) {
+      // 反代/证书把内嵌窗口挡住时，交给系统浏览器至少能让用户先看到后台。
+      if (/^https?:\/\//i.test(target || '')) void shell.openExternal(target)
+      if (!win.isDestroyed()) win.close()
       return
     }
     if (!win.isDestroyed()) win.close()
@@ -1087,12 +1136,15 @@ async function promptConsoleLoadFailure(win, target, detail) {
 }
 
 function isWorkbenchChatUrl(rawUrl) {
-  if (!chatUrl) return false
+  const home = workbenchOrigin()
+  if (!home) return false
   try {
     const target = new URL(rawUrl)
-    const chat = new URL(chatUrl)
+    const base = new URL(home)
+    // 只比主机名与端口，不锁协议：http 被 301 到 https 时仍要认成工作台。
     return (
-      target.origin === chat.origin &&
+      target.hostname === base.hostname &&
+      target.port === base.port &&
       (target.pathname === '/chat' || target.pathname.startsWith('/chat/'))
     )
   } catch {
@@ -1127,11 +1179,52 @@ function guardConsoleNavigation(win, event, rawUrl) {
   if (/^https?:\/\//i.test(next.href)) void shell.openExternal(next.href)
 }
 
+/**
+ * 后台窗口的候选地址，按优先级排列。
+ *
+ * 设计口径是「域名 + /admin」同源进入，所以同源地址永远排第一；服务端在旧口径下
+ * 会给出 `host:adminPort`，那个端口往往只监听 127.0.0.1，局域网里打不开，因此降级为
+ * 候选而不是直接采用。加载失败时依次换下一个，全都失败才弹提示。
+ */
+function consoleEntryCandidates(target) {
+  const list = []
+  const push = (url) => {
+    const text = String(url || '')
+    if (text && !list.includes(text)) list.push(text)
+  }
+  const home = workbenchOrigin()
+  if (home) {
+    try {
+      const sameOrigin = new URL('/admin', home)
+      sameOrigin.search = target.search
+      push(sameOrigin.toString())
+    } catch {
+      /* 工作台地址异常时只用服务端给的那个 */
+    }
+  }
+  push(target.toString())
+  return list
+}
+
 function createConsoleWindow(rawUrl) {
   const target = normalizeConsoleEntryUrl(rawUrl)
-  const href = target.toString()
+  const candidates = consoleEntryCandidates(target)
+  const href = candidates[0]
+  // 服务端推导的入口和实际打开的地址经常不一致（协议、端口），这一行是线上排查的唯一依据。
+  writeDesktopLog('info', [
+    '[console] open',
+    { entry: String(rawUrl || ''), href, candidates, workbench: workbenchOrigin() },
+  ])
   if (consoleWindow && !consoleWindow.isDestroyed()) {
     if (consoleWindow.webContents.getURL() !== href) {
+      // 复用窗口重载时也要重置候选队列，否则失败后没有回退地址。
+      consoleWindow.__eabConsoleEntryUrl = href
+      consoleWindow.__eabConsoleQueue = candidates.slice(1)
+      try {
+        consoleWindow.__eabConsoleOrigin = new URL(href).origin
+      } catch {
+        /* 非法候选只会在加载阶段失败 */
+      }
       void consoleWindow.loadURL(href).catch((error) => {
         console.warn('[eab-desktop] reload console window failed', error)
       })
@@ -1162,8 +1255,9 @@ function createConsoleWindow(rawUrl) {
     },
   })
   consoleWindow = win
-  win.__eabConsoleOrigin = target.origin
+  win.__eabConsoleOrigin = new URL(href).origin
   win.__eabConsoleEntryUrl = href
+  win.__eabConsoleQueue = candidates.slice(1)
   win.setMenuBarVisibility(false)
   // 管理后台页面自带 document.title，原生标题栏必须保持“EAB 管理后台”，
   // 否则窗口标题会跟随页面变成“EAB 管理控制台”。
@@ -1184,7 +1278,29 @@ function createConsoleWindow(rawUrl) {
   win.webContents.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
     if (!isMainFrame || code === -3) return
     const detail = `${description || '加载失败'}（${code}）${failedUrl ? `\n${failedUrl}` : ''}`
+    writeDesktopLog('warn', ['[console] load failed', { code, description, failedUrl, detail }])
+    // 同源地址不通时先静默换下一个候选（通常是端口分离部署的后台地址），
+    // 用户不该为部署形态的差异点一次“重试”。
+    const next = Array.isArray(win.__eabConsoleQueue) ? win.__eabConsoleQueue.shift() : ''
+    if (next && !win.isDestroyed() && !isQuitting) {
+      writeDesktopLog('info', ['[console] fallback', { next }])
+      win.__eabConsoleEntryUrl = next
+      try {
+        win.__eabConsoleOrigin = new URL(next).origin
+      } catch {
+        /* 非法候选只会走到失败提示 */
+      }
+      void win.loadURL(next).catch((error) => {
+        console.warn('[eab-desktop] load console window failed', error)
+      })
+      return
+    }
     void promptConsoleLoadFailure(win, win.__eabConsoleEntryUrl, detail)
+  })
+  win.webContents.on('did-finish-load', () => {
+    // 后台 502/404 也算“加载成功”（Electron 只报网络层失败），留一条地址记录便于对账。
+    if (win.isDestroyed()) return
+    writeDesktopLog('info', ['[console] loaded', { url: win.webContents.getURL() }])
   })
   win.once('ready-to-show', () => {
     if (isQuitting || win.isDestroyed()) return
@@ -6772,13 +6888,16 @@ ipcMain.handle('eab:update-apply', () => applyUpdate(updateState.installedFile))
 
 ipcMain.handle('eab:open', (_event, url) => openNativePage(url))
 ipcMain.handle('eab:open-console', (event, url) => {
+  // 失败一律回 {ok:false,error}，不要 throw：invoke 的异常在渲染进程只能拿到
+  // 一句笼统的报错，具体原因（地址不属于当前服务等）就丢了。
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
-    throw new Error('只有 EAB 工作台可以打开管理后台')
+    return { ok: false, error: '只有 EAB 工作台可以打开管理后台' }
   }
   try {
     return createConsoleWindow(url)
   } catch (error) {
     console.warn('[eab-desktop] open console rejected', error)
+    writeDesktopLog('warn', ['[console] open rejected', { entry: String(url || ''), reason: error?.message || '' }])
     return { ok: false, error: error?.message || '管理后台地址无效' }
   }
 })

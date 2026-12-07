@@ -33,6 +33,7 @@ import {
   relayQrDataUrl,
 } from '../chat-relay.js'
 import { notifyDingTalkClarifyFromWeb } from '../dingtalk-clarify-sync.js'
+import { undoDesktopChange } from '../project-files.js'
 import {
   CONVERSATION_READ_TOOL_NAME,
   CONVERSATION_READ_TOOL_SPEC,
@@ -246,6 +247,7 @@ import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
 import { LockTimeoutError } from '../concurrency.js'
 import { SqliteChatReadSource } from '../backends/chat-read.js'
 import type { ActiveSpace } from '../space.js'
+import { localProjectInstructions } from '../project-instructions.js'
 import { cloudProjectPrefix, getLocalProjectForSession, touchLocalProject } from '../local-project.js'
 import {
   acquireAgentSessionLock,
@@ -2837,6 +2839,18 @@ export interface AgentToolTrace {
   rowStats?: RowStats
   /** kb.search 工具命中的知识库资料；只用于最终消息的引用面板，不进入模型上下文。 */
   kbCitations?: KbCitationMeta[]
+  /**
+   * 这次写入留下的撤回编号。只给「本轮改动」面板的撤回按钮用，不进入模型上下文；
+   * 编号就是桌面端变更集目录名，也是工具结果里的 undoId。
+   */
+  undo?: ToolUndoInfo
+}
+
+export interface ToolUndoInfo {
+  undoId: string
+  undoable: boolean
+  /** 不能撤回时给用户看的一句话（云空间文件、本地未绑电脑）。 */
+  hint?: string
 }
 
 export interface AgentToolReadView {
@@ -3178,7 +3192,7 @@ export type AgentEvent =
   | { type: 'status'; state: 'waiting_model' | 'waiting_tool' | 'recovering' | 'queued'; text: string }
   | { type: 'tool_delta'; index: number; id?: string; name?: string; argumentsDelta?: string }
   | { type: 'tool'; id: string; name: string; toolId: string; args: Record<string, unknown> }
-  | { type: 'tool_result'; id: string; status: 'done' | 'error'; summary: string; durationMs: number; diff?: WorkspaceEditDiff; batch?: SavedBatch; view?: AgentToolView }
+  | { type: 'tool_result'; id: string; status: 'done' | 'error'; summary: string; durationMs: number; diff?: WorkspaceEditDiff; batch?: SavedBatch; view?: AgentToolView; undo?: ToolUndoInfo }
   | { type: 'plan'; plan: AgentPlanView }
   | { type: 'clarify'; clarify: ClarifyRequest }
   | AgentChildEvent
@@ -3684,6 +3698,20 @@ function summarizeAgentPlanResult(functionName: string, value: unknown): string 
 function summarizeToolResult(value: unknown): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value)
   return text.length > 1200 ? `${text.slice(0, 1200)}…` : text
+}
+
+/** 从工具结果里摘出撤回编号；没有就返回 null，不给界面留空按钮。 */
+function toolUndoInfoOf(payload: unknown): ToolUndoInfo | null {
+  if (!payload || typeof payload !== 'object') return null
+  const record = payload as Record<string, unknown>
+  const undoId = typeof record.undoId === 'string' ? record.undoId.trim() : ''
+  if (!undoId) return null
+  const hint = typeof record.undoHint === 'string' ? record.undoHint.trim() : ''
+  return {
+    undoId,
+    undoable: record.undoable !== false,
+    ...(hint ? { hint } : {}),
+  }
 }
 
 /**
@@ -11624,6 +11652,10 @@ export async function runAgentTurn(opts: {
               summarizeAgentPlanResult(functionName, payload) ??
               summarizeToolResult(payload)
         if (toolId === 'kb.search') trace.kbCitations = kbCitationsFromToolResult(payload)
+        // 写入类工具都带了 undoId（executeTool 收口处统一补的）；
+        // 抄一份给界面，撤回按钮就不必再去猜是哪次操作。
+        const undoInfo = toolUndoInfoOf(payload)
+        if (undoInfo) trace.undo = undoInfo
         trace.view = buildWorkspaceToolView(functionName, payload) ?? buildBrowserToolView(functionName, payload) ?? buildComputerToolView(functionName, payload) ?? buildTerminalToolView(functionName, payload) ?? undefined
       } catch (error) {
         trace.status = 'error'
@@ -11728,6 +11760,7 @@ export async function runAgentTurn(opts: {
         ...(trace.diff ? { diff: trace.diff } : {}),
         ...(trace.batch ? { batch: trace.batch } : {}),
         ...(trace.view ? { view: trace.view } : {}),
+        ...(trace.undo ? { undo: trace.undo } : {}),
       })
       progress.touch('tool_result')
       if (
@@ -13458,6 +13491,124 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     return ok({ report: { reason, updatedAt: now } })
   })
 
+  /**
+   * 右栏「本轮改动」里的撤回按钮。
+   *
+   * 只撤回本会话自己产生的快照：opId 必须是当前员工在工具结果里真实拿到过的编号，
+   * 否则别的会话/别人的编造编号就能拿来撤自己的磁盘文件。撤回按 opId 逆序执行，
+   * 一条失败不影响其它条，结果如实返回哪几条没撤成。
+   */
+  app.post<{
+    Body: { sessionId?: unknown; opIds?: unknown }
+  }>('/api/chat/files/undo', async (req) => {
+    const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
+    if (!scopeAllows(actor.subject.scopes, SC.CHAT_USE)) {
+      throw new EabError(EC.SCOPE_DENIED, '当前身份没有对话权限（chat:use）')
+    }
+    const companyId = actor.subject.companyId
+    const userId = actor.person.id
+    const rawOpIds = Array.isArray(req.body?.opIds) ? req.body.opIds : []
+    const opIds = Array.from(
+      new Set(rawOpIds.map((item) => String(item ?? '').trim()).filter(Boolean)),
+    )
+    if (opIds.length === 0) throw new EabError(EC.VALIDATION, '请指定要撤回的改动')
+    if (opIds.length > 50) throw new EabError(EC.VALIDATION, '一次最多撤回 50 项改动')
+    for (const opId of opIds) {
+      if (!/^op_[A-Za-z0-9]{6,64}$/.test(opId)) {
+        throw new EabError(EC.VALIDATION, `撤回编号不合法：${opId.slice(0, 24)}`)
+      }
+    }
+    const sessionId = String(req.body?.sessionId ?? '').trim()
+    const sessionRow = sessionId
+      ? (deps.db
+          .prepare(
+            'SELECT id, environment, device_id FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
+          )
+          .get(sessionId, companyId, userId) as { id: string; environment: string | null; device_id: string | null } | undefined)
+      : undefined
+    if (sessionId && !sessionRow) throw new EabError(EC.NOT_FOUND, '会话不存在或不属于当前员工')
+
+    // 归属校验：先查工具操作记录（24 小时内最快），再回落到本会话消息轨迹（更久也能撤）。
+    const owned = new Set<string>()
+    for (const opId of opIds) {
+      const hit = deps.db
+        .prepare(
+          `SELECT result_json FROM tool_operations
+            WHERE company_id = ? AND user_id = ? AND status = 'succeeded'
+              AND result_json LIKE ?
+            LIMIT 5`,
+        )
+        .get(companyId, userId, `%"undoId":"${opId}"%`) as { result_json: string | null } | undefined
+      if (hit?.result_json) {
+        try {
+          const parsed = JSON.parse(hit.result_json) as Record<string, unknown>
+          if (String(parsed.undoId ?? '') === opId) owned.add(opId)
+        } catch {
+          // 结果体坏了就当没查到，继续走会话轨迹。
+        }
+      }
+      if (owned.has(opId) || !sessionId) continue
+      const inSession = deps.db
+        .prepare(
+          `SELECT id FROM chat_messages
+            WHERE session_id = ? AND company_id = ? AND user_id = ?
+              AND meta_json LIKE ?
+            LIMIT 1`,
+        )
+        .get(sessionId, companyId, userId, `%${opId}%`) as { id: string } | undefined
+      if (inSession) owned.add(opId)
+    }
+    if (owned.size !== opIds.length) {
+      throw new EabError(EC.FORBIDDEN, '这批改动不属于当前会话，不能撤回', {
+        hint: '撤回只认本次对话里真实发生过的写入。',
+      })
+    }
+
+    const boundDevice = String(sessionRow?.device_id ?? '').trim()
+      || String((req.headers as Record<string, unknown>)['x-eab-desktop-device'] ?? '').trim()
+    const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(companyId, userId, boundDevice || undefined)
+    if (!deviceId) {
+      throw new EabError(EC.CONFLICT, '这台电脑不在线，接上再撤回', {
+        hint: '撤回要在写入时那台电脑上执行；打开 EAB 桌面端后重试。',
+      })
+    }
+
+    const undone: Array<{ opId: string; restored: number; failed: number; alreadyUndone: boolean; reason?: string }> = []
+    // 逆序：同一文件本轮改过多次时，必须从最后一次往回退，中间状态才对得上。
+    for (const opId of [...opIds].reverse()) {
+      try {
+        const result = await undoDesktopChange(deps, companyId, userId, deviceId, opId)
+        undone.push({
+          opId,
+          restored: result.restored.length,
+          failed: result.failed.length,
+          alreadyUndone: result.alreadyUndone === true,
+          ...(result.failed.length ? { reason: result.failed[0]?.reason ?? '' } : {}),
+        })
+      } catch (error) {
+        undone.push({
+          opId,
+          restored: 0,
+          failed: 1,
+          alreadyUndone: false,
+          reason: error instanceof EabError ? error.message : (error as Error)?.message ?? '撤回失败',
+        })
+      }
+    }
+    const restored = undone.reduce((sum, item) => sum + item.restored, 0)
+    const failed = undone.reduce((sum, item) => sum + item.failed, 0)
+    appendAudit(deps.db, {
+      companyId,
+      actorUserId: userId,
+      action: 'chat.file.undo',
+      resourceType: 'chat_session',
+      resourceId: sessionId || 'draft',
+      result: failed === 0 ? 'success' : 'failure',
+      detail: { opIds, deviceId, restored, failed },
+    })
+    return ok({ undone, restored, failed, allDone: failed === 0 })
+  })
+
   app.delete<{ Params: { id: string }; Querystring: { mode?: string } }>(
     '/api/chat/messages/:id',
     async (req) => {
@@ -14560,6 +14711,13 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
             cloudRefs: localProject.cloudRefs,
           }
       : { kind: spaceKind === 'none' ? 'none' : 'cloud' }
+    // 项目根里的 EAB.md 等价于 Codex 的 AGENTS.md：规矩跟着仓库走，不只是项目设置里那段。
+    if (space.kind === 'local') {
+      space.instructions = await localProjectInstructions(deps, space, {
+        companyId: actor.subject.companyId,
+        userId: actor.person.id,
+      })
+    }
     const spaceLabel = localProject && usesProjectFiles
       ? localProject.name
       : spaceKind === 'none' ? '未选择文件空间' : '云空间'

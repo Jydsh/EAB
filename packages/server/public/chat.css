@@ -31879,14 +31879,14 @@ body.project-home-open .chat-main {
 [data-theme='dark'] .session-menu button:hover { background: #242c31; }
 [data-theme='dark'] .session-menu button.is-danger { color: #f08f8a; }
 
-/* ---------------- 顶栏对标豆包：52px 单横带（2026-12-01 阶段 A） ---------------- */
+/* ---------------- 顶栏对标豆包：56px 单横带（2026-12-07 抬高页签） ---------------- */
 /* 一条安静横带：左侧只留导航，中间标题 + 单行状态，右侧最多三个扁平图标。
  * 项目归属不再做成胶囊，任务与设备状态合并到标题下的 10px 小字。 */
 .chat-head {
   position: relative;
   z-index: 30;
-  height: 52px;
-  min-height: 52px;
+  height: 56px;
+  min-height: 56px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--workbench-head-width, 0px);
   padding: 0;
@@ -31901,7 +31901,10 @@ body.project-home-open .chat-main {
   position: relative;
   min-width: 0;
   height: 100%;
-  display: flex;
+  /* 三列：左右图标组各占 1fr（等宽，永远给标题留出对称空间），标题占中间 auto 列。
+   * 这样标题既居中在整条横带的视觉中轴上，又不会压到两边的图标。 */
+  display: grid;
+  grid-template-columns: 1fr minmax(0, auto) 1fr;
   align-items: center;
   padding: 0 14px;
 }
@@ -31969,6 +31972,9 @@ body.project-home-open .chat-main {
 .chat-head-left {
   position: relative;
   z-index: 2;
+  justify-self: start;
+  /* min-width:0 会让 1fr 轨道塌成 0、图标溢出盖到标题上；这里按内容宽度撑住。 */
+  min-width: max-content;
   gap: 2px;
 }
 
@@ -31993,18 +31999,17 @@ body.project-home-open .chat-main {
   height: 17px;
 }
 
+/* 标题是网格里的中间列，不再绝对定位压到图标上：超长时在列内省略，两侧图标永不重叠。 */
 .chat-head-title-wrap {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
+  position: relative;
+  justify-self: center;
   z-index: 1;
   flex: none;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  max-width: min(420px, calc(100% - 240px));
+  max-width: min(420px, 100%);
   min-width: 0;
   pointer-events: none;
 }
@@ -32135,7 +32140,8 @@ body.project-home-open .chat-main {
 .chat-head-right {
   position: relative;
   z-index: 2;
-  margin-left: auto;
+  justify-self: end;
+  min-width: max-content;
   gap: 2px;
 }
 
@@ -32155,9 +32161,11 @@ body.project-home-open .chat-main {
   background: transparent;
 }
 
+/* 标签条按内容宽度收缩，加号才能紧跟在最后一个页签后面（豆包/浏览器同款位置）。 */
 .chat-head-rail .workbench-tabs {
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
+  max-width: calc(100% - 92px);
 }
 
 .chat-head-rail .workbench-tab {
@@ -32216,13 +32224,18 @@ body.project-home-open .chat-main {
   gap: 2px;
 }
 
+/* 加号与右栏图标按钮同一尺寸、同一基线：横带里都是 30×30，靠非摘要模式的 top 偏移落到页签中线上。 */
 .chat-head-rail .workbench-add,
 .chat-head-rail .summary-icon-btn {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   min-height: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  place-items: center;
   border: 0;
-  border-radius: 8px;
+  border-radius: 9px;
   background: transparent;
   color: var(--muted);
   box-shadow: none;
@@ -32233,7 +32246,7 @@ body.project-home-open .chat-main {
 }
 
 .chat-head-rail .workbench-add-inline {
-  margin: 0 4px 0 2px;
+  margin: 0 2px 0 4px;
 }
 
 .chat-head-rail[data-workbench-mode="web"] .workbench-tabs {
@@ -32655,7 +32668,7 @@ body.project-home-open .chat-main {
   }
 
   .chat-head-title-wrap {
-    max-width: calc(100% - 176px);
+    max-width: 100%;
   }
 
   .chat-head-subline {
@@ -33324,25 +33337,10 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   position: relative;
 }
 
-.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active):not(:first-child)::before {
-  content: '';
-  position: absolute;
-  left: -0.5px;
-  top: 6px;
-  bottom: 6px;
-  width: 1px;
-  background: color-mix(in srgb, var(--line) 62%, transparent);
-  pointer-events: none;
-}
-
+/* 页签之间的竖线已去掉（参考豆包：静态时一整片白面），::before 空出来给 hover 浅灰底用。 */
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:hover {
   background: color-mix(in srgb, var(--text) 5%, transparent);
   color: var(--text);
-}
-
-.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:hover::before,
-.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::before {
-  display: none;
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active {
@@ -33366,32 +33364,27 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   text-align: left;
 }
 
-.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active) .workbench-tab-close {
-  width: 0;
-  min-width: 0;
-  margin-left: 0;
+/* 关闭按钮位置常驻：普通态只是透明不可点，宽度不塌陷，
+ * 这样 hover 和选中都不会再撑宽页签。 */
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab-close {
+  width: 16px;
+  min-width: 16px;
+  margin-left: 4px;
   padding: 0;
   opacity: 0;
-  overflow: hidden;
+  overflow: visible;
   pointer-events: none;
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active .workbench-tab-close {
-  width: 16px;
-  margin-left: 4px;
   opacity: 1;
-  overflow: visible;
   pointer-events: auto;
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active):hover .workbench-tab-close,
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active):focus-within .workbench-tab-close {
-  width: 16px;
-  min-width: 16px;
-  margin-left: 4px;
   color: var(--muted);
   opacity: 0.82;
-  overflow: visible;
   pointer-events: auto;
 }
 
@@ -33424,11 +33417,13 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   background: color-mix(in srgb, var(--text) 4.5%, transparent);
 }
 
+/* 页签占满整条 56px 横带：底边仍接住下方页面，中线正好落在 28，
+ * 和左侧标题、图标，以及右侧加号共用同一条水平中轴。 */
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab {
-  height: 38px;
+  height: 56px;
   gap: 8px;
-  padding: 0 10px;
-  border-radius: 10px;
+  padding: 0 12px;
+  border-radius: 14px;
   font-size: 13.5px;
   font-weight: 500;
 }
@@ -33455,38 +33450,44 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   max-width: 208px;
 }
 
+/* 页签图标统一 20×20 的圆角小块：未选中只是灰色线条，选中时铺品牌色实心底、
+ * 图标本身转白（对齐豆包那张多页签图里的品牌小标），尺寸不变，选中不会挤动文字。 */
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab-icon,
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active .workbench-tab-icon {
-  width: 16px;
-  height: 16px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active .workbench-tab-icon {
-  color: var(--text);
+  color: #fff;
+  background: #0f6f78;
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab-icon svg {
-  width: 16px;
-  height: 16px;
+  width: 13px;
+  height: 13px;
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active .workbench-tab-close {
   color: color-mix(in srgb, var(--muted) 88%, transparent);
 }
 
+/* 页签已占满整条横带，中线就是横带中线 28，加号和右侧图标不再需要下压 4px。 */
+
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-add {
-  align-self: flex-end;
+  align-self: center;
   width: 30px;
   height: 30px;
-  margin-bottom: 4px;
+  margin: 0;
   color: var(--text);
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-add svg {
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
 }
 
 
@@ -33518,32 +33519,123 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab {
-  height: 38px;
+  height: 56px;
   margin-bottom: 0;
 }
 
-.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active) + .workbench-tab:not(.is-active)::before {
+/* 右栏横带与页面同色（豆包那边顶栏是白的，页签只靠发丝边和页签形状区分），
+ * 未选中页签 hover 时浮出一块浅灰圆角底，底比页签矮 16px（上下各留 8px）。 */
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) {
+  background: #fff;
+}
+
+/* 非摘要模式下整条 56px 横带都和页面同色，避免左右两段一半灰一半白。 */
+.chat-head:has(.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary'])) {
+  background: #fff;
+}
+
+/* ── 页签造型：横带底部一条发丝线，选中的页签从线上“长”出来 ──
+ * 选中页签 = 上圆角 + 两侧竖线 + 底部左右各一个内凹小圆弧（文件夹页签那种缺口），
+ * 白面盖住底线，于是它和下方页面连成一片，而两侧的弧线交代出页签的形状。 */
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-topbar {
+  background-image: linear-gradient(to bottom, transparent calc(100% - 1px), #eef0f2 calc(100% - 1px));
+}
+
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab-list {
+  overflow: visible;
+}
+
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab {
+  position: relative;
+  isolation: isolate;
+}
+
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab::before {
   content: '';
   position: absolute;
+  inset: 8px 0;
+  border-radius: 12px;
+  background: transparent;
+  transition: background 0.14s ease;
+  pointer-events: none;
+  z-index: -1;
+}
+
+/* 未选中页签不铺任何底色，靠页签之间的竖线分界（对齐豆包那张多页签的图）。 */
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active)::before {
+  background: transparent;
+}
+
+/* 每个非首个的未选中页签左侧一条 18px 细竖线；两个未选中页签之间落在留白正中。
+ * 紧跟在选中页签后面的那条直接不画：选中页签自己带着两个外扩圆弧收口，
+ * 再补一条竖线就会卡在圆弧和下一个页签之间，看着像凭空多出一根线（豆包也是这么处理的）。 */
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active):not(:first-child)::after {
+  content: '';
+  position: absolute;
+  left: 0;
   top: 50%;
-  left: -2px;
   width: 1px;
   height: 18px;
-  background: #eef0f2;
-  transform: translateY(-50%);
+  margin-top: -9px;
+  background: #e4e7ea;
   pointer-events: none;
+}
+
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active + .workbench-tab:not(.is-active)::after {
+  display: none;
+}
+
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active):hover::after {
+  display: none;
+}
+
+/* 选中页签底部的两个内凹圆弧（左、右各一个）。
+ * 14×16 的白块盖住页签竖边和横带底线，弧线用内联 SVG 描边画（rx 13 / ry 15，比之前的圆色块更长更柔）。
+ * 弧心落在竖边与底线的交点上，两头都是切线，所以竖边顺着就拐成横线，没有直角、没有台阶。
+ * 早先用 border + border-radius 画，白底被圆角裁掉一块，页签自己的竖边从缺口里露出来，就成了那个“钩子”；
+ * 换成 radial-gradient 后又被上一条 border-radius:12px 裁圆，转角留下一小撮灰点。SVG 描边两个问题都没有。 */
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::before,
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::after {
+  content: '';
+  position: absolute;
+  bottom: 0;
+  height: 16px;
+  background-color: #fff;
+  background-repeat: no-repeat;
+  background-position: 0 0;
+  border: 0;
+  border-radius: 0;
+  pointer-events: none;
+  transition: none;
+  z-index: 0;
+}
+
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::before {
+  top: auto;
+  right: auto;
+  left: -14px;
+  width: 16px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M13.5 0.5A13 15 0 0 1 0.5 15.5' fill='none' stroke='%23e6e9ec' stroke-width='1'/%3E%3C/svg%3E");
+}
+
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::after {
+  top: auto;
+  left: auto;
+  right: -14px;
+  width: 16px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M2.5 0.5A13 15 0 0 0 15.5 15.5' fill='none' stroke='%23e6e9ec' stroke-width='1'/%3E%3C/svg%3E");
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:hover {
   background: transparent;
-  color: var(--muted);
+  color: var(--text);
   border-color: transparent;
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active:hover {
   background: #fff;
   color: var(--text);
-  border-color: #ededed;
+  border-color: #e6e9ec;
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:focus-visible {
@@ -33551,16 +33643,23 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   outline-offset: -2px;
 }
 
+/* 选中页签的轮廓从横带顶上让出 8px：和窗口顶边之间留一条白带，
+ * 上边框、左右圆弧与顶部拉开距离，轮廓完整看得见（豆包就是这种“顶线不贴顶”的读法）。
+ * 内容用 padding-bottom 抵回来，图标和文字仍然落在 28 中轴，和左侧标题、右侧加号齐平。 */
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active {
-  height: 38px;
+  height: 48px;
+  margin-top: 8px;
   margin-bottom: 0;
-  border: 1px solid #ededed;
+  padding-bottom: 8px;
+  border: 1px solid #e6e9ec;
   border-bottom: 0;
-  border-radius: 12px 12px 0 0;
+  border-radius: 16px 16px 0 0;
   background: #fff;
-  box-shadow:
-    -2px 0 6px rgba(16, 24, 40, 0.045),
-    2px 0 6px rgba(16, 24, 40, 0.028);
+  box-shadow: none;
+}
+
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active:hover {
+  border-color: #e6e9ec;
 }
 
 .chat-main.is-workbench-open.is-web-active .workbench-rail {
@@ -33570,10 +33669,6 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
 [data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab-list:has(.workbench-tab:nth-child(2)),
 [data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab-list:has(.workbench-tab:only-child) {
   background: transparent;
-}
-
-[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active) + .workbench-tab:not(.is-active)::before {
-  background: rgba(255, 255, 255, 0.1);
 }
 
 [data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active {
@@ -33587,6 +33682,59 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
 [data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active:hover {
   background: #161b20;
   border-color: rgba(255, 255, 255, 0.12);
+}
+
+/* 深色主题：底部内凹弧的底色和弧线跟着换，别留两条白弧线在暗底上。 */
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::before,
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::after {
+  background-color: #161b20;
+}
+
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::before {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M13.5 0.5A13 15 0 0 1 0.5 15.5' fill='none' stroke='%23ffffff' stroke-opacity='0.12' stroke-width='1'/%3E%3C/svg%3E");
+}
+
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::after {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M2.5 0.5A13 15 0 0 0 15.5 15.5' fill='none' stroke='%23ffffff' stroke-opacity='0.12' stroke-width='1'/%3E%3C/svg%3E");
+}
+
+/* 深色主题下横带、hover 底、图标品牌底跟着换色，别把白面顶到暗色界面上。 */
+[data-theme='dark'] .chat-head:has(.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary'])),
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) {
+  background: #161b20;
+}
+
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active):hover::before,
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active):focus-within::before {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active .workbench-tab-icon {
+  color: #fff;
+  background: #12868f;
+}
+
+/* 深色主题：底线、内凹圆弧、分隔竖线一起换暗色描边。 */
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-topbar {
+  background-image: linear-gradient(to bottom, transparent calc(100% - 1px), rgba(255, 255, 255, 0.1) calc(100% - 1px));
+}
+
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::before,
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::after {
+  background: #161b20;
+  border-bottom-color: rgba(255, 255, 255, 0.12);
+}
+
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::before {
+  border-right-color: rgba(255, 255, 255, 0.12);
+}
+
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active::after {
+  border-left-color: rgba(255, 255, 255, 0.12);
+}
+
+[data-theme='dark'] .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active):not(:first-child)::after {
+  background: rgba(255, 255, 255, 0.14);
 }
 
 /* 对话重命名：对齐豆包“编辑对话名称”弹窗，替换浏览器原生 prompt。 */
@@ -35682,7 +35830,7 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
 /* ======================================================================
    2026-12-01 · 右栏业务页统一“页签接页面”
    Agent 团队 / 云空间 / 审批 / 任务详情 / 文件预览 / 终端 与网页页签共用
-   同一套选中页签：38px、白底、上圆角、左右细线、无底边，正文从 52px 开始。
+   同一套选中页签：48px、白底、上圆角、左右细线、无底边，正文从 56px 开始。
    正文不再各自套浮卡：去掉外边框、圆角、阴影和右栏顶部内边距，标题条只保留
    一条通栏细分隔线。
    ====================================================================== */
@@ -35815,59 +35963,45 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   border-bottom-color: rgba(255, 255, 255, .09);
 }
 
-/* 选中页签按内容宽度定宽，不再被旁边的未激活页签挤到省略号。 */
-.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab.is-active {
-  flex-shrink: 0;
-}
+/* 页签宽度已统一，选中态不需要额外撑开。 */
 
-/* 未激活页签收紧图标和文字间距，让“Agent 团队”这类长标题也不被截断；
- * 计数只在当前页签显示，未激活时先让位给标题。 */
-.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active) {
-  flex: 1 1 0;
-  width: auto;
-  min-width: 0;
-  max-width: 158px;
-  gap: 0;
-  padding: 0 10px;
-  font-size: 12.5px;
+/* 页签几何统一：普通态 / hover / 选中态同宽同高，切换状态只改颜色。
+ * 关闭按钮槽位常驻、图标常显，标签宽度算在固定宽度里，鼠标扫过不会跳动。 */
+.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab {
+  display: flex;
+  align-items: center;
+  flex: 0 1 176px;
+  width: 176px;
+  min-width: 96px;
+  max-width: 176px;
+  height: 56px;
+  gap: 6px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active) .workbench-tab-label {
   text-align: left;
 }
 
-/* 五个及以上页签时，未激活页签左右内边距压到 4px，把空间留给标题。 */
-.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab-list:has(.workbench-tab:nth-child(5)) .workbench-tab:not(.is-active) {
-  padding: 0 4px;
-}
-
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active) .workbench-tab-icon {
-  display: none;
+  opacity: 0.62;
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab:not(.is-active) .workbench-tab-count {
   display: none;
 }
 
-/* 多个页签时标签条吃掉顶栏剩余宽度，避免页签缩在左侧、未激活标题被压成省略号。 */
+/* 多个页签时标签条按页签总宽收缩，多余空间留给右侧图标区，加号始终贴着最后一个页签。 */
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tabs:has(.workbench-tab:nth-child(2)) {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
 }
 
 .chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab-list:has(.workbench-tab:nth-child(2)) {
   flex: 1 1 auto;
   width: auto;
-}
-
-/* 多个页签时当前页签固定 164px，其余等分剩余宽度，五个页签也能一屏放下。 */
-.chat-head-rail[data-workbench-mode]:not([data-workbench-mode='summary']) .workbench-tab-list:has(.workbench-tab:nth-child(2)) .workbench-tab.is-active {
-  flex: 0 0 164px;
-  width: 164px;
-  min-width: 164px;
-  max-width: 164px;
-  gap: 6px;
-  padding: 0 10px;
 }
 
 /* 团队详情不套第二层白卡：页面已是白纸，详情只靠分隔线和状态胶囊区分。 */
@@ -37337,6 +37471,37 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
 }
 .turn-change-preview:hover { background: var(--surface-2); border-color: color-mix(in srgb, var(--brand, #0f7a5a) 48%, var(--line)); }
 .turn-change-preview:disabled { opacity: .55; cursor: default; }
+
+/* 撤回：破坏性动作靠右，静止时只有描边，hover 才显红。 */
+.turn-change-undo {
+  appearance: none;
+  height: 24px;
+  padding: 0 9px;
+  margin-left: auto;
+  border: 1px solid color-mix(in srgb, #d64545 26%, var(--line));
+  border-radius: 7px;
+  background: var(--surface);
+  color: color-mix(in srgb, #d64545 88%, var(--text));
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background .16s ease, border-color .16s ease;
+}
+.turn-change-undo:hover {
+  background: color-mix(in srgb, #d64545 8%, var(--surface));
+  border-color: color-mix(in srgb, #d64545 44%, var(--line));
+}
+.turn-change-undo:disabled { opacity: .55; cursor: default; }
+
+.turn-change-undo-note { color: var(--muted); font-size: 10.5px; line-height: 1.5; }
+.turn-change-undone { margin-left: auto; color: var(--muted); font-size: 10.5px; }
+
+/* 撤回后的文件整条降灰：还能展开看差异，但不再冒头。 */
+.turn-change-file.is-undone .turn-change-name { color: var(--muted); }
+.turn-change-file.is-undone .turn-change-badge { opacity: .5; filter: grayscale(1); }
+.turn-change-file.is-undone .turn-change-stat .is-add,
+.turn-change-file.is-undone .turn-change-stat .is-del { color: var(--muted); }
 
 /* 面板里的差异块压紧一点，和聊天气泡里的工具详情区分开。 */
 .changes-pane .tool-diff.is-inline { border-radius: 8px; }

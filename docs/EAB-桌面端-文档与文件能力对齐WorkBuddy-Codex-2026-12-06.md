@@ -145,3 +145,108 @@ M5 独立文件浏览器、模板库与回读质检（G10）、`fs.archive/unpac
 - **二进制写回**：Office 文件被 Word/Excel 占用时写入会失败，必须先检测锁并让用户关掉，不能强写。
 - **绝对路径**：一律以桌面端授权根为界，服务端只传相对标识，避免网页侧诱导读写任意路径（沿用 `local-files.mjs` 的既有边界）。
 - **OnlyOffice 与本地内核双轨**：内核负责内容正确性，OnlyOffice 负责可见过程；两者冲突时以内核结果为准并提示“编辑器需刷新”。
+
+## 5. 实施状态（2026-12-07 回填）
+
+P0 的文档主链路已经跑通，`office.*` 不再只认云空间文件。
+
+| 能力 | 状态 | 落地位置 |
+| --- | --- | --- |
+| 桌面端二进制读写（项目级 / 机器级） | 已完成 | `packages/desktop/local-files.mjs`：`readBinary / writeBinary / readMachineBinary / writeMachineBinary`，写回统一走 `.part-*` + `renameSync` 原子替换 |
+| 文件被 Word 占用时的明确报错 | 已完成 | 同上，`EPERM/EBUSY/EACCES` → “请先在 Word/Excel/WPS 关闭这个文件” |
+| 机器级改名 / 回收站删除 | 已完成 | `renameMachinePath / trashMachinePath`，删除进 `<indexDir>/trash/` 并写 manifest，不做永久删除 |
+| 桥接作业类型 | 已完成 | `desktop-bridge.ts` 的 `DesktopFileOp` 增加 `readBinary / writeBinary / fsRename / fsTrash / fsReadBinary / fsWriteBinary`；桌面主进程按 `job.op` 泛化分发，无需再改 |
+| 服务端二进制封装 | 已完成 | `project-files.ts`：`readProjectBinary / writeProjectBinary`（绑定设备走桥，未绑定直读本机）、`readMachineBinary / writeMachineBinary / renameMachineEntry / trashMachineEntry` |
+| `office.*` 三来源解析 | 已完成 | `routes/tools.ts`：`resolveOfficeFile` 按 `fileId` → 云；绝对 `path` → 本机；本地项目相对 `path` → 项目目录（找不到回落云空间） |
+| 写回分派 | 已完成 | `saveOfficeBuffer`：云走 `editUserWorkspaceFile`（含版本快照与审计），本地走原子覆盖并回传 mtime 当版本号；20 处保存点全部切换 |
+| `office.*` 在本地项目空间可用 | 已完成 | `toolAllowedInSpace` 放开 `office.*` 到 `local`，这是原先真正的卡点 |
+| `office.versions` 本地降级 | 已完成 | 本地文件返回 `supported:false` + 提示，不硬查云版本表 |
+| `office.export` 本地限制 | 明确报错 | PDF 转换依赖 OnlyOffice，本地文件先提示“先传云空间再导出” |
+| `fs.trash` 工具 | 已完成 | 新工具注册 + 执行分派，删除进回收站而非永久删除；`rename` 由既有 `fs.move` 覆盖，不重复造工具 |
+| 测试 | 已完成 | `packages/server/test/office-local-file.test.ts`（5 例：本地读改、只读拒写、versions 降级、缺文件提示、无设备提示）；office 全量 84 例通过；真机探针 `.eab-dev/probe-doc-io.mjs` |
+
+**未做（下一轮）**：M3 任务工作区快照、M4 四视图结果区、M5 独立文件浏览器、M6 审批三档；`office.create` 已在 §5.3 落地，`EAB.md` 注入与 `fs.stat` 已在 §5.4 落地。
+
+**用法口径（写进工具描述，模型可见）**：同一个 `path` 参数承载三种语义——云空间相对路径、当前本地项目的相对路径、本机绝对路径（如 `D:\资料\周报.docx`）。不新增 `absPath`，避免改 12 个工具的 schema。
+
+### 5.1 P0 收尾：变更集撤回与批量两段式（2026-12-07）
+
+P0 剩余两项落地：写盘留快照可撤回、批量整理先预演后落盘。
+
+| 能力 | 状态 | 落地位置 |
+| --- | --- | --- |
+| 变更集（撤回快照） | 已完成 | `local-files.mjs`：`<indexDir>/changes/<opId>/manifest.json` + `N-<原名>` 备份；`CHANGE_KEEP_MAX=200` 按 mtime 只留最近 200 批 |
+| 单次撤回 | 已完成 | `undoChangeSet` 逆序还原，逐条独立 try/catch，返回 `restored / failed / alreadyUndone`；同一批只能撤一次（manifest 记 `undoneAt`），重复调用直接回 `alreadyUndone` |
+| 撤回覆盖范围 | 已完成 | `write / edit / delete / writeBinary / writeMachineBinary / fsMove / fsRename / fsTrash` 全部挂记录；`write` 类备份原文件，目标原先不存在则撤回时删除 |
+| 备份失败时的取舍 | 已定 | 备份失败直接报错，不落盘——“宁可没有撤回，也不能撤回出半个文件” |
+| `fs.undo` 工具 | 已完成 | `routes/tools.ts` 注册 + 执行分派：取在线设备 → `undoDesktopChange`；`opId` 就是写入结果里的 `undoId` |
+| `fs.batch` 两段式 | 已完成 | `action=plan` 只列清单（`items[{ok,from,to,action|reason}]`、`conflicts`、`wrote:false`），返回 `planId`；`action=apply` 校验 `planId` 后落盘；`action=rollback` 按 `undoId` 整批回滚 |
+| 预演令牌 | 已完成 | 内存 `Map`，10 分钟 TTL，绑 `companyId + userId`，一次性消费（apply 后即删）；过期/越权/重放都明确报错 |
+| 预演冲突检测 | 已完成 | 目标重复（“和第 N 条写到同一个目标”）、源重复（“和第 N 条动的是同一个文件”）、目标已存在、目录移进自己子目录、系统目录/敏感路径 |
+| 整批原子性 | 已完成 | 任一条失败即 `undoChangeSet` 回滚已执行部分，报“第 N 条失败：…；已回滚 M 条”；整批共用一个 `opId`，一次撤回全还原 |
+| 撤回编号统一回传 | 已完成 | `executeTool` 收口处统一给 `wrote:true && operationId` 的结果补 `undoId/undoable`（不必改 20 处 office 结果对象）；云空间文件标 `undoable:false` 并提示用 `office.versions` 的 restore |
+| 测试 | 已完成 | `packages/server/test/fs-batch-undo.test.ts`（7 例）；真机探针 `.eab-dev/probe-batch-undo.mjs`（17 项全通，含重复撤回、冲突预演、中途失败自动回滚、系统目录拦截、无索引目录不谎称可撤回） |
+
+**边界（如实交代）**：
+
+- 云空间文件的写入有版本快照但没有桌面快照，`fs.undo` 不接管，回滚走 `office.versions` 的 restore，结果里已标 `undoable:false`。
+- 本地项目未绑定电脑（`space.kind==='local' && !space.deviceId`）时直接读写服务端磁盘，没有快照，`undoable` 为 `false` 并给出原因。
+- 预演令牌只存内存：服务重启后旧 `planId` 全部失效，需重新预演（这是刻意的，磁盘可能已变）。
+- 聊天页「本轮改动」面板目前只重建展示，没有单条撤回按钮；撤回靠对话里说“把刚才那次改回来”走 `fs.undo`。前端入口单独排期，避免与并行中的 `chat.js` 改动冲突。
+
+**新增验收口径**：批量整理必须先 `plan` 再 `apply`，冲突清单要先报给用户；口语里的“撤回/恢复原样”映射到 `fs.undo`（单次）或 `fs.batch action=rollback`（整批）。
+
+
+### 5.2 面板单条撤回（2026-12-07 落地）
+
+§5.1 那条边界（“面板没有单条撤回按钮”）已经补上：右栏「本轮改动」每个文件右侧有「撤回」，按文件把本轮全部 `undoId` 逆序撤回；接口是 `POST /api/chat/files/undo`，不走 `/api/tools/:id/invoke`（后者固化云空间且不传设备）。云空间文件只留一行灰字指向历史版本，不做可点入口；不做「全部撤回」；不弹二次确认。
+
+细节与验证见 `docs/EAB-本轮改动-单条撤回-设计-2026-12-07.md` §9 与验收记录 §5.94。真机（桌面端在线 + 本机 docx）端到端仍待跑。
+
+### 5.3 `office.create`：从零新建 docx / xlsx（2026-12-07 落地）
+
+§5 里“未做（下一轮）”的第一项补上：不再让模型手写 OOXML，也不再只靠 `xlsx-create` 的 CSV 转换。
+
+| 能力 | 状态 | 落地位置 |
+| --- | --- | --- |
+| Markdown → docx | 已完成 | 新增 `packages/server/src/docx-create.ts`：`#/##/###` 标题、段落、`-` 列表、`1.` 有序、`|` 表格（首行表头加粗填底）、`**加粗**`、`>` 引用；A4 页面、宋体/Calibri 默认字体、标题带大纲级别 |
+| 表格数据 → xlsx | 复用 | `xlsx-create.ts` 的 `buildXlsx`；`sheets` 传多工作表，或 `content` 里的 Markdown 表格自动识别 |
+| 工具与分派 | 已完成 | `routes/tools.ts`：`office.create` 声明 + `parseCreateSheets` 解析；绝对路径走 `writeMachineBinary`，本地项目相对路径走 `writeProjectBinary`，整次写入共用一个 `op_` 编号 |
+| 覆盖保护 | 已定 | 目标已存在默认拒绝（`EC.CONFLICT` + 提示传 `overwrite=true`）；覆盖会留撤回快照，右栏撤回 / `fs.undo` 能还原 |
+| 能力路由 | 已完成 | `capability-route.ts`：`做/新建/写一份 + 文档|表格|周报|台账|…`、`整理成 docx`、`生成 xlsx` 这类说法会直接带出 `office.create` |
+| 测试 | 已完成 | `packages/server/test/office-create.test.ts` 7 例全绿 |
+
+**真实引擎校验（不是只看测试）**：本机 WPS 的 Word/Excel 引擎打开真机产物——docx 22 段、1 张表、表头「事项/负责人/状态」与单元格「完成」都读得出；xlsx 工作表名「巡检台账」、`UsedRange` 3×3、`A2=2026-10-01`、`C3=整改`。没有“文件损坏需修复”的提示。
+
+**边界（如实交代）**：
+
+- **pptx 暂不支持新建**：需要母版、版式、占位符一整套部件，做半套只会让 PowerPoint 提示修复。工具里明确报“只能新建 docx 和 xlsx”，不生成半个文件。
+- **云空间里的新建暂不支持**：云空间要按项目前缀、配额、版本快照走 `workspace.*`，另排；工具会明确提示“给本机绝对路径，或在本地项目里用相对路径”。
+- 列表用字面量「•」+ 缩进，不带 `numbering.xml`：numbering 部件写错一个字段 Word 就要求修复，字面量在 Word / WPS / OnlyOffice 里都稳。
+- 本地项目未绑定电脑时写入服务端磁盘，没有撤回快照（`undoable:false`），与 §5.1 的既有口径一致。
+
+**验收口径**：`做一份十月周报，放到 D:\资料\十月周报.docx`、`建个巡检台账表格` 这两类说法能一步到位；已存在同名文件时必须先问再 `overwrite=true`。
+
+### 5.4 `fs.stat` 文件体检与 `EAB.md` 项目指令（2026-12-07 落地）
+
+Codex 靠 `AGENTS.md` 让规矩跟着仓库走，WorkBuddy 靠文件体检避免“盲写”。这一轮把两者补齐：动手前能先问一句“这文件多大、谁占着”，模型能读到项目根里写好的规矩。
+
+| 能力 | 状态 | 落地位置 |
+| --- | --- | --- |
+| 文件体检 | 已完成 | 桌面端 `local-files.mjs` 新增 `describeStat`（path/name/type/size/updatedAt/createdAt/locked）与 `statProjectEntry`；`statMachinePath` 改走同一函数，两处字段口径一致（原先桌面端早有 `fsStat`，只是服务端没封装） |
+| 占用探测 | 已完成 | `isPathLocked`：以 `r+` 抢一次句柄，`EPERM/EBUSY/EACCES` 才算被占；只用于体检，真正写回仍靠 `writeProjectBinary` 自己的报错兜底 |
+| 桥接作业类型 | 已完成 | `desktop-bridge.ts` 的 `DesktopFileOp` 增加 `'stat'`（机器级沿用已有的 `fsStat`） |
+| 服务端封装 | 已完成 | `project-files.ts`：`EntryStat`、`statProjectEntry`（绑定设备走桥、否则直读本机、敏感路径拒）、`statMachineEntry`（必须经桥，20 s 超时） |
+| `fs.stat` 工具 | 已完成 | `routes/tools.ts` 注册 + 分派；出口把毫秒时间戳换成 ISO（模型读得懂），`wrote:false`；云空间相对路径明确拒绝并给出替代做法 |
+| 项目指令文件 | 已完成 | 新增 `packages/server/src/project-instructions.ts`：读项目根 `EAB.md`（兜底 `.eab/instructions.md`），截 8000 字，与项目档案里的要求合并为「[项目档案] + [项目根 EAB.md]」 |
+| 注入点 | 已完成 | `routes/chat.ts` 组装 `space` 后按 `kind==='local'` 覆盖 `space.instructions`，最终进 `projectInstructions`；会话详情卡片仍用数据库原值，不把整份 EAB.md 灌进 UI |
+| 测试 | 已完成 | `packages/server/test/fs-stat-and-instructions.test.ts` 8 例全绿；相关回归 126 例全绿；`pnpm typecheck` 通过 |
+
+**边界（如实交代）**：
+
+- **项目级 `stat` op 需要新版桌面客户端**：绑定电脑的项目走后端桥的新 op `'stat'`，本机装的是上一版客户端，这条链路要等客户端覆盖安装后才能真机跑；`deviceId:null` 的服务端本地项目不受影响（探针已跑通）。
+- **机器级（项目外绝对路径）未在真机跑**：`fs.stat` 的绝对路径分支要求桌面客户端在线，而 devAuth 身份下 `/api/desktop/devices` 为空，只能靠单测覆盖分支逻辑。
+- **`locked` 是体检不是锁**：探测完立刻释放句柄，两次调用之间文件可能被别的程序打开，写回失败仍以真实报错为准。
+- **只认项目根的一个文件**：不做多级目录递归找 `EAB.md`，避免同一项目里出现两套互相打架的规矩；读不到按“没有”处理，不打断对话。
+
+**验收口径**：`先看看 D:\资料\十月周报.docx 是不是被 Word 占着` 走 `fs.stat`；项目根放一份 `EAB.md` 写清产出目录与格式要求，之后的对话不用重复交代。

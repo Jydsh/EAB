@@ -2939,7 +2939,11 @@ async function openConsoleEntry() {
     // 桌面端保留工作台窗口，管理后台在独立原生窗口打开；网页端仍当前标签跳转。
     if (typeof window.eabDesktop?.openConsole === 'function') {
       const opened = await window.eabDesktop.openConsole(href)
-      if (opened?.ok === false) throw new Error(opened?.error || '打开管理后台窗口失败')
+      // 桌面端可能用 message 说明原因（能力租约拒绝走的是 message 字段），
+      // 只读 error 会把真实原因吞成一句“打开管理后台窗口失败”。
+      if (opened?.ok === false) {
+        throw new Error(opened?.error || opened?.message || '打开管理后台窗口失败')
+      }
       return
     }
     location.href = href
@@ -15261,7 +15265,7 @@ function closeTaskPane(options = {}) {
   syncWorkbenchLayout(true)
   window.dispatchEvent(new CustomEvent('eab:task-pane-hide'))
   if (options.focus) {
-    if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
+    if (!$('#workbench-rail')?.hidden) $('#workbench-add-inline')?.focus()
     else $('#workbench-dock')?.focus()
   }
 }
@@ -15308,10 +15312,10 @@ function syncChatHeadLayout() {
       summaryTabEl.setAttribute('aria-selected', summaryTabEl.classList.contains('is-active') ? 'true' : 'false')
     }
   }
+  // 新标签入口只有一个，固定跟在标签条后面（豆包/浏览器同款位置）；
+  // 摘要模式下标签条本身就是标题，入口让位给右栏动作里的「打开标签页」。
   const inlineAdd = $('#workbench-add-inline')
-  if (inlineAdd) inlineAdd.hidden = !open || activeKind !== 'web'
-  const railAdd = $('#workbench-add')
-  if (railAdd) railAdd.hidden = !open || activeKind === 'web' || activeKind === 'summary'
+  if (inlineAdd) inlineAdd.hidden = !open || activeKind === 'summary'
   syncSessionHistoryButtons()
   if (open) {
     const stageRect = stage.getBoundingClientRect()
@@ -25028,7 +25032,7 @@ async function closeTerminalPane({ focusAdd = false } = {}) {
   restoreWorkbenchSummaryCollapsedAfterAuxPane()
   syncWorkbenchLayout()
   if (focusAdd) {
-    if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
+    if (!$('#workbench-rail')?.hidden) $('#workbench-add-inline')?.focus()
     else $('#workbench-dock')?.focus()
   }
   if (id && terminalAvailable()) {
@@ -25304,7 +25308,6 @@ function bindChatHeadControls() {
 }
 
 function bindWorkbenchAddMenu() {
-  const add = $('#workbench-add')
   const inlineAdd = $('#workbench-add-inline')
   const dock = $('#workbench-dock')
   const openNewTab = (event) => {
@@ -25312,7 +25315,6 @@ function bindWorkbenchAddMenu() {
     event.stopPropagation()
     newBrowserTabFromToolbar()
   }
-  add?.addEventListener('click', openNewTab)
   inlineAdd?.addEventListener('click', openNewTab)
   dock?.addEventListener('click', openNewTab)
 }
@@ -25373,13 +25375,13 @@ function bindWorkbenchTabs() {
         }
         if (kind === 'file') {
           closeWorkspaceFile()
-          if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
+          if (!$('#workbench-rail')?.hidden) $('#workbench-add-inline')?.focus()
           else $('#workbench-dock')?.focus()
           return
         }
         if (kind === 'cloud') {
           closeCloudSpacePane()
-          if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
+          if (!$('#workbench-rail')?.hidden) $('#workbench-add-inline')?.focus()
           return
         }
         if (kind === 'terminal') {
@@ -25393,7 +25395,7 @@ function bindWorkbenchTabs() {
           state.workbenchSplit = false
           restoreWorkbenchSummaryCollapsedAfterAuxPane()
           syncWorkbenchLayout(true)
-          if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
+          if (!$('#workbench-rail')?.hidden) $('#workbench-add-inline')?.focus()
           else $('#workbench-dock')?.focus()
           return
         }
@@ -25407,7 +25409,7 @@ function bindWorkbenchTabs() {
         }
         if (kind === 'perm') {
           closePermissionPane()
-          if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
+          if (!$('#workbench-rail')?.hidden) $('#workbench-add-inline')?.focus()
           else $('#workbench-dock')?.focus()
           return
         }
@@ -25463,7 +25465,7 @@ function bindWorkbenchTabs() {
   $('#task-pane-close')?.addEventListener('click', () => closeTaskPane({ focus: true }))
   $('#workbench-restore')?.addEventListener('click', () => {
     setWorkbenchCollapsed(false, { user: true })
-    $('#workbench-add')?.focus()
+    $('#workbench-add-inline')?.focus()
   })
   // 子 Agent 列表：点哪一行，右边的详情窗口就切到哪个 Agent 的工作过程。
   // 用 pointerdown 先选中：流式期间行节点即使被更新，也不会因为 click 跨帧丢失而“点了没反应”。
@@ -31476,6 +31478,10 @@ function turnChangeEntries(node) {
         : String(op.path || '')
     const key = `${op.kind === 'rename' ? 'rename:' : ''}${targetPath || op.name}`
     const stat = traceChangeStat(trace, op)
+    // 撤回编号按时间正序收集：撤回时服务端会逆序执行，回到进入本轮之前的状态。
+    const undoId = String(trace.undo?.undoId || '').trim()
+    const undoable = Boolean(undoId) && trace.undo?.undoable !== false
+    const undoHint = String(trace.undo?.hint || '').trim()
     const current = index.get(key)
     if (current) {
       current.operations += 1
@@ -31486,6 +31492,9 @@ function turnChangeEntries(node) {
       current.approximate = current.approximate || stat.approximate === true
       current.linesTotal = Math.max(current.linesTotal, Number(stat.linesTotal) || 0)
       if (op.fileId && !current.fileId) current.fileId = op.fileId
+      if (undoId && !current.undoIds.includes(undoId)) current.undoIds.push(undoId)
+      if (undoId && !undoable) current.undoable = false
+      if (undoHint && !current.undoHint) current.undoHint = undoHint
       continue
     }
     const entry = {
@@ -31505,6 +31514,9 @@ function turnChangeEntries(node) {
       linesTotal: Number(stat.linesTotal) || 0,
       operations: 1,
       status: op.status,
+      undoIds: undoId ? [undoId] : [],
+      undoable: Boolean(undoId) && undoable,
+      undoHint,
     }
     index.set(key, entry)
     entries.push(entry)
@@ -31558,17 +31570,34 @@ function turnChangeDiffHtml(entry) {
   </div>`
 }
 
-function turnChangeFileHtml(entry) {
+/**
+ * 已撤回的条目记在内存里：面板重绘、切轮再切回来都不该重新亮出按钮。
+ * 只按「哪一轮 + 哪个文件」记，不持久化——刷新后按钮会回来，
+ * 真点下去桌面端会回 alreadyUndone，界面据此再收起，不会重复改文件。
+ */
+const turnChangeUndone = new Map()
+
+function turnChangeUndoneKey(node, key) {
+  const messageId = String(node?.dataset?.messageId || node?.chatMessage?.id || 'draft')
+  return `${messageId}|${key}`
+}
+
+function turnChangeFileHtml(entry, node = null) {
   const badge = fileBadgeLabel(entry.name)
   const open = state.changesExpanded.has(entry.key)
+  const undone = Boolean(node && turnChangeUndone.has(turnChangeUndoneKey(node, entry.key)))
   const focused = state.changesFocusPath && (
     state.changesFocusPath === entry.path
     || state.changesFocusPath === entry.name
     || state.changesFocusPath === entry.to
   )
   const canPreview = entry.kind !== 'delete' && Boolean(entry.fileId || entry.path)
+  const canUndo = !undone && entry.undoable === true && Array.isArray(entry.undoIds) && entry.undoIds.length > 0
+  const undoNote = !undone && !canUndo && entry.undoHint
+    ? `<span class="turn-change-undo-note">${esc(entry.undoHint)}</span>`
+    : ''
   const operationNote = entry.operations > 1 ? `<span class="turn-change-op">${entry.operations} 次操作</span>` : ''
-  return `<div class="turn-change-file${open ? ' is-open' : ''}${focused ? ' is-focused' : ''}" data-change-file="${esc(entry.key)}">
+  return `<div class="turn-change-file${open ? ' is-open' : ''}${focused ? ' is-focused' : ''}${undone ? ' is-undone' : ''}" data-change-file="${esc(entry.key)}">
     <button class="turn-change-head" type="button" data-change-toggle="${esc(entry.key)}" aria-expanded="${open ? 'true' : 'false'}" title="${open ? '收起差异' : '展开差异'}">
       <span class="turn-change-badge is-${badge.tone}">${esc(badge.label)}</span>
       <span class="turn-change-name">${esc(entry.name)}</span>
@@ -31581,6 +31610,9 @@ function turnChangeFileHtml(entry) {
       ${turnChangeDiffHtml(entry)}
       <div class="turn-change-actions">
         ${canPreview ? `<button class="turn-change-preview" type="button" data-change-preview="${esc(entry.fileId)}" data-change-path="${esc(entry.path)}">在右侧预览</button>` : ''}
+        ${undoNote}
+        ${canUndo ? `<button class="turn-change-undo" type="button" data-change-undo="${esc(entry.key)}" aria-label="撤回对 ${esc(entry.name)} 的这次改动">撤回</button>` : ''}
+        ${undone ? '<span class="turn-change-undone">已撤回</span>' : ''}
       </div>
     </div>
   </div>`
@@ -31601,12 +31633,14 @@ function renderChangesPane({ node = null, entries = null } = {}) {
   if (title) title.textContent = turnNode ? turnChangeLabel(turnNode) : '本轮改动'
   const stat = $('#changes-pane-stat')
   if (stat) {
-    const added = list.reduce((sum, entry) => sum + entry.added, 0)
-    const removed = list.reduce((sum, entry) => sum + entry.removed, 0)
-    const createdCount = list.filter((entry) => turnChangeGroupOf(entry) === 'new').length
-    stat.innerHTML = list.length === 0
+    // 已撤回的文件从统计里扣掉，避免“撤回了但 +6 −2 还挂着”。
+    const live = list.filter((entry) => !(turnNode && turnChangeUndone.has(turnChangeUndoneKey(turnNode, entry.key))))
+    const added = live.reduce((sum, entry) => sum + entry.added, 0)
+    const removed = live.reduce((sum, entry) => sum + entry.removed, 0)
+    const createdCount = live.filter((entry) => turnChangeGroupOf(entry) === 'new').length
+    stat.innerHTML = live.length === 0
       ? ''
-      : `${list.length} 个文件${createdCount > 0 ? ` · ${createdCount} 个新建` : ''}<span class="changes-pane-sep">·</span><span class="is-add">+${added}</span><span class="is-del">−${removed}</span>`
+      : `${live.length} 个文件${createdCount > 0 ? ` · ${createdCount} 个新建` : ''}<span class="changes-pane-sep">·</span><span class="is-add">+${added}</span><span class="is-del">−${removed}</span>`
   }
   if (list.length === 0) {
     body.innerHTML = '<div class="turn-change-empty" role="status">这一轮没有写入或修改文件。<br>Agent 生成文件后，改动会按文件汇总到这里。</div>'
@@ -31618,7 +31652,7 @@ function renderChangesPane({ node = null, entries = null } = {}) {
       if (items.length === 0) return ''
       return `<div class="turn-change-group">
         <div class="turn-change-group-head"><span>${group.label}</span><span class="turn-change-group-count">${items.length}</span></div>
-        ${items.map((entry) => turnChangeFileHtml(entry)).join('')}
+        ${items.map((entry) => turnChangeFileHtml(entry, turnNode)).join('')}
       </div>`
     })
     .join('')
@@ -31677,7 +31711,7 @@ function closeChangesPane({ focus = false } = {}) {
   restoreWorkbenchSummaryCollapsedAfterAuxPane()
   syncWorkbenchLayout(true)
   if (focus) {
-    if (!$('#workbench-rail')?.hidden) $('#workbench-add')?.focus()
+    if (!$('#workbench-rail')?.hidden) $('#workbench-add-inline')?.focus()
     else $('#workbench-dock')?.focus()
   }
 }
@@ -31710,6 +31744,56 @@ async function openChangePreview(button) {
   }
 }
 
+/**
+ * 撤回一个文件在本轮里的全部改动。
+ *
+ * 面板是按文件聚合的，所以这里把该文件本轮所有 undoId 一起交给服务端逆序执行；
+ * 只退最后一次会留下半截状态，属于骗人。
+ */
+async function undoTurnChange(button) {
+  if (!button || button.disabled) return
+  const key = String(button.getAttribute('data-change-undo') || '')
+  const node = resolveTurnNode({ messageId: state.changesMessageId, node: state.changesNode })
+  if (!node || !key) return
+  const entry = turnChangeEntries(node).find((item) => item.key === key)
+  if (!entry || !entry.undoable || entry.undoIds.length === 0) return
+  const original = button.textContent
+  button.disabled = true
+  button.textContent = '撤回中…'
+  try {
+    const data = await api('/api/chat/files/undo', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: state.sessionId || '', opIds: entry.undoIds }),
+    })
+    const failed = Number(data?.failed) || 0
+    const restored = Number(data?.restored) || 0
+    // 哪怕部分失败也把这一条收起来：没撤成的部分已经如实报给用户，按钮继续亮只会被反复点。
+    turnChangeUndone.set(turnChangeUndoneKey(node, key), { at: Date.now(), restored, failed })
+    refreshChangesPane(node)
+    if (failed > 0) {
+      banner(`撤回部分失败：恢复 ${restored} 项，${failed} 项没撤成`, 'bad')
+    }
+    // 文件内容变了：同步文件列表；右栏正在看的还是同一个文件就重开一次，别停在旧文本上。
+    try {
+      await loadWorkspaceFiles()
+      const activePath = String(state.filePreview?.relPath || state.filePreview?.name || '')
+      const sameFile = activePath && (activePath === entry.path || activePath === entry.name || baseFileName(activePath) === entry.name)
+      if (sameFile) {
+        const match = state.files.find((file) => file.id === state.filePreview?.id)
+        if (match) await openWorkspaceFile(match.id, { split: true })
+        else closeWorkspaceFile()
+      }
+    } catch {
+      // 列表刷新失败不影响“已经撤回”这个事实。
+    }
+  } catch (error) {
+    button.disabled = false
+    button.textContent = original
+    banner(`撤回失败：${error.message}`, 'bad')
+  }
+}
+
 function bindChangesPane() {
   $('#changes-pane-close')?.addEventListener('click', () => closeChangesPane({ focus: true }))
   const body = $('#changes-pane-body')
@@ -31730,6 +31814,12 @@ function bindChangesPane() {
       if (preview) {
         event.preventDefault()
         void openChangePreview(preview)
+        return
+      }
+      const undo = event.target.closest('[data-change-undo]')
+      if (undo) {
+        event.preventDefault()
+        void undoTurnChange(undo)
       }
     })
   }
@@ -39108,6 +39198,8 @@ function createAiTurn(options = {}) {
       if (event.diff) trace.diff = event.diff
       if (event.batch) trace.batch = event.batch
       if (event.view) trace.view = event.view
+      // 写入类工具带回的撤回编号，只给右栏「本轮改动」的撤回按钮用。
+      if (event.undo) trace.undo = event.undo
       if (event.view?.kind === 'browser' && event.view.pageId) syncBrowserFromTrace(event.view)
       setStatus('')
       // 工具本身已经结束，但下一轮模型还没出首字；先给出下一步阶段，避免任务卡停在上一个工具名。
