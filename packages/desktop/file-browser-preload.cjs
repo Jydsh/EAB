@@ -29,6 +29,11 @@ contextBridge.exposeInMainWorld('eabFiles', {
     text: String(text ?? ''),
     overwrite: overwrite === true,
   }),
+  // 右侧 AI 栏：建会话 / 发消息 / 拉最新一页。
+  chat: (action, payload) => call('eab:file-browser-chat', {
+    action: String(action || ''),
+    ...(payload && typeof payload === 'object' ? payload : {}),
+  }),
   // PDF 一次一页：服务端渲染成 PNG 回来。
   pdf: (projectId, relPath, page) => call('eab:file-browser-pdf', {
     projectId: String(projectId || ''),

@@ -7338,6 +7338,63 @@ ipcMain.handle('eab:file-browser-save-as', async (event, payload) => {
   }
 })
 
+/**
+ * 文件浏览器右侧的 AI 栏：一个项目一条会话（页面用 localStorage 记住），
+ * 只做「建会话 / 发消息 / 拉最新一页」三件事，会话本身还是走主工作台那一套。
+ */
+ipcMain.handle('eab:file-browser-chat', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const action = String(payload?.action || '')
+  const projectId = String(payload?.projectId || '').trim()
+  const sessionId = String(payload?.sessionId || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  try {
+    if (action === 'session') {
+      const created = await fileBrowserApi('/api/chat/sessions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          spaceKind: 'local',
+          spaceId: projectId,
+          projectMode: 'chat',
+          environment: 'local',
+          title: String(payload?.title || '').trim() || undefined,
+        }),
+      })
+      return { ok: true, session: created.session || null }
+    }
+    if (!/^chat_[A-Za-z0-9-]+$/.test(sessionId)) return { ok: false, error: '会话编号无效' }
+    if (action === 'send') {
+      const text = String(payload?.text ?? '').trim()
+      if (!text) return { ok: false, error: '没有内容' }
+      await fileBrowserApi('/api/chat/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId, text }),
+      })
+      return { ok: true }
+    }
+    if (action === 'messages') {
+      const page = await fileBrowserApi(
+        `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages?limit=20`,
+      )
+      const messages = Array.isArray(page.messages)
+        ? page.messages
+          .filter((item) => item && (item.role === 'user' || item.role === 'assistant'))
+          .map((item) => ({
+            id: String(item.id || ''),
+            role: item.role === 'user' ? 'user' : 'assistant',
+            text: String(item.text || ''),
+          }))
+        : []
+      return { ok: true, messages }
+    }
+    return { ok: false, error: '未知操作' }
+  } catch (error) {
+    return { ok: false, code: String(error?.code || ''), error: String(error?.message || '对话失败') }
+  }
+})
+
 /** PDF：服务端一次渲染一页成 PNG，页面只拿图和页数，不碰原始字节。 */
 ipcMain.handle('eab:file-browser-pdf', async (event, payload) => {
   assertFileBrowserSender(event)

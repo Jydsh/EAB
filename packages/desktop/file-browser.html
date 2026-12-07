@@ -276,6 +276,44 @@
   .saveas-input:focus { outline: none; border-color: var(--accent); }
   .saveas-error { min-height: 16px; margin-top: 8px; font-size: 12px; color: #a1443a; }
   .saveas-error .btn { margin-left: 8px; padding: 1px 8px; }
+
+  /* ---------- 右侧 AI 栏 ---------- */
+  .ai-panel {
+    flex: 0 0 322px; display: flex; flex-direction: column; min-width: 0;
+    border-left: 1px solid var(--line); background: var(--panel);
+  }
+  .ai-panel[hidden] { display: none; }
+  .ai-head {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+    height: 36px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--line);
+  }
+  .ai-head .ai-title { font-size: 12.5px; font-weight: 600; color: #1f262e; }
+  .ai-head .ai-ctx {
+    flex: 1 1 auto; min-width: 0; font-size: 11.5px; color: var(--sub);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .ai-head .ai-ctx::before { content: '·'; margin-right: 6px; color: #c8ccd2; }
+  .ai-head .ai-close { flex: 0 0 auto; height: 24px; padding: 0 8px; font-size: 11.5px; }
+  .ai-msgs { flex: 1 1 auto; overflow: auto; padding: 12px 12px 16px 12px; display: flex; flex-direction: column; gap: 10px; }
+  .ai-msg {
+    max-width: 100%; padding: 8px 11px; border-radius: 10px;
+    font-size: 12.5px; line-height: 1.72; white-space: pre-wrap; word-break: break-word;
+  }
+  .ai-msg.user { align-self: flex-end; background: var(--accent-weak); color: #0a6a5b; }
+  .ai-msg.ai { align-self: flex-start; background: #f7f8f9; border: 1px solid var(--line); color: #333a42; }
+  .ai-msg.sys { align-self: stretch; padding: 0; background: transparent; color: var(--sub); font-size: 11.5px; }
+  .ai-input { flex: 0 0 auto; padding: 10px 12px 12px 12px; border-top: 1px solid var(--line); }
+  .ai-input textarea {
+    display: block; width: 100%; min-height: 62px; max-height: 150px; resize: vertical;
+    padding: 8px 10px; border: 1px solid #e3e6ea; border-radius: 8px; background: #fff;
+    color: #2f353c; font-size: 12.5px; line-height: 1.65;
+  }
+  .ai-input textarea:focus { outline: none; border-color: var(--accent); }
+  .ai-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .ai-actions .ai-state { flex: 1 1 auto; min-width: 0; font-size: 11.5px; color: var(--sub); }
+  .ai-actions .btn { height: 28px; padding: 0 14px; }
+  .ai-actions .btn[disabled] { opacity: .55; cursor: default; }
+  .bar-acts .btn.is-on { background: var(--accent-weak); border-color: #cfe7e1; color: #0a6a5b; }
 </style>
 </head>
 <body>
@@ -286,6 +324,7 @@
       <span class="root" id="proj-root"></span>
     </div>
     <div class="bar-acts">
+      <button class="btn ghost" id="act-ai">问 AI</button>
       <button class="btn ghost" id="act-reveal-root">在资源管理器打开</button>
       <button class="btn ghost" id="act-refresh">刷新</button>
     </div>
@@ -297,6 +336,21 @@
       <div class="preview" id="preview"></div>
       <div class="status" id="status"></div>
     </main>
+    <aside class="ai-panel" id="ai-panel" hidden>
+      <div class="ai-head">
+        <span class="ai-title">AI</span>
+        <span class="ai-ctx" id="ai-ctx"></span>
+        <button class="btn ghost ai-close" id="ai-close">收起</button>
+      </div>
+      <div class="ai-msgs" id="ai-msgs"><div class="ai-msg sys">在这个项目里问点什么。当前打开的文件会一起带上。</div></div>
+      <div class="ai-input">
+        <textarea id="ai-text" placeholder="Enter 发送，Shift+Enter 换行" spellcheck="false"></textarea>
+        <div class="ai-actions">
+          <span class="ai-state" id="ai-state"></span>
+          <button class="btn" id="ai-send">发送</button>
+        </div>
+      </div>
+    </aside>
   </div>
 </div>
 <div class="drop-mask" id="drop-mask" hidden><div class="drop-card">松手就在 EAB 里打开</div></div>
@@ -617,6 +671,7 @@
   function renderPreview() {
     const tab = state.tabs[state.active]
     const box = el('preview')
+    aiRenderContext()
     if (!tab) {
       box.innerHTML = '<div class="empty"><div class="glyph">&#128196;</div><div>从左侧选择一个文件</div></div>'
       setStatus(state.project ? `${state.project.name} · ${state.project.rootPath || ''}` : '')
@@ -927,6 +982,160 @@
     } else if (event.key === 'Escape') {
       event.preventDefault()
       closeSaveAs()
+    }
+  })
+
+  // ---------- 右侧 AI 栏 ----------
+  const ai = { sessionId: '', busy: false, timer: 0 }
+  const aiStoreKey = () => `eab.fb.session.${projectId}`
+  const aiPanel = el('ai-panel')
+
+  function aiAppend(role, text) {
+    const node = document.createElement('div')
+    node.className = `ai-msg ${role}`
+    node.textContent = text
+    el('ai-msgs').appendChild(node)
+    el('ai-msgs').scrollTop = el('ai-msgs').scrollHeight
+    return node
+  }
+
+  function aiRenderContext() {
+    const tab = state.tabs[state.active]
+    const bits = [state.project?.name || '项目']
+    if (tab) bits.push(tab.path)
+    el('ai-ctx').textContent = bits.join(' · ')
+    el('ai-ctx').title = bits.join(' · ')
+  }
+
+  function aiToggle(open) {
+    const next = open === undefined ? aiPanel.hidden : open
+    aiPanel.hidden = !next
+    el('act-ai').classList.toggle('is-on', next)
+    if (next) {
+      aiRenderContext()
+      el('ai-text').focus()
+    }
+  }
+
+  async function aiEnsureSession() {
+    if (ai.sessionId) return ai.sessionId
+    // 一个项目一条会话，存在 localStorage；服务端那边没了就重建。
+    const cached = localStorage.getItem(aiStoreKey())
+    const projectName = state.project?.name || '文件对话'
+    const res = await window.eabFiles.chat('session', {
+      projectId,
+      title: `${projectName} · 文件`,
+    })
+    if (!res || res.ok === false) throw new Error((res && res.error) || '开不了对话')
+    ai.sessionId = String(res.session?.id || '')
+    if (!ai.sessionId) throw new Error('没拿到会话编号')
+    localStorage.setItem(aiStoreKey(), ai.sessionId)
+    return ai.sessionId
+  }
+
+  async function aiPull() {
+    const res = await window.eabFiles.chat('messages', { projectId, sessionId: ai.sessionId })
+    if (!res || res.ok === false) {
+      // 会话被删掉了：清掉本地缓存，下次发送时重建。
+      if (res && res.error && res.error.includes('会话')) {
+        ai.sessionId = ''
+        localStorage.removeItem(aiStoreKey())
+      }
+      return []
+    }
+    return res.messages || []
+  }
+
+  async function aiRefreshMessages() {
+    if (!ai.sessionId) return []
+    const messages = await aiPull()
+    const box = el('ai-msgs')
+    box.innerHTML = ''
+    if (!messages.length) {
+      box.appendChild(Object.assign(document.createElement('div'), {
+        className: 'ai-msg sys',
+        textContent: '在这个项目里问点什么。当前打开的文件会一起带上。',
+      }))
+      return messages
+    }
+    for (const item of messages) {
+      // 自己加进去的「【当前打开：…】」上下文前缀不显示给用户看。
+      const body = item.role === 'user' ? item.text.replace(/^【当前打开：[^\n]*】\n/, '') : item.text
+      aiAppend(item.role === 'user' ? 'user' : 'ai', body)
+    }
+    return messages
+  }
+
+  async function aiSend() {
+    if (ai.busy) return
+    const box = el('ai-text')
+    const text = box.value.trim()
+    if (!text) return
+    ai.busy = true
+    el('ai-send').disabled = true
+    el('ai-state').textContent = '正在发…'
+    try {
+      const sessionId = await aiEnsureSession()
+      const tab = state.tabs[state.active]
+      const withCtx = tab ? `【当前打开：${tab.path}】\n${text}` : text
+      box.value = ''
+      aiAppend('user', text)
+      // 发消息接口要等整轮跑完才回来，所以不 await，直接靠轮询看结果。
+      const status = { done: false, ok: true, error: '' }
+      window.eabFiles.chat('send', { projectId, sessionId, text: withCtx }).then(
+        (res) => { status.done = true; status.ok = !(res && res.ok === false); status.error = String((res && res.error) || '') },
+        (error) => { status.done = true; status.ok = false; status.error = String(error?.message || '发送失败') },
+      )
+      el('ai-state').textContent = '正在回复…'
+      await aiWaitReply(status)
+    } catch (error) {
+      aiAppend('sys', String(error?.message || '发送失败'))
+      el('ai-state').textContent = ''
+    } finally {
+      ai.busy = false
+      el('ai-send').disabled = false
+    }
+  }
+
+  /** 轮询到新回复为止；发送本身失败且没有新消息时直接报错。最多等 90 秒。 */
+  async function aiWaitReply(status) {
+    const started = Date.now()
+    let rounds = 0
+    while (Date.now() - started < 90_000) {
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      rounds += 1
+      const messages = await aiRefreshMessages()
+      const last = messages[messages.length - 1]
+      if (last && last.role === 'assistant') {
+        el('ai-state').textContent = ''
+        return
+      }
+      if (rounds >= 2 && status.done && !status.ok) {
+        throw new Error(status.error || '发送失败')
+      }
+      el('ai-msgs').scrollTop = el('ai-msgs').scrollHeight
+    }
+    el('ai-state').textContent = '等太久了，先这样'
+  }
+
+  el('act-ai').addEventListener('click', async () => {
+    aiToggle()
+    if (!aiPanel.hidden) {
+      try {
+        const cached = localStorage.getItem(aiStoreKey())
+        if (cached) ai.sessionId = cached
+        if (ai.sessionId) await aiRefreshMessages()
+      } catch {
+        /* 拉历史失败不影响输入 */
+      }
+    }
+  })
+  el('ai-close').addEventListener('click', () => aiToggle(false))
+  el('ai-send').addEventListener('click', () => { void aiSend() })
+  el('ai-text').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      void aiSend()
     }
   })
 
