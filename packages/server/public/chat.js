@@ -34713,6 +34713,16 @@ function kbSourcePanelHtml(input) {
 const LOCAL_FILE_WRITE_TOOLS = new Set(['project.write', 'project.edit'])
 const LOCAL_FILE_DELETE_TOOLS = new Set(['project.delete'])
 const MACHINE_FILE_TOOLS = new Set(['fs.move', 'fs.copy'])
+/** docx/xlsx 现在由 office.* 直接生成或原地改写，同样要出文件卡（否则消息里只剩一行文件名，点不出预览）。 */
+const OFFICE_FILE_TOOLS = new Set([
+  'office.create',
+  'office.replace',
+  'office.rewrite',
+  'office.insert',
+  'office.format',
+  'office.export',
+  'office.import',
+])
 const ANSWER_FILE_CARD_LIMIT = 8
 /** 卡片摆在正文之前，默认只露这几张，其余折进「展开其余 N 个文件」；4 张刚好两列两行。 */
 const ANSWER_FILE_VISIBLE_COUNT = 4
@@ -34797,6 +34807,34 @@ function answerFilesFromTools(tools, createdAt) {
           })
         }
       }
+      continue
+    }
+    if (OFFICE_FILE_TOOLS.has(toolId)) {
+      // office 工具的 path 可能是云空间相对路径，那种由云文件列表负责，不在这里出卡。
+      const rawPath = String(args.path ?? '').replace(/\\/g, '/').trim()
+      if (!rawPath) continue
+      const absolute = /^[a-zA-Z]:\//.test(rawPath) || rawPath.startsWith('//')
+      if (!absolute && !state.localProject) continue
+      const name = rawPath.split('/').filter(Boolean).pop() || rawPath
+      // 结果体里的 bytes 是这份文件落盘后的真实大小，读不到就退回 0（卡上只少个大小）。
+      let bytes = 0
+      try {
+        const parsedResult = JSON.parse(String(call.summary || ''))
+        bytes = Math.max(0, Number(parsedResult?.bytes) || 0)
+      } catch {
+        bytes = 0
+      }
+      put({
+        path: absolute ? rawPath : rawPath.replace(/^\/+/, ''),
+        name,
+        ext: answerFileExt(name),
+        size: bytes,
+        updatedAt: 0,
+        kind: 'file',
+        origin: absolute ? 'machine' : 'project',
+        action: toolId === 'office.create' || toolId === 'office.export' ? 'write' : 'edit',
+        stampAt: createdAt,
+      })
       continue
     }
     if (toolId === 'fs.mkdir') {
