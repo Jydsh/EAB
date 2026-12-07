@@ -243,6 +243,17 @@
     box-shadow: 0 1px 8px rgba(20, 30, 40, .10);
   }
   .pdf-loading { padding: 40px 24px; color: #8a949e; font-size: 13px; }
+
+  /* ---------- 拖入遮罩 ---------- */
+  .drop-mask {
+    position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center;
+    background: rgba(247, 248, 249, .84);
+  }
+  .drop-mask[hidden] { display: none; }
+  .drop-card {
+    padding: 22px 34px; border-radius: 12px; background: #fff; color: #0b7f6c; font-size: 14px;
+    border: 2px dashed #9ecfc4; box-shadow: 0 10px 30px rgba(20, 30, 40, .08);
+  }
 </style>
 </head>
 <body>
@@ -266,6 +277,7 @@
     </main>
   </div>
 </div>
+<div class="drop-mask" id="drop-mask" hidden><div class="drop-card">松手就在 EAB 里打开</div></div>
 <script>
 (() => {
   const el = (id) => document.getElementById(id)
@@ -350,7 +362,8 @@
         : '<span class="caret leaf">&#9654;</span>'
       return (
         `<div class="row ${isDir ? 'dir' : 'file'}${active ? ' active' : ''}"` +
-        ` style="padding-left:${pad}px" data-path="${esc(entry.path)}" data-kind="${isDir ? 'dir' : 'file'}">` +
+        ` style="padding-left:${pad}px" data-path="${esc(entry.path)}" data-kind="${isDir ? 'dir' : 'file'}"` +
+        `${isDir ? '' : ' draggable="true"'}>` +
         caret +
         `<span class="label" title="${esc(entry.path)}">${esc(entry.name)}</span>` +
         `</div>` +
@@ -634,6 +647,138 @@
     box.innerHTML = head + codeHtml(tab.text)
     setStatus(`${tab.path} · ${tab.lines || 0} 行 · ${sizeOf(tab.size)}`)
   }
+
+  // ---------- 拖拽 ----------
+  const baseNameOf = (p) => String(p || '').split(/[\\/]/).pop() || ''
+
+  /** 绝对路径 → 项目内相对路径；不在项目里返回 null，正好是项目根返回空串。 */
+  function relFromAbs(absPath) {
+    const root = String(state.rootPath || '').replace(/[\\/]+$/, '')
+    if (!root) return null
+    const normalized = String(absPath || '').replace(/\//g, '\\').replace(/\\+$/, '')
+    const rootNorm = root.replace(/\//g, '\\')
+    if (normalized.toLowerCase() === rootNorm.toLowerCase()) return ''
+    if (!normalized.toLowerCase().startsWith(`${rootNorm.toLowerCase()}\\`)) return null
+    return normalized.slice(rootNorm.length + 1).split('\\').join('/')
+  }
+
+  /** 逐层展开到目标所在目录，再把那一行滚进视野。 */
+  async function revealInTree(relPath) {
+    const parts = String(relPath || '').split('/')
+    for (let i = 1; i < parts.length; i += 1) {
+      const dir = parts.slice(0, i).join('/')
+      try {
+        await ensureDir(dir)
+      } catch {
+        /* 中间目录拉不到就停下，后面的层级一样打不开 */
+      }
+      state.expanded.add(dir)
+    }
+    renderTree()
+    const row = el('tree').querySelector(`.row[data-path="${CSS.escape(relPath)}"]`)
+    if (row) row.scrollIntoView({ block: 'nearest' })
+  }
+
+  /** 拖进来的路径：是目录就展开，是文件就展开父级并打开。一次只开第一个文件，避免刷出十个标签。 */
+  async function openDroppedPath(absPath) {
+    const relPath = relFromAbs(absPath)
+    if (relPath === null) {
+      setStatus(`「${baseNameOf(absPath)}」不在这个项目里，没有打开`)
+      return false
+    }
+    if (!relPath) {
+      setStatus('拖入的就是项目根目录本身')
+      return false
+    }
+    if (!extOf(relPath)) {
+      try {
+        await ensureDir(relPath)
+        state.expanded.add(relPath)
+        renderTree()
+        setStatus(`${relPath} · 目录已展开`)
+        return true
+      } catch {
+        /* 没有扩展名但不是目录，按文件继续 */
+      }
+    }
+    await revealInTree(relPath)
+    await openFile(relPath)
+    return true
+  }
+
+  function dragHasFiles(event) {
+    const types = event.dataTransfer ? Array.from(event.dataTransfer.types || []) : []
+    return types.includes('Files') || types.includes('text/uri-list')
+  }
+
+  /** 一次拖入可能给多份：优先 File 对象（真实磁盘路径），再兜底 URI 列表。 */
+  function droppedPaths(event) {
+    const paths = []
+    for (const file of Array.from(event.dataTransfer?.files || [])) {
+      const absPath = window.eabFiles.pathForFile(file)
+      if (absPath) paths.push(absPath)
+    }
+    if (!paths.length) {
+      const raw = `${event.dataTransfer?.getData('text/uri-list') || ''}\n${event.dataTransfer?.getData('text/plain') || ''}`
+      for (const line of raw.split(/\r?\n/)) {
+        const text = line.trim()
+        if (!text || text.startsWith('#')) continue
+        const absPath = text.startsWith('file:')
+          ? decodeURIComponent(text.replace(/^file:\/{2,}/, ''))
+          : text
+        if (/^[A-Za-z]:[\\/]/.test(absPath)) paths.push(absPath.replace(/\//g, '\\'))
+      }
+    }
+    return Array.from(new Set(paths))
+  }
+
+  // 从树里往外拖：交给主进程启动原生拖拽（拖到桌面、微信、邮件都是真文件）。
+  el('tree').addEventListener('dragstart', (event) => {
+    const row = event.target.closest('.row')
+    if (!row || row.dataset.kind !== 'file') return
+    const absPath = absOf(row.dataset.path || '')
+    if (!absPath) return
+    try {
+      event.dataTransfer.effectAllowed = 'copy'
+      event.dataTransfer.setData('text/plain', absPath)
+    } catch {
+      /* 某些拖拽源不允许写 dataTransfer，原生拖拽仍会接管 */
+    }
+    // 交给主进程的原生拖拽，HTML5 那套要让位。
+    event.preventDefault()
+    window.eabFiles.startDrag(absPath)
+  })
+
+  const dropMask = () => el('drop-mask')
+  document.addEventListener('dragover', (event) => {
+    if (!dragHasFiles(event)) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'copy'
+    dropMask().hidden = false
+  })
+  document.addEventListener('dragleave', (event) => {
+    if (event.relatedTarget) return
+    dropMask().hidden = true
+  })
+  document.addEventListener('drop', (event) => {
+    dropMask().hidden = true
+    if (!dragHasFiles(event)) return
+    event.preventDefault()
+    const paths = droppedPaths(event)
+    if (!paths.length) {
+      setStatus('没认出拖进来的文件路径')
+      return
+    }
+    void (async () => {
+      let opened = 0
+      for (const absPath of paths) {
+        if (await openDroppedPath(absPath)) opened += 1
+        if (opened >= 1) break
+      }
+    })()
+  })
+
+  window.eabFiles.onDragError?.((message) => setStatus(message))
 
   // ---------- PDF ----------
   /** 取第 N 页：翻页只换图，不重建标签；失败就整个标签转成错误态并说清原因。 */

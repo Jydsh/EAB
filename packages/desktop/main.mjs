@@ -7278,6 +7278,23 @@ ipcMain.handle('eab:file-browser-save', async (event, payload) => {
   }
 })
 
+/**
+ * 从文件浏览器往外交文件：走原生 startDrag，拖到资源管理器/微信/邮件就是一份真实文件。
+ * 只允许拖本项目里能通过预览校验的路径，页面拿不到别的文件。
+ */
+ipcMain.on('eab:file-browser-drag-start', (event, payload) => {
+  try {
+    assertFileBrowserSender(event)
+    const info = assertLocalPreviewPath(String(payload?.absPath || ''))
+    event.sender.startDrag({ file: info.absPath, icon: fileDragIcon() })
+  } catch (error) {
+    // 单向 send，失败只能回一条事件让页面提示。
+    if (fileBrowserWindow && !fileBrowserWindow.isDestroyed()) {
+      fileBrowserWindow.webContents.send('eab:file-browser-drag-error', String(error?.message || '拖拽失败'))
+    }
+  }
+})
+
 /** PDF：服务端一次渲染一页成 PNG，页面只拿图和页数，不碰原始字节。 */
 ipcMain.handle('eab:file-browser-pdf', async (event, payload) => {
   assertFileBrowserSender(event)

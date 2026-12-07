@@ -1,6 +1,6 @@
 // M5 文件浏览器的桥：只暴露「列目录 / 读文件 / 用系统应用打开 / 在资源管理器定位」四个只读动作。
 // 真正的路径校验、cookie、请求服务端都在主进程做，页面拿不到任意文件读写能力。
-const { contextBridge, ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
 const call = (channel, payload) => ipcRenderer.invoke(channel, payload)
 
@@ -29,4 +29,20 @@ contextBridge.exposeInMainWorld('eabFiles', {
     path: String(relPath || ''),
     page: Number(page) || 1,
   }),
+  // 拖拽：从资源管理器拖进来的 File 只能经 webUtils 拿真实路径（File.path 已被移除）。
+  pathForFile: (file) => {
+    try {
+      return String(webUtils.getPathForFile(file) || '')
+    } catch {
+      return ''
+    }
+  },
+  // 往外拖由主进程启动原生拖拽，拖到桌面/微信就是一份真文件。
+  startDrag: (absPath) => ipcRenderer.send('eab:file-browser-drag-start', { absPath: String(absPath || '') }),
+  onDragError: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = (_event, message) => handler(String(message || '拖拽失败'))
+    ipcRenderer.on('eab:file-browser-drag-error', listener)
+    return () => ipcRenderer.removeListener('eab:file-browser-drag-error', listener)
+  },
 })
