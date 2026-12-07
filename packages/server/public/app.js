@@ -22821,6 +22821,17 @@ async function openChannelModal(item) {
         item.appSecretConfigured ? '已保存，留空不修改' : '粘贴应用密钥'
       }" /></label>
       <label class="field"><span>${esc(labels.corp)}</span><input id="ch-corp" value="${esc(item.corpId)}" placeholder="可选" /></label>
+      ${
+        item.provider === 'wecom'
+          ? `<div class="field-divider"><span>消息回调（接收员工提问 / 验证 URL）</span></div>
+      <label class="field"><span>回调 Token</span><input id="ch-callback-token" class="mono" readonly value="${esc(
+        item.callbackToken || '',
+      )}" placeholder="保存后生成" /></label>
+      <label class="field"><span>EncodingAESKey</span><input id="ch-aes" type="password" autocomplete="off" placeholder="${
+        item.encodingAesKeyConfigured ? '已保存，留空不修改' : '43 位，企业微信后台「接收消息」里生成'
+      }" /></label>`
+          : ''
+      }
       <div class="field-divider"><span>群机器人 Webhook（用于连通性测试与通知）</span></div>
       <label class="field"><span>Webhook 地址</span><input id="ch-webhook" class="mono" value="${esc(item.webhookUrl)}" placeholder="https://…（在群机器人设置里复制）" /></label>
       <label class="field"><span>Webhook 签名密钥</span><input id="ch-webhook-secret" type="password" autocomplete="off" placeholder="${
@@ -22828,11 +22839,13 @@ async function openChannelModal(item) {
       }" /></label>
       <label class="switch"><input type="checkbox" id="ch-enabled"${item.enabled ? ' checked' : ''} /><span>启用该渠道</span></label>
       ${
-        item.callbackToken
-          ? `<div class="hint">回调地址：<code>${esc(location.origin + item.callbackPath)}?token=${esc(
-              item.callbackToken,
-            )}</code></div>`
-          : hintNote('回调说明', '保存后生成回调地址与回调 token。')
+        item.provider === 'wecom'
+          ? `<div class="hint">回调地址：<code>${esc(location.origin + item.callbackPath)}</code><br />企业微信后台「接收消息服务器配置」里填这个地址，Token 与 EncodingAESKey 要和这里一致，消息加解密方式选<b>安全模式</b>。</div>`
+          : item.callbackToken
+            ? `<div class="hint">回调地址：<code>${esc(location.origin + item.callbackPath)}?token=${esc(
+                item.callbackToken,
+              )}</code></div>`
+            : hintNote('回调说明', '保存后生成回调地址与回调 token。')
       }
       ${hintNote('凭证说明', '应用凭证用于后续通讯录同步与事件回调；Webhook 用于群通知和立即验证连通性。密钥保存到服务器本地，不写数据库。')}
     </div>
@@ -22855,6 +22868,7 @@ async function openChannelModal(item) {
         appSecret: overlay.querySelector('#ch-secret').value.trim(),
         webhookUrl: overlay.querySelector('#ch-webhook').value.trim(),
         webhookSecret: overlay.querySelector('#ch-webhook-secret').value.trim(),
+        encodingAesKey: overlay.querySelector('#ch-aes')?.value.trim() ?? '',
         enabled: overlay.querySelector('#ch-enabled').checked,
       })
       close()

@@ -5274,7 +5274,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     const rows = deps.db
       .prepare(
         `SELECT provider, enabled, status, app_id, agent_id, corp_id, secret_ref,
-                webhook_url, webhook_secret_ref, callback_token, tenant_id, tenant_name, bound_at
+                webhook_url, webhook_secret_ref, callback_token, encoding_aes_key_ref,
+                tenant_id, tenant_name, bound_at
            FROM channel_configs WHERE company_id = ?`,
       )
       .all(companyId) as unknown as Array<{
@@ -5288,6 +5289,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       webhook_url: string | null
       webhook_secret_ref: string | null
       callback_token: string | null
+      encoding_aes_key_ref: string | null
       tenant_id: string | null
       tenant_name: string | null
       bound_at: number | null
@@ -5367,6 +5369,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
           bound: Boolean(row?.tenant_id),
           callbackPath: `/api/channel/webhooks/${provider}`,
           callbackToken: row?.callback_token ?? '',
+          // 企微回调是加密模式，这条只回“配没配”，不回密钥本身。
+          encodingAesKeyConfigured: secretConfigured(deps.config.dbPath, row?.encoding_aes_key_ref),
           stream: provider === 'dingtalk' ? dingTalkStream : provider === 'feishu' ? feishuStream : null,
           feishuCheck: provider === 'feishu' ? feishuCheck : null,
         }
@@ -5383,6 +5387,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       appSecret?: string
       webhookUrl?: string
       webhookSecret?: string
+      /** 企业微信回调加密密钥（43 位），只在企微渠道有意义 */
+      encodingAesKey?: string
       enabled?: boolean
     }
   }>('/api/console/channels/:provider', async (req) => {
@@ -5393,7 +5399,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
 
     const existing = deps.db
       .prepare(
-        `SELECT id, secret_ref, webhook_secret_ref, callback_token, enabled, status
+        `SELECT id, secret_ref, webhook_secret_ref, callback_token, encoding_aes_key_ref, enabled, status
            FROM channel_configs WHERE company_id = ? AND provider = ?`,
       )
       .get(companyId, provider) as
@@ -5402,6 +5408,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
           secret_ref: string | null
           webhook_secret_ref: string | null
           callback_token: string | null
+          encoding_aes_key_ref: string | null
           enabled: number
           status: string
         }
@@ -5431,6 +5438,20 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       )
     }
 
+    // 企微 EncodingAESKey 必须 43 位，长度不对直接拒，避免把错 key 存进去后回调全 500。
+    let encodingAesKeyRef = existing?.encoding_aes_key_ref ?? null
+    const encodingAesKey = String(req.body?.encodingAesKey ?? '').trim()
+    if (encodingAesKey) {
+      if (provider !== 'wecom') throw new EabError(EC.VALIDATION, '只有企业微信需要 EncodingAESKey')
+      if (encodingAesKey.length !== 43) throw new EabError(EC.VALIDATION, 'EncodingAESKey 必须是 43 位')
+      encodingAesKeyRef = storeSecret(
+        deps.config.dbPath,
+        encodingAesKeyRef,
+        encodingAesKey,
+        'EAB_WECOM_ENCODING_AES_KEY',
+      )
+    }
+
     const callbackToken = existing?.callback_token ?? randomUUID().replace(/-/g, '')
     const enabled = req.body?.enabled === undefined ? Boolean(existing?.enabled) : req.body.enabled
     // 企业微信只填 corpId + agentId + 密钥，没有 appId；只认 appId 会把它判成未配置。
@@ -5447,7 +5468,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         .prepare(
           `UPDATE channel_configs
               SET app_id = ?, agent_id = ?, corp_id = ?, secret_ref = ?, webhook_url = ?,
-                  webhook_secret_ref = ?, callback_token = ?, enabled = ?, status = ?, updated_at = ?
+                  webhook_secret_ref = ?, callback_token = ?, encoding_aes_key_ref = ?, enabled = ?, status = ?, updated_at = ?
             WHERE id = ?`,
         )
         .run(
@@ -5458,6 +5479,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
           webhookUrl || null,
           webhookSecretRef,
           callbackToken,
+          encodingAesKeyRef,
           enabled ? 1 : 0,
           status,
           now,
@@ -5468,8 +5490,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         .prepare(
           `INSERT INTO channel_configs
              (id, company_id, provider, enabled, status, app_id, agent_id, corp_id, secret_ref,
-              webhook_url, webhook_secret_ref, callback_token, sync_mode, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)`,
+              webhook_url, webhook_secret_ref, callback_token, encoding_aes_key_ref, sync_mode, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)`,
         )
         .run(
           id,
@@ -5484,6 +5506,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
           webhookUrl || null,
           webhookSecretRef,
           callbackToken,
+          encodingAesKeyRef,
           now,
           now,
         )
@@ -5504,6 +5527,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         enabled,
         appSecretConfigured: secretConfigured(deps.config.dbPath, secretRef),
         webhookSecretConfigured: secretConfigured(deps.config.dbPath, webhookSecretRef),
+        encodingAesKeyConfigured: secretConfigured(deps.config.dbPath, encodingAesKeyRef),
         callbackPath: `/api/channel/webhooks/${provider}`,
         callbackToken,
       },
@@ -6631,11 +6655,175 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
   })
 
   /** 渠道回调入口：URL 验证 + 钉钉机器人回显；带事件去重、身份绑定与频控。 */
+  /**
+   * 企业微信回调：
+   * - URL 验证是 GET + echostr，解密后原样返回明文；
+   * - 消息推送是 POST XML（Content-Type: text/xml），body 必须按原始字符串收，
+   *   由 offline 解析器接管，不能让 fastify 当 JSON 解析。
+   */
+  for (const xmlType of ['text/xml', 'application/xml', 'text/plain'] as const) {
+    app.addContentTypeParser(xmlType, { parseAs: 'string', bodyLimit: 1024 * 1024 }, (_req, body, done) =>
+      done(null, body),
+    )
+  }
+
+  app.get<{
+    Params: { provider: string }
+    Querystring: { msg_signature?: string; timestamp?: string; nonce?: string; echostr?: string }
+  }>('/api/channel/webhooks/:provider', async (req, reply) => {
+    const provider = String(req.params.provider)
+    if (provider !== 'wecom') throw new EabError(EC.NOT_FOUND, '该渠道不支持 URL 验证')
+    const query = req.query ?? {}
+    const signature = String(query.msg_signature ?? '').trim()
+    const timestamp = String(query.timestamp ?? '').trim()
+    const nonce = String(query.nonce ?? '').trim()
+    const echostr = String(query.echostr ?? '').trim()
+    if (!signature || !timestamp || !nonce || !echostr) {
+      throw new EabError(EC.VALIDATION, '企业微信 URL 验证缺少 msg_signature / timestamp / nonce / echostr')
+    }
+    const { findWeComChannelBySignature } = await import('../wecom-bot.js')
+    const { decryptWeComPayload } = await import('../wecom-crypt.js')
+    const handle = findWeComChannelBySignature(
+      deps.db,
+      deps.config,
+      { signature, timestamp, nonce, encrypt: echostr },
+      // 保存回调地址时管理员通常还没点“启用”，验证必须能通过，否则配置永远存不上。
+      { requireEnabled: false },
+    )
+    if (!handle) throw new EabError(EC.FORBIDDEN, '企业微信回调签名校验失败：Token 与后台配置不一致')
+    let plain = ''
+    try {
+      plain = decryptWeComPayload({
+        encodingAesKey: handle.config.encodingAesKey,
+        encrypt: echostr,
+        corpId: handle.config.corpId,
+      }).message
+    } catch (error) {
+      throw new EabError(EC.FORBIDDEN, `企业微信 echostr 解密失败：${(error as Error).message}`)
+    }
+    reply.type('text/plain; charset=utf-8')
+    return reply.send(plain)
+  })
+
   app.post<{ Params: { provider: string }; Querystring: { token?: string }; Body: Record<string, unknown> }>(
     '/api/channel/webhooks/:provider',
     async (req, reply) => {
       const provider = String(req.params.provider)
       if (!CHANNEL_PROVIDERS.has(provider)) throw new EabError(EC.NOT_FOUND, '未知渠道')
+
+      if (provider === 'wecom') {
+        /**
+         * 企微同样要求 5 秒内响应，且响应体必须是纯文本（空串表示“已收到、不被动回复”）；
+         * 真正的回答用应用消息 API 主动推回，所以这里 ack 完就丢后台。
+         */
+        const query = (req.query ?? {}) as { msg_signature?: string; timestamp?: string; nonce?: string }
+        const rawBody = typeof req.body === 'string' ? (req.body as unknown as string) : ''
+        if (!rawBody) throw new EabError(EC.VALIDATION, '企业微信回调 body 为空')
+        const { findWeComChannelByCorpId, findWeComChannelBySignature, handleWeComTextMessage, sendWeComText } = await import(
+          '../wecom-bot.js'
+        )
+        const { decryptWeComPayload, parseWeComXml, wecomSignatureMatches } = await import('../wecom-crypt.js')
+
+        const outer = parseWeComXml(rawBody)
+        const signature = String(query.msg_signature ?? '').trim()
+        const timestamp = String(query.timestamp ?? '').trim()
+        const nonce = String(query.nonce ?? '').trim()
+        const handle =
+          findWeComChannelByCorpId(deps.db, deps.config, outer.toUserName) ??
+          findWeComChannelBySignature(deps.db, deps.config, {
+            signature,
+            timestamp,
+            nonce,
+            encrypt: outer.encrypt,
+          })
+        if (!handle) {
+          console.warn('[eab] 企业微信回调找不到匹配渠道：corpId=%s', outer.toUserName || '(空)')
+          reply.type('text/plain; charset=utf-8')
+          return reply.send('')
+        }
+        if (
+          !signature ||
+          !wecomSignatureMatches({
+            token: handle.config.callbackToken,
+            timestamp,
+            nonce,
+            encrypt: outer.encrypt,
+            signature,
+          })
+        ) {
+          console.warn('[eab] 企业微信回调签名校验失败：corpId=%s', handle.config.corpId)
+          throw new EabError(EC.FORBIDDEN, '企业微信回调签名校验失败')
+        }
+
+        let inner: ReturnType<typeof parseWeComXml>
+        try {
+          inner = parseWeComXml(
+            decryptWeComPayload({
+              encodingAesKey: handle.config.encodingAesKey,
+              encrypt: outer.encrypt,
+              corpId: handle.config.corpId,
+            }).message,
+          )
+        } catch (error) {
+          console.warn('[eab] 企业微信回调解密失败：%s', (error as Error).message)
+          throw new EabError(EC.FORBIDDEN, '企业微信回调解密失败：EncodingAESKey 与后台不一致')
+        }
+
+        const senderId = inner.fromUserName
+        // CHN-02 幂等：企微超时会重推，MsgId 是天然的去重键。
+        const eventKey = inner.msgId || createHash('sha256').update(rawBody).digest('hex').slice(0, 32)
+        const existingEvent = deps.db
+          .prepare('SELECT id FROM channel_events WHERE provider = ? AND event_key = ?')
+          .get('wecom', eventKey) as { id: string } | undefined
+        if (existingEvent) {
+          reply.type('text/plain; charset=utf-8')
+          return reply.send('')
+        }
+        deps.db
+          .prepare(
+            `INSERT INTO channel_events (id, company_id, provider, event_key, sender_id, received_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(`evt_${randomUUID()}`, handle.companyId, 'wecom', eventKey, senderId || null, Date.now())
+
+        if (senderId) {
+          const verdict = await hitRate(`wecom:${senderId}`, 20, 60)
+          if (!verdict.allowed) {
+            reply.type('text/plain; charset=utf-8')
+            return reply.send('')
+          }
+        }
+
+        if (inner.msgType === 'event') {
+          // 关注应用、进入会话等事件不回复，只留痕，避免打扰。
+          reply.type('text/plain; charset=utf-8')
+          return reply.send('')
+        }
+        if (inner.msgType !== 'text') {
+          void sendWeComText({
+            corpId: handle.config.corpId,
+            appSecret: handle.config.appSecret,
+            agentId: handle.config.agentId,
+            toUser: senderId,
+            text: '企业微信这边目前只处理文字消息。图片、语音、文件还需要额外开通对应的消息权限，请把要问的内容发成文字。',
+          }).catch((error) => console.warn('[eab] 企业微信不支持消息类型提示发送失败：', (error as Error).message))
+          reply.type('text/plain; charset=utf-8')
+          return reply.send('')
+        }
+
+        const text = String(inner.content ?? '').trim()
+        if (text) {
+          void handleWeComTextMessage(deps, {
+            companyId: handle.companyId,
+            fromUser: senderId,
+            text,
+            msgId: eventKey,
+          }).catch((error) => console.warn('[eab] 企业微信消息处理失败：', (error as Error).message))
+        }
+        reply.type('text/plain; charset=utf-8')
+        return reply.send('')
+      }
+
       const token = String((req.query as { token?: string } | undefined)?.token ?? '')
       if (!token) throw new EabError(EC.FORBIDDEN, '缺少回调 token')
       const row = deps.db
@@ -6802,8 +6990,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         })
       }
 
-      reply.code(501)
-      return ok({ received: false, note: '企业微信回调需要 AES 解密，当前版本未启用' })
+      // 企业微信在上面已经单独走完，不会落到这里。
+      throw new EabError(EC.VALIDATION, `渠道 ${provider} 的回调处理尚未实现`)
     },
   )
 }
