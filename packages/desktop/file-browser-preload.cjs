@@ -64,4 +64,11 @@ contextBridge.exposeInMainWorld('eabFiles', {
     return () => ipcRenderer.removeListener('eab:file-browser-close-request', listener)
   },
   confirmClose: () => ipcRenderer.send('eab:file-browser-close-confirm'),
+  // 系统「用 EAB 打开」连续投递到同一个窗口：主进程推相对路径，页面换标签。
+  onOpenPath: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = (_event, relPath) => handler(String(relPath || ''))
+    ipcRenderer.on('eab:file-browser-open-path', listener)
+    return () => ipcRenderer.removeListener('eab:file-browser-open-path', listener)
+  },
 })

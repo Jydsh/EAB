@@ -195,6 +195,17 @@ else {
       return
     }
     // 第二次启动可能是普通双击，也可能是 eab:// 深链；深链要落到具体会话。
+    // 系统右键「用 EAB 打开」走 --open-file，优先于普通唤回。
+    const shellTarget = openFileArg(argv)
+    if (argv.includes(OPEN_FILE_FLAG) || argv.some((arg) => String(arg || '').startsWith(`${OPEN_FILE_FLAG}=`))) {
+      console.log(`[eab-desktop] open-with argv=${JSON.stringify(argv)} target=${shellTarget}`)
+    }
+    if (shellTarget) {
+      void openFileFromShell(shellTarget).catch((error) => {
+        console.warn('[eab-desktop] open-with failed', error)
+      })
+      return
+    }
     const link = desktopLinkArgs(argv)
     if (link && handleDesktopDeepLink(link)) return
     if (app.isReady()) showMainWindow()
@@ -7082,6 +7093,123 @@ ipcMain.handle('eab:preview-local-file', async (event, payload) => {
  * 页面只拿到「相对路径 + 只读文本」，路径归一化和敏感路径拦截都留在主进程，
  * 目录/文件内容一律走服务端接口（桌面端 bridge 才知道项目根在哪台机器上）。
  */
+/**
+ * 系统「用 EAB 打开」：HKCU 下给 * 号文件类型挂一个右键项，命令行把绝对路径丢回来。
+ * 只写当前用户、只在 Windows，失败只打日志不影响启动。
+ */
+const OPEN_FILE_FLAG = '--open-file'
+const OPEN_WITH_LABEL = '用 EAB 打开'
+let pendingOpenPath = null
+let openWithRegistered = false
+
+function openFileArg(argv = []) {
+  // Chromium 会重排命令行：`--open-file <path>` 里的路径可能与开关分离，
+  // 所以注册表统一写 `--open-file=<path>`，两种写法都认。
+  for (const raw of argv) {
+    const arg = String(raw || '').trim()
+    if (arg.toLowerCase().startsWith(`${OPEN_FILE_FLAG}=`)) {
+      return arg.slice(OPEN_FILE_FLAG.length + 1).replace(/^"+|"+$/g, '').trim()
+    }
+  }
+  const at = argv.findIndex((arg) => String(arg || '').trim() === OPEN_FILE_FLAG)
+  if (at < 0) return ''
+  const next = String(argv[at + 1] || '').trim()
+  return next.startsWith('--') ? '' : next
+}
+
+function runReg(args) {
+  // 不能指望 PATH：这台机器上 PATH 里没有 System32，得拼绝对路径。
+  const regExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe')
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(regExe, args, { windowsHide: true, stdio: 'ignore' })
+      child.on('error', () => resolve(false))
+      child.on('exit', (code) => resolve(code === 0))
+    } catch {
+      resolve(false)
+    }
+  })
+}
+
+async function registerOpenWith() {
+  if (process.platform !== 'win32' || openWithRegistered) return
+  openWithRegistered = true
+  const exe = process.execPath
+  const shellKey = 'HKCU\\Software\\Classes\\*\\shell\\EAB'
+  const results = await Promise.all([
+    runReg(['add', shellKey, '/ve', '/d', OPEN_WITH_LABEL, '/f']),
+    runReg(['add', shellKey, '/v', 'Icon', '/d', `"${exe}",0`, '/f']),
+    runReg(['add', shellKey, '/v', 'MultiSelectModel', '/d', 'Single', '/f']),
+    runReg(['add', `${shellKey}\\command`, '/ve', '/d', `"${exe}" ${OPEN_FILE_FLAG}="%1"`, '/f']),
+  ])
+  // 每次启动重写一遍，保证注册项永远指向当前这份 exe（构建目录版与安装版会互相顶替）。
+  console.log(`[eab-desktop] open-with registered=${results.every(Boolean)} exe=${exe}`)
+}
+
+/** 把绝对路径换算成项目内相对路径；不在项目里返回空串。 */
+function relativeInsideProject(rootPath, absPath) {
+  const norm = (value) => String(value || '').replace(/\\/g, '/').replace(/\/+$/, '')
+  const root = norm(rootPath)
+  const target = norm(absPath)
+  if (!root || !target) return ''
+  if (target.toLowerCase() === root.toLowerCase()) return ''
+  if (!target.toLowerCase().startsWith(`${root.toLowerCase()}/`)) return ''
+  return target.slice(root.length).replace(/^\/+/, '')
+}
+
+/** 按文件路径反查所属本地项目，把文件窗口叫出来并定位到它。 */
+async function openFileFromShell(rawPath) {
+  const absPath = String(rawPath || '').trim()
+  if (!absPath || !existsSync(absPath)) {
+    console.warn(`[eab-desktop] open-with missing file ${absPath}`)
+    await dialog.showMessageBox({
+      type: 'warning',
+      title: '用 EAB 打开',
+      message: '找不到这个文件',
+      detail: absPath || '没有拿到文件路径',
+      buttons: ['好'],
+    })
+    return false
+  }
+  let projects = []
+  try {
+    const listing = await fileBrowserApi('/api/local-projects')
+    projects = Array.isArray(listing?.projects) ? listing.projects : []
+  } catch (error) {
+    console.warn('[eab-desktop] open-with list projects failed', error)
+  }
+  let host = null
+  let rel = ''
+  for (const project of projects) {
+    if (!project || !project.rootPath || !/^lp_[A-Za-z0-9]+$/.test(String(project.id || ''))) continue
+    const inside = relativeInsideProject(project.rootPath, absPath)
+    if (!inside) continue
+    if (!host || String(project.rootPath).length > String(host.rootPath).length) {
+      host = project
+      rel = inside
+    }
+  }
+  if (!host) {
+    console.warn(`[eab-desktop] open-with no project for ${absPath} projects=${projects.length}`)
+    await dialog.showMessageBox({
+      type: 'info',
+      title: '用 EAB 打开',
+      message: '这个文件不在任何 EAB 项目里',
+      detail: '先把它所在的目录加进 EAB 项目，再从这里打开。',
+      buttons: ['好'],
+    })
+    return false
+  }
+  pendingOpenPath = { projectId: String(host.id), rel }
+  const opened = createFileBrowserWindow(host.id)
+  // 页面已经加载完（同项目复用）就直接推过去，冷启动交给 bootstrap 带走。
+  if (opened?.reused && fileBrowserWindow && !fileBrowserWindow.isDestroyed() && !fileBrowserWindow.webContents.isLoading()) {
+    pendingOpenPath = null
+    fileBrowserWindow.webContents.send('eab:file-browser-open-path', rel)
+  }
+  return true
+}
+
 let fileBrowserWindow = null
 
 function createFileBrowserWindow(rawProjectId) {
@@ -7184,12 +7312,15 @@ ipcMain.handle('eab:file-browser-bootstrap', async (event, payload) => {
   if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
   try {
     const listing = await fileBrowserApi(`/api/local-projects/${projectId}/files?path=&depth=1&limit=400`)
+    const queued = pendingOpenPath && pendingOpenPath.projectId === projectId ? pendingOpenPath.rel : ''
+    if (queued) pendingOpenPath = null
     return {
       ok: true,
       project: listing.project || {},
       entries: Array.isArray(listing.entries) ? listing.entries : [],
       truncated: Boolean(listing.truncated),
       total: Number(listing.total) || 0,
+      openPath: queued,
     }
   } catch (error) {
     return { ok: false, error: String(error?.message || '读不到项目目录') }
@@ -9741,6 +9872,17 @@ app.whenReady().then(async () => {
   const bundledDirs = installBundledToolsPath()
   if (bundledDirs.length > 0) console.log(`[eab-desktop] bundled tools on PATH: ${bundledDirs.join(';')}`)
   registerLocalPreviewProtocol()
+  // 挂「用 EAB 打开」右键项，注册项始终指向当前这份 exe。
+  void registerOpenWith()
+  // 冷启动带 --open-file：等桥和服务就绪再把文件窗口叫出来。
+  const initialShellFile = openFileArg(process.argv)
+  if (initialShellFile && !TERMINAL_PROBE) {
+    setTimeout(() => {
+      void openFileFromShell(initialShellFile).catch((error) => {
+        console.warn('[eab-desktop] open-with failed', error)
+      })
+    }, 1500)
+  }
   startLocalMediaServer().catch((error) => console.log(`[eab-desktop] local media server failed: ${error?.message || error}`))
   if (TERMINAL_PROBE) {
     const probeFile = path.join(here, '../../.eab-dev/terminal-probe-result.json')

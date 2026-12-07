@@ -1520,9 +1520,25 @@
     }
     renderTree()
     renderPreview()
+    // 「打开方式 → EAB」带进来的文件：冷启动从 bootstrap 拿，热启动从 IPC 推。
+    if (res.openPath) await openFromShell(res.openPath)
+  }
+
+  /** 系统用 EAB 打开某个文件时，落到标签页并把树展开到它。 */
+  async function openFromShell(relPath) {
+    const rel = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '')
+    if (!rel) return
+    try {
+      await revealInTree(rel)
+    } catch {
+      /* 树展开失败也照样把文件打开 */
+    }
+    await openFile(rel)
   }
 
   void boot(false)
+  // 同一项目重复「用 EAB 打开」时窗口不重建，靠这条推送换文件。
+  window.eabFiles.onOpenPath((rel) => { void openFromShell(rel) })
 })()
 </script>
 </body>
