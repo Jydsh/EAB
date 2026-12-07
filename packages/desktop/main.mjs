@@ -7278,6 +7278,26 @@ ipcMain.handle('eab:file-browser-save', async (event, payload) => {
   }
 })
 
+/** PDF：服务端一次渲染一页成 PNG，页面只拿图和页数，不碰原始字节。 */
+ipcMain.handle('eab:file-browser-pdf', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  const relPath = String(payload?.path || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  if (!relPath) return { ok: false, error: '缺少文件路径' }
+  try {
+    const query = new URLSearchParams({ path: relPath, page: String(Math.trunc(Number(payload?.page)) || 1) })
+    const data = await fileBrowserApi(`/api/local-projects/${projectId}/pdf?${query.toString()}`)
+    return { ok: true, ...data }
+  } catch (error) {
+    return {
+      ok: false,
+      code: String(error?.code || ''),
+      error: String(error?.message || '这个 PDF 打不开'),
+    }
+  }
+})
+
 /** Office 文档：结构走服务端解析，桌面端只负责转发项目号与相对路径。 */
 ipcMain.handle('eab:file-browser-office', async (event, payload) => {
   assertFileBrowserSender(event)

@@ -24,6 +24,7 @@ import {
   writeProjectText,
 } from '../project-files.js'
 import { buildOfficePreview, isOfficePreviewExt } from '../office-preview.js'
+import { renderPdfPage } from '../pdf-preview.js'
 import {
   cloudProjectPrefix,
   createCloudProject,
@@ -105,6 +106,8 @@ function recycleCloudProjectFiles(
 
 /** Office 内嵌预览的大小上限：再大就不是「看一眼」而是「打开文档」，交给默认应用。 */
 const OFFICE_PREVIEW_MAX_BYTES = 20 * 1024 * 1024
+/** PDF 按页出图的上限：每页都要解码整份文档，50 MB 已经是「别在这儿看」了。 */
+const PDF_PREVIEW_MAX_BYTES = 50 * 1024 * 1024
 
 function canReadProjectOnServer(
   deps: ServerDeps,
@@ -593,6 +596,49 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       size: file.size,
       updatedAt: file.updatedAt,
       preview,
+    })
+  })
+
+  /**
+   * PDF 单页渲染：服务端出 PNG，界面一次拿一页。
+   * 走同一套「读项目二进制」通道，因此绑设备的项目读的是那台电脑上的真实文件。
+   */
+  app.get<{
+    Params: { id: string }
+    Querystring: { path?: string; page?: string }
+  }>('/api/local-projects/:id/pdf', async (req) => {
+    const { actor, companyId, userId } = ownerOf(req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_READ)
+    const project = getLocalProject(deps.db, companyId, userId, req.params.id)
+    if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
+    const rawPath = String(req.query.path ?? '').trim()
+    if (!rawPath) throw new EabError(EC.VALIDATION, '缺少文件路径')
+    if (extname(rawPath).slice(1).toLowerCase() !== 'pdf') throw new EabError(EC.VALIDATION, '只有 PDF 可以按页渲染')
+    const file = await readProjectBinary(deps, project, companyId, userId, rawPath, {
+      preferLocalDisk: canReadProjectOnServer(deps, companyId, userId, project),
+    })
+    if (file.size > PDF_PREVIEW_MAX_BYTES) {
+      throw new EabError(EC.VALIDATION, `PDF 超过 ${PDF_PREVIEW_MAX_BYTES / 1024 / 1024} MB，请用默认应用打开`)
+    }
+    // 缓存键带上 mtime：外部改过文件就重建文档，不会拿旧页面糊弄人。
+    const key = `${project.id}:${file.path}:${Math.trunc(file.updatedAt)}`
+    let view
+    try {
+      view = await renderPdfPage(file.buffer, key, Number(req.query.page) || 1)
+    } catch (error) {
+      throw new EabError(EC.VALIDATION, (error as Error)?.message || '这个 PDF 打不开')
+    }
+    return ok({
+      project: {
+        id: project.id,
+        name: project.name,
+        rootPath: project.rootPath,
+      },
+      path: file.path,
+      name: file.name,
+      size: file.size,
+      updatedAt: file.updatedAt,
+      ...view,
     })
   })
 

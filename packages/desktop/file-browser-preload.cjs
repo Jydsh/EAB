@@ -23,4 +23,10 @@ contextBridge.exposeInMainWorld('eabFiles', {
     projectId: String(projectId || ''),
     path: String(relPath || ''),
   }),
+  // PDF 一次一页：服务端渲染成 PNG 回来。
+  pdf: (projectId, relPath, page) => call('eab:file-browser-pdf', {
+    projectId: String(projectId || ''),
+    path: String(relPath || ''),
+    page: Number(page) || 1,
+  }),
 })

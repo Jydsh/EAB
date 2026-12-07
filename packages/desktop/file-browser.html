@@ -223,6 +223,26 @@
   .office-slide .slide-title { font-size: 16px; font-weight: 600; margin: 0 0 8px 0; color: #1f262e; }
   .office-slide .slide-line { margin: 5px 0; font-size: 13px; color: #333a42; white-space: pre-wrap; }
   .office-slide.is-empty .slide-line { color: #9aa3ac; font-style: italic; }
+
+  /* ---------- PDF：一页一张图，翻页在顶部 ---------- */
+  .pdf-bar {
+    display: flex; align-items: center; gap: 8px; padding: 9px 24px;
+    background: var(--panel); border-bottom: 1px solid var(--line); font-size: 12.5px; color: #55606b;
+  }
+  .pdf-bar .btn { padding: 3px 10px; }
+  .pdf-bar .btn:disabled { opacity: .4; cursor: default; }
+  .pdf-page-input {
+    width: 54px; text-align: center; border: 1px solid var(--line); border-radius: 6px;
+    padding: 3px 4px; font-size: 12.5px; background: #fff; color: #333a42;
+  }
+  .pdf-page-input:focus { border-color: #b9d9d2; }
+  .pdf-hint { color: #9aa3ac; }
+  .pdf-stage { padding: 18px 24px 44px 24px; display: flex; justify-content: center; }
+  .pdf-stage img {
+    max-width: 100%; height: auto; border-radius: 6px; background: #fff;
+    box-shadow: 0 1px 8px rgba(20, 30, 40, .10);
+  }
+  .pdf-loading { padding: 40px 24px; color: #8a949e; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -269,6 +289,8 @@
   const MD_EXT = new Set(['md','markdown'])
   // Office 文档交给服务端拆结构（标题 / 段落 / 表格 / 单元格 / 幻灯片文字），界面只负责排版。
   const OFFICE_EXT = new Set(['docx','xlsx','pptx'])
+  // PDF 由服务端按页渲染成 PNG，界面只拿图。
+  const PDF_EXT = new Set(['pdf'])
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
   const extOf = (p) => {
@@ -394,10 +416,16 @@
     const name = relPath.split('/').pop() || relPath
     const absPath = absOf(relPath)
     const ext = extOf(relPath)
-    const tab = { path: relPath, name, absPath, ext, kind: '', text: '', lines: 0, size: 0, updatedAt: 0, dataUrl: '', error: '', office: null, sheetIndex: 0 }
+    const tab = { path: relPath, name, absPath, ext, kind: '', text: '', lines: 0, size: 0, updatedAt: 0, dataUrl: '', error: '', office: null, sheetIndex: 0, pdf: null, pdfLoading: false }
     state.tabs.push(tab)
     state.active = state.tabs.length - 1
     renderTabs(); renderTree(); renderPreview()
+    if (PDF_EXT.has(ext)) {
+      tab.kind = 'pdf'
+      tab.pdfLoading = true
+      void loadPdfPage(tab, 1)
+      return
+    }
     if (OFFICE_EXT.has(ext)) {
       const res = await window.eabFiles.office(projectId, relPath)
       if (!res || res.ok === false) {
@@ -575,6 +603,14 @@
       setStatus(officeStatus(tab))
       return
     }
+    if (tab.kind === 'pdf') {
+      box.innerHTML = head + pdfHtml(tab)
+      const pdf = tab.pdf
+      setStatus(pdf
+        ? `${tab.path} · PDF · 第 ${pdf.page} / ${pdf.pageCount} 页 · ${sizeOf(tab.size)}`
+        : `${tab.path} · PDF · 正在打开…`)
+      return
+    }
     // 冲突条与编辑框一起出：冲突没解决之前不给「保存」的错觉，只给重新加载 / 覆盖。
     const conflict = state.conflict.get(tab.path)
     const bar = conflict
@@ -597,6 +633,48 @@
     }
     box.innerHTML = head + codeHtml(tab.text)
     setStatus(`${tab.path} · ${tab.lines || 0} 行 · ${sizeOf(tab.size)}`)
+  }
+
+  // ---------- PDF ----------
+  /** 取第 N 页：翻页只换图，不重建标签；失败就整个标签转成错误态并说清原因。 */
+  async function loadPdfPage(tab, page) {
+    if (!tab) return
+    tab.pdfLoading = true
+    renderPreview()
+    const res = await window.eabFiles.pdf(projectId, tab.path, page)
+    tab.pdfLoading = false
+    if (!res || res.ok === false) {
+      tab.kind = 'error'
+      tab.error = res?.error || '这个 PDF 打不开'
+    } else {
+      tab.kind = 'pdf'
+      tab.pdf = {
+        page: Number(res.page) || 1,
+        pageCount: Number(res.pageCount) || 1,
+        width: Number(res.width) || 0,
+        height: Number(res.height) || 0,
+        image: String(res.image || ''),
+      }
+      tab.size = Number(res.size) || tab.size
+      tab.updatedAt = Number(res.updatedAt) || tab.updatedAt
+    }
+    if (state.tabs[state.active] === tab) renderPreview()
+  }
+
+  function pdfHtml(tab) {
+    const pdf = tab.pdf
+    const bar = pdf
+      ? `<div class="pdf-bar">` +
+        `<button class="btn ghost" data-act="pdf-prev"${pdf.page <= 1 ? ' disabled' : ''} aria-label="上一页">&#8249;</button>` +
+        `<span>第 <input class="pdf-page-input" id="pdf-page-input" type="number" min="1" max="${pdf.pageCount}" value="${pdf.page}" inputmode="numeric" aria-label="页码" /> / ${pdf.pageCount} 页</span>` +
+        `<button class="btn ghost" data-act="pdf-next"${pdf.page >= pdf.pageCount ? ' disabled' : ''} aria-label="下一页">&#8250;</button>` +
+        `${tab.pdfLoading ? '<span class="pdf-hint">正在渲染…</span>' : ''}` +
+        `</div>`
+      : ''
+    const body = pdf
+      ? `<div class="pdf-stage"><img src="${pdf.image}" width="${pdf.width}" height="${pdf.height}" alt="${esc(tab.name)} 第 ${pdf.page} 页" /></div>`
+      : `<div class="pdf-loading">${tab.pdfLoading ? '正在渲染第一页…' : 'PDF 还没加载'}</div>`
+    return bar + body
   }
 
   // ---------- Office 排版 ----------
@@ -844,6 +922,14 @@
       renderPreview()
       return
     }
+    if (act === 'pdf-prev' || act === 'pdf-next') {
+      const pdf = tab.pdf
+      if (!pdf || tab.pdfLoading) return
+      const next = pdf.page + (act === 'pdf-prev' ? -1 : 1)
+      if (next < 1 || next > pdf.pageCount) return
+      void loadPdfPage(tab, next)
+      return
+    }
     if (act === 'office-sheet') {
       tab.sheetIndex = Number(button.dataset.arg) || 0
       renderPreview()
@@ -876,6 +962,16 @@
       renderTabs()
     }
     el('status').textContent = `${tab.path} · 编辑中 · 未保存`
+  })
+
+  // 页码输入：回车或失焦后跳页，越界由服务端夹到首尾。
+  el('preview').addEventListener('change', (event) => {
+    if (event.target.id !== 'pdf-page-input') return
+    const tab = state.tabs[state.active]
+    if (!tab || !tab.pdf) return
+    const page = Math.min(Math.max(1, Math.trunc(Number(event.target.value)) || 1), tab.pdf.pageCount)
+    if (page === tab.pdf.page) { renderPreview(); return }
+    void loadPdfPage(tab, page)
   })
 
   el('preview').addEventListener('keydown', (event) => {
