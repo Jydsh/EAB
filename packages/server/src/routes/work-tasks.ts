@@ -33,6 +33,7 @@ import {
   requestWorkTaskPause,
   resumeWorkTaskPrompt,
 } from '../work-task-runtime.js'
+import { listWorkTaskChanges } from '../work-task-changes.js'
 
 const STATUS_FILTERS = new Set<WorkTaskStatus>([
   'draft',
@@ -297,7 +298,9 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
       eventsLimit: Number(query.events) || 60,
       runsLimit: Number(query.runs) || 20,
     })
-    return ok({ ...detail })
+    // 任务改过哪些文件跟详情一起回，右侧面板不必再发一次请求。
+    const changes = await listWorkTaskChanges(relationalStoreFor(deps.db), taskId, { status: 'all', limit: 100 })
+    return ok({ ...detail, changes })
   })
 
   app.get('/api/work-tasks/:id/events', async (req) => {

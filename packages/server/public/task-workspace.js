@@ -283,6 +283,55 @@
     </div>`
   }
 
+  const CHANGE_TOOL_LABEL = {
+    'project.write': '写入项目文件',
+    'project.edit': '修改项目文件',
+    'project.delete': '删除项目文件',
+    'fs.write': '写入本机文件',
+    'fs.writeBinary': '写入本机文件',
+    'fs.edit': '修改本机文件',
+    'fs.trash': '删除本机文件',
+    'fs.move': '移动本机文件',
+    'fs.rename': '重命名本机文件',
+    'fs.archive': '打包',
+    'fs.unpack': '解压',
+    'fs.batch': '批量整理',
+  }
+
+  function changeStatusText(change) {
+    const status = String(change.status || '')
+    if (status === 'undone') return '已撤回'
+    if (status === 'failed') return '撤回失败'
+    if (status === 'expired') return '快照已失效'
+    return ''
+  }
+
+  function changesHtml(detail) {
+    const changes = Array.isArray(detail?.changes) ? detail.changes : []
+    if (changes.length === 0) {
+      return '<div class="task-empty">这个任务还没有改过文件。写入、改名、删除都会记在这里，可以逐条撤回。</div>'
+    }
+    const rows = changes.slice().reverse()
+    return `<div class="task-change-list" aria-label="本任务改动">
+      ${rows.map((change) => {
+        const status = String(change.status || '')
+        const active = status === 'active'
+        const tool = CHANGE_TOOL_LABEL[change.toolId] || change.toolId || '改动'
+        const path = String(change.path || '')
+        const state = changeStatusText(change)
+        return `<div class="task-change is-${esc(status)}">
+          <span class="task-change-main">
+            <strong title="${esc(path)}">${esc(path || '未知路径')}</strong>
+            <span>${esc(tool)} · ${timeLabel(change.createdAt)}</span>
+          </span>
+          ${active
+            ? `<button class="task-change-undo" type="button" data-change-op="${esc(change.opId)}">撤回</button>`
+            : `<span class="task-change-state"${change.note ? ` title="${esc(change.note)}"` : ''}>${esc(state)}</span>`}
+        </div>`
+      }).join('')}
+    </div>`
+  }
+
   function formatSize(bytes) {
     const value = Number(bytes) || 0
     if (value < 1024) return `${value} B`
@@ -574,6 +623,7 @@
     if (!body) return
     if (state.tab === 'artifacts') body.innerHTML = artifactsHtml(state.detail)
     else if (state.tab === 'acceptance') body.innerHTML = acceptanceHtml(state.detail)
+    else if (state.tab === 'changes') body.innerHTML = changesHtml(state.detail)
     else body.innerHTML = eventsHtml()
   }
 
@@ -788,6 +838,36 @@
     })
   }
 
+  async function rollbackChange(opId, trigger) {
+    const task = state.detail?.task
+    if (!task || !opId) return
+    if (trigger) {
+      trigger.disabled = true
+      trigger.textContent = '撤回中'
+    }
+    try {
+      const result = await api('/api/tools/task.rollback/invoke', {
+        method: 'POST',
+        body: { args: { taskId: task.id, opId } },
+      })
+      const payload = result?.result ?? result ?? {}
+      if (Number(payload.failed) > 0) {
+        const reason = payload.items?.find?.((item) => item.status === 'failed')?.reason || '有文件没能还原'
+        notify(String(reason))
+      } else {
+        toast('已撤回这条改动')
+      }
+      await loadDetail(task.id, { quiet: true })
+      window.dispatchEvent(new CustomEvent('eab:task-updated', { detail: { taskId: task.id, sessionId: task.sessionId } }))
+    } catch (error) {
+      notify(error.message)
+      if (trigger) {
+        trigger.disabled = false
+        trigger.textContent = '撤回'
+      }
+    }
+  }
+
   function taskAction(action) {
     const task = state.detail?.task
     if (!task) return
@@ -916,6 +996,11 @@
     })
 
     q('#task-pane-body')?.addEventListener('click', (event) => {
+      const undo = event.target.closest('[data-change-op]')
+      if (undo && !undo.disabled) {
+        void rollbackChange(String(undo.dataset.changeOp || ''), undo)
+        return
+      }
       const artifact = event.target.closest('[data-artifact-id]')
       if (!artifact || artifact.disabled) return
       const fileId = artifact.dataset.fileId
