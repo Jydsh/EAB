@@ -191,9 +191,17 @@ function findOpen(xml: string, tag: string, from: number): number {
   return -1
 }
 
-/** 在指定起始位置找同名开闭标签的结束位置，支持嵌套。 */
+/** 判断 `index`（一个真实开标签的 `<` 位置）是否是自闭合 `<w:p/>`。 */
+function isSelfClosingAt(xml: string, index: number): boolean {
+  const gt = xml.indexOf('>', index)
+  if (gt < 0) return false
+  return xml.charAt(gt - 1) === '/'
+}
+
+/** 在指定起始位置找同名开闭标签的结束位置，支持嵌套；自闭合 `<w:p/>` 不算容器。 */
 function matchingClose(xml: string, start: number, tag: string): number {
   const close = `</${tag}>`
+  if (isSelfClosingAt(xml, start)) return xml.indexOf('>', start) + 1
   let depth = 0
   let pos = start
   while (pos < xml.length) {
@@ -201,6 +209,11 @@ function matchingClose(xml: string, start: number, tag: string): number {
     const nextClose = xml.indexOf(close, pos)
     if (nextClose < 0) return xml.length
     if (nextOpen >= 0 && nextOpen < nextClose) {
+      // `<w:p/>` 没有闭合标签，若按容器计数会把后面几个段落一起吞掉。
+      if (isSelfClosingAt(xml, nextOpen)) {
+        pos = xml.indexOf('>', nextOpen) + 1
+        continue
+      }
       depth += 1
       pos = nextOpen + tag.length + 1
       continue

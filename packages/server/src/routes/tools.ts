@@ -224,6 +224,7 @@ import {
   splitDocxTableMergedCells,
 } from '../office-content.js'
 import { checkOfficeDocument, isOfficeCheckExt } from '../office-check.js'
+import { describeOfficeTemplates, renderOfficeTemplate } from '../office-template.js'
 
 export interface ToolDef {
   id: string
@@ -1981,7 +1982,7 @@ export const TOOLS: readonly ToolDef[] = [
     id: 'office.create',
     name: '新建 docx / xlsx',
     description:
-      '从零生成一份 Office 文件并落到目标路径，不再靠手写 OOXML。docx 用 Markdown 写内容：# / ## / ### 是一二三级标题，普通行是段落，- 是无序列表，1. 是有序列表，| 表格 | 用第二行 |---| 分隔，**加粗** 生效，> 是引用。xlsx 用 sheets 传多张工作表（每张 name + rows 二维数组，首行当表头），也可以只在 content 里放 Markdown 表格自动识别。path 支持本机绝对路径（如 D:\\资料\\十月周报.docx）或当前本地项目内的相对路径；目标已存在时默认拒绝，要覆盖必须传 overwrite=true（覆盖会留撤回快照，可通过右栏撤回或 fs.undo 还原）。pptx 暂不支持新建；云空间新建请先落到本机或本地项目。',
+      '从零生成一份 Office 文件并落到目标路径，不再靠手写 OOXML。docx 用 Markdown 写内容：# / ## / ### 是一二三级标题，普通行是段落，- 是无序列表，1. 是有序列表，| 表格 | 用第二行 |---| 分隔，**加粗** 生效，> 是引用。xlsx 用 sheets 传多张工作表（每张 name + rows 二维数组，首行当表头），也可以只在 content 里放 Markdown 表格自动识别。也可以不写内容、直接传 template 用内置模板（' + describeOfficeTemplates() + '），模板自带页码，周报与工作汇报还带目录域，成品直接能过 office.check；docx 无论走模板还是 content 都默认带「第 N 页 / 共 M 页」页脚。path 支持本机绝对路径（如 D:\\资料\\十月周报.docx）或当前本地项目内的相对路径；目标已存在时默认拒绝，要覆盖必须传 overwrite=true（覆盖会留撤回快照，可通过右栏撤回或 fs.undo 还原）。pptx 暂不支持新建；云空间新建请先落到本机或本地项目。',
     scope: SC.AGENT_TOOL_INVOKE,
     dangerous: false,
     concurrency: 'write',
@@ -1993,6 +1994,14 @@ export const TOOLS: readonly ToolDef[] = [
         required: true,
       },
       content: { type: 'string', description: 'docx：Markdown 正文；xlsx：可放 Markdown 表格代替 sheets' },
+      template: {
+        type: 'string',
+        description: '用内置模板代替 content（模板自带页码，周报/工作汇报还带目录）：weekly 周报、minutes 会议纪要、report 工作汇报、ledger 隐患台账(xlsx)、checklist 任务清单(xlsx)。也可以写中文名「周报」「会议纪要」',
+      },
+      variables: {
+        type: 'object',
+        description: '模板变量：{ "title": "十月第二周周报", "author": "何工", "date": "2026-12-08", "place": "会议室", "host": "李工", "attendees": "张三、李四", "period": "12.01—12.07" }；没传的留空或取默认',
+      },
       title: { type: 'string', description: 'docx 文档属性里的标题；不传则留空' },
       sheets: {
         type: 'array',
@@ -2694,6 +2703,7 @@ const TOOL_SEARCH_ALIASES: Record<string, string> = {
   'workspace.read': '读文件 查看文件 打开文件 内容 read file',
   'office.read_outline': '读取文档结构 文档大纲 段落 表格 单元格 工作表 幻灯片 docx xlsx Excel pptx PowerPoint Office 文档结构 read outline document structure paragraph table sheet slide',
   'office.check': '文档体检 回读检查 质量检查 结构检查 生成后检查 打开是坏的 空白 页码 目录 越界 公式报错 重名工作表 check validate lint quality verify docx xlsx pptx',
+  'office.create': '新建文档 新建word 新建Excel 生成docx 生成xlsx 写周报 写会议纪要 写汇报 套模板 用模板 模板库 公文模板 台账模板 任务清单 从零生成 create new docx xlsx template weekly minutes report ledger checklist',
   'office.read_range': '读取文档范围 读全文 读段落全文 读表格 读单元格 读整行 读整列 文本区间 格式摘要 range read full text paragraph table cell row column runs font format docx',
   'office.find': '文档查找 在文档中找 定位文本 查找段落 查找单元格 查找幻灯片 xlsx pptx Excel PowerPoint find document search cell slide',
   'office.revisions': '读取修订 查看修订 修订记录 插入删除 作者 接受修订 拒绝修订 开启修订 关闭修订 track changes revision accept reject w:ins w:del docx',
@@ -6058,23 +6068,79 @@ export async function executeTool(
         })
       }
       const overwrite = args.overwrite === true
+      const templateId = typeof args.template === 'string' ? args.template.trim() : ''
+      let rendered: ReturnType<typeof renderOfficeTemplate> = null
+      if (templateId) {
+        const variables: Record<string, string> = {}
+        const rawVariables = args.variables
+        const parsedVariables = typeof rawVariables === 'string'
+          ? (() => {
+              try {
+                return JSON.parse(rawVariables) as unknown
+              } catch {
+                return null
+              }
+            })()
+          : rawVariables
+        if (parsedVariables && typeof parsedVariables === 'object' && !Array.isArray(parsedVariables)) {
+          for (const [key, value] of Object.entries(parsedVariables as Record<string, unknown>)) {
+            if (value === null || value === undefined) continue
+            variables[key] = String(value)
+          }
+        }
+        rendered = renderOfficeTemplate(templateId, variables)
+        if (!rendered) {
+          throw new EabError(EC.VALIDATION, `没有这个模板：${templateId}`, {
+            hint: `可用模板：${describeOfficeTemplates()}；中文名也能认，比如「周报」「会议纪要」「隐患台账」。`,
+          })
+        }
+        const wanted = ext === '.docx' ? 'docx' : 'xlsx'
+        if (rendered.kind !== wanted) {
+          throw new EabError(EC.VALIDATION, `模板「${templateId}」是 ${rendered.kind} 模板，和路径扩展名 ${ext} 不一致`, {
+            hint: rendered.kind === 'docx' ? '把 path 的扩展名改成 .docx' : '把 path 的扩展名改成 .xlsx',
+          })
+        }
+      }
       let buffer: Buffer
       let meta: Record<string, unknown>
       if (ext === '.docx') {
-        const content = typeof args.content === 'string' ? args.content : ''
-        if (!content.trim()) throw new EabError(EC.VALIDATION, '新建 docx 需要 content（Markdown 文本）')
-        buffer = buildDocxFromMarkdown(content, { title: String(args.title ?? '').trim() })
-        meta = { kind: 'docx', blocks: content.split('\n').filter((line) => line.trim()).length }
+        const content = rendered && rendered.kind === 'docx'
+          ? rendered.markdown
+          : typeof args.content === 'string' ? args.content : ''
+        if (!content.trim()) {
+          throw new EabError(EC.VALIDATION, '新建 docx 需要 content（Markdown 文本）或 template', {
+            hint: `也可以用模板：${describeOfficeTemplates()}。`,
+          })
+        }
+        const toc = rendered?.kind === 'docx' ? rendered.toc : false
+        buffer = buildDocxFromMarkdown(content, {
+          title: String(args.title ?? '').trim() || (rendered?.kind === 'docx' ? rendered.title : ''),
+          pageNumbers: true,
+          toc,
+        })
+        meta = {
+          kind: 'docx',
+          ...(rendered?.kind === 'docx' ? { template: templateId } : {}),
+          blocks: content.split('\n').filter((line) => line.trim()).length,
+          pageNumbers: true,
+          toc,
+        }
       } else {
-        const sheets = parseCreateSheets(args.sheets)
+        const sheets = rendered?.kind === 'xlsx'
+          ? rendered.sheets.map((sheet) => ({ name: sheet.name, rows: sheet.rows }))
+          : parseCreateSheets(args.sheets)
         const parsed = sheets.length > 0 ? sheets : tablesFromMarkdown(String(args.content ?? ''))
         if (!parsed || parsed.length === 0) {
-          throw new EabError(EC.VALIDATION, '新建 xlsx 需要 sheets 数组，或 content 里的 Markdown 表格', {
-            hint: 'sheets 形如 [{"name":"台账","rows":[["姓名","日期"],["何工","2026-10-01"]]}]。',
+          throw new EabError(EC.VALIDATION, '新建 xlsx 需要 sheets 数组、content 里的 Markdown 表格，或 template', {
+            hint: 'sheets 形如 [{"name":"台账","rows":[["姓名","日期"],["何工","2026-10-01"]]}]；模板可用 ledger / checklist。',
           })
         }
         buffer = buildXlsx(parsed, { headerRow: args.headerRow !== false })
-        meta = { kind: 'xlsx', sheets: parsed.map((sheet) => sheet.name) }
+        meta = {
+          kind: 'xlsx',
+          ...(rendered?.kind === 'xlsx' ? { template: templateId } : {}),
+          sheets: parsed.map((sheet) => sheet.name),
+        }
       }
       const operationId = `op_${ulid()}`
       let saved: { path: string; name: string; size: number; created?: boolean; overwritten?: boolean; updatedAt: number | string; undoId?: string }

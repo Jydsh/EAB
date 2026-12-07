@@ -140,7 +140,7 @@ M3 任务工作区与快照、M4 四视图结果区、M6 审批三档 + `EAB.md`
 
 ### P2
 
-M5 独立文件浏览器（已完成，含出包与安装版复验）、`fs.archive/unpack`（已完成 §5.6）、回读质检 G10（已完成，`office.check`，见 §5.9）；**P2 只剩「模板库」与「资料库检索联动」未开工**。
+M5 独立文件浏览器（已完成，含出包与安装版复验）、`fs.archive/unpack`（已完成 §5.6）、回读质检 G10（已完成，`office.check`，见 §5.9）、内置模板库（已完成，`office.create template`，见 §5.10）；**P2 只剩「资料库检索联动」未开工**。
 
 ## 4. 风险与取舍
 
@@ -327,3 +327,20 @@ Codex 靠 `AGENTS.md` 让规矩跟着仓库走，WorkBuddy 靠文件体检避免
 | 端到端 | 已完成 | 会话内模型调用成功并原样回出两条 code；裸 HTTP `POST /api/tools/office.check/invoke` 无对话上下文，绝对路径被 409 `EAB_CONFLICT` 拦、相对路径落云空间报「没找到」——这条限制是既有的，不是新缺陷 |
 
 边界：只读不自动修；PDF 与 `.doc/.xls/.ppt` 不认；warn ≠ 坏（无页码/无目录只在多页打印时有影响），broken 才等于「打开就是坏的」；字体缺失、配色、图片压字这类需要渲染才能发现的问题交给 OnlyOffice/PDF 预览，不进检查器。验收记录见 S1 记录 §5.120。
+
+### 5.10 内置模板库与 docx 页码/目录（2026-12-08）
+
+模板库不落文件、不做模板管理界面：模板是服务端的一组结构定义，`office.create` 传 `template` 就用，成品仍走既有的 Markdown / 二维表生成器。
+
+| 能力 | 状态 | 落地位置 |
+| --- | --- | --- |
+| 模板注册表 | 已完成 | `packages/server/src/office-template.ts`：`weekly` 周报、`minutes` 会议纪要、`report` 工作汇报、`ledger` 隐患台账(xlsx)、`checklist` 任务清单(xlsx)，含 `{{title}}` / `{{author}}` / `{{date}}` / `{{period}}` / `{{place}}` / `{{host}}` / `{{attendees}}` |
+| 模板匹配 | 已完成 | `findOfficeTemplate`：id、中文名、关键词与「帮我写个周报」这类模糊说法都能命中；`renderOfficeTemplate` 负责变量替换，未填变量留空不留占位符 |
+| 工具接入 | 已完成 | `office.create` 新增 `template` / `variables`；模板类型与扩展名不一致、模板 id 不存在都明确 `EAB_VALIDATION` 并给可用清单；关键词索引补「写周报 / 套模板 / 模板库」 |
+| docx 页码 | 已完成 | `docx-create.ts` `pageNumbers`：`word/footer1.xml`（PAGE + NUMPAGES）+ `sectPr` 的 `footerReference`；`office.create` 新建 docx 默认开启 |
+| docx 目录 | 已完成 | `docx-create.ts` `toc`：第一标题后插 TOC 域 + `word/settings.xml` 的 `updateFields`；周报与工作汇报默认开启 |
+| 与 G10 的关系 | 已闭环 | 新建文档不再默认缺页码/缺目录，`office.check` 对模板产物直接判 ok（facts 里 hasToc / hasPageField 均 true） |
+| bug 修复 | 已完成 | `office-content.ts` `matchingClose` 把 `<w:p/>`（表格后空段落）当容器，导致「表格后多段」被并成一段（真机预览发现「三、下周计划1.2.」）；新增 `isSelfClosingAt` 后恢复正确分段 |
+| 测试 | 已完成 | `packages/server/test/office-template.test.ts` 10 例；office 13 个测试集 121 例全绿；`tsc --noEmit` 干净 |
+
+边界：模板只解决「骨架 + 页码 + 目录」，内容仍要填；pptx 模板还没做（缺母版与版式）；模板不可由用户自定义（没有模板目录扫描）；`toc` 的目录条目要 Word/WPS 更新域后才出现，缓存行只写一句提示，不做假条目。

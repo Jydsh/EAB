@@ -16,6 +16,10 @@ export interface DocxBuildOptions {
   title?: string
   /** 正文字号（磅），默认 10.5（Word 中文正文常规值）。 */
   fontSize?: number
+  /** 页脚写「第 N 页 / 共 M 页」（PAGE / NUMPAGES 域）。默认 false。 */
+  pageNumbers?: boolean
+  /** 第一个标题后插目录域（TOC），正文另起一页。默认 false。 */
+  toc?: boolean
 }
 
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -107,10 +111,46 @@ function tableXml(rows: string[][]): string {
     `<w:tblGrid>${grid}</w:tblGrid>${body}</w:tbl>`
 }
 
+/** 目录域：Word / WPS 打开后按 F9（或右键「更新域」）才出条目，但在包里是真实存在的域。 */
+function tocFieldXml(): string {
+  const run = (inner: string): string => `<w:r>${inner}</w:r>`
+  const fieldChar = (type: 'begin' | 'separate' | 'end'): string =>
+    `<w:fldChar w:fldCharType="${type}"${type === 'begin' ? ' w:dirty="true"' : ''}/>`
+  return '<w:p><w:pPr><w:spacing w:after="120" w:line="300" w:lineRule="auto"/></w:pPr>' +
+    run(fieldChar('begin')) +
+    run('<w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u </w:instrText>') +
+    run(fieldChar('separate')) +
+    run('<w:t>（目录，右键「更新域」生成）</w:t>') +
+    run(fieldChar('end')) +
+    '</w:p>' +
+    '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+}
+
+/** 页脚：第 N 页 / 共 M 页。 */
+function footerXml(): string {
+  const run = (inner: string): string => `<w:r>${inner}</w:r>`
+  const field = (instr: string, cached: string): string =>
+    run('<w:fldChar w:fldCharType="begin"/>') +
+    run(`<w:instrText xml:space="preserve"> ${instr} </w:instrText>`) +
+    run('<w:fldChar w:fldCharType="separate"/>') +
+    run(`<w:t>${cached}</w:t>`) +
+    run('<w:fldChar w:fldCharType="end"/>')
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    `<w:ftr xmlns:w="${W_NS}" xmlns:r="${R_NS}">` +
+    '<w:p><w:pPr><w:pStyle w:val="Footer"/><w:jc w:val="center"/></w:pPr>' +
+    run('<w:t xml:space="preserve">第 </w:t>') +
+    field('PAGE', '1') +
+    run('<w:t xml:space="preserve"> 页 / 共 </w:t>') +
+    field('NUMPAGES', '1') +
+    run('<w:t xml:space="preserve"> 页</w:t>') +
+    '</w:p></w:ftr>'
+}
+
 /** Markdown → document.xml 的 body 部分（不含 sectPr）。 */
-function bodyXml(markdown: string): string {
+function bodyXml(markdown: string, options: { toc?: boolean } = {}): string {
   const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
   const out: string[] = []
+  let tocPlaced = false
   let index = 0
   while (index < lines.length) {
     const raw = lines[index]
@@ -140,6 +180,10 @@ function bodyXml(markdown: string): string {
       const level = Math.min(3, (trimmed.match(/^#+/) as RegExpMatchArray)[0].length)
       const text = trimmed.replace(/^#+\s+/, '')
       out.push(paragraphXml(text, { style: `Heading${level}` }))
+      if (options.toc && !tocPlaced) {
+        out.push(tocFieldXml())
+        tocPlaced = true
+      }
       index += 1
       continue
     }
@@ -196,6 +240,8 @@ function stylesXml(fontSizeHalfPoints: number): string {
     heading(1, 32, 240, 120) +
     heading(2, 28, 200, 100) +
     heading(3, 24, 160, 80) +
+    '<w:style w:type="paragraph" w:styleId="Footer"><w:name w:val="footer"/><w:basedOn w:val="Normal"/>' +
+    `<w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr><w:sz w:val="${Math.max(14, fontSizeHalfPoints - 3)}"/></w:rPr></w:style>` +
     '</w:styles>'
 }
 
@@ -212,6 +258,8 @@ export function buildDocxFromMarkdown(markdown: string, options: DocxBuildOption
     files[path] = encoder.encode(xml)
   }
 
+  const pageNumbers = options.pageNumbers === true
+  const toc = options.toc === true
   put('[Content_Types].xml',
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
@@ -219,6 +267,12 @@ export function buildDocxFromMarkdown(markdown: string, options: DocxBuildOption
     '<Default Extension="xml" ContentType="application/xml"/>' +
     '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
     '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>' +
+    (pageNumbers
+      ? '<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>'
+      : '') +
+    (toc
+      ? '<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>'
+      : '') +
     '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>' +
     '</Types>',
   )
@@ -233,6 +287,8 @@ export function buildDocxFromMarkdown(markdown: string, options: DocxBuildOption
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
     `<Relationship Id="rId1" Type="${R_NS}/styles" Target="styles.xml"/>` +
+    (pageNumbers ? `<Relationship Id="rId2" Type="${R_NS}/footer" Target="footer1.xml"/>` : '') +
+    (toc ? `<Relationship Id="rId3" Type="${R_NS}/settings" Target="settings.xml"/>` : '') +
     '</Relationships>',
   )
   put('docProps/core.xml',
@@ -245,11 +301,19 @@ export function buildDocxFromMarkdown(markdown: string, options: DocxBuildOption
     '</cp:coreProperties>',
   )
   put('word/styles.xml', stylesXml(halfPoints))
+  if (pageNumbers) put('word/footer1.xml', footerXml())
+  if (toc) {
+    put('word/settings.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      `<w:settings xmlns:w="${W_NS}"><w:updateFields w:val="true"/><w:defaultTabStop w:val="420"/></w:settings>`,
+    )
+  }
   put('word/document.xml',
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     `<w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:body>` +
-    bodyXml(markdown) +
+    bodyXml(markdown, { toc }) +
     '<w:sectPr>' +
+    (pageNumbers ? '<w:footerReference w:type="default" r:id="rId2"/>' : '') +
     '<w:pgSz w:w="11906" w:h="16838"/>' +
     '<w:pgMar w:top="1440" w:right="1418" w:bottom="1440" w:left="1418" w:header="851" w:footer="992" w:gutter="0"/>' +
     '</w:sectPr></w:body></w:document>',
