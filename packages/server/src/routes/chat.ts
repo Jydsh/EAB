@@ -11782,6 +11782,8 @@ export async function runAgentTurn(opts: {
               diff: changeDiff ?? null,
               beforeHash: String(changeRecord.beforeHash ?? ''),
               afterHash: String(changeRecord.afterHash ?? ''),
+              // 第一处改动在原文里的起始行，界面「在第 N 行查看原文」靠它定位。
+              line: Number(changeRecord.line) || 0,
             })
           } catch {
             // 台账写失败不影响工具结果本身，撤回入口仍可按单条 undoId 使用。

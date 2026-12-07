@@ -393,9 +393,14 @@
         const diffStat = changeDiffStat(change.diff)
         const diffHtml = changeDiffHtml(change.diff)
         const open = Boolean(diffHtml) && statusText === '' && state.openChange === change.opId
+        const line = Number(change.line) || 0
         const meta = [kindLabel || tool, sizeText, diffStat, timeLabel(change.createdAt)]
           .filter((part) => Boolean(part))
           .join(' · ')
+        // 行号只在展开后给一个入口：平时挤在副行里没必要，展开的人才是想看原文定位的人。
+        const locate = open && line > 0
+          ? `<button class="task-change-locate" type="button" data-change-locate="${esc(change.opId)}">在第 ${line} 行查看原文</button>`
+          : ''
         return `<div class="task-change is-${esc(status)}${diffHtml && active ? ' is-diffable' : ''}${open ? ' is-open' : ''}"
           ${diffHtml && active ? `data-change-toggle="${esc(change.opId)}" role="button" tabindex="0" aria-expanded="${open ? 'true' : 'false'}"` : ''}>
           <span class="task-change-main">
@@ -405,7 +410,7 @@
           ${active
             ? `<button class="task-change-undo" type="button" data-change-op="${esc(change.opId)}">撤回</button>`
             : `<span class="task-change-state"${change.note ? ` title="${esc(change.note)}"` : ''}>${esc(statusText)}</span>`}
-          ${open ? diffHtml : ''}
+          ${open ? `${diffHtml}${locate}` : ''}
         </div>`
       }).join('')}
     </div>`
@@ -483,14 +488,15 @@
     }
   }
 
-  function openTaskFile(path, scope) {
+  function openTaskFile(path, scope, line = 0) {
     if (!path) return
+    const at = Number(line) || 0
     if (scope === 'machine') {
-      window.dispatchEvent(new CustomEvent('eab:task-open-abs', { detail: { path } }))
+      window.dispatchEvent(new CustomEvent('eab:task-open-abs', { detail: { path, line: at } }))
       return
     }
     const projectId = String(state.detail?.task?.projectId || '')
-    window.dispatchEvent(new CustomEvent('eab:task-open-local', { detail: { relPath: path, projectId } }))
+    window.dispatchEvent(new CustomEvent('eab:task-open-local', { detail: { relPath: path, projectId, line: at } }))
   }
 
   function formatSize(bytes) {
@@ -1176,6 +1182,21 @@
       const undo = event.target.closest('[data-change-op]')
       if (undo && !undo.disabled) {
         void rollbackChange(String(undo.dataset.changeOp || ''), undo)
+        return
+      }
+      // 定位按钮在可展开的行内部，必须排在 toggle 之前判断，否则点它只会被当成展开/收起。
+      const locate = event.target.closest('[data-change-locate]')
+      if (locate && !locate.disabled) {
+        const opId = String(locate.dataset.changeLocate || '')
+        const change = (Array.isArray(state.detail?.changes) ? state.detail.changes : [])
+          .find((item) => String(item.opId || '') === opId)
+        if (change) {
+          openTaskFile(
+            String(change.path || ''),
+            String(change.origin || 'project') === 'machine' ? 'machine' : 'project',
+            Number(change.line) || 0,
+          )
+        }
         return
       }
       const toggle = event.target.closest('[data-change-toggle]')

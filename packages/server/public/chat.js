@@ -12010,9 +12010,10 @@ function localProjectPreviewUrl(projectId, relPath) {
   return localApiUrl(`/api/local-projects/${encodeURIComponent(projectId)}/preview/${segments.join('/')}`)
 }
 
-function openLocalProjectFile(relPath, projectId = '') {
+function openLocalProjectFile(relPath, projectId = '', options = {}) {
   const cleanPath = String(relPath || '').trim()
   if (!cleanPath) return
+  const atLine = Number(options?.line) || 0
   void (async () => {
     let project = (state.localProjects || []).find((item) => item.id === projectId)
       || (state.projectHomeProject?.id === projectId ? state.projectHomeProject : null)
@@ -12056,7 +12057,7 @@ function openLocalProjectFile(relPath, projectId = '') {
     // D17：桌面端项目内的非网页文件也走预览路由——文本/图片在右侧标签页排版看，Office 交系统应用。
     if (rootPath && typeof desktopBrowserHost?.previewFilePath === 'function') {
       try {
-        const page = await desktopBrowserHost.previewFilePath(absPath, state.sessionId || '')
+        const page = await desktopBrowserHost.previewFilePath(absPath, state.sessionId || '', atLine)
         if (page?.pageId) return
         if (page?.external) {
           banner(page.ok === false ? (page.error || '无法用默认应用打开') : `已用默认应用打开 ${fileName}`, page.ok === false ? 'bad' : 'ok')
@@ -12070,7 +12071,7 @@ function openLocalProjectFile(relPath, projectId = '') {
       void desktopBrowserHost.revealPath(absPath)
       return
     }
-    await showLocalFilePreview(cleanPath, project, absPath)
+    await showLocalFilePreview(cleanPath, project, absPath, atLine)
   })()
 }
 
@@ -12256,10 +12257,22 @@ async function showCloudProjectFilePreview(artifact, project, relPath, absPath) 
   }
 }
 
-async function showLocalFilePreview(relPath, project, absPath) {
+/** 定位到带行号预览里的第 N 行：滚过去并亮一下，2.6 秒后自己消退。 */
+function locateArtifactLine(scope, line) {
+  const at = Number(line) || 0
+  if (!scope || at <= 0) return
+  const row = scope.querySelectorAll('.artifact-code-line')[at - 1]
+  if (!row) return
+  row.classList.add('is-located')
+  row.scrollIntoView({ block: 'center' })
+  window.setTimeout(() => row.classList.remove('is-located'), 2600)
+}
+
+async function showLocalFilePreview(relPath, project, absPath, line = 0) {
   const modal = $('#local-file-modal')
   if (!modal) return
   const seq = ++localFilePreviewSeq
+  const atLine = Number(line) || 0
   const name = String(relPath).split(/[\\/]/).pop() || relPath
   const nameEl = $('#local-file-name')
   const metaEl = $('#local-file-meta')
@@ -12295,9 +12308,16 @@ async function showLocalFilePreview(relPath, project, absPath) {
       limit: 2000,
     }), { signal: controller.signal })
     if (seq !== localFilePreviewSeq) return
-    if (body) body.innerHTML = artifactPreviewHtml(data?.text || '', name, '')
+    // 定位时换成带行号的源码视图：Markdown 排版后行号对不上，只有源码行能精确指到第 N 行。
+    if (body) {
+      body.innerHTML = atLine > 0
+        ? artifactCodePreviewHtml(data?.text || '', artifactKindLabel(kind, name))
+        : artifactPreviewHtml(data?.text || '', name, '')
+      if (atLine > 0) locateArtifactLine(body, atLine)
+    }
     if (status) {
-      status.textContent = `${artifactKindLabel(kind, name)} · ${Number(data?.totalLines) || 0} 行 · ${fmtSize(data?.size || 0)}${data?.truncated ? ' · 仅显示前 2000 行' : ''}`
+      const located = atLine > 0 ? ` · 已定位到第 ${atLine} 行` : ''
+      status.textContent = `${artifactKindLabel(kind, name)} · ${Number(data?.totalLines) || 0} 行 · ${fmtSize(data?.size || 0)}${data?.truncated ? ' · 仅显示前 2000 行' : ''}${located}`
     }
   } catch (err) {
     if (seq !== localFilePreviewSeq) return
@@ -44474,7 +44494,7 @@ window.addEventListener('eab:task-open-artifact', (event) => {
 
 window.addEventListener('eab:task-open-local', (event) => {
   const relPath = String(event.detail?.relPath || '')
-  if (relPath) openLocalProjectFile(relPath, String(event.detail?.projectId || ''))
+  if (relPath) openLocalProjectFile(relPath, String(event.detail?.projectId || ''), { line: Number(event.detail?.line) || 0 })
 })
 
 // 任务「文件」页签里本机绝对路径：桌面端按扩展名分流（网页/文本/图片/系统应用），
@@ -44482,8 +44502,9 @@ window.addEventListener('eab:task-open-local', (event) => {
 window.addEventListener('eab:task-open-abs', (event) => {
   const target = String(event.detail?.path || '').trim()
   if (!target) return
+  const atLine = Number(event.detail?.line) || 0
   if (typeof desktopBrowserHost?.previewFilePath === 'function') {
-    Promise.resolve(desktopBrowserHost.previewFilePath(target, state.sessionId || ''))
+    Promise.resolve(desktopBrowserHost.previewFilePath(target, state.sessionId || '', atLine))
       .then((page) => {
         if (!page) return
         if (page.external) {

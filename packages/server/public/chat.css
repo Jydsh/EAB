@@ -30418,6 +30418,30 @@ html::-webkit-scrollbar-corner {
   font-family: inherit;
 }
 
+/* 展开后才有的一行入口：跳到预览里的那一行。 */
+.task-change-locate {
+  flex: 0 0 100%;
+  margin: 2px 0 0 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #0b7f6c;
+  font-size: 10.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-change-locate:hover {
+  text-decoration: underline;
+}
+
+.task-change-locate:focus-visible {
+  outline: 2px solid rgba(11, 127, 108, .45);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
 /* 本任务碰过的文件：左侧一枚读/写/删标记，右侧「打开」。 */
 .task-file-list {
   display: flex;
@@ -35602,6 +35626,7 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
   min-height: 21px;
 }
 .artifact-code-line:hover { background: #f4f7f7; }
+.artifact-code-line.is-located { background: #eaf5f2; box-shadow: inset 2px 0 0 #0b7f6c; }
 .artifact-code-no {
   padding-right: 10px;
   border-right: 1px solid #f0f2f4;

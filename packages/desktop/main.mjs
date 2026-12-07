@@ -7,6 +7,7 @@ import { finished } from 'node:stream/promises'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import dns from 'node:dns'
 import http from 'node:http'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DesktopLocalProjects } from './local-files.mjs'
@@ -3677,8 +3678,23 @@ function stopTerminalHost() {
 async function desktopCookieHeader() {
   if (!chatUrl) return ''
   try {
-    const cookies = await webSession().cookies.get({ url: new URL(chatUrl).origin })
-    return cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ')
+    // 同一台服务器既可能是 http（IP:端口直连）也可能是 https（nginx + mkcert）。
+    // 会话 Cookie 多半带 Secure，只在 http origin 下查会漏，所以两种 scheme 都查一遍。
+    const origin = new URL(chatUrl).origin
+    const secure = new URL(chatUrl)
+    secure.protocol = 'https:'
+    const origins = origin.startsWith('https:') ? [origin] : [origin, secure.origin]
+    const seen = new Set()
+    const parts = []
+    for (const url of origins) {
+      const cookies = await webSession().cookies.get({ url })
+      for (const cookie of cookies) {
+        if (seen.has(cookie.name)) continue
+        seen.add(cookie.name)
+        parts.push(`${cookie.name}=${cookie.value}`)
+      }
+    }
+    return parts.join('; ')
   } catch {
     return ''
   }
@@ -4189,6 +4205,95 @@ function webSession() {
   return sharedBrowserSession
 }
 
+/**
+ * 服务端请求改走 Chromium 网络栈（webSession().fetch）。
+ *
+ * 起因：内网域名 `jy.eab` 只有 A 记录（→192.168.1.4），AAAA 查询返回 NXDOMAIN。
+ * Windows 的 getaddrinfo 遇到 AAAA NXDOMAIN 会把整个名字判成不存在，于是 Node 的
+ * dns.lookup / fetch 直接 ENOTFOUND（日志里全是 `fetch failed`）：桥心跳、能力租约、
+ * 更新检查全挂，租约拿不到就变成「桌面端尚未登记，无法获取能力租约」，管理后台窗口自然打不开。
+ * Chromium 的解析器能正常回落到 A 记录，所以窗口里的页面是好的、主进程的请求是坏的。
+ *
+ * 第二个坑是证书：部署用 mkcert 签发，Chromium 侧由 configureCertificateTrust 按指纹放行；
+ * Node 只认自带 CA，同一个 https 地址必然 UNABLE_TO_VERIFY_LEAF_SIGNATURE。
+ *
+ * 因此：只要目标与当前 EAB 服务器同源，就交给窗口同一个会话去发——Cookie、按指纹信任的
+ * 证书、桌面端请求头、Chromium 的 DNS 全都直接复用；其它地址（模型下载等）仍走原生 fetch。
+ */
+function installServerFetchBridge() {
+  if (globalThis.__eabServerFetchBridge) return
+  const rawFetch = globalThis.fetch
+  if (typeof rawFetch !== 'function') return
+  globalThis.fetch = (input, init) => {
+    let target = ''
+    try {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : String(input?.url || '')
+      const base = serverBaseUrl()
+      if (raw && base) {
+        const baseUrl = new URL(base)
+        const resolved = new URL(raw, base)
+        if (resolved.origin === baseUrl.origin) {
+          target = resolved.href
+          // 部署里 nginx 在 80 上 301 到 443，而 301 会把 POST 降级成 GET，租约这类写请求会静默失效。
+          // 既然该主机已经在 trustedHttpsHosts 里按指纹放行，就直接走 https，跳过这次重定向。
+          const trusted = Boolean(trustedHttpsHosts?.[baseUrl.hostname]?.fingerprint)
+          const defaultPort = !baseUrl.port || baseUrl.port === '80'
+          if (baseUrl.protocol === 'http:' && trusted && defaultPort) {
+            target = `https://${baseUrl.host}${resolved.pathname}${resolved.search}`
+          }
+        }
+      }
+    } catch {
+      // 非标准 URL 原样交给原生 fetch。
+    }
+    if (!target) return rawFetch(input, init)
+    // 走会话就由 Chromium 自己带 Cookie（连 httpOnly 一起带得更全），手工拼的 Cookie 头要去掉，
+    // 否则可能被网络栈当成非法头拒绝。
+    let nextInit = init
+    if (init && init.headers && (typeof init.headers === 'object') && !Array.isArray(init.headers)) {
+      const headers = { ...init.headers }
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'cookie') delete headers[key]
+      }
+      nextInit = { ...init, headers }
+    }
+    return webSession().fetch(target, nextInit)
+  }
+  globalThis.__eabServerFetchBridge = true
+}
+
+/**
+ * Node 侧的兜底 DNS：AF_UNSPEC 查不到时用 IPv4 再查一次。
+ * 典型就是「A 有记录、AAAA 返回 NXDOMAIN」的内网域名；显式要 IPv6 的调用不受影响。
+ */
+function installIpv4DnsFallback() {
+  if (dns.lookup.__eabIpv4Fallback) return
+  const raw = dns.lookup
+  const patched = (hostname, options, callback) => {
+    let opts = options
+    let cb = callback
+    if (typeof opts === 'function') {
+      cb = opts
+      opts = {}
+    }
+    const wanted = Number(opts?.family) || 0
+    return raw.call(dns, hostname, opts, (error, ...rest) => {
+      const code = String(error?.code || '')
+      if (!error || wanted === 6 || !/^(ENOTFOUND|ENODATA|EAI_AGAIN|EAI_NODATA)$/.test(code)) {
+        return cb(error, ...rest)
+      }
+      return raw.call(dns, hostname, { ...opts, family: 4 }, cb)
+    })
+  }
+  patched.__eabIpv4Fallback = true
+  dns.lookup = patched
+  try {
+    dns.setDefaultResultOrder('ipv4first')
+  } catch {
+    // 老 Node 没有这个 API，忽略。
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* D3：Agent 浏览器隔离                                                        */
 /* 用户标签沿用 persist:eab-web-<profile>（SSO 不变）；Agent 标签另起一套        */
@@ -4306,10 +4411,12 @@ function issueLocalPreviewTicket(absPath) {
   return ticket
 }
 
-function localPreviewTicketUrl(absPath) {
+function localPreviewTicketUrl(absPath, line = 0) {
   const ticket = issueLocalPreviewTicket(absPath)
   const page = path.join(here, 'local-preview.html')
-  return `${pathToFileURL(page).href}?t=${encodeURIComponent(ticket)}`
+  const at = Number(line) || 0
+  const anchor = at > 0 ? `&line=${encodeURIComponent(String(at))}` : ''
+  return `${pathToFileURL(page).href}?t=${encodeURIComponent(ticket)}${anchor}`
 }
 
 /** 文本/图片预览只认本机自带的 local-preview.html，且必须带有效 ticket。 */
@@ -4583,6 +4690,25 @@ function setActiveBrowserPage(pageId) {
   if (target && !browserViews.has(target)) return
   activeBrowserPageId = target
   persistBrowserTabsSoon()
+}
+
+/** 同一个本机文件已经开着预览时，复用那个标签并让它滚到目标行，不再叠新标签。 */
+function reuseLocalPreviewTab(absPath, line) {
+  const key = String(absPath || '').toLowerCase()
+  if (!key) return null
+  const entry = [...browserViews.values()].find(
+    (item) => item.previewAbsPath && String(item.previewAbsPath).toLowerCase() === key,
+  )
+  if (!entry || entry.view.webContents.isDestroyed()) return null
+  setActiveBrowserPage(entry.pageId)
+  sendBrowserEvent('eab:browser-activate', { pageId: entry.pageId, tabs: browserTabsPayload().tabs })
+  const at = Number(line) || 0
+  if (at > 0) {
+    entry.view.webContents
+      .executeJavaScript(`window.__eabGotoLine && window.__eabGotoLine(${at})`)
+      .catch(() => undefined)
+  }
+  return { pageId: entry.pageId, url: entry.view.webContents.getURL(), reused: true }
 }
 
 function resetBrowserTabsForOwner(ownerUserId) {
@@ -4931,6 +5057,8 @@ async function openNativePage(rawUrl, options = {}) {
     visible: false,
     favicon: '',
     sessionId: String(options.sessionId || activeChatSessionId || ''),
+    // 本地文件预览标签记住它预览的是哪个绝对路径，重复点同一文件时用来复用标签。
+    previewAbsPath: String(options.previewAbsPath || ''),
   }
   browserViews.set(pageId, entry)
   wireBrowserView(pageId, view)
@@ -6927,15 +7055,20 @@ ipcMain.handle('eab:preview-local-file', async (event, payload) => {
   }
   const absPath = String(payload?.absPath || '').trim()
   const sessionId = String(payload?.sessionId || activeChatSessionId || '')
+  const line = Number(payload?.line) || 0
   const target = assertLocalPreviewPath(absPath)
   if (target.kind === 'page') {
     return openNativePage(target.absPath, { allowLocalFile: true, broadcast: true, sessionId })
   }
   if (target.kind === 'text' || target.kind === 'image') {
-    return openNativePage(localPreviewTicketUrl(target.absPath), {
+    // 同一个文件已经在预览就别再开一个标签：激活它并让它自己滚到目标行。
+    const reused = reuseLocalPreviewTab(target.absPath, line)
+    if (reused) return reused
+    return openNativePage(localPreviewTicketUrl(target.absPath, line), {
       allowPreviewPage: true,
       broadcast: true,
       sessionId,
+      previewAbsPath: target.absPath,
       preload: path.join(here, 'local-preview-preload.cjs'),
     })
   }
@@ -9214,6 +9347,10 @@ app.whenReady().then(async () => {
   // 老配置迁移必须在建窗口前完成：分区名与窗口态都按当前 Profile 计算。
   const migratedProfiles = migrateProfilesIfNeeded()
   console.log(`[eab-desktop] profiles ready migrated=${migratedProfiles} active=${activeProfileId()}`)
+  // 内网域名 + 自签证书的部署：主进程请求必须跟着窗口走 Chromium 网络栈，否则一次 ENOTFOUND
+  // 就能把桥心跳、能力租约、更新检查全拖垮（详细原因见函数注释）。
+  installIpv4DnsFallback()
+  installServerFetchBridge()
   // 上次退出时如果接管还停在「始终允许」，这次一起启动就把屏幕保持唤醒接回来。
   syncComputerAwake(computerControlConfig().mode === 'always')
   // 内置工具先进 PATH：终端宿主与各类子进程都继承 process.env，之后一律可直接调 ffmpeg。

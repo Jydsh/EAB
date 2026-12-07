@@ -158,10 +158,12 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       sessionId: String(sessionId || ''),
     }),
   // 本机任意位置的网页文件（fs.search 找到的那种）直接开一个标签页预览。
-  previewFilePath: (absPath, sessionId) =>
+  // line>0 表示「打开后定位到第 N 行」，由预览页自己滚动高亮。
+  previewFilePath: (absPath, sessionId, line) =>
     ipcRenderer.invoke('eab:preview-local-file', {
       absPath: String(absPath || ''),
       sessionId: String(sessionId || ''),
+      line: Number(line) || 0,
     }),
   // 文件卡上的内容摘要：只读前面一小段，用来在卡片里显示预览片段/缩略图。
   filePeek: (absPath) => ipcRenderer.invoke('eab:file-peek', { absPath: String(absPath || '') }),

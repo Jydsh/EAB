@@ -5247,6 +5247,8 @@ export async function executeTool(
         changes: edited.changes,
         matchedEdits: edited.matchedEdits,
         edited: true,
+        // 第一处改动的起始行：界面「在第 N 行查看原文」用它定位；算不出就是 0。
+        line: edited.regions?.find((region) => Number(region.line) > 0)?.line ?? 0,
         diff: edited.diff,
         ...projectUndoFields(project, edited.undoId ?? opId),
       }

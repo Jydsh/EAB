@@ -79,6 +79,8 @@ export interface WorkTaskChange {
   readonly diff: WorkTaskChangeDiff | null
   readonly beforeHash: string
   readonly afterHash: string
+  /** 第一处改动在原文里的起始行（1 基）；拿不到就是 0，界面据此显示「第 N 行」。 */
+  readonly line: number
 }
 
 export interface RecordWorkTaskChangeInput {
@@ -96,6 +98,7 @@ export interface RecordWorkTaskChangeInput {
   diff?: unknown
   beforeHash?: string
   afterHash?: string
+  line?: number
   now?: number
 }
 
@@ -119,6 +122,7 @@ interface ChangeRow {
   diff_json?: string | null
   before_hash?: string | null
   after_hash?: string | null
+  line?: number | null
 }
 
 function parseDiff(row: ChangeRow): WorkTaskChangeDiff | null {
@@ -152,6 +156,7 @@ function toChange(row: ChangeRow): WorkTaskChange {
     diff: parseDiff(row),
     beforeHash: String(row.before_hash ?? ''),
     afterHash: String(row.after_hash ?? ''),
+    line: Number(row.line ?? 0) || 0,
   }
 }
 
@@ -166,8 +171,8 @@ export async function recordWorkTaskChange(
   await store.execute(
     `INSERT INTO work_task_changes
        (id, task_id, run_id, session_id, device_id, tool_id, op_id, origin, kind, path, summary, status, created_at,
-        size_after, diff_json, before_hash, after_hash)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+        size_after, diff_json, before_hash, after_hash, line)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
      ON CONFLICT (task_id, op_id) DO NOTHING`,
     [
       id,
@@ -186,6 +191,7 @@ export async function recordWorkTaskChange(
       diff ? JSON.stringify(diff) : '',
       String(input.beforeHash ?? ''),
       String(input.afterHash ?? ''),
+      Number(input.line ?? 0) || 0,
     ],
   )
   const existing = await getWorkTaskChangeByOp(store, input.taskId, input.opId)

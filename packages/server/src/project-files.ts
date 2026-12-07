@@ -216,10 +216,20 @@ export async function editProjectText(
   matchedEdits: number
   edited: true
   diff: WorkspaceEditDiff
+  /** 每处改动的起始行（1 基）；桌面端算得出就带上，算不出为空。 */
+  regions?: Array<{ index: number; line: number }>
   undoId?: string
 }> {
   if (project.deviceId) {
-    const data = await bridge(deps).call<{ path: string; size: number; changes: number; matchedEdits: number; edited: true; undoId?: string }>(
+    const data = await bridge(deps).call<{
+      path: string
+      size: number
+      changes: number
+      matchedEdits: number
+      edited: true
+      regions?: Array<{ index: number; line: number }>
+      undoId?: string
+    }>(
       companyId,
       userId,
       assertBridgeProject(project, companyId, userId),
@@ -244,6 +254,11 @@ export async function editProjectText(
   if (Buffer.byteLength(source, 'utf8') > 5 * 1024 * 1024) {
     throw new EabError(EC.VALIDATION, '文件超过 5 MB，暂不支持局部编辑')
   }
+  // 服务端自己写盘时同样算一遍起始行，口径与桌面端一致：替换前的偏移换行数 + 1。
+  const regions = edits.map((edit, index) => {
+    const at = source.indexOf(String(edit.find ?? ''))
+    return { index, line: at < 0 ? 0 : source.slice(0, at).split('\n').length }
+  })
   const applied = applyWorkspaceTextEdits(source, edits)
   writeFileSync(target, applied.text, 'utf8')
   return {
@@ -251,6 +266,7 @@ export async function editProjectText(
     size: Buffer.byteLength(applied.text, 'utf8'),
     ...applied,
     edited: true,
+    regions,
     diff: buildWorkspaceEditDiff(edits),
   }
 }

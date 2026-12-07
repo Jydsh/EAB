@@ -553,6 +553,10 @@ export function editText(rootRealPath, rawPath, edits, options = {}) {
   if (info.size > MAX_WRITE_BYTES) fail('validation', '文件超过 5 MB，暂不支持局部编辑')
   let text = readFileSync(target, 'utf8')
   let changes = 0
+  // 每处改动在原文里的起始行：界面「在第 N 行查看原文」要靠它定位，
+  // 只有真正算过位置才回，算不出就留 0，不猜。
+  const regions = []
+  const lineAt = (offset) => String(text.slice(0, Math.max(0, offset))).split('\n').length
   for (const [index, raw] of edits.entries()) {
     const find = String(raw?.find ?? '')
     const replace = String(raw?.replace ?? '')
@@ -569,12 +573,15 @@ export function editText(rootRealPath, rawPath, edits, options = {}) {
         from = at + find.length
       }
       if (at < 0) fail('validation', `第 ${occurrence} 个匹配不存在`)
+      regions.push({ index, line: lineAt(at) })
       text = `${text.slice(0, at)}${replace}${text.slice(at + find.length)}`
       changes += 1
       continue
     }
     let at = text.indexOf(find)
     if (at < 0) fail('validation', '没有找到要替换的原文', 'find 必须与文件内容完全一致')
+    // 全量替换会随着写回不断位移，只记第一次命中的行——那才是用户要看的「改动在哪」。
+    regions.push({ index, line: lineAt(at) })
     let count = 0
     while (at >= 0) {
       text = `${text.slice(0, at)}${replace}${text.slice(at + find.length)}`
@@ -592,6 +599,7 @@ export function editText(rootRealPath, rawPath, edits, options = {}) {
     changes,
     matchedEdits: edits.length,
     edited: true,
+    regions,
     ...undoPayload(changeSet),
   }
 }

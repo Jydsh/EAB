@@ -60,6 +60,26 @@
   .state { color: var(--muted); font-size: 13.5px; padding: 24px 0; }
   .state.is-bad { color: #b3261e; }
   .empty-line { height: 10px; }
+  /* 带行号的源码视图：定位到改动行时用它，行号与磁盘上的行一一对应。 */
+  .src-view {
+    border: 1px solid var(--line); border-radius: 10px; background: #fff;
+    padding: 10px 0 18px; overflow: auto;
+  }
+  .src-line {
+    display: grid; grid-template-columns: 52px minmax(0, 1fr);
+    min-height: 21px; align-items: start;
+  }
+  .src-line:hover { background: #f7f9f9; }
+  .src-no {
+    padding-right: 12px; text-align: right; color: #bcc4c9;
+    font: 11px/21px "Cascadia Mono", Consolas, monospace;
+    user-select: none;
+  }
+  .src-text {
+    padding-right: 16px; white-space: pre-wrap; word-break: break-word;
+    font: 13px/21px "Cascadia Mono", Consolas, "Courier New", monospace; color: #2c3540;
+  }
+  .src-line.is-located { background: #eaf5f2; box-shadow: inset 2px 0 0 var(--brand); }
 </style>
 </head>
 <body>
@@ -172,9 +192,11 @@
     return out.join('\n')
   }
 
-  function renderText(info) {
+  function renderText(info, atLine = 0) {
     const ext = String(info.ext || '').toLowerCase()
     const isMarkdown = ['md', 'markdown', 'mdx'].includes(ext)
+    // 要定位到某一行时一律走带行号的源码视图：排版后的 Markdown 行号已经对不上原文。
+    if (atLine > 0) return renderSourceLines(info.text)
     let bodyHtml = ''
     if (isMarkdown) {
       bodyHtml = renderMarkdown(info.text)
@@ -187,6 +209,32 @@
     }
     return bodyHtml
   }
+
+  function renderSourceLines(text) {
+    const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n')
+    const rows = lines.map((line, index) =>
+      `<div class="src-line" data-line="${index + 1}"><span class="src-no">${index + 1}</span><span class="src-text">${escapeHtml(line) || '&nbsp;'}</span></div>`,
+    ).join('')
+    return `<div class="src-view" role="region" aria-label="文件源码">${rows}</div>`
+  }
+
+  // 定位：滚到第 N 行并亮一下。同一文件重复点「在第 N 行查看原文」时由主进程直接调它。
+  let loaded = null
+  function gotoLine(rawLine) {
+    const at = Number(rawLine) || 0
+    if (!loaded || at <= 0) return false
+    if (!root.querySelector('.src-line')) {
+      root.innerHTML = header(loaded) + renderSourceLines(loaded.text || '')
+    }
+    const row = root.querySelector(`.src-line[data-line="${at}"]`)
+    if (!row) return false
+    root.querySelectorAll('.src-line.is-located').forEach((el) => el.classList.remove('is-located'))
+    row.classList.add('is-located')
+    row.scrollIntoView({ block: 'center' })
+    window.setTimeout(() => row.classList.remove('is-located'), 2600)
+    return true
+  }
+  window.__eabGotoLine = gotoLine
 
   function renderImage(info) {
     return `<div class="img-wrap"><img class="doc-img" src="${info.dataUrl}" alt="${escapeHtml(info.name)}" /></div>`
@@ -203,8 +251,11 @@
     if (!ticket) { root.innerHTML = '<div class="state is-bad">缺少预览凭据，请重新点击文件</div>'; return }
     try {
       const info = await window.eabLocalPreview.read(ticket)
+      loaded = info
+      const atLine = Number(params.get('line')) || 0
       document.title = info.name || '文件预览'
-      root.innerHTML = header(info) + (info.kind === 'image' ? renderImage(info) : renderText(info))
+      root.innerHTML = header(info) + (info.kind === 'image' ? renderImage(info) : renderText(info, atLine))
+      if (atLine > 0) gotoLine(atLine)
     } catch (err) {
       root.innerHTML = `<div class="state is-bad">${escapeHtml(err?.message || '读取失败')}</div>`
     }

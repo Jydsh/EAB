@@ -73,6 +73,7 @@ describe('改动台账的变更视图字段', () => {
       },
       beforeHash: 'sha-before',
       afterHash: 'sha-after',
+      line: 12,
     })
 
     const changes = await listWorkTaskChanges(ctx.store, task.id, { status: 'all' })
@@ -86,6 +87,7 @@ describe('改动台账的变更视图字段', () => {
     expect(change.diff?.removed).toBe(1)
     expect(change.diff?.lines.map((line) => line.type)).toEqual(['del', 'add'])
     expect(change.diff?.truncated).toBe(false)
+    expect(change.line).toBe(12)
   })
 
   it('没有 diff 的整段写入不会被编造出差异', async () => {
@@ -109,6 +111,8 @@ describe('改动台账的变更视图字段', () => {
     expect(changes[0]!.diff).toBeNull()
     expect(changes[0]!.kind).toBe('create')
     expect(changes[0]!.sizeAfter).toBe(12)
+    // 没给行就是 0，界面据此不显示「第 N 行」入口，不编造位置。
+    expect(changes[0]!.line).toBe(0)
   })
 
   it('同一个 opId 重复登记不覆盖首次记录', async () => {
