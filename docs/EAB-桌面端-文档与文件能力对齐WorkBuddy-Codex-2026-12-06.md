@@ -112,7 +112,7 @@ type OfficeSource =
 
 ### M5 独立文件浏览器（解决 G7，最大 UI 工程）
 
-- 进度（2026-12-07）：M5a 已落地——独立窗口 + 左侧文件树 + 中间预览（Markdown 排版/源码切换、代码行号、图片）+ 顶部多标签 + 入口按钮，见 S1 验收记录 §5.109。M5b 七步已落地：编辑保存与冲突（§5.110）、docx/xlsx/pptx 内嵌预览（§5.111）、PDF 按页预览（§5.112）、拖入拖出（§5.113）、关窗拦截（§5.114）、另存为（§5.115）、右侧 AI 对话栏（§5.116）。系统「打开方式 → EAB」注册（§5.117）也已落地，M5b 八步全部完成；余下只有重新出包与覆盖安装复验。
+- 进度（2026-12-07）：M5a 已落地——独立窗口 + 左侧文件树 + 中间预览（Markdown 排版/源码切换、代码行号、图片）+ 顶部多标签 + 入口按钮，见 S1 验收记录 §5.109。M5b 七步已落地：编辑保存与冲突（§5.110）、docx/xlsx/pptx 内嵌预览（§5.111）、PDF 按页预览（§5.112）、拖入拖出（§5.113）、关窗拦截（§5.114）、另存为（§5.115）、右侧 AI 对话栏（§5.116）。系统「打开方式 → EAB」注册（§5.117）也已落地，M5b 八步全部完成；2026.12.07 安装包已出（§5.118）并由用户手动覆盖安装，安装版真机复验通过（§5.119）。M5 整项收口。
 - 桌面端新开窗口（复用 `local-preview.html` 的多标签骨架），左侧文件树 + 中间文档 + 右侧 AI 对话栏（“人机双写”）。
 - 打开方式注册：系统“打开方式 → EAB”，支持 docx/xlsx/pptx/pdf/md/txt/图片。
 - 冲突处理照 WorkBuddy 口径：文件被占用 → 只读并提示；外部已改 → 保存前提示“刷新 / 覆盖 / 另存”。
@@ -140,7 +140,7 @@ M3 任务工作区与快照、M4 四视图结果区、M6 审批三档 + `EAB.md`
 
 ### P2
 
-M5 独立文件浏览器、模板库与回读质检（G10）、`fs.archive/unpack`、资料库检索联动。
+M5 独立文件浏览器（已完成，含出包与安装版复验）、`fs.archive/unpack`（已完成 §5.6）、回读质检 G10（已完成，`office.check`，见 §5.9）；**P2 只剩「模板库」与「资料库检索联动」未开工**。
 
 ## 4. 风险与取舍
 
@@ -310,3 +310,20 @@ Codex 靠 `AGENTS.md` 让规矩跟着仓库走，WorkBuddy 靠文件体检避免
 - 打开分流：项目内走 `eab:task-open-local`（桌面端按扩展名分流，网页端服务端只读预览）；本机绝对路径走新事件 `eab:task-open-abs`（`previewFilePath` → 打开所在位置 → 复制路径）。
 - 覆盖边界：`fileId` 云空间操作、`project.exec` 脚本、终端命令产生的文件不在清单里；台账路径为空直接跳过。
 - M4 后续顺序（已按用户确认调整）：②产物补来源与可预览字段 → ③变更视图并入「改动」页签，不另造第二个列表 → ④预览面板只补「从文件行点进来能定位」；之后 M6 审批三档，M5 独立文件浏览器放最后。
+
+### 5.9 回读质检 `office.check`（2026-12-08，G10 收口）
+
+缺口 G10「文档生成后无回读质检」→「看起来对但打开是坏的」。落地口径：只做能自动判定的检查，猜不了排版美观，也不替用户改文件。
+
+| 能力 | 状态 | 落地位置 |
+| --- | --- | --- |
+| 检查内核 | 已完成 | `packages/server/src/office-check.ts`：`checkOfficeDocument(buffer, ext)` → `{kind, verdict: ok/warn/broken, issueCount, issues[], facts}`，issues 上限 40 |
+| docx | 已完成 | 包坏 / 无 `word/document.xml` → broken；标题层级跳跃、空标题、≥2 标题无 TOC 域、无 PAGE/NUMPAGES 域（含 `word/footer*.xml`）、表格各行 `w:tc` 数不一致 → warn |
+| xlsx | 已完成 | 工作表重名 / 名超 31 字 / 含 `[ ] : * ? / \` → broken；空工作表、公式引用不存在工作表 → warn/broken；公式无缓存 `<v>` → warn |
+| pptx | 已完成 | 形状 `a:off+a:ext` 超出 `p:sldSz`（容差 10000 EMU）、无 `<p:sp` 的空页 → warn |
+| 工具注册 | 已完成 | `routes/tools.ts`：`office.check`（「回读体检 Office 文档」），`AGENT_TOOL_INVOKE`、`dangerous:false`，入参 `fileId`/`path`，非 docx/xlsx/pptx 报 `EAB_VALIDATION` 并 hint；关键词索引补中英文说法 |
+| 测试 | 已完成 | `packages/server/test/office-check.test.ts` 12 例；office 相关 5 个测试集 26 例全绿；`tsc --noEmit` 干净 |
+| 真实样本 | 已完成 | `闸机运维周报.docx` → warn（`docx.no_toc` + `docx.no_page_field`）；`隐患台账.xlsx` → ok；`汇报.pptx` → ok（3 页 / 0 越界 / 0 空页） |
+| 端到端 | 已完成 | 会话内模型调用成功并原样回出两条 code；裸 HTTP `POST /api/tools/office.check/invoke` 无对话上下文，绝对路径被 409 `EAB_CONFLICT` 拦、相对路径落云空间报「没找到」——这条限制是既有的，不是新缺陷 |
+
+边界：只读不自动修；PDF 与 `.doc/.xls/.ppt` 不认；warn ≠ 坏（无页码/无目录只在多页打印时有影响），broken 才等于「打开就是坏的」；字体缺失、配色、图片压字这类需要渲染才能发现的问题交给 OnlyOffice/PDF 预览，不进检查器。验收记录见 S1 记录 §5.120。

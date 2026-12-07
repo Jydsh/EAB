@@ -223,6 +223,7 @@ import {
   setDocxTrackChanges,
   splitDocxTableMergedCells,
 } from '../office-content.js'
+import { checkOfficeDocument, isOfficeCheckExt } from '../office-check.js'
 
 export interface ToolDef {
   id: string
@@ -1855,6 +1856,18 @@ export const TOOLS: readonly ToolDef[] = [
     },
   },
   {
+    id: 'office.check',
+    name: '回读体检 Office 文档',
+    description:
+      '生成或改完 docx/xlsx/pptx 之后，回读文件做结构体检：docx 查标题层级跳跃、空标题、有标题却没目录域、没有页码域、表格各行单元格数不一致；xlsx 查工作表名非法/超长/重名、空工作表、公式引用了不存在的表、公式没有缓存值；pptx 查形状超出画布、空幻灯片。返回 verdict（ok/warn/broken）、逐条 issues（code + where + fix）和 facts 统计。只读，不改文件。写完文档直接跑一次，比口头保证「已经生成好了」可靠。',
+    scope: SC.AGENT_TOOL_INVOKE,
+    dangerous: false,
+    input: {
+      fileId: { type: 'string', description: '云空间文件 id；和 path 二选一' },
+      path: { type: 'string', description: '文件路径：云空间相对路径（如 reports/周报.docx）、当前本地项目内的相对路径，或本机绝对路径（如 D:\\资料\\周报.docx）；与 fileId 二选一。' },
+    },
+  },
+  {
     id: 'office.read_range',
     name: '读取 Office 文档范围',
     description:
@@ -2680,6 +2693,7 @@ const TOOL_SEARCH_ALIASES: Record<string, string> = {
   'skill.dev': '技能 自开发技能 给自己开发技能 开发技能 技能包 热安装 热更新 安装技能 预览技能 技能说明 提示词技能 SKILL.md skill install hot reload preview prompt skill',
   'workspace.read': '读文件 查看文件 打开文件 内容 read file',
   'office.read_outline': '读取文档结构 文档大纲 段落 表格 单元格 工作表 幻灯片 docx xlsx Excel pptx PowerPoint Office 文档结构 read outline document structure paragraph table sheet slide',
+  'office.check': '文档体检 回读检查 质量检查 结构检查 生成后检查 打开是坏的 空白 页码 目录 越界 公式报错 重名工作表 check validate lint quality verify docx xlsx pptx',
   'office.read_range': '读取文档范围 读全文 读段落全文 读表格 读单元格 读整行 读整列 文本区间 格式摘要 range read full text paragraph table cell row column runs font format docx',
   'office.find': '文档查找 在文档中找 定位文本 查找段落 查找单元格 查找幻灯片 xlsx pptx Excel PowerPoint find document search cell slide',
   'office.revisions': '读取修订 查看修订 修订记录 插入删除 作者 接受修订 拒绝修订 开启修订 关闭修订 track changes revision accept reject w:ins w:del docx',
@@ -5606,6 +5620,30 @@ export async function executeTool(
         instructionPreview,
         warnings,
         note: '安装已写库并复制到 skills 目录；下一轮对话会重新扫描并加载技能，无需重启服务。改完 SKILL.md 再 install 一次即热更新。',
+      }
+      break
+    }
+    case 'office.check': {
+      const file = await resolveOfficeFile(deps, actor, args, { space, context })
+      const ext = String(file.name.split('.').pop() || '').toLowerCase()
+      if (!isOfficeCheckExt(ext)) {
+        throw new EabError(EC.VALIDATION, 'office.check 只支持 docx / xlsx / pptx', {
+          hint: 'PDF 与旧版 .doc/.xls/.ppt 不在这条链路里，先用 office.read_outline 或直接预览。',
+        })
+      }
+      const report = checkOfficeDocument(file.buffer, ext)
+      result = {
+        fileId: file.fileId,
+        name: file.name,
+        relPath: file.relPath,
+        version: file.version,
+        kind: report.kind,
+        verdict: report.verdict,
+        issueCount: report.issueCount,
+        issues: report.issues,
+        facts: report.facts,
+        editorSync: false,
+        wrote: false,
       }
       break
     }
