@@ -248,6 +248,26 @@
     </ol>`
   }
 
+  function artifactSourceLabel(artifact) {
+    if (artifact.fileId) return '云空间'
+    const path = String(artifact.relPath || '')
+    if (/^[a-zA-Z]:[\\/]/.test(path) || /^\\\\/.test(path)) return '本机'
+    return path ? '项目' : ''
+  }
+
+  function artifactTypeLabel(name) {
+    const ext = (/\.([a-z0-9]+)$/i.exec(String(name || ''))?.[1] || '').toLowerCase()
+    if (['docx', 'doc', 'rtf', 'odt'].includes(ext)) return '文档'
+    if (['xlsx', 'xls', 'csv', 'tsv'].includes(ext)) return '表格'
+    if (['pptx', 'ppt'].includes(ext)) return '演示'
+    if (ext === 'pdf') return 'PDF'
+    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'].includes(ext)) return '图片'
+    if (['html', 'htm'].includes(ext)) return '网页'
+    if (['md', 'markdown', 'txt', 'log', 'json'].includes(ext)) return '文本'
+    if (['zip', 'tar', 'gz', 'tgz', '7z', 'rar'].includes(ext)) return '压缩包'
+    return ''
+  }
+
   function artifactsHtml(detail) {
     const artifacts = Array.isArray(detail.artifacts) ? detail.artifacts : []
     const projectId = String(detail.task?.projectId || '')
@@ -257,11 +277,15 @@
     return `<div class="task-artifact-list">
       ${artifacts.map((artifact) => {
         const openable = Boolean(artifact.fileId || artifact.relPath)
+        const meta = [artifactSourceLabel(artifact), artifactTypeLabel(artifact.name), artifact.sizeBytes ? formatSize(artifact.sizeBytes) : '']
+          .filter(Boolean)
+          .join(' · ')
         return `<button class="task-artifact" type="button" ${openable ? '' : 'disabled'} data-artifact-id="${esc(artifact.id)}" data-file-id="${esc(artifact.fileId || '')}" data-project-id="${esc(projectId)}" data-rel-path="${esc(artifact.relPath || '')}">
           <span class="task-artifact-icon" aria-hidden="true">${artifact.kind === 'sheet' ? '▦' : artifact.kind === 'image' ? '▧' : '▤'}</span>
           <span class="task-artifact-main">
             <strong>${esc(artifact.name || '未命名产物')}</strong>
-            <span>${esc(artifact.relPath || artifact.fileId || '云空间产物')}${artifact.sizeBytes ? ` · ${formatSize(artifact.sizeBytes)}` : ''}</span>
+            <span>${esc(artifact.relPath || artifact.fileId || '云空间产物')}</span>
+            ${meta ? `<small>${esc(meta)}</small>` : ''}
           </span>
           <span class="task-artifact-open" aria-hidden="true">${openable ? '打开' : '已失效'}</span>
         </button>`

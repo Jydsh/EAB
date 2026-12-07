@@ -30264,6 +30264,15 @@ html::-webkit-scrollbar-corner {
   white-space: nowrap;
 }
 
+.task-artifact-main small {
+  color: var(--muted, #8a939c);
+  font-size: 9.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .task-artifact-open {
   flex: 0 0 auto;
   color: #0b7f6c;
