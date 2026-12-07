@@ -15,7 +15,15 @@ import { resolveActor, actorFor, findActivePerson, type RequestActor } from '../
 import { verifyPreviewTicket } from '../preview-ticket.js'
 import { assertDesktopOrigin } from '../desktop-bridge.js'
 import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
-import { describeDesktopRoot, listProjectEntries, readProjectText, statProjectEntry, writeProjectText } from '../project-files.js'
+import {
+  describeDesktopRoot,
+  listProjectEntries,
+  readProjectBinary,
+  readProjectText,
+  statProjectEntry,
+  writeProjectText,
+} from '../project-files.js'
+import { buildOfficePreview, isOfficePreviewExt } from '../office-preview.js'
 import {
   cloudProjectPrefix,
   createCloudProject,
@@ -94,6 +102,9 @@ function recycleCloudProjectFiles(
   }
   return { files, skipped, dir }
 }
+
+/** Office 内嵌预览的大小上限：再大就不是「看一眼」而是「打开文档」，交给默认应用。 */
+const OFFICE_PREVIEW_MAX_BYTES = 20 * 1024 * 1024
 
 function canReadProjectOnServer(
   deps: ServerDeps,
@@ -539,6 +550,49 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       overwritten: written.overwritten,
       updatedAt,
       forced: force,
+    })
+  })
+
+  /**
+   * Office 文档内嵌预览：把 docx / xlsx / pptx 拆成「标题、段落、表格、单元格、幻灯片文字」，
+   * 让文件浏览器点开就能看，不必弹到 Word 里再回来。
+   * 只读、只给本人、只解析前若干元素；图片、字体、页眉页脚和版式不在这一层。
+   */
+  app.get<{
+    Params: { id: string }
+    Querystring: { path?: string }
+  }>('/api/local-projects/:id/office', async (req) => {
+    const { actor, companyId, userId } = ownerOf(req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_READ)
+    const project = getLocalProject(deps.db, companyId, userId, req.params.id)
+    if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
+    const rawPath = String(req.query.path ?? '').trim()
+    if (!rawPath) throw new EabError(EC.VALIDATION, '缺少文件路径')
+    const ext = extname(rawPath).slice(1).toLowerCase()
+    if (!isOfficePreviewExt(ext)) throw new EabError(EC.VALIDATION, '这个格式不支持内嵌预览')
+    const file = await readProjectBinary(deps, project, companyId, userId, rawPath, {
+      preferLocalDisk: canReadProjectOnServer(deps, companyId, userId, project),
+    })
+    if (file.size > OFFICE_PREVIEW_MAX_BYTES) {
+      throw new EabError(EC.VALIDATION, `文档超过 ${OFFICE_PREVIEW_MAX_BYTES / 1024 / 1024} MB，请用默认应用打开`)
+    }
+    let preview
+    try {
+      preview = buildOfficePreview(file.buffer, ext)
+    } catch (error) {
+      throw new EabError(EC.VALIDATION, (error as Error)?.message || '这个文档打不开')
+    }
+    return ok({
+      project: {
+        id: project.id,
+        name: project.name,
+        rootPath: project.rootPath,
+      },
+      path: file.path,
+      name: file.name,
+      size: file.size,
+      updatedAt: file.updatedAt,
+      preview,
     })
   })
 

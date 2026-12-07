@@ -187,6 +187,42 @@
   .error-box .btn, .notice-box .btn { border-color: #e3e6ea; background: #fff; }
   .notice-box { margin: 26px; padding: 16px 18px; border-radius: 10px; background: #fbfcfd; border: 1px solid var(--line); color: #4c5460; }
   .notice-box .acts { margin-top: 10px; display: flex; gap: 8px; }
+
+  /* ---------- Office 内嵌预览（只排「内容」，不复刻 Word 版式） ---------- */
+  .office { padding: 24px 30px 70px 30px; }
+  .office-doc { max-width: 820px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 30px 34px 40px 34px; }
+  .office-doc h1, .office-doc h2, .office-doc h3, .office-doc h4, .office-doc h5, .office-doc h6 {
+    margin: 22px 0 8px; line-height: 1.35; font-weight: 600; color: #1f262e;
+  }
+  .office-doc h1 { font-size: 21px; }
+  .office-doc h2 { font-size: 17px; }
+  .office-doc h3 { font-size: 15px; }
+  .office-doc h4, .office-doc h5, .office-doc h6 { font-size: 13.5px; }
+  .office-doc p { margin: 9px 0; color: #333a42; white-space: pre-wrap; }
+  .office-doc p.gap { margin: 0; height: 10px; }
+  .office-doc .office-quote { border-left: 3px solid #dfe4e9; padding-left: 10px; color: #55606b; }
+  .office-table { border-collapse: collapse; margin: 12px 0; font-size: 12.5px; max-width: 100%; display: block; overflow-x: auto; }
+  .office-table td { border: 1px solid #e3e7eb; padding: 6px 9px; vertical-align: top; min-width: 60px; color: #333a42; }
+  .office-table tr:first-child td { background: #f6f8f9; font-weight: 600; }
+  .office-note { margin: 8px 0 0 0; font-size: 12px; color: #8a949e; }
+  .office-sheets { display: flex; gap: 4px; flex-wrap: wrap; padding: 0 30px; margin-top: 18px; }
+  .office-sheets .sheet {
+    border: 1px solid var(--line); border-bottom-color: transparent; background: #fbfcfd;
+    padding: 6px 12px; border-radius: 8px 8px 0 0; font-size: 12.5px; color: #55606b; cursor: pointer;
+  }
+  .office-sheets .sheet.is-active { background: var(--panel); color: #1f262e; font-weight: 600; }
+  .office-grid-wrap { padding: 6px 30px 60px 30px; overflow: auto; max-height: calc(100vh - 210px); }
+  .office-grid { border-collapse: collapse; font-size: 12.5px; }
+  .office-grid th, .office-grid td { border: 1px solid #e3e7eb; padding: 5px 9px; white-space: pre; color: #333a42; }
+  .office-grid th { background: #f6f8f9; color: #6b737c; font-weight: 500; position: sticky; top: 0; }
+  .office-grid td.row-head, .office-grid th.row-head { background: #f6f8f9; color: #8a949e; text-align: right; position: sticky; left: 0; }
+  .office-grid td.is-formula { color: #0b7f6c; }
+  .office-slides { padding: 20px 30px 60px 30px; display: flex; flex-direction: column; gap: 14px; max-width: 860px; }
+  .office-slide { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px 18px 20px; }
+  .office-slide .slide-head { font-size: 11.5px; color: #8a949e; margin-bottom: 8px; }
+  .office-slide .slide-title { font-size: 16px; font-weight: 600; margin: 0 0 8px 0; color: #1f262e; }
+  .office-slide .slide-line { margin: 5px 0; font-size: 13px; color: #333a42; white-space: pre-wrap; }
+  .office-slide.is-empty .slide-line { color: #9aa3ac; font-style: italic; }
 </style>
 </head>
 <body>
@@ -231,6 +267,8 @@
   const TEXT_EXT = new Set(['md','markdown','txt','json','js','mjs','cjs','ts','tsx','jsx','css','html','htm','xml','yml','yaml','sql','py','sh','ps1','bat','log','csv','ini','toml','conf','env','vue','java','c','cpp','h','hpp','cs','go','rs','php','rb','kt','swift','dockerfile','gitignore'])
   const IMAGE_EXT = new Set(['png','jpg','jpeg','gif','webp','bmp','svg','ico','avif'])
   const MD_EXT = new Set(['md','markdown'])
+  // Office 文档交给服务端拆结构（标题 / 段落 / 表格 / 单元格 / 幻灯片文字），界面只负责排版。
+  const OFFICE_EXT = new Set(['docx','xlsx','pptx'])
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
   const extOf = (p) => {
@@ -355,10 +393,28 @@
     }
     const name = relPath.split('/').pop() || relPath
     const absPath = absOf(relPath)
-    const tab = { path: relPath, name, absPath, kind: '', text: '', lines: 0, size: 0, updatedAt: 0, dataUrl: '', error: '' }
+    const ext = extOf(relPath)
+    const tab = { path: relPath, name, absPath, ext, kind: '', text: '', lines: 0, size: 0, updatedAt: 0, dataUrl: '', error: '', office: null, sheetIndex: 0 }
     state.tabs.push(tab)
     state.active = state.tabs.length - 1
     renderTabs(); renderTree(); renderPreview()
+    if (OFFICE_EXT.has(ext)) {
+      const res = await window.eabFiles.office(projectId, relPath)
+      if (!res || res.ok === false) {
+        tab.kind = 'error'
+        tab.error = res?.error || '这个文档打不开'
+      } else if (!res.preview) {
+        tab.kind = 'error'
+        tab.error = '这个文档没有可显示的内容'
+      } else {
+        tab.kind = 'office'
+        tab.office = res.preview
+        tab.size = Number(res.size) || 0
+        tab.updatedAt = Number(res.updatedAt) || 0
+      }
+      if (state.tabs[state.active] === tab) { renderTabs(); renderPreview() }
+      return
+    }
     const res = await window.eabFiles.read(absPath)
     if (!res || res.ok === false) {
       tab.kind = 'error'
@@ -514,6 +570,11 @@
       setStatus(`${tab.path} · 网页 · ${sizeOf(tab.size)}`)
       return
     }
+    if (tab.kind === 'office') {
+      box.innerHTML = head + officeHtml(tab)
+      setStatus(officeStatus(tab))
+      return
+    }
     // 冲突条与编辑框一起出：冲突没解决之前不给「保存」的错觉，只给重新加载 / 覆盖。
     const conflict = state.conflict.get(tab.path)
     const bar = conflict
@@ -536,6 +597,142 @@
     }
     box.innerHTML = head + codeHtml(tab.text)
     setStatus(`${tab.path} · ${tab.lines || 0} 行 · ${sizeOf(tab.size)}`)
+  }
+
+  // ---------- Office 排版 ----------
+  function officeHtml(tab) {
+    const view = tab.office
+    if (!view) return '<div class="notice-box">这个文档没有可显示的内容。</div>'
+    if (view.kind === 'docx') return `<div class="office"><div class="office-doc">${docxBlocksHtml(view)}</div></div>`
+    if (view.kind === 'xlsx') return sheetTabsHtml(tab) + gridHtml(tab)
+    if (view.kind === 'pptx') return slidesHtml(view)
+    return '<div class="notice-box">这个文档没有可显示的内容。</div>'
+  }
+
+  /** Word：标题按级别出 h1–h6，连续空段落折成一个间距，表格带网格与截断说明。 */
+  function docxBlocksHtml(view) {
+    const out = []
+    let gap = false
+    for (const block of view.blocks || []) {
+      if (block.type === 'heading') {
+        gap = false
+        const level = Math.min(6, Math.max(1, Number(block.level) || 2))
+        out.push(`<h${level}>${esc(block.text)}</h${level}>`)
+        continue
+      }
+      if (block.type === 'paragraph') {
+        const text = String(block.text || '')
+        if (!text.trim()) {
+          if (!gap) { out.push('<p class="gap"></p>'); gap = true }
+          continue
+        }
+        gap = false
+        const quote = /quote|block ?text|引用/i.test(String(block.style || ''))
+        out.push(`<p${quote ? ' class="office-quote"' : ''}>${esc(text)}</p>`)
+        continue
+      }
+      gap = false
+      out.push(docxTableHtml(block))
+    }
+    if (!out.length) return '<p class="office-note">这个文档里没有文字。图片、图形不在内嵌预览范围内。</p>'
+    return out.join('')
+  }
+
+  function docxTableHtml(block) {
+    const rows = block.cells || []
+    const body = rows.map((row) => '<tr>' + row.map((cell) => `<td>${esc(cell)}</td>`).join('') + '</tr>').join('')
+    const note = block.truncated
+      ? `<p class="office-note">表格共 ${block.rows} 行 × ${block.columns} 列，这里显示前 ${rows.length} 行。</p>`
+      : ''
+    return `<table class="office-table">${body}</table>${note}`
+  }
+
+  function colName(n) {
+    let value = Math.max(1, Number(n) || 1)
+    let name = ''
+    while (value > 0) {
+      const rest = (value - 1) % 26
+      name = String.fromCharCode(65 + rest) + name
+      value = Math.floor((value - 1) / 26)
+    }
+    return name
+  }
+
+  function sheetTabsHtml(tab) {
+    const sheets = tab.office?.sheets || []
+    if (sheets.length <= 1) return ''
+    const active = Math.min(Math.max(0, Number(tab.sheetIndex) || 0), sheets.length - 1)
+    return '<div class="office-sheets">' + sheets.map((sheet, index) => (
+      `<button class="sheet${index === active ? ' is-active' : ''}" data-act="office-sheet" data-arg="${index}">${esc(sheet.name)}</button>`
+    )).join('') + '</div>'
+  }
+
+  /** Excel：按行列坐标填网格，A/B/C 列表头 + 行号，公式单元格标绿。 */
+  function gridHtml(tab) {
+    const sheets = tab.office?.sheets || []
+    const index = Math.min(Math.max(0, Number(tab.sheetIndex) || 0), Math.max(0, sheets.length - 1))
+    const sheet = sheets[index]
+    if (!sheet) return '<div class="notice-box">这个工作簿里没有工作表。</div>'
+    const rowLimit = Math.max(1, Math.min(Number(sheet.rows) || 1, 200))
+    const columnLimit = Math.max(1, Math.min(Number(sheet.columns) || 1, 26))
+    const map = new Map()
+    for (const cell of sheet.cells || []) {
+      const row = Number(cell.row) || 0
+      const column = Number(cell.column) || 0
+      if (row >= 1 && row <= rowLimit && column >= 1 && column <= columnLimit) map.set(`${row}:${column}`, cell)
+    }
+    const head = '<tr><th class="row-head"></th>' +
+      Array.from({ length: columnLimit }, (_, i) => `<th>${colName(i + 1)}</th>`).join('') + '</tr>'
+    const body = Array.from({ length: rowLimit }, (_, r) => {
+      const row = r + 1
+      const cells = Array.from({ length: columnLimit }, (_, c) => {
+        const cell = map.get(`${row}:${c + 1}`)
+        const text = cell ? String(cell.text ?? '') : ''
+        return `<td${cell?.formula ? ' class="is-formula"' : ''}>${esc(text)}</td>`
+      }).join('')
+      return `<tr><td class="row-head">${row}</td>${cells}</tr>`
+    }).join('')
+    const clipped = Boolean(sheet.truncated) || (Number(sheet.rows) || 0) > rowLimit || (Number(sheet.columns) || 0) > columnLimit
+    const note = clipped
+      ? `<p class="office-note">工作表共 ${sheet.rows || 0} 行 × ${sheet.columns || 0} 列，这里显示前 ${rowLimit} 行 × ${columnLimit} 列。</p>`
+      : ''
+    return `<div class="office-grid-wrap"><table class="office-grid">${head}${body}</table>${note}</div>`
+  }
+
+  /** PPT：一页一张卡，第一段当页标题——形状与图片不还原，只把文字按页摆出来。 */
+  function slidesHtml(view) {
+    const slides = view.slides || []
+    if (!slides.length) return '<div class="notice-box">这份演示文稿里没有可显示的文字。</div>'
+    const html = slides.map((slide) => {
+      const lines = slide.paragraphs || []
+      const body = lines.length
+        ? lines.map((text, i) => (i === 0 ? `<p class="slide-title">${esc(text)}</p>` : `<p class="slide-line">${esc(text)}</p>`)).join('')
+        : '<p class="slide-line">这一页没有文字（只有图片或图形）</p>'
+      return `<section class="office-slide${lines.length ? '' : ' is-empty'}">` +
+        `<div class="slide-head">第 ${slide.index} 页 · ${esc(slide.name)}</div>${body}</section>`
+    }).join('')
+    return `<div class="office-slides">${html}</div>`
+  }
+
+  function officeStatus(tab) {
+    const view = tab.office
+    const size = sizeOf(tab.size)
+    if (!view) return `${tab.path} · ${size}`
+    if (view.kind === 'docx') {
+      const parts = ['Word 文档', `${view.elementCount || 0} 个元素`]
+      if (view.tables) parts.push(`${view.tables} 张表`)
+      if (view.truncated) parts.push('只显示前 400 个元素')
+      return `${tab.path} · ${parts.join(' · ')} · ${size}`
+    }
+    if (view.kind === 'xlsx') {
+      const sheets = view.sheets || []
+      const sheet = sheets[Math.min(Math.max(0, Number(tab.sheetIndex) || 0), Math.max(0, sheets.length - 1))]
+      const parts = ['Excel', `${view.sheetCount || 0} 个工作表`]
+      if (sheet) parts.push(`${sheet.name} · ${sheet.rows || 0} 行`)
+      return `${tab.path} · ${parts.join(' · ')} · ${size}`
+    }
+    if (view.kind === 'pptx') return `${tab.path} · 演示文稿 · ${view.slideCount || 0} 页 · ${size}`
+    return `${tab.path} · ${size}`
   }
 
   function codeHtml(text) {
@@ -644,6 +841,11 @@
     if (act === 'toggle-md') {
       if (state.mdSource.has(tab.path)) state.mdSource.delete(tab.path)
       else state.mdSource.add(tab.path)
+      renderPreview()
+      return
+    }
+    if (act === 'office-sheet') {
+      tab.sheetIndex = Number(button.dataset.arg) || 0
       renderPreview()
       return
     }

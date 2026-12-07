@@ -18,4 +18,9 @@ contextBridge.exposeInMainWorld('eabFiles', {
   }),
   openPath: (absPath) => call('eab:file-browser-open', { absPath: String(absPath || '') }),
   reveal: (absPath) => call('eab:file-browser-reveal', { absPath: String(absPath || '') }),
+  // Office 文档只拿「拆好的结构」（标题/段落/表格/单元格/幻灯片文字），不拿原始字节。
+  office: (projectId, relPath) => call('eab:file-browser-office', {
+    projectId: String(projectId || ''),
+    path: String(relPath || ''),
+  }),
 })
