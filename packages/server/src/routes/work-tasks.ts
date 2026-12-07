@@ -34,6 +34,7 @@ import {
   resumeWorkTaskPrompt,
 } from '../work-task-runtime.js'
 import { listWorkTaskChanges } from '../work-task-changes.js'
+import { listWorkTaskFiles } from '../work-task-files.js'
 
 const STATUS_FILTERS = new Set<WorkTaskStatus>([
   'draft',
@@ -301,6 +302,20 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     // 任务改过哪些文件跟详情一起回，右侧面板不必再发一次请求。
     const changes = await listWorkTaskChanges(relationalStoreFor(deps.db), taskId, { status: 'all', limit: 100 })
     return ok({ ...detail, changes })
+  })
+
+  /**
+   * 「这个任务碰过哪些文件」单独一个接口：工具步骤最多两千条，跟详情一起回会拖慢
+   * 每次任务刷新；面板只在打开「文件」页签时拉一次。
+   */
+  app.get('/api/work-tasks/:id/files', async (req) => {
+    const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
+    requireScope(actor.subject, SC.CHAT_USE)
+    const taskId = taskIdOf(req.params)
+    const store = relationalStoreFor(deps.db)
+    await getWorkTask(store, actor.subject.companyId, actor.person.id, taskId)
+    const query = (req.query ?? {}) as { limit?: string }
+    return ok(await listWorkTaskFiles(store, taskId, { limit: Number(query.limit) || 200 }))
   })
 
   app.get('/api/work-tasks/:id/events', async (req) => {

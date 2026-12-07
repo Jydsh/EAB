@@ -44468,6 +44468,38 @@ window.addEventListener('eab:task-open-local', (event) => {
   if (relPath) openLocalProjectFile(relPath, String(event.detail?.projectId || ''))
 })
 
+// 任务「文件」页签里本机绝对路径：桌面端按扩展名分流（网页/文本/图片/系统应用），
+// 网页端没有桌面桥时退化成定位或复制路径，不假装能预览。
+window.addEventListener('eab:task-open-abs', (event) => {
+  const target = String(event.detail?.path || '').trim()
+  if (!target) return
+  if (typeof desktopBrowserHost?.previewFilePath === 'function') {
+    Promise.resolve(desktopBrowserHost.previewFilePath(target, state.sessionId || ''))
+      .then((page) => {
+        if (!page) return
+        if (page.external) {
+          const name = target.split(/[\\/]/).pop() || target
+          banner(page.ok === false ? (page.error || '无法用默认应用打开') : `已用默认应用打开 ${name}`, page.ok === false ? 'bad' : 'ok')
+          return
+        }
+        if (!page.pageId) banner(`无法预览：${target}`, 'bad')
+      })
+      .catch((err) => banner(err?.message || '打开预览失败', 'bad'))
+    return
+  }
+  if (typeof desktopBrowserHost?.revealPath === 'function') {
+    Promise.resolve(desktopBrowserHost.revealPath(target))
+      .then((res) => {
+        if (res && res.ok === false) banner(String(res.error || `无法定位：${target}`), 'bad')
+      })
+      .catch((err) => banner(err?.message || '打开所在位置失败', 'bad'))
+    return
+  }
+  const done = () => banner(`已复制路径：${target}`, 'ok')
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(target).then(done, done)
+  else banner(target, 'ok')
+})
+
 // D9 小窗：页面被启动器装进小窗后，外层 launcher-embed.js 需要这两个内部能力，
 // 否则它只能自己造一套附件/会话逻辑——那会和主窗口的发送链路长出两份实现。
 if (window.eabLauncher) {

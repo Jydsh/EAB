@@ -30351,6 +30351,102 @@ html::-webkit-scrollbar-corner {
   font-size: 10px;
 }
 
+/* 本任务碰过的文件：左侧一枚读/写/删标记，右侧「打开」。 */
+.task-file-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.task-file {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 2px;
+  border: 0;
+  border-bottom: 1px dashed var(--line, #e4e7ec);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+button.task-file {
+  cursor: pointer;
+  transition: background-color .15s ease;
+}
+
+button.task-file:hover {
+  background: rgba(15, 23, 42, .035);
+}
+
+.task-file:last-child {
+  border-bottom: 0;
+}
+
+.task-file-badge {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--muted, #68737f);
+  background: rgba(15, 23, 42, .055);
+}
+
+.task-file-badge.is-write {
+  color: #0b7f6c;
+  background: rgba(11, 127, 108, .1);
+}
+
+.task-file-badge.is-delete {
+  color: #a5372a;
+  background: rgba(165, 55, 42, .1);
+}
+
+.task-file-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.task-file-main strong {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.task-file-main span {
+  color: var(--muted, #68737f);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.task-file-open {
+  flex: 0 0 auto;
+  color: var(--muted, #8a939c);
+  font-size: 10px;
+}
+
+button.task-file:hover .task-file-open {
+  color: #0b7f6c;
+}
+
+.task-files-note {
+  padding: 10px 2px 0;
+  color: var(--muted, #8a939c);
+  font-size: 10px;
+}
+
 .task-acceptance-head {
   display: flex;
   align-items: baseline;

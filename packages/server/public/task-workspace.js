@@ -73,6 +73,12 @@
     context: null,
     tab: 'events',
     events: [],
+    files: [],
+    filesTaskId: null,
+    filesLoaded: false,
+    filesLoading: false,
+    filesTotal: 0,
+    filesTruncated: false,
     lastSeq: 0,
     source: null,
     detailSeq: 0,
@@ -330,6 +336,88 @@
         </div>`
       }).join('')}
     </div>`
+  }
+
+  function fileAccessLabel(file) {
+    if (file.kind === 'dir') return '目录'
+    if (file.access === 'delete') return '删'
+    if (file.access === 'write') return '写'
+    return '读'
+  }
+
+  function fileMetaText(file) {
+    const parts = []
+    if (file.kind === 'dir') {
+      parts.push('看过目录')
+    } else if (file.access === 'delete') {
+      parts.push(changeStatusText(file) || '删除')
+    } else if (file.access === 'write') {
+      const state_ = changeStatusText(file)
+      parts.push(state_ ? `写入后${state_}` : '写入')
+    }
+    if (file.kind !== 'dir' && Number(file.reads) > 0) {
+      parts.push(Number(file.reads) > 1 ? `读 ${Number(file.reads)} 次` : '读过')
+    }
+    parts.push(timeLabel(file.lastAt))
+    return parts.join(' · ')
+  }
+
+  function filesHtml() {
+    if (!state.filesLoaded || state.filesTaskId !== state.activeId) {
+      return `<div class="task-empty">${state.filesLoading ? '正在整理这个任务碰过的文件…' : '还没有加载文件清单。'}</div>`
+    }
+    const files = Array.isArray(state.files) ? state.files : []
+    if (files.length === 0) {
+      return '<div class="task-empty">这个任务还没有碰过文件。读过、写过、删过的文件都会列在这里，点一下就能打开。</div>'
+    }
+    const body = files.map((file) => {
+      const access = String(file.access || 'read')
+      const scope = String(file.scope || 'project')
+      const path = String(file.path || '')
+      const main = `<span class="task-file-badge is-${esc(access)}${file.kind === 'dir' ? ' is-dir' : ''}" aria-hidden="true">${esc(fileAccessLabel(file))}</span>
+        <span class="task-file-main">
+          <strong title="${esc(path)}">${esc(path || '未知路径')}</strong>
+          <span>${esc(fileMetaText(file))}</span>
+        </span>`
+      if (file.kind === 'dir') {
+        return `<div class="task-file is-dir">${main}</div>`
+      }
+      return `<button class="task-file" type="button" data-file-path="${esc(path)}" data-file-scope="${esc(scope)}">${main}<span class="task-file-open" aria-hidden="true">打开</span></button>`
+    }).join('')
+    const note = state.filesTruncated
+      ? `<div class="task-files-note">只显示最近 ${files.length} 个文件，共 ${Number(state.filesTotal) || files.length} 个。</div>`
+      : ''
+    return `<div class="task-file-list" aria-label="本任务碰过的文件">${body}</div>${note}`
+  }
+
+  async function loadFiles(taskId, { quiet = false } = {}) {
+    if (!taskId || state.filesLoading) return
+    state.filesLoading = true
+    if (state.tab === 'files') renderPane()
+    try {
+      const data = await api(`/api/work-tasks/${encodeURIComponent(taskId)}/files?limit=200`)
+      if (state.activeId !== taskId) return
+      state.files = Array.isArray(data?.files) ? data.files : []
+      state.filesTotal = Number(data?.total) || state.files.length
+      state.filesTruncated = Boolean(data?.truncated)
+      state.filesTaskId = taskId
+      state.filesLoaded = true
+    } catch (error) {
+      if (!quiet) notify(error.message || '读取任务文件清单失败')
+    } finally {
+      state.filesLoading = false
+      if (state.tab === 'files') renderPane()
+    }
+  }
+
+  function openTaskFile(path, scope) {
+    if (!path) return
+    if (scope === 'machine') {
+      window.dispatchEvent(new CustomEvent('eab:task-open-abs', { detail: { path } }))
+      return
+    }
+    const projectId = String(state.detail?.task?.projectId || '')
+    window.dispatchEvent(new CustomEvent('eab:task-open-local', { detail: { relPath: path, projectId } }))
   }
 
   function formatSize(bytes) {
@@ -624,6 +712,7 @@
     if (state.tab === 'artifacts') body.innerHTML = artifactsHtml(state.detail)
     else if (state.tab === 'acceptance') body.innerHTML = acceptanceHtml(state.detail)
     else if (state.tab === 'changes') body.innerHTML = changesHtml(state.detail)
+    else if (state.tab === 'files') body.innerHTML = filesHtml()
     else body.innerHTML = eventsHtml()
   }
 
@@ -643,6 +732,12 @@
       state.detail = detail
       state.activeId = detail?.task?.id || taskId
       state.activeSessionId = detail?.task?.sessionId || state.activeSessionId
+      if (previousId !== state.activeId) {
+        // 换任务就丢掉上一个任务的文件清单，避免串味儿。
+        state.files = []
+        state.filesTaskId = null
+        state.filesLoaded = false
+      }
       if (detail?.task && !state.tasks.some((item) => item.id === detail.task.id)) {
         state.tasks.push(detail.task)
       }
@@ -657,6 +752,9 @@
       state.events = Array.isArray(detail?.events) ? detail.events.slice() : []
       state.lastSeq = state.events.reduce((max, event) => Math.max(max, Number(event.seq) || 0), 0)
       renderAll()
+      if (state.tab === 'files' && (!state.filesLoaded || state.filesTaskId !== state.activeId)) {
+        void loadFiles(state.activeId, { quiet: true })
+      }
       if (previousId !== state.activeId || !state.source) {
         connectStream(state.activeId, state.lastSeq)
       }
@@ -858,6 +956,7 @@
         toast('已撤回这条改动')
       }
       await loadDetail(task.id, { quiet: true })
+      if (state.tab === 'files') void loadFiles(task.id, { quiet: true })
       window.dispatchEvent(new CustomEvent('eab:task-updated', { detail: { taskId: task.id, sessionId: task.sessionId } }))
     } catch (error) {
       notify(error.message)
@@ -993,12 +1092,20 @@
       if (!tab) return
       state.tab = tab.dataset.taskTab || 'events'
       renderPane()
+      if (state.tab === 'files' && (!state.filesLoaded || state.filesTaskId !== state.activeId)) {
+        void loadFiles(state.activeId)
+      }
     })
 
     q('#task-pane-body')?.addEventListener('click', (event) => {
       const undo = event.target.closest('[data-change-op]')
       if (undo && !undo.disabled) {
         void rollbackChange(String(undo.dataset.changeOp || ''), undo)
+        return
+      }
+      const fileRow = event.target.closest('[data-file-path]')
+      if (fileRow && !fileRow.disabled) {
+        openTaskFile(String(fileRow.dataset.filePath || ''), String(fileRow.dataset.fileScope || 'project'))
         return
       }
       const artifact = event.target.closest('[data-artifact-id]')
