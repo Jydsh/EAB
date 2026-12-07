@@ -7129,6 +7129,12 @@ function createFileBrowserWindow(rawProjectId) {
     win.setTitle('EAB 文件')
   })
   win.once('ready-to-show', () => win.show())
+  // 关窗先问页面：有没保存的改动就拦下来，页面给「留下来 / 放弃并关闭」，别让人一按 X 就丢稿。
+  win.on('close', (event) => {
+    if (win.__eabAllowClose) return
+    event.preventDefault()
+    if (!win.webContents.isDestroyed()) win.webContents.send('eab:file-browser-close-request')
+  })
   win.on('closed', () => {
     if (fileBrowserWindow === win) fileBrowserWindow = null
   })
@@ -7276,6 +7282,13 @@ ipcMain.handle('eab:file-browser-save', async (event, payload) => {
       error: String(error?.message || '保存失败'),
     }
   }
+})
+
+/** 页面确认可以关了（没有未保存改动，或用户选了放弃）才真的关。 */
+ipcMain.on('eab:file-browser-close-confirm', (event) => {
+  if (!fileBrowserWindow || fileBrowserWindow.isDestroyed() || event.sender !== fileBrowserWindow.webContents) return
+  fileBrowserWindow.__eabAllowClose = true
+  fileBrowserWindow.close()
 })
 
 /**

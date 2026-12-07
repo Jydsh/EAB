@@ -254,6 +254,21 @@
     padding: 22px 34px; border-radius: 12px; background: #fff; color: #0b7f6c; font-size: 14px;
     border: 2px dashed #9ecfc4; box-shadow: 0 10px 30px rgba(20, 30, 40, .08);
   }
+
+  /* ---------- 关窗确认 ---------- */
+  .confirm-mask {
+    position: fixed; inset: 0; z-index: 70; display: flex; align-items: center; justify-content: center;
+    background: rgba(28, 34, 41, .38);
+  }
+  .confirm-mask[hidden] { display: none; }
+  .confirm-card {
+    width: 340px; padding: 20px 22px 16px 22px; border-radius: 12px; background: #fff;
+    box-shadow: 0 16px 40px rgba(20, 30, 40, .18);
+  }
+  .confirm-card h3 { margin: 0 0 8px 0; font-size: 14px; font-weight: 600; color: #1f262e; }
+  .confirm-card p { margin: 0; font-size: 12.5px; line-height: 1.65; color: #5b636c; }
+  .confirm-card .files { margin: 10px 0 0 0; font-size: 12px; color: #8a6416; word-break: break-all; }
+  .confirm-card .acts { margin-top: 16px; display: flex; justify-content: flex-end; gap: 8px; }
 </style>
 </head>
 <body>
@@ -278,6 +293,17 @@
   </div>
 </div>
 <div class="drop-mask" id="drop-mask" hidden><div class="drop-card">松手就在 EAB 里打开</div></div>
+<div class="confirm-mask" id="confirm-mask" hidden>
+  <div class="confirm-card" role="dialog" aria-modal="true">
+    <h3>还有没保存的改动</h3>
+    <p>关掉窗口，这些改动就没了。</p>
+    <div class="files" id="confirm-files"></div>
+    <div class="acts">
+      <button class="btn ghost" id="confirm-stay">留下来</button>
+      <button class="btn" id="confirm-quit">放弃并关闭</button>
+    </div>
+  </div>
+</div>
 <script>
 (() => {
   const el = (id) => document.getElementById(id)
@@ -779,6 +805,34 @@
   })
 
   window.eabFiles.onDragError?.((message) => setStatus(message))
+
+  // ---------- 关窗拦一道 ----------
+  const dirtyPaths = () => Array.from(state.dirty).filter((p) => state.tabs.some((tab) => tab.path === p))
+  function askBeforeClose() {
+    const pending = dirtyPaths()
+    if (!pending.length) {
+      window.eabFiles.confirmClose()
+      return
+    }
+    el('confirm-files').textContent = pending.slice(0, 4).join('、') + (pending.length > 4 ? ` 等 ${pending.length} 个文件` : '')
+    el('confirm-mask').hidden = false
+    el('confirm-stay').focus()
+  }
+  el('confirm-stay').addEventListener('click', () => {
+    el('confirm-mask').hidden = true
+    setStatus('没有关窗，改动还在')
+  })
+  el('confirm-quit').addEventListener('click', () => {
+    el('confirm-mask').hidden = true
+    window.eabFiles.confirmClose()
+  })
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !el('confirm-mask').hidden) {
+      event.preventDefault()
+      el('confirm-stay').click()
+    }
+  })
+  window.eabFiles.onCloseRequest?.(askBeforeClose)
 
   // ---------- PDF ----------
   /** 取第 N 页：翻页只换图，不重建标签；失败就整个标签转成错误态并说清原因。 */

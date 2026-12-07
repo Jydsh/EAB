@@ -45,4 +45,12 @@ contextBridge.exposeInMainWorld('eabFiles', {
     ipcRenderer.on('eab:file-browser-drag-error', listener)
     return () => ipcRenderer.removeListener('eab:file-browser-drag-error', listener)
   },
+  // 关窗拦截：主进程问一句「能关吗」，页面确认后调 confirmClose 才真的关。
+  onCloseRequest: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = () => handler()
+    ipcRenderer.on('eab:file-browser-close-request', listener)
+    return () => ipcRenderer.removeListener('eab:file-browser-close-request', listener)
+  },
+  confirmClose: () => ipcRenderer.send('eab:file-browser-close-confirm'),
 })
