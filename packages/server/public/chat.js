@@ -35386,7 +35386,9 @@ function kbSourcePanelHtml(input) {
   if (citations.length === 0) return ''
   const docCount = new Set(citations.map((citation) => String(citation.docId || citation.title || ''))).size
   const warnCount = citations.filter((citation) => answerSourceFreshness(citation)?.warn).length
-  const collapsed = citations.length > 3
+  /* 来源默认收起（2026-12-08）：哪怕只有 1 条也不展开，结论先落地，想知道出处再点一下。
+     展开状态由用户点击决定，流式重渲染时按 DOM 现值保留（见 kbSourcePreserved 逻辑）。 */
+  const collapsed = true
   const summary = `${citations.length} 条${docCount > 1 ? ` · ${docCount} 个文档` : ''}${
     warnCount > 0 ? ` · ${warnCount} 条需核对` : ''
   }`
@@ -35425,10 +35427,8 @@ function kbSourcePanelHtml(input) {
   }).join('')
   return `<div class="kb-source-panel${collapsed ? ' is-collapsed' : ''}">
     <button class="kb-source-head" type="button" aria-expanded="${collapsed ? 'false' : 'true'}"
-      data-tip="${collapsed ? '展开这次回答引用的知识来源' : '收起知识来源，只看结论与附件'}">
-      <span class="kb-source-icon" aria-hidden="true">▤</span>
+      aria-label="${esc(`来源，${summary}，${collapsed ? '展开' : '收起'}`)}">
       <span class="kb-source-title-label">来源</span>
-      <span class="kb-source-divider">·</span>
       <span class="kb-source-summary">${esc(summary)}</span>
       <span class="kb-source-chevron" aria-hidden="true">⌄</span>
     </button>
@@ -38171,8 +38171,6 @@ function bindToolToggles(node) {
         button.dataset.tip = collapsed ? '展开这次回答的完整思考过程' : '收起思考过程，只看回答正文'
       } else if (panel.classList.contains('memory-panel')) {
         button.dataset.tip = collapsed ? '展开这次回答引用的记忆来源' : '收起记忆来源'
-      } else if (panel.classList.contains('kb-source-panel')) {
-        button.dataset.tip = collapsed ? '展开这次回答引用的知识来源' : '收起知识来源，只看结论与附件'
       } else if (panel.classList.contains('tool-panel') || panel.classList.contains('tool-card')) {
         button.dataset.tip = collapsed
           ? '展开这次工具调用的完整参数与结果'
