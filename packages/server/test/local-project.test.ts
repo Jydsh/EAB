@@ -152,16 +152,17 @@ describe('本地项目空间', () => {
     expect(deleted).toMatchObject({ path: 'tmp/to-delete.txt', deleted: true, size: 3 })
     expect(existsSync(join(root, 'tmp', 'to-delete.txt'))).toBe(false)
 
-    await expect(
-      executeTool(
-        deps,
-        actor,
-        'project.delete',
-        { path: 'tmp' },
-        space,
-        { sessionId: 'chat_local_project', channel: 'web' },
-      ),
-    ).rejects.toThrow(/暂不支持删除整个文件夹/)
+    const deletedDir = (await executeTool(
+      deps,
+      actor,
+      'project.delete',
+      { path: 'tmp' },
+      space,
+      { sessionId: 'chat_local_project', channel: 'web' },
+    )) as { path: string; deleted: boolean; type: string; files: number }
+    // 本机项目（未绑设备）没有桌面端的变更集，整棵删且撤不回：结果里只报删了多少。
+    expect(deletedDir).toMatchObject({ path: 'tmp', deleted: true, type: 'dir', files: 0 })
+    expect(existsSync(join(root, 'tmp'))).toBe(false)
   })
 
   it('删除项目时逻辑删除项目内会话，不删除磁盘文件', () => {

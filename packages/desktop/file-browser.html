@@ -774,13 +774,12 @@
   /** 行尾「⋯」的小菜单：贴着这一行、靠右对齐，点别处就收。 */
   function openRowMenu(row, entry) {
     closeMenu()
-    const isDir = entry.type === 'dir'
     const menu = document.createElement('div')
     menu.className = 'node-menu'
-    // 整目录删除还没做（服务端只删单文件），所以目录只给改名。
+    // 文件和文件夹都能删：文件夹是整棵删，桌面端把整棵树挪进变更集，仍可撤回一次。
     menu.innerHTML =
       '<button type="button" data-act="rename">重命名</button>' +
-      (isDir ? '' : '<button type="button" data-act="delete" class="is-danger">删除</button>')
+      '<button type="button" data-act="delete" class="is-danger">删除</button>'
     document.body.appendChild(menu)
     const rect = row.getBoundingClientRect()
     const width = menu.offsetWidth || 112
@@ -1032,31 +1031,51 @@
 
   async function removeEntry(entry) {
     const name = String(entry.name || entry.path || '')
+    const relPath = String(entry.path || '')
+    const isDir = entry.type === 'dir'
     const ok = await askConfirm({
-      title: '删除这个文件？',
-      text: `「${name}」会从这个项目里删掉，删除后可以在任务面板里撤回一次。`,
+      title: isDir ? '删除这个文件夹？' : '删除这个文件？',
+      text: isDir
+        ? `「${name}」和它里面的文件会一起从这个项目里删掉，删除后可以在任务面板里撤回一次。`
+        : `「${name}」会从这个项目里删掉，删除后可以在任务面板里撤回一次。`,
       okText: '删除',
     })
     if (!ok) return
-    const res = await window.eabFiles.remove(projectId, String(entry.path || ''))
+    const res = await window.eabFiles.remove(projectId, relPath)
     if (!res || res.ok === false) {
       toast(res?.error || '删除失败')
       return
     }
-    const index = state.tabs.findIndex((tab) => tab.path === entry.path)
-    if (index >= 0) {
-      state.tabs.splice(index, 1)
-      state.dirty.delete(entry.path)
-      state.editing.delete(entry.path)
-      state.conflict.delete(entry.path)
-      state.mdSource.delete(entry.path)
-      if (state.active >= index) state.active = Math.max(0, state.active - 1)
-      if (!state.tabs.length) state.active = -1
+    // 删文件夹是一次删整棵：认这个路径的标签、脏标记、编辑态、分层缓存都要按前缀一起清，
+    // 只清一层的话，同名子文件的标签会留在一个已经不存在的目录下面。
+    const hit = (value) => value === relPath || (isDir && String(value).startsWith(relPath + '/'))
+    const activePath = state.tabs[state.active]?.path || ''
+    const before = state.tabs.length
+    state.tabs = state.tabs.filter((tab) => !hit(tab.path))
+    if (state.tabs.length !== before) {
+      for (const set of [state.dirty, state.editing, state.mdSource]) {
+        for (const value of [...set]) if (hit(value)) set.delete(value)
+      }
+      for (const key of [...state.conflict.keys()]) if (hit(key)) state.conflict.delete(key)
+      const nextIndex = activePath ? state.tabs.findIndex((tab) => tab.path === activePath) : -1
+      state.active = nextIndex >= 0 ? nextIndex : (state.tabs.length ? Math.min(state.active, state.tabs.length - 1) : -1)
+      renderTabs()
+      renderPreview()
+    } else if (!state.tabs.length) {
       renderTabs()
       renderPreview()
     }
-    await refreshLayer(parentOf(String(entry.path || '')))
-    setStatus(`已删除 ${name}`)
+    if (isDir) {
+      for (const key of [...state.nodes.keys()]) if (hit(key)) state.nodes.delete(key)
+      for (const value of [...state.expanded]) if (hit(value)) state.expanded.delete(value)
+      // 删掉的正好是当前层时，当前层退回它的父目录，树头名字也得跟着回去。
+      if (hit(state.dir)) {
+        state.dir = parentOf(relPath)
+        updateTreeLabel()
+      }
+    }
+    await refreshLayer(parentOf(relPath))
+    setStatus(isDir ? `已删除文件夹 ${name}（${Number(res.files) || 0} 个文件）` : `已删除 ${name}`)
   }
 
   // ---------- 标签 ----------

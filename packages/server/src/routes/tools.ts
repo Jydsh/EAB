@@ -5293,8 +5293,13 @@ export async function executeTool(
         project: project.name,
         path: deleted.path,
         deleted: true,
+        type: deleted.type,
+        files: deleted.files,
         size: deleted.size,
-        ...projectUndoFields(project, deleted.undoId ?? opId),
+        // 删文件夹能不能撤回取决于桌面端有没有把它挪进变更集；没有快照就不要编一个 opId 出来。
+        ...(deleted.undoId
+          ? projectUndoFields(project, deleted.undoId)
+          : { undoable: false, undoHint: '这次删除没有留下快照，删掉的内容恢复不了' }),
       }
       break
     }

@@ -4,7 +4,7 @@
  * 新项目绑定桌面设备，所有文件操作经 desktopBridge 派给客户端电脑执行；
  * 未绑定设备的历史项目继续使用服务端本机目录，保持兼容。
  */
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, join } from 'node:path'
 import { EC, EabError } from '@eab/domain'
 import type { ServerDeps } from './deps.js'
@@ -271,6 +271,38 @@ export async function editProjectText(
   }
 }
 
+/** 统计一棵树的文件数与总字节；只用于删除目录时回报「里面有多少东西」，不参与裁剪判断。 */
+function measureLocalTree(rootPath: string): { files: number; bytes: number } {
+  let files = 0
+  let bytes = 0
+  let guard = 0
+  const stack = [rootPath]
+  while (stack.length && guard < 20_000) {
+    guard += 1
+    const dir = stack.pop() as string
+    let items: Array<{ name: string; isDirectory: () => boolean }> = []
+    try {
+      items = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const item of items) {
+      const full = join(dir, item.name)
+      if (item.isDirectory()) {
+        stack.push(full)
+        continue
+      }
+      files += 1
+      try {
+        bytes += statSync(full).size
+      } catch {
+        // 统计不到大小不影响删除。
+      }
+    }
+  }
+  return { files, bytes }
+}
+
 export async function deleteProjectEntry(
   deps: ServerDeps,
   project: LocalProject,
@@ -278,11 +310,25 @@ export async function deleteProjectEntry(
   userId: string,
   rawPath: unknown,
   options: { opId?: string } = {},
-): Promise<{ path: string; deleted: true; size: number; undoId?: string }> {
+): Promise<{
+  path: string
+  deleted: true
+  type: 'file' | 'dir'
+  files: number
+  size: number
+  undoId?: string
+}> {
   const value = String(rawPath ?? '').trim()
   if (!value) throw new EabError(EC.VALIDATION, 'path 不能为空')
   if (project.deviceId) {
-    return bridge(deps).call(
+    return bridge(deps).call<{
+      path: string
+      deleted: true
+      type: 'file' | 'dir'
+      files: number
+      size: number
+      undoId?: string
+    }>(
       companyId,
       userId,
       assertBridgeProject(project, companyId, userId),
@@ -301,9 +347,23 @@ export async function deleteProjectEntry(
   const target = resolveLocalProjectPath(project, value)
   if (!existsSync(target)) throw new EabError(EC.NOT_FOUND, `项目文件不存在：${value}`)
   const info = statSync(target)
-  if (!info.isFile()) throw new EabError(EC.VALIDATION, '暂不支持删除整个文件夹，请先把里面的文件逐个删掉')
+  if (info.isDirectory()) {
+    // 服务端本机项目（未绑设备）没有桌面端的变更集，删了撤不回，所以这里直接递归删，
+    // 由调用方按 undoId 缺失去决定界面上要不要说「可撤回」。
+    if (target === project.rootRealPath) throw new EabError(EC.VALIDATION, '项目根目录不能删除')
+    const measured = measureLocalTree(target)
+    rmSync(target, { recursive: true, force: true })
+    return {
+      path: localProjectRelPath(project, target),
+      deleted: true,
+      type: 'dir',
+      files: measured.files,
+      size: measured.bytes,
+      undoId: undefined,
+    }
+  }
   unlinkSync(target)
-  return { path: localProjectRelPath(project, target), deleted: true, size: info.size }
+  return { path: localProjectRelPath(project, target), deleted: true, type: 'file', files: 0, size: info.size }
 }
 
 /**

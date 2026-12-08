@@ -162,20 +162,28 @@ describe('项目目录树写操作', () => {
     expect(response.statusCode).toBe(404)
   })
 
-  it('删除文件：落盘消失；删除目录被拒且目录还在', async () => {
+  it('删除文件：落盘消失；删除目录整棵删且回报文件数；项目根不能被删', async () => {
     const { app, root, project } = makeApp()
     await app.ready()
     writeFileSync(join(root, '临时.md'), 'x', 'utf8')
-    mkdirSync(join(root, '保住这个目录'))
+    mkdirSync(join(root, '整个删掉', 'sub'), { recursive: true })
+    writeFileSync(join(root, '整个删掉', 'a.md'), 'a', 'utf8')
+    writeFileSync(join(root, '整个删掉', 'sub', 'b.md'), 'bb', 'utf8')
 
     const file = await remove(app, project.id, '临时.md')
     expect(file.statusCode).toBe(200)
-    expect((file.json() as { data: { deleted: boolean } }).data.deleted).toBe(true)
+    expect((file.json() as { data: { deleted: boolean; type: string } }).data).toMatchObject({ deleted: true, type: 'file' })
     expect(existsSync(join(root, '临时.md'))).toBe(false)
 
-    const dir = await remove(app, project.id, '保住这个目录')
-    expect(dir.statusCode).toBe(400)
-    expect(existsSync(join(root, '保住这个目录'))).toBe(true)
+    const dir = await remove(app, project.id, '整个删掉')
+    expect(dir.statusCode).toBe(200)
+    const payload = (dir.json() as { data: { deleted: boolean; type: string; files: number } }).data
+    expect(payload).toMatchObject({ deleted: true, type: 'dir', files: 2 })
+    expect(existsSync(join(root, '整个删掉'))).toBe(false)
+
+    // 根目录本身不允许删：删掉整个项目不该从「删一个文件」这条路由上去。
+    expect((await remove(app, project.id, '')).statusCode).toBe(400)
+    expect(existsSync(root)).toBe(true)
   })
 
   it('只读项目：新建、改名、删除都是 403', async () => {

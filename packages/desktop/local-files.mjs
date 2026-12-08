@@ -448,6 +448,38 @@ export function writeText(rootRealPath, rawPath, text, options = {}) {
   }
 }
 
+/** 统计一棵树的文件数与总字节，给「删除文件夹」的确认文案和结果用；太深就停，不无限递归。 */
+function measureTree(target) {
+  let files = 0
+  let bytes = 0
+  let guard = 0
+  const stack = [target]
+  while (stack.length && guard < 20_000) {
+    guard += 1
+    const dir = stack.pop()
+    let items = []
+    try {
+      items = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const item of items) {
+      const full = join(dir, item.name)
+      if (item.isDirectory()) {
+        stack.push(full)
+        continue
+      }
+      files += 1
+      try {
+        bytes += statSync(full).size
+      } catch {
+        // 统计不到大小不影响删除，字节数按已知部分累加。
+      }
+    }
+  }
+  return { files, bytes, truncated: guard >= 20_000 }
+}
+
 export function deleteText(rootRealPath, rawPath, options = {}) {
   const allowSensitive = Boolean(options.allowSensitive)
   if (options.mode === 'read_only') fail('forbidden', '当前项目是只读模式')
@@ -456,11 +488,51 @@ export function deleteText(rootRealPath, rawPath, options = {}) {
   const { target, root } = resolveInRoot(rootRealPath, value, allowSensitive)
   if (!existsSync(target)) fail('not_found', `项目文件不存在：${value}`)
   const info = statSync(target)
-  if (!info.isFile()) fail('validation', '暂不支持删除整个文件夹，请先把里面的文件逐个删掉')
   const changeSet = openChangeSet(options)
+  if (info.isDirectory()) {
+    if (target === root) fail('validation', '项目根目录不能删除')
+    const measured = measureTree(target)
+    // 目录不能像文件那样「复制一份再删」：整棵复制既慢又占双倍空间。
+    // 同盘时直接把整棵树挪进本次变更集（rename 原子、零拷贝），撤回就是再挪回来；
+    // 跨盘 rename 会 EXDEV，那时只能真删，并如实告诉调用方这次撤不回。
+    let stored = ''
+    if (changeSet) {
+      const next = join(changeSet.dir, `${Date.now().toString(36)}-${basename(target)}`)
+      try {
+        renameSync(target, next)
+        stored = next
+      } catch (error) {
+        const code = String(error?.code ?? '')
+        if (code !== 'EXDEV') {
+          const reason =
+            code === 'EPERM' || code === 'EBUSY' || code === 'EACCES'
+              ? '文件夹里有文件正被其他程序占用'
+              : String(error?.message || error)
+          fail('conflict', `删除文件夹失败：${reason}`, '请先关闭占用这些文件的程序再试。')
+        }
+      }
+    }
+    if (stored) recordChangeEntry(changeSet, { kind: 'trash', path: target, trashPath: stored })
+    else rmSync(target, { recursive: true, force: true })
+    return {
+      path: toRel(root, target),
+      deleted: true,
+      type: 'dir',
+      files: measured.files,
+      size: measured.bytes,
+      ...(stored ? undoPayload(changeSet) : {}),
+    }
+  }
   recordBeforeWrite(changeSet, target, 'write')
   unlinkSync(target)
-  return { path: toRel(root, target), deleted: true, size: info.size, ...undoPayload(changeSet) }
+  return {
+    path: toRel(root, target),
+    deleted: true,
+    type: 'file',
+    files: 0,
+    size: info.size,
+    ...undoPayload(changeSet),
+  }
 }
 
 /**

@@ -549,13 +549,12 @@
   /** 行尾「⋯」的小菜单：贴着这一行、靠右对齐，点别处就收。 */
   function openRowMenu(row, entry) {
     closeMenu()
-    const isDir = entry.type === 'dir'
     const menu = document.createElement('div')
     menu.className = 'node-menu'
-    // 整目录删除还没做（服务端只删单文件），所以目录只给改名。
+    // 文件夹也能删：整棵一起删，绑设备的项目里桌面端会把原件挪进变更集，仍可撤回一次。
     menu.innerHTML =
       '<button type="button" data-act="rename">重命名</button>' +
-      (isDir ? '' : '<button type="button" data-act="delete" class="is-danger">删除</button>')
+      '<button type="button" data-act="delete" class="is-danger">删除</button>'
     document.body.appendChild(menu)
     const rect = row.getBoundingClientRect()
     const width = menu.offsetWidth || 118
@@ -730,20 +729,29 @@
 
   async function removeEntry(entry) {
     const name = String(entry.name || entry.path || '')
-    if (!confirm(`删除「${name}」？删除后可以在桌面端的任务面板里撤回一次。`)) return
+    const relPath = String(entry.path || '')
+    const isDir = entry.type === 'dir'
+    if (isDir) {
+      if (!confirm(`删除「${name}」这个文件夹？里面的文件会一起删掉。`)) return
+    } else if (!confirm(`删除「${name}」？删除后可以在桌面端的任务面板里撤回一次。`)) return
+    // 删文件夹会把里面正在编辑的文件一起带走，有未保存的改动就再问一次。
+    const inTarget = (value) => String(value || '') === relPath || (isDir && String(value || '').startsWith(relPath + '/'))
+    if (state.edit?.dirty && inTarget(state.edit.path)) {
+      if (!confirm('这个文件有未保存的改动，删掉就一起丢了，继续？')) return
+    }
     try {
       await sendJson(
-        `/api/local-projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(String(entry.path || ''))}`,
+        `/api/local-projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(relPath)}`,
         'DELETE',
         {},
       )
-      if (state.activePath === entry.path) {
+      if (inTarget(state.activePath)) {
         clearEditorUI()
         state.activePath = ''
         el('pv-path').textContent = '选择一个文件'
         el('pv-body').innerHTML = '<div class="empty">左侧是这个工作任务所在项目的目录，点文件就能查看并编辑。</div>'
       }
-      await refreshLayer(parentOf(String(entry.path || '')))
+      await refreshLayer(parentOf(relPath))
     } catch (error) {
       toast(error?.message || '删除失败')
     }

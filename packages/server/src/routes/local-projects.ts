@@ -626,7 +626,7 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
     return ok(renamed)
   })
 
-  /** 删除单个文件。目录暂不支持整棵删除，避免一次误删；桌面端把原件留在 EAB 回收站里可撤回。 */
+  /** 删除一个文件或一个文件夹。文件夹整棵删；绑设备的项目里由桌面端把原件挪进变更集，可撤回一次。 */
   app.delete<{
     Params: { id: string }
     Querystring: { path?: string }
@@ -645,10 +645,17 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       resourceType: 'local_project',
       resourceId: project.id,
       result: 'success',
-      detail: { path: deleted.path, size: deleted.size },
+      detail: { path: deleted.path, type: deleted.type, files: deleted.files, size: deleted.size },
       ip: req.ip,
     })
-    return ok({ path: deleted.path, deleted: true, size: deleted.size, undoId: deleted.undoId })
+    return ok({
+      path: deleted.path,
+      deleted: true,
+      type: deleted.type,
+      files: deleted.files,
+      size: deleted.size,
+      undoId: deleted.undoId,
+    })
   })
 
   /**
