@@ -11796,6 +11796,17 @@ export async function runAgentTurn(opts: {
         // 抄一份给界面，撤回按钮就不必再去猜是哪次操作。
         const undoInfo = toolUndoInfoOf(payload)
         if (undoInfo) trace.undo = undoInfo
+        // 改前 / 改后指纹只进任务台账，不随工具结果回给模型：两段 64 位十六进制对模型没用。
+        const ledgerHashes = payload && typeof payload === 'object'
+          ? {
+              before: typeof (payload as Record<string, unknown>).beforeHash === 'string'
+                ? String((payload as Record<string, unknown>).beforeHash)
+                : '',
+              after: typeof (payload as Record<string, unknown>).afterHash === 'string'
+                ? String((payload as Record<string, unknown>).afterHash)
+                : '',
+            }
+          : { before: '', after: '' }
         // 任务维度台账：一次任务改过的东西要能整批找回，这里只记索引，备份仍在桌面端。
         if (undoInfo && opts.workTaskId) {
           const changeRecord = payload as Record<string, unknown>
@@ -11824,14 +11835,19 @@ export async function runAgentTurn(opts: {
               summary: trace.summary ?? '',
               sizeAfter: Number(changeRecord.size) || 0,
               diff: changeDiff ?? null,
-              beforeHash: String(changeRecord.beforeHash ?? ''),
-              afterHash: String(changeRecord.afterHash ?? ''),
+              beforeHash: ledgerHashes.before,
+              afterHash: ledgerHashes.after,
               // 第一处改动在原文里的起始行，界面「在第 N 行查看原文」靠它定位。
               line: Number(changeRecord.line) || 0,
             })
           } catch {
             // 台账写失败不影响工具结果本身，撤回入口仍可按单条 undoId 使用。
           }
+        }
+        if (payload && typeof payload === 'object') {
+          const hashRecord = payload as Record<string, unknown>
+          delete hashRecord.beforeHash
+          delete hashRecord.afterHash
         }
         trace.view = buildWorkspaceToolView(functionName, payload) ?? buildBrowserToolView(functionName, payload) ?? buildComputerToolView(functionName, payload) ?? buildTerminalToolView(functionName, payload) ?? undefined
       } catch (error) {

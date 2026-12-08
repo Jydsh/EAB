@@ -155,6 +155,7 @@ import {
 import {
   applyMachineBatch,
   archiveMachinePathEntry,
+  contentDigest,
   deleteProjectEntry,
   editProjectText,
   listMachineDirEntries,
@@ -5256,6 +5257,9 @@ export async function executeTool(
         size: written.size,
         created: written.created,
         overwritten: written.overwritten,
+        // 台账指纹：同路径再次写入能看出改前改后是不是同一份内容；桌面桥写盘时留空。
+        beforeHash: written.beforeHash ?? '',
+        afterHash: written.afterHash ?? '',
         ...projectUndoFields(project, written.undoId ?? opId),
       }
       break
@@ -5313,6 +5317,8 @@ export async function executeTool(
         // 第一处改动的起始行：界面「在第 N 行查看原文」用它定位；算不出就是 0。
         line: edited.regions?.find((region) => Number(region.line) > 0)?.line ?? 0,
         diff: edited.diff,
+        beforeHash: edited.beforeHash ?? '',
+        afterHash: edited.afterHash ?? '',
         ...projectUndoFields(project, edited.undoId ?? opId),
       }
       break
@@ -7965,6 +7971,8 @@ export async function executeTool(
           note += ' 当前内容没有识别出多列结构，已按每行一列保存；需要多列表格时请写 CSV、TSV 或 Markdown 表格。'
         }
       }
+      // 改前指纹在写盘前取；新建文件没有改前状态，留空。
+      const beforeHash = existsSync(target) ? contentDigest(readFileSync(target)) : ''
       writeFileSync(target, buffer)
       const row = deps.db
         .prepare(
@@ -7987,7 +7995,7 @@ export async function executeTool(
           .run(fileId, actor.subject.companyId, actor.subject.userId, actor.subject.userId, path, basename(path), size, mime, target, now, now)
       }
       publishWorkspaceFilesChanged(actor.subject.companyId, actor.subject.userId, row ? 'updated' : 'created', [fileId])
-      result = { fileId, path, size, created: !row, mime, ...(note ? { note } : {}) }
+      result = { fileId, path, size, created: !row, mime, beforeHash, afterHash: contentDigest(buffer), ...(note ? { note } : {}) }
       break
     }
     case 'workspace.edit': {
@@ -8063,6 +8071,8 @@ export async function executeTool(
         matchedEdits: applied.matchedEdits,
         edited: true,
         diff: buildWorkspaceEditDiff(edits),
+        beforeHash: contentDigest(source),
+        afterHash: contentDigest(applied.text),
       }
       break
     }

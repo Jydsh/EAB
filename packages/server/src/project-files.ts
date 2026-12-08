@@ -4,6 +4,7 @@
  * 新项目绑定桌面设备，所有文件操作经 desktopBridge 派给客户端电脑执行；
  * 未绑定设备的历史项目继续使用服务端本机目录，保持兼容。
  */
+import { createHash } from 'node:crypto'
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, join, relative } from 'node:path'
 import { EC, EabError } from '@eab/domain'
@@ -17,6 +18,16 @@ import {
 } from './local-project.js'
 import { readTextFileRange, searchWorkspaceText, type TextRangeResult, type TextSearchResult } from './workspace-text.js'
 import { applyWorkspaceTextEdits, buildWorkspaceEditDiff, type WorkspaceEditDiff, type WorkspaceTextEdit } from './routes/workspace.js'
+
+/**
+ * 台账要的「改前 / 改后」指纹：sha256 十六进制。
+ *
+ * 只在服务端亲自读写到内容的路径上算（本机目录项目、云空间文件）；
+ * 走桌面桥写盘的项目拿不到原文，留空表示未知，不拿 size 之类的近似值冒充。
+ */
+export function contentDigest(content: Buffer | string): string {
+  return createHash('sha256').update(content).digest('hex')
+}
 
 function bridge(deps: ServerDeps) {
   if (!deps.desktopBridge) {
@@ -166,7 +177,7 @@ export async function writeProjectText(
   rawPath: string,
   text: string,
   options: { opId?: string } = {},
-): Promise<{ path: string; size: number; created: boolean; overwritten: boolean; undoId?: string }> {
+): Promise<{ path: string; size: number; created: boolean; overwritten: boolean; beforeHash?: string; afterHash?: string; undoId?: string }> {
   assertWritableTextFile(rawPath, text)
   if (project.deviceId) {
     return bridge(deps).call(
@@ -191,6 +202,8 @@ export async function writeProjectText(
     throw new EabError(EC.VALIDATION, '目标路径已经是目录')
   }
   const existed = existsSync(target)
+  // 改前指纹要在写之前取：覆盖写会把原文冲掉，事后补不出来。
+  const beforeHash = existed ? contentDigest(readFileSync(target)) : ''
   mkdirSync(dirname(target), { recursive: true })
   writeFileSync(target, text, 'utf8')
   return {
@@ -198,6 +211,8 @@ export async function writeProjectText(
     size: Buffer.byteLength(text, 'utf8'),
     created: !existed,
     overwritten: existed,
+    beforeHash,
+    afterHash: contentDigest(Buffer.from(text, 'utf8')),
   }
 }
 
@@ -216,6 +231,9 @@ export async function editProjectText(
   matchedEdits: number
   edited: true
   diff: WorkspaceEditDiff
+  /** 改前 / 改后 sha256；桌面桥写盘的项目拿不到原文，字段缺省。 */
+  beforeHash?: string
+  afterHash?: string
   /** 每处改动的起始行（1 基）；桌面端算得出就带上，算不出为空。 */
   regions?: Array<{ index: number; line: number }>
   undoId?: string
@@ -268,6 +286,8 @@ export async function editProjectText(
     edited: true,
     regions,
     diff: buildWorkspaceEditDiff(edits),
+    beforeHash: contentDigest(source),
+    afterHash: contentDigest(applied.text),
   }
 }
 
