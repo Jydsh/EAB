@@ -15520,7 +15520,14 @@ async function loadSys() {
     const backupRuntime = $('#backup-runtime')
     if (backupRuntime) {
       backupRuntime.addEventListener('click', async () => {
-        if (!confirm('运行数据备份会复制 SQLite 快照、插件包、dsh-home、workspaces 和 console-settings.json，可能占用数百 MB、耗时数分钟；不会复制 secrets.json / admin-credentials.txt。继续？')) return
+        const okBackupRuntime = await confirmCard({
+          title: '运行数据备份？',
+          message: '会复制 SQLite 快照、插件包、dsh-home、workspaces 和 console-settings.json，可能占用数百 MB、耗时数分钟。',
+          detail: '不会复制 secrets.json 与 admin-credentials.txt。',
+          confirmText: '开始备份',
+          tone: 'brand',
+        })
+        if (!okBackupRuntime) return
         backupRuntime.disabled = true
         const original = backupRuntime.textContent
         backupRuntime.textContent = '备份中…'
@@ -15582,8 +15589,12 @@ async function loadSys() {
         for (const button of box.querySelectorAll('[data-del-backup]')) {
           button.addEventListener('click', async () => {
             const name = button.dataset.delBackup
-            if (!confirm(`删除备份 ${name}？删除后无法恢复。`)) return
-            armDeleteFeedback('删除备份')
+            const okDelete = await confirmCard({
+              title: `删除备份 ${name}？`,
+              message: '这份备份会被立即删除，无法恢复。',
+              confirmText: '删除备份',
+            })
+            if (!okDelete) return
             button.disabled = true
             try {
               await apiSend('DELETE', `/api/console/backups/${encodeURIComponent(name)}`)
@@ -15808,7 +15819,13 @@ async function loadSys() {
         button.addEventListener('click', async () => {
           const server = mcpServers.find((row) => row.id === button.dataset.mcpDelete)
           if (!server) return
-          if (!window.confirm(`删除 MCP Server「${server.name}」？\n\n工具目录和已保存密钥会一起删除，主 Agent 将不再能调用这些只读工具。`)) return
+          const okDeleteMcp = await confirmCard({
+            title: `删除 MCP Server「${server.name}」？`,
+            message: '工具目录和已保存密钥会一起删除。',
+            detail: '主 Agent 将不再能调用这台 Server 提供的只读工具。',
+            confirmText: '删除 Server',
+          })
+          if (!okDeleteMcp) return
           button.disabled = true
           try {
             await apiSend('DELETE', `/api/console/mcp/${encodeURIComponent(server.id)}`)
@@ -15879,7 +15896,16 @@ async function loadSys() {
       })
       const rotate = $('#a2a-inbound-token')
       rotate?.addEventListener('click', async () => {
-        if (a2aInbound?.tokenConfigured && !window.confirm('轮换令牌会让旧令牌立即失效，外部 Agent 需要同步更新。继续？')) return
+        if (a2aInbound?.tokenConfigured) {
+          const okRotate = await confirmCard({
+            title: '轮换入站令牌？',
+            message: '旧令牌会立即失效。',
+            detail: '外部 Agent 需要同步换成新令牌，否则调用会被拒。',
+            confirmText: '轮换令牌',
+            tone: 'warning',
+          })
+          if (!okRotate) return
+        }
         rotate.disabled = true
         try {
           const result = await apiPost('/api/console/a2a/inbound/token', {})
@@ -15893,7 +15919,14 @@ async function loadSys() {
       })
       const clearToken = $('#a2a-inbound-token-clear')
       clearToken?.addEventListener('click', async () => {
-        if (!window.confirm('清除令牌会同时停用入站端点，外部 Agent 将立即无法调用。继续？')) return
+        const okClearToken = await confirmCard({
+          title: '清除入站令牌？',
+          message: '清除令牌会同时停用入站端点。',
+          detail: '外部 Agent 将立即无法调用，需要重新生成令牌并配置端点。',
+          confirmText: '清除令牌',
+          tone: 'warning',
+        })
+        if (!okClearToken) return
         clearToken.disabled = true
         try {
           await apiSend('DELETE', '/api/console/a2a/inbound/token')
@@ -15963,7 +15996,13 @@ async function loadSys() {
         button.addEventListener('click', async () => {
           const peer = a2aPeers.find((row) => row.id === button.dataset.a2aDelete)
           if (!peer) return
-          if (!window.confirm(`删除 A2A Agent「${peer.name}」？\n\nAgent Card、派遣记录入口和已保存密钥会一起删除，主 Agent 将不再能派遣到它。`)) return
+          const okDeleteA2a = await confirmCard({
+            title: `删除 A2A Agent「${peer.name}」？`,
+            message: 'Agent Card、派遣记录入口和已保存密钥会一起删除。',
+            detail: '主 Agent 将不再能派遣到它。',
+            confirmText: '删除 Agent',
+          })
+          if (!okDeleteA2a) return
           button.disabled = true
           try {
             await apiSend('DELETE', `/api/console/a2a/${encodeURIComponent(peer.id)}`)
@@ -16069,7 +16108,13 @@ async function loadSys() {
         const note = $('#retention-state')
         const recordDays = recordRetentionDays
         const workspaceDays = workspaceRecycleDays
-        if (!window.confirm(`立即清理一次？\n\n将按已保存的策略删除超过保留期的日志、审计、Agent 轨迹、项目记录、知识库测试记录和回收区数据。${recordDays > 0 ? `\n项目记录超过 ${recordDays} 天会被删除。` : '\n项目记录当前为永久保留。'}${workspaceDays > 0 ? `\n回收区超过 ${workspaceDays} 天的物理文件和元数据会被删除。` : '\n回收区当前为永久保留。'}`)) return
+        const okRetentionRun = await confirmCard({
+          title: '立即清理一次？',
+          message: '将按已保存策略删除超过保留期的日志、审计、Agent 轨迹、项目记录、知识库测试记录和回收区数据。',
+          detail: `${recordDays > 0 ? `项目记录超过 ${recordDays} 天会被删除。` : '项目记录当前为永久保留。'}${workspaceDays > 0 ? `回收区超过 ${workspaceDays} 天的物理文件和元数据会被删除。` : '回收区当前为永久保留。'}`,
+          confirmText: '立即清理',
+        })
+        if (!okRetentionRun) return
         retentionRun.disabled = true
         if (note) note.textContent = '清理中…'
         try {
