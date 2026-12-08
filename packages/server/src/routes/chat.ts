@@ -1433,6 +1433,8 @@ function compileSystemPrompt(opts: {
   conversationReferences?: readonly ConversationReferenceContext[]
   /** 本轮用户原话节选；用于把“唯一任务”锚在系统提示最前面。 */
   userQuestion?: string
+  /** 本轮是否由 EAB 桌面端派发：决定桌面端常驻工具的解释与失败话术。 */
+  desktopOrigin?: boolean
   /** 本轮知识库检索状态：retrieved=有命中；miss=检索了但为空；skipped=按问题类型跳过；off=不关心。 */
   kbMode?: KnowledgePromptMode
   hits: readonly ChunkHit[]
@@ -1509,7 +1511,7 @@ function compileSystemPrompt(opts: {
   /** 当前对话渠道；决定图表能力清单与钉钉原生渲染约束，默认网页。 */
   channel?: ChartChannel
 }): CompiledPrompt {
-  const { actor, chatTools, memories, memoryProfile = '', memoryHits = [], memoryCrossSession = false, sessionSummary = '', conversationReferences = [], userQuestion, kbMode, hits, spaceHits = [], hasAttachments, hasBatchAttachments = false, pluginPrompts = [], skillPrompts = [], spaceLabel, spaceKind, projectInstructions = '', projectCloudRefs = [], projectDeviceLinked = false, cloudProjectPath = '', projectMode = 'chat', workTaskContext = '', desktopBrowserTabs = null, localTools = [], localCapabilities = [], intentHint = '', activeFile, teamRoster = '', agentCapabilities = '', remoteAgents = '', availableModels = [], currentModelId = null, channel = 'web' } = opts
+  const { actor, chatTools, memories, memoryProfile = '', memoryHits = [], memoryCrossSession = false, sessionSummary = '', conversationReferences = [], userQuestion, desktopOrigin = false, kbMode, hits, spaceHits = [], hasAttachments, hasBatchAttachments = false, pluginPrompts = [], skillPrompts = [], spaceLabel, spaceKind, projectInstructions = '', projectCloudRefs = [], projectDeviceLinked = false, cloudProjectPath = '', projectMode = 'chat', workTaskContext = '', desktopBrowserTabs = null, localTools = [], localCapabilities = [], intentHint = '', activeFile, teamRoster = '', agentCapabilities = '', remoteAgents = '', availableModels = [], currentModelId = null, channel = 'web' } = opts
   // 这一轮是不是在要实时数据/需要核实的结论。命中时记忆与摘要都要降级为“只作线索”。
   // 除了问句里出现数据名词，还要看工具目录：像「东环线上有哪些人」不带“排班”二字，
   // 但工具表里就有贴题的排班接口——只要有接口能查，就必须按取数轮处理。
@@ -1889,10 +1891,22 @@ function compileSystemPrompt(opts: {
   const checklistBlock = turnChecklistAnchor(userQuestion)
   // 非数据回合也要知道“现在有哪些图表”；数据回合由 dataTurnRules 给完整清单与写法。
   const chartCapabilityBlock = dataTurn ? '' : chartCatalogSummary(channel)
-  // 只有本轮真的下发了「电脑接管」才注入桌面配方，否则白占预算。
+  // 桌面端常驻 computer 之后，「有没有工具」不再等于「这一轮要不要操作界面」：
+  // 配方与重试规则只在真的指挥桌面时注入，否则每轮白背十几段。
   const hasComputerTool = opts.chatTools.some((tool) => tool.function?.name === 'computer')
+  const computerActionTurn = hasComputerTool && isComputerIntent(String(userQuestion || ''))
+  // 桌面端常驻工具的口径：它们是本机办公的正路，不是「搜出来的冷门能力」。
+  const desktopRuleBlock = desktopOrigin
+    ? [
+        '【桌面端｜本机办公直接做】这台电脑就是 EAB 桌面端所在的物理机，工具表里的 office_* / fs_* / workspace_* / computer 已经常驻，不需要先用 tool_search 找：',
+        '· 本机的 docx/xlsx/pptx 一律走 office_read_outline / office_read_range / office_find 看内容，office_replace / office_create 落改动；path 直接给绝对路径即可，不要用 terminal 拼 XML，也不要回复「我无法访问你的电脑」。',
+        '· 内置解析不认识图表、公式、页眉页脚、艺术字、SmartArt、复杂合并单元格和分节；要动这些之前先说一句「这部分内置解析会丢」，再问是否改用电脑接管在 WPS / Office 里做。',
+        '· 需要点按钮、发快捷键、跨应用复制时走 computer：工具表里没有就先 tool_search 加载一次（同一轮后续直接可用），第一步 action=status。返回 authorization=未授权（或错误信息是「电脑接管未开启」）时，只告诉用户「电脑接管没开，在设置 → 客户端里打开」并停下，不要改用 terminal 模拟点击，也不要说自己没这个能力。',
+        '· 任何工具失败都要把返回的 hint 转成一句人话（例如「这台机器没装 Outlook」「这个格式不支持修订」），再说替代做法；只说「做不到」等于把原因丢给用户。',
+      ].join('\n')
+    : ''
   // 常用应用的固定走法：这些应用靠模型自己试探要十几轮工具调用，把稳定路径写死更省。
-  const computerPlaybookBlock = hasComputerTool
+  const computerPlaybookBlock = computerActionTurn
     ? [
         '【常用应用配方】能套配方就套，不要从空白界面开始试。',
         '计算器：action 传 launch、target 传 "calc"（target 是必填参数名，别写成 arguments）。输入算式优先 action=type、不带 ref、target 传 "计算器"、text 直接给 "137*268="，计算器认键盘，一步顶八次点击。要用按钮时按名字找：数字是「一…九」「零」，运算符是「加／减／乘以／除以」，等号是「等于」，结果在一个 Text 元素里，name 形如「显示为 36,716」；每次 axInvoke 的返回都带被点按钮的 name，name 和预期不一样就重新 axSnapshot 取 ref，不要接着点同一个 ref。',
@@ -1914,7 +1928,7 @@ function compileSystemPrompt(opts: {
       ].join('\n\n')
     : ''
   // 桌面动作失败后的收敛规则：这条链路最容易出现“同一个动作原地重试”，必须写死在提示里。
-  const computerRetryBlock = hasComputerTool
+  const computerRetryBlock = computerActionTurn
     ? [
         '【桌面动作失败与重试】同一动作失败最多再试 2 次，每次必须换路子：ref 触发失败就换键盘或坐标，坐标点空就先 observe 重新定位；不要原样重复第三次。',
         '保存、发送、删除、覆盖这类有副作用的动作失败后，先 observe 看真实状态再决定；状态不明就停下来问用户，宁可少做一次，也不要盲重试写出重复内容。',
@@ -1942,6 +1956,7 @@ function compileSystemPrompt(opts: {
       promptBlocks[5],
       promptBlocks[18],
       ...promptBlocks.slice(19, 38),
+      desktopRuleBlock,
       computerPlaybookBlock,
       computerRetryBlock,
       employeePiiRuleBlock,
@@ -15311,6 +15326,9 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     })
     const pluginPrompts = pluginPromptTexts(deps.db, actor, { query: text })
     const skillPrompts = skillCatalogTexts(deps.db, actor)
+    // 桌面端派发：工具表常驻 + 提示词里的本机办公口径都跟着这个判断走，只算一次。
+    const desktopTurn = isDesktopOrigin(req.headers as Record<string, unknown>)
+      || Boolean(environment === 'local' && deviceId)
     const hasBatchAttachments = attachments.some((item) => Boolean(item.batchId))
     const chatTeam = new AgentTeamStore({
       db: deps.db,
@@ -15325,8 +15343,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const chatTools = [
       ...toolSpecsForAgent(deps.db, actor, space, text, {
         activeFile: activeFile ? { name: activeFile.name } : undefined,
-        desktopOrigin: isDesktopOrigin(req.headers as Record<string, unknown>)
-          || Boolean(environment === 'local' && deviceId),
+        desktopOrigin: desktopTurn,
       }),
       CLARIFY_TOOL_SPEC,
       ...(hasBatchAttachments ? [BATCH_READ_TOOL_SPEC, BATCH_ANALYZE_TOOL_SPEC] : []),
@@ -15345,6 +15362,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       sessionSummary,
       conversationReferences,
       userQuestion: text,
+      desktopOrigin: desktopTurn,
       kbMode,
       hits,
       spaceHits,

@@ -84,18 +84,49 @@ describe('能力包上报', () => {
     expect(webNames).not.toContain('capability_run')
   })
 
-  it('电脑接管不常驻：普通对话的工具表里不带 computer，避免每轮多背一份大 schema', () => {
+  it('桌面端常驻本机办公工具：普通对话也带 office / fs / workspace / computer', () => {
     const db = memoryDb()
-    // 这句不含 电脑接管/窗口/鼠标/computer 任何关键词，属于普通对话
+    // 这句不含 文档/改写/窗口/鼠标 任何关键词，属于普通对话
     const query = '帮我看看今天有什么安排'
-    const desktopNames = toolSpecsForAgent(db, actor(), { kind: 'cloud' }, query, {
-      desktopOrigin: true,
-    }).map((spec) => spec.function.name)
-    expect(desktopNames).not.toContain('computer')
-    // 命中关键词的轮次仍然下发
-    const hitNames = toolSpecsForAgent(db, actor(), { kind: 'cloud' }, '帮我操作电脑点一下计算器', {
-      desktopOrigin: true,
-    }).map((spec) => spec.function.name)
-    expect(hitNames).toContain('computer')
+    // 云空间工具要 WORKSPACE_READ / WORKSPACE_WRITE 权限；真实桌面会话有，这里补上再验证常驻。
+    const desktopActor = {
+      subject: {
+        companyId: 'c1',
+        userId: 'u1',
+        scopes: new Set([SC.AGENT_TOOL_INVOKE, SC.WORKSPACE_READ, SC.WORKSPACE_WRITE]),
+      },
+    } as never
+    const desktop = new Set(
+      toolSpecsForAgent(db, desktopActor, { kind: 'cloud' }, query, { desktopOrigin: true })
+        .map((spec) => spec.function.name),
+    )
+    for (const name of [
+      'office_read_outline',
+      'office_read_range',
+      'office_find',
+      'office_replace',
+      'office_create',
+      'fs_search',
+      'workspace_list',
+      'workspace_read',
+      'workspace_write',
+    ]) {
+      expect(desktop.has(name), name).toBe(true)
+    }
+    // computer 仍不常驻（§5.50 撤回的教训：5.8k 字符的 schema 会压上下文），
+    // 命中「操作电脑/窗口/鼠标」的轮次才下发。
+    expect(desktop.has('computer')).toBe(false)
+    const hit = new Set(
+      toolSpecsForAgent(db, desktopActor, { kind: 'cloud' }, '帮我操作电脑点一下计算器', { desktopOrigin: true })
+        .map((spec) => spec.function.name),
+    )
+    expect(hit.has('computer')).toBe(true)
+    // 同一个问题在网页端不该出现本机工具：没有桌面桥，给了也只会报「未连接」
+    const web = new Set(
+      toolSpecsForAgent(db, actor(), { kind: 'cloud' }, query, { desktopOrigin: false })
+        .map((spec) => spec.function.name),
+    )
+    expect(web.has('computer')).toBe(false)
+    expect(web.has('fs_search')).toBe(false)
   })
 })

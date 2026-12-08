@@ -74,7 +74,7 @@ import {
   workspaceCapacity,
   workspaceUsedBytes,
 } from '../workspace-quota.js'
-import { CAPABILITY_TOOL_GROUPS, OFFICE_BASE_TOOL_IDS, isSingleFileOfficeEdit, officeToolIdsForQuery, routeCapabilities } from '../capability-route.js'
+import { CAPABILITY_TOOL_GROUPS, DESKTOP_ALWAYS_TOOL_IDS, OFFICE_BASE_TOOL_IDS, isSingleFileOfficeEdit, officeToolIdsForQuery, routeCapabilities } from '../capability-route.js'
 import { getWeather } from '../weather.js'
 import { webFetch } from '../web-fetch.js'
 import { searchWeb } from '../web-search.js'
@@ -2869,6 +2869,15 @@ export function toolSpecsForAgent(
    * 在工具表里根本看不到 capability_run，只能拿终端硬凑。
    */
   if (options.desktopOrigin === true) coreNames.add(toolFunctionName('capability.run'))
+  /**
+   * 桌面端常用工具常驻：Office、本机文件搜索、电脑接管、云空间读写。
+   * 这些不是「能力包里那种随手可用」的冷门能力，而是桌面端的日常动作：
+   * 靠关键词路由命中就会漏（用户只说「把标题改一下」并不含文档词），
+   * 表里没有工具时强模型会直接回答「我没有这个能力」，用户感知为功能缺失。
+   */
+  if (options.desktopOrigin === true) {
+    for (const id of DESKTOP_ALWAYS_TOOL_IDS) coreNames.add(toolFunctionName(id))
+  }
   /**
    * 电脑接管不常驻：它的 schema 很大（20+ 参数），常驻会让每轮工具表明显变长，
    * 对本地小模型是实打实的负担（实测桌面端普通对话一轮 prompt 已到 21.8k）。

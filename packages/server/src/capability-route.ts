@@ -103,6 +103,30 @@ export const OFFICE_BASE_TOOL_IDS = [
 ] as const
 
 /**
+ * 桌面端常驻工具：本机办公是桌面端的主力场景，不能等关键词命中才下发。
+ *
+ * 起因（2026-12-08）：强模型严格按工具表办事。用户说「把这份周报的标题改一下」，
+ * 只要这句没命中 office 路由词，工具表里就没有 office_replace，模型于是回答
+ * 「我没有修改文档的能力」——用户感知成「功能没实现」。桌面端每轮多带这几份
+ * schema（实测 +8.6k 字符），换「说出来就能用」。
+ *
+ * 刻意不含 `computer`：它的 schema 5,771 字符，是这批里最大的一份；2026-12-05
+ * 曾常驻过一次，赶上模型额度被上游拒、自动降级到本地小模型，上下文直接压出问题，
+ * 已撤回（§5.50）。电脑接管仍走关键词路由 + 本轮续指令，需要时也能 tool_search 加载。
+ */
+export const DESKTOP_ALWAYS_TOOL_IDS = [
+  'office.read_outline',
+  'office.read_range',
+  'office.find',
+  'office.replace',
+  'office.create',
+  'fs.search',
+  'workspace.list',
+  'workspace.read',
+  'workspace.write',
+] as const
+
+/**
  * 按问题拆 Office 工具组。
  *
  * 早期任何文档问题都下发 11 个 Office 工具，单轮 schema 约 2 万字符；
