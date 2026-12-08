@@ -167,7 +167,12 @@ contextBridge.exposeInMainWorld('eabDesktop', {
     }),
   // 文件卡上的内容摘要：只读前面一小段，用来在卡片里显示预览片段/缩略图。
   filePeek: (absPath) => ipcRenderer.invoke('eab:file-peek', { absPath: String(absPath || '') }),
-  // M5 文件浏览器：按项目开一个独立窗口（左树 + 中预览 + 多标签）。
+  // M5 文件浏览器：主窗口里开一条项目文件工作区标签（不再单开窗口）。
+  openFileWorkspace: (projectId, sessionId) => ipcRenderer.invoke('eab:file-browser-open-tab', {
+    projectId: String(projectId || ''),
+    sessionId: String(sessionId || ''),
+  }),
+  // 老接口保留：真正要「在新窗口打开」时才走它。
   openFileBrowser: (projectId) => ipcRenderer.invoke('eab:file-browser-open-window', { projectId: String(projectId || '') }),
   // 聊天页内联播放本机视频/音频：主进程换成带 token 的 127.0.0.1 地址，支持 Range。
   localMediaUrl: (absPath) => ipcRenderer.invoke('eab:local-media-url', { absPath: String(absPath || '') }),

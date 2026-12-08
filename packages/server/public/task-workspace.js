@@ -444,7 +444,7 @@
     // 整个项目的入口放在清单上方：清单只列「这个任务碰过的」，想翻全量得靠文件浏览器。
     const projectId = String(state.detail?.task?.projectId || '')
     const browser = projectId
-      ? `<div class="task-files-head"><span>这个任务碰过的文件</span><button class="task-files-browser" type="button" data-task-file-browser="${esc(projectId)}">打开文件浏览器</button></div>`
+      ? `<div class="task-files-head"><span>这个任务碰过的文件</span><button class="task-files-browser" type="button" data-task-file-browser="${esc(projectId)}">打开工作空间</button></div>`
       : ''
     if (!state.filesLoaded || state.filesTaskId !== state.activeId) {
       return `${browser}<div class="task-empty">${state.filesLoading ? '正在整理这个任务碰过的文件…' : '还没有加载文件清单。'}</div>`
@@ -473,20 +473,40 @@
     return `${browser}<div class="task-file-list" aria-label="本任务碰过的文件">${body}</div>${note}`
   }
 
-  /** 文件浏览器是桌面端能力：网页端没有桥时只说清「在哪能用」，不弄个假按钮。 */
+  /** 工作空间是桌面端能力：优先开成主窗口里的标签，老客户端退回独立窗口。 */
   function openProjectFileBrowser(projectId) {
     const id = String(projectId || '')
     if (!id) return
     const host = window.eabDesktop
-    if (!host?.isDesktop || typeof host.openFileBrowser !== 'function') {
-      notify('文件浏览器只在 EAB 桌面端可用')
+    const openTab = host?.isDesktop && typeof host.openFileWorkspace === 'function'
+      ? host.openFileWorkspace
+      : null
+    const openWindow = host?.isDesktop && typeof host.openFileBrowser === 'function' ? host.openFileBrowser : null
+    if (!openTab && !openWindow) {
+      // 网页端没有桌面宿主：优先复用主界面的右栏标签，把只读工作空间嵌进去。
+      if (typeof window.openWorkspaceReadonlyPage === 'function') {
+        window.openWorkspaceReadonlyPage(id)
+        return
+      }
+      // 兜底才开新窗口（某些浏览器会拦新窗口）。
+      const url = new URL('/workspace', location.origin)
+      url.searchParams.set('project', id)
+      const company = new URLSearchParams(location.search).get('company')
+      if (company) url.searchParams.set('company', company)
+      const as = new URLSearchParams(location.search).get('as')
+      if (as) url.searchParams.set('as', as)
+      url.searchParams.set('embed', '1')
+      window.open(url.toString(), '_blank')
       return
     }
-    Promise.resolve(host.openFileBrowser(id))
+    const call = openTab
+      ? () => openTab(id, String(state.activeSessionId || state.detail?.task?.sessionId || ''))
+      : () => openWindow(id)
+    Promise.resolve(call())
       .then((res) => {
-        if (res && res.ok === false) notify(res.error || '打不开文件浏览器')
+        if (res && res.ok === false) notify(res.error || '打不开工作空间')
       })
-      .catch((error) => notify(error?.message || '打不开文件浏览器'))
+      .catch((error) => notify(error?.message || '打不开工作空间'))
   }
 
   async function loadFiles(taskId, { quiet = false } = {}) {

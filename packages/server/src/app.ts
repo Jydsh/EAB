@@ -426,6 +426,14 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     app.get('/chat', async (_req, reply) => servePublic('chat.html', reply))
     app.get('/chat.html', async (_req, reply) => servePublic('chat.html', reply))
     /**
+     * 网页端只读工作空间：项目目录 + 文本 / 图片 / Office / PDF 预览。
+     * 页面本身只是壳，真正取数的接口按员工身份与项目归属再校验一次。
+     */
+    app.get('/workspace', async (_req, reply) => {
+      reply.header('cache-control', 'no-store')
+      return servePublic('workspace.html', reply)
+    })
+    /**
      * 手机接力扫码页（D16）：唯一一个「不需要登录」的员工页面。
      * 它自己带着交接码去 /api/chat/relay/claim 换 cookie，换到 cookie 再跳到 /chat。
      */

@@ -1827,6 +1827,11 @@ body.is-image-lightbox-open {
   flex: 0 0 auto;
   position: sticky;
   bottom: 0;
+  /* sticky 会自成一个层叠上下文，z-index 留 auto 时它整体排在“z-index: 正数”的元素之下：
+     对话里 .msg .who-badge .avatar-img 是 position:absolute + z-index:1，就会盖到输入区上，
+     连带把模型菜单这类浮层压在下面（表现为头像糊在菜单行上、挡住菜单文字）。
+     这里显式抬到对话内容之上、工作台悬浮坞（46）之下。 */
+  z-index: 40;
   padding: 12px 0 16px;
   background: linear-gradient(to bottom, rgba(245, 246, 248, 0) 0%, var(--bg) 24%);
 }
@@ -22339,6 +22344,23 @@ body.is-resizing-team-list .team-list-resizer {
   outline-offset: -2px;
 }
 
+/* 不可用的快捷卡（如普通对话里的「打开工作空间」）：留在原位说明原因，不抢点击。 */
+.web-newtab-action:disabled {
+  cursor: default;
+  color: rgba(15, 17, 21, .38);
+  border-color: rgba(0, 0, 0, .06);
+  background: #fff;
+}
+
+.web-newtab-action:disabled:hover {
+  border-color: rgba(0, 0, 0, .06);
+  background: #fff;
+}
+
+.web-newtab-action:disabled .web-newtab-icon {
+  opacity: .5;
+}
+
 /* “新建终端”把打开动作铺满整张卡，chevron 叠在标题行上单独展开 shell 菜单。 */
 .web-newtab-terminal {
   position: relative;
@@ -22500,6 +22522,17 @@ body.is-resizing-team-list .team-list-resizer {
 [data-theme='dark'] .web-newtab-action:hover {
   border-color: rgba(255, 255, 255, .22);
   background: #2b2b2d;
+}
+
+[data-theme='dark'] .web-newtab-action:disabled {
+  color: rgba(249, 250, 251, .38);
+  border-color: rgba(255, 255, 255, .08);
+  background: rgba(35, 35, 36, .6);
+}
+
+[data-theme='dark'] .web-newtab-action:disabled:hover {
+  border-color: rgba(255, 255, 255, .08);
+  background: rgba(35, 35, 36, .6);
 }
 
 [data-theme='dark'] .web-terminal-menu-toggle {
@@ -23188,6 +23221,20 @@ body.is-resizing-team-list .team-list-resizer {
   border-radius: 0;
   box-shadow: none;
   object-fit: contain;
+}
+
+/* 网页端的工作空间：右栏里直接嵌只读页，和桌面端的文件标签对齐。 */
+.web-embed-frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  background: #fff;
+  display: block;
+}
+
+.web-embed-frame[hidden] {
+  display: none;
 }
 
 /* 底部默认不占位：本站登录信息或键盘接管展开时才出现。 */
@@ -36777,29 +36824,154 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
 
 /* 项目主页文件页签：直接把项目目录里的 HTML 送进右侧标签页预览 */
 .project-files-hint {
-  margin: 0 0 12px;
-  color: var(--muted);
-  font-size: 12px;
+  margin: 0 0 10px;
+  padding: 0 14px;
+  color: #9aa1a7;
+  font-size: 11.5px;
   line-height: 1.6;
 }
 .project-files-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   overflow: auto;
-  padding-bottom: 12px;
+  padding: 2px 8px 14px;
 }
-.project-file-row { width: 100%; }
-.project-file-preview {
-  flex: 0 0 auto;
+
+/* ======================================================================
+   2026-12-08 · 项目文件列表：文件夹与文件分层
+   目标：只列当前这一层，文件夹不展开，点进去才看下一层。
+   文件夹 = 实心色块图标 + 加粗名字 + 「N 项」+ 右侧箭头；文件 = 类型图标 + 大小。
+   ====================================================================== */
+.pf-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 10px 4px 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #33393f;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background .12s ease;
+}
+.pf-row:hover,
+.pf-row:focus-visible { background: #f5f6f7; outline: none; }
+
+.pf-glyph {
+  display: grid;
+  place-items: center;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: #f1f3f5;
+  color: #7b848c;
+}
+.pf-glyph svg { width: 16px; height: 16px; }
+
+/* 文件夹：绿色实心块 + 深绿描边图标，和文件的灰底浅色图标形成对比。 */
+.pf-glyph.is-dir { background: #e2efe8; color: #2c7459; }
+/* 文件按类型分色，色块饱和度压在 8% 左右，白底上不刺眼。 */
+.pf-glyph.is-html { background: #fbeee4; color: #ba7333; }
+.pf-glyph.is-code { background: #e9eff8; color: #4a72ad; }
+.pf-glyph.is-text { background: #f1f3f5; color: #6a757e; }
+.pf-glyph.is-sheet { background: #e8f4ec; color: #38854f; }
+.pf-glyph.is-slide { background: #fbeae6; color: #bd6049; }
+.pf-glyph.is-image { background: #ede9fb; color: #6c61c0; }
+.pf-glyph.is-page { background: #f1f3f5; color: #7b848c; }
+
+.pf-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pf-row.is-dir .pf-name { color: #1f2429; font-weight: 600; }
+
+.pf-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
   margin-left: auto;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--brand, #0f7a5a) 10%, transparent);
-  color: var(--brand, #0f7a5a);
-  font-size: 11px;
-  line-height: 1.4;
+  /* 右侧留出箭头的位置，文件夹的「N 项」和文件的大小才能对齐在同一条线上。 */
+  padding: 0 18px 0 10px;
 }
+.pf-size,
+.pf-count { color: #a3aab1; font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.pf-count { font-style: normal; }
+.pf-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #eaf3ef;
+  color: #2f7a5f;
+  font-size: 10px;
+  line-height: 1.6;
+}
+/* 文件夹行右侧的箭头：现在它表示「点进去」，所以常态就显示，悬停换色并右移一点。 */
+.pf-chev {
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  transform: translateY(-50%);
+  color: #c2c8ce;
+  font-size: 13px;
+  line-height: 1;
+  transition: color .12s ease, transform .12s ease;
+}
+.pf-row.is-dir:hover .pf-chev,
+.pf-row.is-dir:focus-visible .pf-chev { color: #2c7459; transform: translateY(-50%) translateX(2px); }
+/* 返回上级：比普通行更矮更淡，避免和真实条目抢注意力。 */
+.pf-up { min-height: 28px; color: #6a757e; font-size: 12px; }
+.pf-up .pf-glyph { flex-basis: 20px; width: 20px; height: 20px; background: transparent; color: #98a0a7; font-size: 13px; }
+
+/* 面板头部的面包屑，替换原来那串静态路径文字。 */
+.pf-crumbs { display: flex; align-items: center; gap: 2px; min-width: 0; overflow: hidden; }
+.pf-crumbs i { color: #c2c8ce; font-style: normal; font-size: 10px; }
+.pf-crumb {
+  min-width: 0;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #6a757e;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background .12s ease, color .12s ease;
+}
+.pf-crumb:hover { background: #f2f5f3; color: #2f7a5f; }
+.pf-crumb.is-current { color: #30353a; cursor: default; }
+.pf-crumb.is-current:hover { background: transparent; color: #30353a; }
+.pf-crumb-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+[data-theme='dark'] .pf-row { color: #cdd4d9; }
+[data-theme='dark'] .pf-row:hover,
+[data-theme='dark'] .pf-row:focus-visible { background: #252c30; }
+[data-theme='dark'] .pf-row.is-dir .pf-name { color: #eaeff2; }
+[data-theme='dark'] .pf-glyph { background: #262d31; color: #97a2a9; }
+[data-theme='dark'] .pf-glyph.is-dir { background: #21362d; color: #5fbf98; }
+[data-theme='dark'] .pf-glyph.is-html { background: #382a20; color: #d99a63; }
+[data-theme='dark'] .pf-glyph.is-code { background: #202a38; color: #7ea6dc; }
+[data-theme='dark'] .pf-glyph.is-text { background: #262d31; color: #9aa4ac; }
+[data-theme='dark'] .pf-glyph.is-sheet { background: #1f3326; color: #6fc088; }
+[data-theme='dark'] .pf-glyph.is-slide { background: #37241f; color: #d98e79; }
+[data-theme='dark'] .pf-glyph.is-image { background: #2a2740; color: #a99cf0; }
+[data-theme='dark'] .pf-size,
+[data-theme='dark'] .pf-count { color: #79848b; }
+[data-theme='dark'] .pf-tag { background: #21362d; color: #5fbf98; }
+[data-theme='dark'] .pf-up { color: #98a2a9; }
+[data-theme='dark'] .pf-crumb { color: #98a2a9; }
+[data-theme='dark'] .pf-crumb:hover { background: #252c30; color: #5fbf98; }
+[data-theme='dark'] .pf-crumb.is-current { color: #e2e8ec; }
+[data-theme='dark'] .pf-crumb.is-current:hover { background: transparent; color: #e2e8ec; }
 
 /* 电脑接管状态由输入框上方的状态条承担，头部的「电脑接管中」徽标已下线（2026-12-06）。 */
 
@@ -39073,4 +39245,61 @@ body:not(.is-global-drawer) .chat-main.is-workbench-open:not(.is-workbench-colla
 [data-theme='light'] .chat-side .project-child.is-active .project-child-icon {
   background: #dde3e8;
   color: #4a6479;
+}
+/* 工作台「文件」标签自带整块页面：浏览器零件要真的消失，hidden 不能被 display:flex 抬起。 */
+.web-browser-bar[hidden],
+.web-pane-status[hidden] {
+  display: none;
+}
+.web-context-bar[hidden] { display: none; }
+
+/* ── 页签拖拽排序 ──
+ * 被拖的页签脱离文档流、浮起跟手；槽位留在原处，其它页签平滑让位。 */
+.workbench-tab-list.is-tab-sorting {
+  position: relative;
+}
+
+.workbench-tab-slot {
+  flex: 0 0 auto;
+  align-self: stretch;
+  border-radius: 10px;
+}
+
+.workbench-tab.is-dragging {
+  z-index: 7;
+  margin: 0 !important;
+  height: 48px !important;
+  padding: 0 12px !important;
+  border: 0 !important;
+  border-radius: 12px !important;
+  cursor: grabbing;
+  pointer-events: none;
+  background: #fff !important;
+  color: var(--text);
+  font-weight: 500;
+  opacity: 0.97;
+  box-shadow:
+    0 0 0 1px rgba(16, 24, 40, 0.06),
+    0 2px 6px rgba(16, 24, 40, 0.08),
+    0 8px 18px rgba(16, 24, 40, 0.14) !important;
+}
+
+/* 浮起来的页签不该再带着“接住页面”的两条内凹圆弧。 */
+.workbench-tab.is-dragging::before,
+.workbench-tab.is-dragging::after {
+  display: none !important;
+}
+
+[data-theme='dark'] .workbench-tab.is-dragging {
+  background: #1b2127 !important;
+  color: #fff;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.14),
+    0 2px 8px rgba(0, 0, 0, 0.4),
+    0 10px 22px rgba(0, 0, 0, 0.45) !important;
+}
+
+body.is-tab-dragging {
+  user-select: none;
+  cursor: grabbing;
 }

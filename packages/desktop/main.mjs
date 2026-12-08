@@ -4472,8 +4472,23 @@ function readPreviewFile(absPath) {
   return { text: text.replace(/^\uFEFF/, ''), size: stat.size, mtimeMs: stat.mtimeMs }
 }
 
-function validPageUrl(raw, options = {}) {
+/** 自带工具页（文件工作区）走 file://，但只放行安装包里那一个页面，别把任意 file:// 放开。 */
+function validAppPageUrl(raw) {
   const text = String(raw || '').trim()
+  let parsed
+  try {
+    parsed = new URL(text)
+  } catch {
+    throw new Error('页面地址无效')
+  }
+  if (parsed.protocol !== 'file:') throw new Error('只允许 EAB 自带的页面')
+  const absPath = path.resolve(fileURLToPath(parsed))
+  const allowed = path.resolve(here, 'file-browser.html')
+  if (absPath !== allowed) throw new Error('页面地址不在允许范围内')
+  return parsed.href
+}
+
+function validPageUrl(raw, options = {}) {  const text = String(raw || '').trim()
   if (!text) throw new Error('网址不能为空')
   let parsed
   try {
@@ -4529,6 +4544,7 @@ function currentState(pageId, extra = {}) {
     pageId,
     kind: entry.kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : 'user',
     sessionId: String(entry.sessionId || ''),
+    fileProjectId: String(entry.fileProjectId || ''),
     url: wc.getURL(),
     title: wc.getTitle(),
     favicon: entry.favicon || '',
@@ -4557,19 +4573,22 @@ let browserTabsOwnerUserId = ''
 let browserTabsPersistTimer = null
 let browserTabsReportTimer = null
 
-/** 右侧标签页按对话归属；没有会话归属的旧标签不会显示在任何对话里。 */
+/** 右侧标签页按对话归属；文件工作区跟项目走，不属于任何对话。 */
 function browserTabsPayload(sessionId = activeChatSessionId) {
   const target = String(sessionId || '')
+  // 文件工作区也按对话归属：切到别的对话就看不到这条标签，切回来再出现。
   const entries = [...browserViews.values()].filter(
     (entry) => String(entry.sessionId || '') === target,
   )
   const tabs = entries.map((entry) => ({
     pageId: entry.pageId,
-    sessionId: target,
+    sessionId: String(entry.sessionId || ''),
     kind: entry.kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : 'user',
+    native: true,
     title: entry.view.webContents.getTitle() || '',
     url: entry.view.webContents.getURL() || '',
     favicon: entry.favicon || '',
+    fileProjectId: String(entry.fileProjectId || ''),
     active: entry.pageId === activeBrowserPageId,
   }))
   const activeEntry = browserViews.get(activeBrowserPageId)
@@ -4621,6 +4640,8 @@ function browserTabsConfigPayload() {
   for (const entry of browserViews.values()) {
     // Agent 标签跑在内存分区里，重启后登录态已经不在，没必要（也不该）存盘恢复。
     if (entry.kind === AGENT_BROWSER_KIND) continue
+    // 文件工作区不落盘：内容就是项目目录，重启后按需重新打开即可。
+    if (entry.fileProjectId) continue
     const sessionId = String(entry.sessionId || '')
     if (!sessionId || !/^[A-Za-z0-9_-]{1,120}$/.test(sessionId)) continue
     const group = sessions[sessionId] || { activePageId: '', tabs: [] }
@@ -5040,7 +5061,9 @@ async function openNativePage(rawUrl, options = {}) {
     ? validPreviewWrapperUrl(rawUrl)
     : options.allowLocalFile === true
       ? validLocalHtmlUrl(rawUrl)
-      : validPageUrl(rawUrl, { allowPreview: options.allowPreview === true })
+      : options.allowAppPage === true
+        ? validAppPageUrl(rawUrl)
+        : validPageUrl(rawUrl, { allowPreview: options.allowPreview === true })
   const requestedPageId = String(options.pageId || '')
   const pageId = /^dp_[A-Za-z0-9_-]{4,80}$/.test(requestedPageId)
     ? requestedPageId
@@ -5067,9 +5090,12 @@ async function openNativePage(rawUrl, options = {}) {
     kind,
     visible: false,
     favicon: '',
+    // 每条原生标签都记住它属于哪条对话；文件工作区也一样，切对话就跟着收起。
     sessionId: String(options.sessionId || activeChatSessionId || ''),
     // 本地文件预览标签记住它预览的是哪个绝对路径，重复点同一文件时用来复用标签。
     previewAbsPath: String(options.previewAbsPath || ''),
+    // 文件工作区标签记住它属于哪个本机项目；关闭、鉴权都靠它区分普通网页标签。
+    fileProjectId: String(options.fileProjectId || ''),
   }
   browserViews.set(pageId, entry)
   wireBrowserView(pageId, view)
@@ -7201,16 +7227,65 @@ async function openFileFromShell(rawPath) {
     return false
   }
   pendingOpenPath = { projectId: String(host.id), rel }
-  const opened = createFileBrowserWindow(host.id)
-  // 页面已经加载完（同项目复用）就直接推过去，冷启动交给 bootstrap 带走。
-  if (opened?.reused && fileBrowserWindow && !fileBrowserWindow.isDestroyed() && !fileBrowserWindow.webContents.isLoading()) {
-    pendingOpenPath = null
-    fileBrowserWindow.webContents.send('eab:file-browser-open-path', rel)
+  // 主窗口里把项目文件工作区开成一条标签，并把目标文件推过去（冷启动交给 bootstrap 带走）。
+  const sessionId = String(activeChatSessionId || '')
+  const state = await openFileBrowserTab(host.id, { sessionId })
+  if (state?.reused) {
+    const entry = browserViews.get(fileBrowserPageIdOf(String(host.id), sessionId))
+    if (entry && !entry.view.webContents.isDestroyed() && !entry.view.webContents.isLoading()) {
+      pendingOpenPath = null
+      entry.view.webContents.send('eab:file-browser-open-path', rel)
+    }
   }
   return true
 }
 
 let fileBrowserWindow = null
+
+/**
+ * 文件工作区在主窗口里就是一条原生标签（WebContentsView），不再单开窗口。
+ * 标签跟着对话走：同一个项目在不同对话里各有一条，pageId 由项目编号 + 对话编号推出来。
+ */
+const FILE_BROWSER_PAGE_PREFIX = 'dp_fb_'
+
+function fileBrowserPageIdOf(projectId, sessionId = '') {
+  const suffix = String(sessionId || '').trim()
+  return suffix
+    ? `${FILE_BROWSER_PAGE_PREFIX}${projectId}__${suffix}`
+    : `${FILE_BROWSER_PAGE_PREFIX}${projectId}`
+}
+
+function fileBrowserTabUrl(projectId) {
+  return `${pathToFileURL(path.join(here, 'file-browser.html')).href}?project=${encodeURIComponent(projectId)}&embed=1`
+}
+
+/** 当前所有文件工作区标签的 webContents，用来给 IPC 判发送者。 */
+function fileBrowserViewEntries() {
+  return [...browserViews.values()].filter((entry) => Boolean(entry.fileProjectId))
+}
+
+async function openFileBrowserTab(rawProjectId, options = {}) {
+  const projectId = String(rawProjectId || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) throw new Error('项目编号无效')
+  const sessionId = String(options.sessionId || activeChatSessionId || '')
+  const pageId = fileBrowserPageIdOf(projectId, sessionId)
+  const existing = browserViews.get(pageId)
+  if (existing) {
+    activeBrowserPageId = pageId
+    const state = currentState(pageId, { activate: true })
+    sendBrowserEvent('eab:browser-tab-open', state)
+    return { ...state, reused: true }
+  }
+  return openNativePage(fileBrowserTabUrl(projectId), {
+    allowAppPage: true,
+    pageId,
+    preload: path.join(here, 'file-browser-preload.cjs'),
+    broadcast: true,
+    // 文件工作区跟着对话走：记住打开它的那条对话，切走就收起，切回来还在。
+    sessionId,
+    fileProjectId: projectId,
+  })
+}
 
 function createFileBrowserWindow(rawProjectId) {
   const projectId = String(rawProjectId || '').trim()
@@ -7288,9 +7363,15 @@ async function fileBrowserApi(pathname, init) {
   return body.data ?? {}
 }
 
+/** 发送者是不是某个文件工作区：独立窗口那个，或主窗口里的文件标签。 */
+function isFileBrowserSender(wc) {
+  if (fileBrowserWindow && !fileBrowserWindow.isDestroyed() && wc === fileBrowserWindow.webContents) return true
+  return fileBrowserViewEntries().some((entry) => !entry.view.webContents.isDestroyed() && entry.view.webContents === wc)
+}
+
 function assertFileBrowserSender(event) {
-  if (!fileBrowserWindow || fileBrowserWindow.isDestroyed() || event.sender !== fileBrowserWindow.webContents) {
-    throw new Error('只有 EAB 文件窗口可以读取文件')
+  if (!isFileBrowserSender(event.sender)) {
+    throw new Error('只有 EAB 文件工作区可以读取文件')
   }
 }
 
@@ -7303,6 +7384,20 @@ ipcMain.handle('eab:file-browser-open-window', (event, payload) => {
   } catch (error) {
     console.warn('[eab-desktop] open file browser rejected', error)
     return { ok: false, error: String(error?.message || '打不开文件浏览器') }
+  }
+})
+
+/** 工作台里把文件工作区开成一条标签，而不是再弹一个窗口。 */
+ipcMain.handle('eab:file-browser-open-tab', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    return { ok: false, error: '只有 EAB 工作台可以打开文件工作区' }
+  }
+  try {
+    const state = await openFileBrowserTab(payload?.projectId, { sessionId: payload?.sessionId })
+    return { ok: true, state }
+  } catch (error) {
+    console.warn('[eab-desktop] open file workspace tab rejected', error)
+    return { ok: false, error: String(error?.message || '打不开文件工作区') }
   }
 })
 
@@ -7416,10 +7511,35 @@ ipcMain.handle('eab:file-browser-save', async (event, payload) => {
 })
 
 /** 页面确认可以关了（没有未保存改动，或用户选了放弃）才真的关。 */
+function destroyFileBrowserView(pageId) {
+  const entry = browserViews.get(pageId)
+  if (!entry) return
+  browserViews.delete(pageId)
+  try {
+    entry.view.webContents.close()
+  } catch {
+    // 已销毁时忽略
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.contentView.removeChildView(entry.view)
+  if (activeBrowserPageId === pageId) {
+    activeBrowserPageId = [...browserViews.values()].find(
+      (item) => String(item.sessionId || '') === String(entry.sessionId || ''),
+    )?.pageId || ''
+  }
+  persistBrowserTabsSoon()
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('eab:browser-closed', { pageId })
+  }
+}
+
 ipcMain.on('eab:file-browser-close-confirm', (event) => {
-  if (!fileBrowserWindow || fileBrowserWindow.isDestroyed() || event.sender !== fileBrowserWindow.webContents) return
-  fileBrowserWindow.__eabAllowClose = true
-  fileBrowserWindow.close()
+  if (fileBrowserWindow && !fileBrowserWindow.isDestroyed() && event.sender === fileBrowserWindow.webContents) {
+    fileBrowserWindow.__eabAllowClose = true
+    fileBrowserWindow.close()
+    return
+  }
+  const entry = fileBrowserViewEntries().find((item) => item.view.webContents === event.sender)
+  if (entry) destroyFileBrowserView(entry.pageId)
 })
 
 /**
@@ -7879,6 +7999,11 @@ ipcMain.handle('eab:browser-context', async (event, options) => {
 ipcMain.handle('eab:close', (_event, pageId) => {
   const entry = browserViews.get(String(pageId || ''))
   if (!entry) return { closed: true }
+  // 文件工作区关之前先问页面：有没保存的改动就拦下来，页面确认后再由 close-confirm 真正销毁。
+  if (entry.fileProjectId) {
+    if (!entry.view.webContents.isDestroyed()) entry.view.webContents.send('eab:file-browser-close-request')
+    return { closed: false, pending: true, pageId: entry.pageId }
+  }
   // 正在录制这条标签时，关页等于结束录制：先把已采集的步骤落盘，避免丢流程。
   const recording = recordingSessions.get(entry.pageId)
   if (recording) stopRecordingSession(recording, { persist: true })
@@ -7955,6 +8080,7 @@ ipcMain.handle('eab:activate-tab', (_event, pageId) => {
 ipcMain.on('eab:bounds', (_event, payload) => {
   const entry = browserViews.get(String(payload?.pageId || ''))
   if (!entry) return
+  // 所有标签（含文件工作区）都归当前对话：切走了就不再占画面。
   if (String(entry.sessionId || '') !== activeChatSessionId) {
     entry.visible = false
     entry.view.setVisible(false)

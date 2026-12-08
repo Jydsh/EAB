@@ -279,41 +279,136 @@
 
   /* ---------- 右侧 AI 栏 ---------- */
   .ai-panel {
-    flex: 0 0 322px; display: flex; flex-direction: column; min-width: 0;
-    border-left: 1px solid var(--line); background: var(--panel);
+    flex: 0 0 340px; display: flex; flex-direction: column; min-width: 0;
+    border-left: 1px solid var(--line); background: #fbfbfc;
   }
   .ai-panel[hidden] { display: none; }
   .ai-head {
     flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
-    height: 36px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--line);
+    height: 46px; padding: 0 10px 0 16px; border-bottom: 1px solid var(--line); background: #fbfbfc;
   }
-  .ai-head .ai-title { font-size: 12.5px; font-weight: 600; color: #1f262e; }
-  .ai-head .ai-ctx {
-    flex: 1 1 auto; min-width: 0; font-size: 11.5px; color: var(--sub);
+  .ai-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+    box-shadow: 0 0 0 3px rgba(11, 127, 108, .12); flex: 0 0 auto;
+  }
+  .ai-head .ai-title { font-size: 13px; font-weight: 600; color: #1f262e; letter-spacing: .2px; }
+  .ai-spacer { flex: 1 1 auto; }
+  .ai-icon-btn {
+    width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 7px; background: transparent; color: #7b838c;
+    font-size: 16px; line-height: 1; cursor: pointer;
+  }
+  .ai-icon-btn:hover { background: #eef0f2; color: #2f353c; }
+
+  .ai-msgs {
+    flex: 1 1 auto; overflow: auto; padding: 16px 14px 12px 14px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .ai-empty { margin: 26px 4px 0 4px; }
+  .ai-empty strong { display: block; font-size: 14px; font-weight: 600; color: #1f262e; }
+  .ai-empty p { margin: 6px 0 16px 0; font-size: 12.5px; line-height: 1.7; color: #6b737c; }
+  .ai-suggests { display: flex; flex-direction: column; gap: 8px; }
+  .ai-chip {
+    align-self: flex-start; max-width: 100%; padding: 7px 12px;
+    border: 1px solid #e5e8ec; border-radius: 999px; background: #fff;
+    color: #3b434c; font-size: 12.5px; cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .ai-chip:hover { border-color: #cfd6dd; background: #f6f7f8; }
+
+  .ai-msg { font-size: 13px; line-height: 1.75; word-break: break-word; }
+  .ai-msg.user {
+    align-self: flex-end; max-width: 88%; padding: 8px 13px;
+    border-radius: 14px 14px 4px 14px; background: #e4f4f0; color: #0b5f52;
+    white-space: pre-wrap;
+  }
+  .ai-msg.ai {
+    align-self: stretch; padding: 11px 13px; border-radius: 4px 14px 14px 14px;
+    background: #fff; border: 1px solid #edeff2; color: #2f363d;
+  }
+  .ai-msg.sys { align-self: stretch; padding: 0; color: #8b939c; font-size: 12px; }
+
+  /* 消息内 Markdown 排版 */
+  .ai-msg.ai > :first-child { margin-top: 0; }
+  .ai-msg.ai > :last-child { margin-bottom: 0; }
+  .ai-msg.ai p { margin: 0 0 9px 0; }
+  .ai-msg.ai h1, .ai-msg.ai h2, .ai-msg.ai h3, .ai-msg.ai h4 {
+    margin: 14px 0 7px 0; font-size: 13.5px; font-weight: 650; color: #1f262e; line-height: 1.5;
+  }
+  .ai-msg.ai h1 { font-size: 15px; }
+  .ai-msg.ai h2 { font-size: 14px; }
+  .ai-msg.ai ul, .ai-msg.ai ol { margin: 0 0 9px 0; padding-left: 19px; }
+  .ai-msg.ai li { margin: 3px 0; }
+  .ai-msg.ai li > p { margin: 0; }
+  .ai-msg.ai strong { font-weight: 650; color: #1d242b; }
+  .ai-msg.ai code {
+    padding: 1px 5px; border-radius: 5px; background: #f3f4f6; color: #b3392b;
+    font: 12px/1.5 ui-monospace, Consolas, "Courier New", monospace;
+  }
+  .ai-msg.ai pre {
+    margin: 0 0 9px 0; padding: 10px 12px; border-radius: 8px;
+    background: #f7f8f9; border: 1px solid #edeff2; overflow: auto;
+  }
+  .ai-msg.ai pre code { padding: 0; background: transparent; color: #2f363d; }
+  .ai-msg.ai blockquote {
+    margin: 0 0 9px 0; padding: 2px 0 2px 10px; border-left: 2px solid #dfe3e8; color: #5d666f;
+  }
+  .ai-msg.ai hr { border: 0; border-top: 1px solid #eceef1; margin: 12px 0; }
+  .ai-msg.ai table { width: 100%; margin: 0 0 9px 0; border-collapse: collapse; font-size: 12px; }
+  .ai-msg.ai th, .ai-msg.ai td { padding: 5px 7px; border: 1px solid #eaedf0; text-align: left; vertical-align: top; }
+  .ai-msg.ai th { background: #f7f8f9; font-weight: 600; }
+  .ai-msg.ai a { color: var(--accent); text-decoration: none; }
+  .ai-msg.ai a:hover { text-decoration: underline; }
+
+  .ai-thinking { display: inline-flex; align-items: center; gap: 5px; color: #8b939c; font-size: 12px; }
+  .ai-thinking i {
+    width: 4px; height: 4px; border-radius: 50%; background: #b6bdc5; display: inline-block;
+    animation: ai-blink 1.1s infinite ease-in-out;
+  }
+  .ai-thinking i:nth-child(2) { animation-delay: .18s; }
+  .ai-thinking i:nth-child(3) { animation-delay: .36s; }
+  @keyframes ai-blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+
+  .ai-compose {
+    flex: 0 0 auto; padding: 8px 12px 12px 12px;
+    border-top: 1px solid var(--line); background: #fbfbfc;
+  }
+  .ai-ctx-row { display: flex; align-items: center; gap: 6px; margin: 0 2px 7px 2px; min-width: 0; }
+  .ai-ctx-dot { width: 5px; height: 5px; border-radius: 50%; background: #b9c0c8; flex: 0 0 auto; }
+  .ai-ctx {
+    flex: 1 1 auto; min-width: 0; font-size: 11.5px; color: #7b838c;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .ai-head .ai-ctx::before { content: '·'; margin-right: 6px; color: #c8ccd2; }
-  .ai-head .ai-close { flex: 0 0 auto; height: 24px; padding: 0 8px; font-size: 11.5px; }
-  .ai-msgs { flex: 1 1 auto; overflow: auto; padding: 12px 12px 16px 12px; display: flex; flex-direction: column; gap: 10px; }
-  .ai-msg {
-    max-width: 100%; padding: 8px 11px; border-radius: 10px;
-    font-size: 12.5px; line-height: 1.72; white-space: pre-wrap; word-break: break-word;
+  .ai-box {
+    border: 1px solid #e3e7eb; border-radius: 14px; background: #fff;
+    padding: 9px 10px 8px 11px; transition: border-color .15s;
   }
-  .ai-msg.user { align-self: flex-end; background: var(--accent-weak); color: #0a6a5b; }
-  .ai-msg.ai { align-self: flex-start; background: #f7f8f9; border: 1px solid var(--line); color: #333a42; }
-  .ai-msg.sys { align-self: stretch; padding: 0; background: transparent; color: var(--sub); font-size: 11.5px; }
-  .ai-input { flex: 0 0 auto; padding: 10px 12px 12px 12px; border-top: 1px solid var(--line); }
-  .ai-input textarea {
-    display: block; width: 100%; min-height: 62px; max-height: 150px; resize: vertical;
-    padding: 8px 10px; border: 1px solid #e3e6ea; border-radius: 8px; background: #fff;
-    color: #2f353c; font-size: 12.5px; line-height: 1.65;
+  .ai-box:focus-within { border-color: var(--accent); }
+  .ai-box textarea {
+    display: block; width: 100%; min-height: 24px; max-height: 148px; resize: none;
+    border: 0; outline: none; padding: 0; background: transparent;
+    color: #2f353c; font: 13px/1.7 "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
   }
-  .ai-input textarea:focus { outline: none; border-color: var(--accent); }
-  .ai-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-  .ai-actions .ai-state { flex: 1 1 auto; min-width: 0; font-size: 11.5px; color: var(--sub); }
-  .ai-actions .btn { height: 28px; padding: 0 14px; }
-  .ai-actions .btn[disabled] { opacity: .55; cursor: default; }
+  .ai-box textarea:focus { outline: none; }
+  .ai-box-foot { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .ai-state {
+    flex: 1 1 auto; min-width: 0; font-size: 11px; color: #9aa2ab;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .ai-send {
+    flex: 0 0 auto; width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 50%; background: var(--accent); color: #fff;
+    font-size: 15px; line-height: 1; cursor: pointer; transition: background .15s, opacity .15s;
+  }
+  .ai-send:hover { background: #0a6e5e; }
+  .ai-send[disabled] { background: #dfe3e8; cursor: default; }
   .bar-acts .btn.is-on { background: var(--accent-weak); border-color: #cfe7e1; color: #0a6a5b; }
+
+  /* 作为主窗口标签打开时：标题栏交给工作台的标签条，这里只保留操作按钮 */
+  .app.is-embed .bar { height: 38px; padding: 0 10px; background: #fff; gap: 8px; }
+  .app.is-embed .bar-title { display: none; }
+  .app.is-embed .bar-acts { margin-left: auto; }
+  .app.is-embed .bar-acts .btn { height: 26px; padding: 0 10px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -337,17 +432,34 @@
       <div class="status" id="status"></div>
     </main>
     <aside class="ai-panel" id="ai-panel" hidden>
-      <div class="ai-head">
-        <span class="ai-title">AI</span>
-        <span class="ai-ctx" id="ai-ctx"></span>
-        <button class="btn ghost ai-close" id="ai-close">收起</button>
+      <header class="ai-head">
+        <span class="ai-dot" aria-hidden="true"></span>
+        <span class="ai-title">AI 助手</span>
+        <span class="ai-spacer"></span>
+        <button class="ai-icon-btn" id="ai-close" type="button" title="收起" aria-label="收起">×</button>
+      </header>
+      <div class="ai-msgs" id="ai-msgs">
+        <div class="ai-empty" id="ai-empty">
+          <strong>问问当前文件</strong>
+          <p>打开的文件会一起发给 AI，改完直接写回原文件。</p>
+          <div class="ai-suggests">
+            <button class="ai-chip" type="button" data-ai-suggest="这个文件有没有明显问题？">看看这个文件有没有问题</button>
+            <button class="ai-chip" type="button" data-ai-suggest="把这份内容整理成一页周报">整理成一页周报</button>
+            <button class="ai-chip" type="button" data-ai-suggest="解释一下这里的字段和格式">解释字段和格式</button>
+          </div>
+        </div>
       </div>
-      <div class="ai-msgs" id="ai-msgs"><div class="ai-msg sys">在这个项目里问点什么。当前打开的文件会一起带上。</div></div>
-      <div class="ai-input">
-        <textarea id="ai-text" placeholder="Enter 发送，Shift+Enter 换行" spellcheck="false"></textarea>
-        <div class="ai-actions">
-          <span class="ai-state" id="ai-state"></span>
-          <button class="btn" id="ai-send">发送</button>
+      <div class="ai-compose">
+        <div class="ai-ctx-row">
+          <span class="ai-ctx-dot" aria-hidden="true"></span>
+          <span class="ai-ctx" id="ai-ctx"></span>
+        </div>
+        <div class="ai-box">
+          <textarea id="ai-text" rows="1" placeholder="问点什么，Enter 发送" spellcheck="false"></textarea>
+          <div class="ai-box-foot">
+            <span class="ai-state" id="ai-state">Shift + Enter 换行</span>
+            <button class="ai-send" id="ai-send" type="button" aria-label="发送" title="发送">↑</button>
+          </div>
         </div>
       </div>
     </aside>
@@ -380,7 +492,11 @@
 <script>
 (() => {
   const el = (id) => document.getElementById(id)
-  const projectId = new URLSearchParams(location.search).get('project') || ''
+  const params = new URLSearchParams(location.search)
+  const projectId = params.get('project') || ''
+  // embed=1 表示这个页面是被主窗口当成一条标签嵌进来的，别再画自己的标题栏。
+  const embedded = params.get('embed') === '1'
+  if (embedded) document.querySelector('.app')?.classList.add('is-embed')
 
   const state = {
     project: null,
@@ -989,22 +1105,192 @@
   const ai = { sessionId: '', busy: false, timer: 0 }
   const aiStoreKey = () => `eab.fb.session.${projectId}`
   const aiPanel = el('ai-panel')
+  const aiEmptyTemplate = el('ai-empty') ? el('ai-empty').outerHTML : ''
+
+  function aiEscape(text) {
+    return String(text)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+  }
+
+  /** 行内标记：`code`、**粗体**、*斜体*、[文字](链接)。 */
+  function aiInline(text) {
+    let out = aiEscape(text)
+    out = out.replace(/`([^`]+)`/g, '<code>$1</code>')
+    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    out = out.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
+    return out
+  }
+
+  /** 够用的 Markdown → HTML：标题、列表、表格、代码块、引用、分隔线、段落。 */
+  function aiMarkdown(source) {
+    const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n')
+    const out = []
+    let list = null
+    const flushList = () => {
+      if (!list) return
+      out.push(`<${list.tag}>${list.items.map((item) => `<li>${item}</li>`).join('')}</${list.tag}>`)
+      list = null
+    }
+    const cellsOf = (row) =>
+      row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim())
+    let index = 0
+    while (index < lines.length) {
+      const line = lines[index]
+      const trimmed = line.trim()
+
+      if (trimmed.startsWith('```')) {
+        flushList()
+        const lang = trimmed.slice(3).trim()
+        const buf = []
+        index += 1
+        while (index < lines.length && !lines[index].trim().startsWith('```')) {
+          buf.push(lines[index])
+          index += 1
+        }
+        index += 1
+        out.push(`<pre><code${lang ? ` data-lang="${aiEscape(lang)}"` : ''}>${aiEscape(buf.join('\n'))}</code></pre>`)
+        continue
+      }
+
+      if (!trimmed) {
+        flushList()
+        index += 1
+        continue
+      }
+
+      if (trimmed.startsWith('|') && index + 1 < lines.length && /^\|?[\s:|-]*-{2,}[\s:|-]*\|?$/.test(lines[index + 1].trim())) {
+        flushList()
+        const head = cellsOf(trimmed)
+        index += 2
+        const body = []
+        while (index < lines.length && lines[index].trim().startsWith('|')) {
+          body.push(cellsOf(lines[index].trim()))
+          index += 1
+        }
+        out.push(
+          '<table><thead><tr>' + head.map((cell) => `<th>${aiInline(cell)}</th>`).join('') + '</tr></thead><tbody>' +
+          body.map((row) => '<tr>' + head.map((_, column) => `<td>${aiInline(row[column] ?? '')}</td>`).join('') + '</tr>').join('') +
+          '</tbody></table>',
+        )
+        continue
+      }
+
+      const heading = trimmed.match(/^(#{1,4})\s+(.*)$/)
+      if (heading) {
+        flushList()
+        const level = heading[1].length
+        out.push(`<h${level}>${aiInline(heading[2])}</h${level}>`)
+        index += 1
+        continue
+      }
+
+      if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+        flushList()
+        out.push('<hr/>')
+        index += 1
+        continue
+      }
+
+      if (trimmed.startsWith('>')) {
+        flushList()
+        const buf = []
+        while (index < lines.length && lines[index].trim().startsWith('>')) {
+          buf.push(lines[index].trim().replace(/^>\s?/, ''))
+          index += 1
+        }
+        out.push(`<blockquote>${buf.map(aiInline).join('<br/>')}</blockquote>`)
+        continue
+      }
+
+      const ordered = trimmed.match(/^(\d+)[.)]\s+(.*)$/)
+      if (ordered) {
+        if (!list || list.tag !== 'ol') {
+          flushList()
+          list = { tag: 'ol', items: [] }
+        }
+        list.items.push(aiInline(ordered[2]))
+        index += 1
+        continue
+      }
+
+      const unordered = trimmed.match(/^[-*+]\s+(.*)$/)
+      if (unordered) {
+        if (!list || list.tag !== 'ul') {
+          flushList()
+          list = { tag: 'ul', items: [] }
+        }
+        list.items.push(aiInline(unordered[1]))
+        index += 1
+        continue
+      }
+
+      flushList()
+      const paragraph = [trimmed]
+      index += 1
+      while (index < lines.length) {
+        const next = lines[index].trim()
+        if (!next || /^(#{1,4}\s|[-*+]\s|\d+[.)]\s|>|\||```)/.test(next)) break
+        paragraph.push(next)
+        index += 1
+      }
+      out.push(`<p>${paragraph.map(aiInline).join('<br/>')}</p>`)
+    }
+    flushList()
+    return out.join('')
+  }
+
+  function aiShowEmpty() {
+    const box = el('ai-msgs')
+    box.innerHTML = aiEmptyTemplate
+  }
 
   function aiAppend(role, text) {
+    const box = el('ai-msgs')
+    const empty = el('ai-empty')
+    if (empty) empty.remove()
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90
     const node = document.createElement('div')
     node.className = `ai-msg ${role}`
-    node.textContent = text
-    el('ai-msgs').appendChild(node)
-    el('ai-msgs').scrollTop = el('ai-msgs').scrollHeight
+    if (role === 'ai') node.innerHTML = aiMarkdown(text)
+    else node.textContent = text
+    box.appendChild(node)
+    if (role === 'user' || nearBottom) box.scrollTop = box.scrollHeight
     return node
+  }
+
+  function aiThinking(visible) {
+    let node = el('ai-msg-thinking')
+    if (visible) {
+      if (node) return
+      node = document.createElement('div')
+      node.className = 'ai-msg ai'
+      node.id = 'ai-msg-thinking'
+      node.innerHTML = '<span class="ai-thinking"><i></i><i></i><i></i>正在看这个文件…</span>'
+      const box = el('ai-msgs')
+      const empty = el('ai-empty')
+      if (empty) empty.remove()
+      box.appendChild(node)
+      box.scrollTop = box.scrollHeight
+      return
+    }
+    if (node) node.remove()
   }
 
   function aiRenderContext() {
     const tab = state.tabs[state.active]
-    const bits = [state.project?.name || '项目']
-    if (tab) bits.push(tab.path)
-    el('ai-ctx').textContent = bits.join(' · ')
-    el('ai-ctx').title = bits.join(' · ')
+    const ctx = el('ai-ctx')
+    ctx.textContent = tab ? `当前文件 · ${tab.path}` : `项目 · ${(state.project && state.project.name) || '项目'}`
+    ctx.title = ctx.textContent
+  }
+
+  function aiAutoGrow() {
+    const box = el('ai-text')
+    box.style.height = 'auto'
+    box.style.height = `${Math.min(148, Math.max(24, box.scrollHeight))}px`
   }
 
   function aiToggle(open) {
@@ -1013,6 +1299,7 @@
     el('act-ai').classList.toggle('is-on', next)
     if (next) {
       aiRenderContext()
+      aiAutoGrow()
       el('ai-text').focus()
     }
   }
@@ -1052,10 +1339,7 @@
     const box = el('ai-msgs')
     box.innerHTML = ''
     if (!messages.length) {
-      box.appendChild(Object.assign(document.createElement('div'), {
-        className: 'ai-msg sys',
-        textContent: '在这个项目里问点什么。当前打开的文件会一起带上。',
-      }))
+      aiShowEmpty()
       return messages
     }
     for (const item of messages) {
@@ -1063,6 +1347,7 @@
       const body = item.role === 'user' ? item.text.replace(/^【当前打开：[^\n]*】\n/, '') : item.text
       aiAppend(item.role === 'user' ? 'user' : 'ai', body)
     }
+    box.scrollTop = box.scrollHeight
     return messages
   }
 
@@ -1079,6 +1364,7 @@
       const tab = state.tabs[state.active]
       const withCtx = tab ? `【当前打开：${tab.path}】\n${text}` : text
       box.value = ''
+      aiAutoGrow()
       aiAppend('user', text)
       // 发消息接口要等整轮跑完才回来，所以不 await，直接靠轮询看结果。
       const status = { done: false, ok: true, error: '' }
@@ -1087,13 +1373,17 @@
         (error) => { status.done = true; status.ok = false; status.error = String(error?.message || '发送失败') },
       )
       el('ai-state').textContent = '正在回复…'
+      aiThinking(true)
       await aiWaitReply(status)
     } catch (error) {
+      aiThinking(false)
       aiAppend('sys', String(error?.message || '发送失败'))
       el('ai-state').textContent = ''
     } finally {
       ai.busy = false
+      aiThinking(false)
       el('ai-send').disabled = false
+      el('ai-state').textContent = 'Shift + Enter 换行'
     }
   }
 
@@ -1113,7 +1403,8 @@
       if (rounds >= 2 && status.done && !status.ok) {
         throw new Error(status.error || '发送失败')
       }
-      el('ai-msgs').scrollTop = el('ai-msgs').scrollHeight
+      const box = el('ai-msgs')
+      box.scrollTop = box.scrollHeight
     }
     el('ai-state').textContent = '等太久了，先这样'
   }
@@ -1132,6 +1423,15 @@
   })
   el('ai-close').addEventListener('click', () => aiToggle(false))
   el('ai-send').addEventListener('click', () => { void aiSend() })
+  el('ai-msgs').addEventListener('click', (event) => {
+    const chip = event.target.closest('[data-ai-suggest]')
+    if (!chip) return
+    const box = el('ai-text')
+    box.value = String(chip.dataset.aiSuggest || '')
+    aiAutoGrow()
+    box.focus()
+  })
+  el('ai-text').addEventListener('input', aiAutoGrow)
   el('ai-text').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
@@ -1509,6 +1809,8 @@
     state.rootPath = state.project.rootPath || ''
     el('proj-name').textContent = state.project.name || 'EAB 文件'
     el('proj-root').textContent = state.rootPath
+    // 嵌进主窗口时标签标题就是项目名，让标签栏能认出这是哪个项目的工作区。
+    if (embedded) document.title = `${state.project.name || '项目'} · 文件`
     state.nodes.clear()
     state.nodes.set('', res.entries || [])
     if (isRefresh) {

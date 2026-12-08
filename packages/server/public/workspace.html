@@ -1,0 +1,639 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>工作空间</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --side: #f7f8f9;
+    --line: #e9edf0;
+    --text: #1d2126;
+    --muted: #7b8791;
+    --muted-2: #9aa6b0;
+    --accent: #0f9d8f;
+    --accent-soft: #eaf7f5;
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .top {
+    height: 54px;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--line);
+    background: #fff;
+  }
+  .back {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fff;
+    color: var(--muted);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .back:hover { color: var(--text); border-color: #d7dee4; }
+  .back[hidden] { display: none; }
+  .title { font-weight: 550; font-size: 15px; }
+  .root { color: var(--muted-2); font-size: 12px; font-family: var(--mono); }
+  .badge {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: #0b7f74;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .badge.is-off { background: #f3f4f6; color: #79838c; }
+  .main { flex: 1 1 auto; display: flex; min-height: 0; }
+  .tree-wrap {
+    width: 290px;
+    flex: 0 0 290px;
+    background: var(--side);
+    border-right: 1px solid var(--line);
+    overflow: auto;
+    padding: 8px 6px 24px;
+  }
+  .tree { list-style: none; margin: 0; padding: 0; }
+  .node {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    cursor: pointer;
+    color: #40484f;
+    font-size: 13px;
+    user-select: none;
+  }
+  .node:hover { background: #eceff1; }
+  .node.is-active { background: #e4efee; color: #0b7f74; }
+  .node .ico { width: 16px; height: 16px; flex: 0 0 16px; color: #9aa6b0; }
+  .node.is-dir .ico { color: #8aa0ad; }
+  .node .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .node .meta { margin-left: auto; flex: 0 0 auto; white-space: nowrap; color: var(--muted-2); font-size: 11px; }
+  .children { list-style: none; margin: 0; padding-left: 14px; display: none; }
+  .children.is-open { display: block; }
+  .preview { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; }
+  .pv-head {
+    height: 42px;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 12.5px;
+    font-family: var(--mono);
+  }
+  .pv-head .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pv-body { flex: 1 1 auto; overflow: auto; padding: 18px 20px 40px; }
+  .empty { color: var(--muted-2); font-size: 13px; padding: 40px 4px; }
+  pre.text {
+    margin: 0;
+    font: 12.8px/1.7 var(--mono);
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #29323a;
+  }
+  img.raw { max-width: 100%; border-radius: 8px; border: 1px solid var(--line); }
+  .pdf-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; color: var(--muted); font-size: 12.5px; }
+  .pdf-bar button {
+    height: 28px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; cursor: pointer; color: #414a52;
+  }
+  .pdf-bar button:disabled { opacity: .45; cursor: default; }
+  img.pdf { max-width: 100%; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+  .office { display: flex; flex-direction: column; gap: 14px; }
+  .office h3 { margin: 4px 0 0; font-size: 14.5px; }
+  .office p { margin: 0; color: #303a42; }
+  .office table { border-collapse: collapse; font-size: 12.5px; }
+  .office td, .office th { border: 1px solid var(--line); padding: 6px 9px; text-align: left; }
+  .office .slide { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .msg { color: #8a5a15; background: #fff8eb; border: 1px solid #f3e2bf; border-radius: 10px; padding: 12px 14px; font-size: 13px; }
+  .msg.is-bad { color: #8c2b2b; background: #fff3f3; border-color: #f3d6d6; }
+  .pv-head .acts { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  .pv-btn {
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fff;
+    color: #4a545c;
+    font: 12.5px/1 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    white-space: nowrap;
+    flex: 0 0 auto;
+    cursor: pointer;
+  }
+  .pv-btn:hover { color: var(--text); border-color: #d7dee4; }
+  .pv-btn.is-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .pv-btn.is-primary:hover { color: #fff; filter: brightness(.96); }
+  .pv-btn[disabled] { opacity: .45; cursor: default; }
+  .pv-body.is-edit { padding: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .save-bar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--line);
+    background: #fbfcfc;
+    color: var(--muted);
+    font-size: 12.5px;
+    min-width: 0;
+  }
+  /* 右栏里这条只有四五百像素宽，说明文字必须能省，按钮不能折行。 */
+  .save-bar span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .save-bar .spacer { margin-left: auto; flex: 0 0 auto; }
+  .save-bar.is-conflict { color: #8c2b2b; background: #fff3f3; border-color: #f3d6d6; }
+  .save-bar.is-dirty .hint { color: #8a5a15; }
+  .editor {
+    flex: 1 1 auto;
+    width: 100%;
+    margin: 0;
+    padding: 16px 20px 28px;
+    border: 0;
+    outline: 0;
+    resize: none;
+    background: #fff;
+    color: #29323a;
+    font: 12.8px/1.7 var(--mono);
+    tab-size: 2;
+  }
+  /* 右栏里预览区只有四五百像素宽：树收窄，正文留够位置。 */
+  @media (max-width: 760px) {
+    .tree-wrap { width: 220px; flex-basis: 220px; }
+    .pv-head { padding: 0 12px; }
+    .pv-body { padding: 14px 14px 28px; }
+    .pv-body.is-edit { padding: 0; }
+    .editor { padding: 12px 14px 20px; }
+  }
+</style>
+</head>
+<body>
+  <div class="top">
+    <button class="back" id="back" type="button" title="回到工作台">← 工作台</button>
+    <div>
+      <div class="title" id="project-name">工作空间</div>
+      <div class="root" id="project-root"></div>
+    </div>
+    <span class="badge" id="badge">正在连接</span>
+  </div>
+  <div class="main">
+    <div class="tree-wrap"><ul class="tree" id="tree"></ul></div>
+    <div class="preview">
+      <div class="pv-head"><span class="path" id="pv-path">选择一个文件</span><div class="acts" id="pv-acts"></div></div>
+      <div class="pv-body" id="pv-body"><div class="empty">左侧是这个工作任务所在项目的目录，点文件就能查看并编辑。</div></div>
+    </div>
+  </div>
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search)
+  const projectId = String(qs.get('project') || '')
+  const as = String(qs.get('as') || '')
+  const company = String(qs.get('company') || '')
+  const state = {
+    cache: new Map(),
+    activePath: '',
+    pdf: { path: '', page: 1, pageCount: 1 },
+    project: null,
+    /** 项目里的文件能不能改：`read_only` 项目与离线设备都不给编辑入口。 */
+    writable: false,
+    openUpdatedAt: 0,
+    openText: '',
+    activeRow: null,
+    edit: null,
+  }
+
+  const el = (id) => document.getElementById(id)
+  // 嵌在工作台标签里时不需要「回到工作台」，项目名和只读状态就够了。
+  if (qs.get('embed') === '1') {
+    const back = el('back')
+    if (back) back.hidden = true
+  }
+  const withAuth = (url) => {
+    const u = new URL(url, location.origin)
+    if (as) u.searchParams.set('as', as)
+    if (company) u.searchParams.set('company', company)
+    return u.toString()
+  }
+  async function api(path) {
+    const res = await fetch(withAuth(path), { headers: { accept: 'application/json' } })
+    const body = await res.json().catch(() => null)
+    if (!res.ok || body?.ok === false) {
+      const err = new Error(body?.error?.message || body?.message || `请求失败（${res.status}）`)
+      err.code = body?.error?.code || ''
+      err.status = res.status
+      throw err
+    }
+    return body?.data ?? body
+  }
+  async function sendJson(path, method, payload) {
+    const res = await fetch(withAuth(path), {
+      method,
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify(payload ?? {}),
+    })
+    const body = await res.json().catch(() => null)
+    if (!res.ok || body?.ok === false) {
+      const err = new Error(body?.error?.message || body?.message || `请求失败（${res.status}）`)
+      err.code = body?.error?.code || ''
+      err.status = res.status
+      throw err
+    }
+    return body?.data ?? body
+  }
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+  const bytes = (n) => { const v = Number(n) || 0; if (v < 1024) return `${v} B`; if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`; return `${(v / 1024 / 1024).toFixed(1)} MB` }
+  const ext = (p) => { const m = /\.([a-z0-9]+)$/i.exec(String(p || '')); return m ? m[1].toLowerCase() : '' }
+  const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg']
+  const BINARY_EXT = ['pdf', 'docx', 'xlsx', 'pptx', 'doc', 'xls', 'ppt']
+  /** 只有纯文本能进编辑：图片、PDF、Office 走预览，改不了也不装能改。 */
+  const isTextEditable = (p) => !IMAGE_EXT.includes(ext(p)) && !BINARY_EXT.includes(ext(p))
+
+  const ICON_DIR = '<svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 5.1h4.3l1.3 1.7h6.1v6.6c0 .8-.6 1.4-1.4 1.4H3.6c-.8 0-1.4-.6-1.4-1.4z" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>'
+  const ICON_FILE = '<svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.4h5l3 3v8.2H4z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M9 2.4v3h3" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>'
+
+  function badge(text, off) {
+    const node = el('badge')
+    node.textContent = text
+    node.classList.toggle('is-off', Boolean(off))
+  }
+
+  async function listDir(path, container, depth = 0) {
+    let data
+    try {
+      // depth=0：只要本层。depth=1 会把下一层一起平铺回来，树里会凭空多一份子项。
+      data = await api(`/api/local-projects/${encodeURIComponent(projectId)}/files?path=${encodeURIComponent(path)}&depth=0&limit=500`)
+    } catch (error) {
+      if (depth === 0) {
+        state.writable = false
+        badge('这台电脑不在线', true)
+        container.innerHTML = `<div class="msg is-bad">这台电脑当前不在线，看不到这里的目录。等它在 EAB 桌面端上线后再刷新。</div>`
+      }
+      return
+    }
+    if (data?.project) {
+      state.project = data.project
+      el('project-name').textContent = data.project.name || '工作空间'
+      el('project-root').textContent = data.project.rootPath || ''
+      // 写能力跟着项目模式走；徽标只在根目录第一次拉到时定调，子目录沿用。
+      state.writable = String(data.project.mode || '') !== 'read_only'
+      badge(state.writable ? '可编辑 · 已连接' : '只读 · 已连接', false)
+    }
+    const entries = Array.isArray(data?.entries) ? data.entries : []
+    if (entries.length === 0) {
+      container.innerHTML = '<div class="empty">这个目录是空的。</div>'
+      return
+    }
+    container.innerHTML = ''
+    for (const entry of entries) {
+      container.appendChild(nodeFor(entry))
+    }
+  }
+
+  function nodeFor(entry) {
+    const isDir = entry.type === 'dir'
+    const row = document.createElement('div')
+    row.className = `node${isDir ? ' is-dir' : ''}`
+    row.dataset.path = String(entry.path || '')
+    // 保存时拿它对 mtime：外部改过就报冲突，不悄悄盖掉别人的改动。
+    row.dataset.updatedAt = String(Number(entry.updatedAt) || 0)
+    row.innerHTML = `${isDir ? ICON_DIR : ICON_FILE}<span class="name">${esc(entry.name)}</span>${isDir ? '' : `<span class="meta">${bytes(entry.size)}</span>`}`
+    if (!isDir) {
+      row.addEventListener('click', () => openFile(String(entry.path || ''), row))
+      return row
+    }
+    const wrap = document.createElement('li')
+    const children = document.createElement('ul')
+    children.className = 'children'
+    wrap.append(row, children)
+    row.addEventListener('click', () => {
+      const open = children.classList.toggle('is-open')
+      row.classList.toggle('is-active', open)
+      if (open && !children.dataset.loaded) {
+        children.dataset.loaded = '1'
+        void listDir(String(entry.path || ''), children, 1)
+      }
+    })
+    return wrap
+  }
+
+  function markActive(row) {
+    document.querySelectorAll('.node.is-active').forEach((n) => n.classList.remove('is-active'))
+    if (row) row.classList.add('is-active')
+  }
+
+  async function openFile(path, row) {
+    if (!path) return
+    if (state.edit) {
+      // 同一个文件再点一次不该把编辑态丢掉；换文件则先问未保存的改动。
+      if (state.edit.path === path) return
+      if (state.edit.dirty && !confirm('有未保存的改动，确定放弃？')) return
+      clearEditorUI()
+    }
+    state.activePath = path
+    state.activeRow = row || null
+    markActive(row)
+    el('pv-path').textContent = path
+    setActs('')
+    const body = el('pv-body')
+    body.innerHTML = '<div class="empty">正在打开…</div>'
+    const kind = ext(path)
+    try {
+      if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg'].includes(kind)) {
+        body.innerHTML = `<img class="raw" alt="${esc(path)}" src="${withAuth(`/api/local-projects/${encodeURIComponent(projectId)}/raw?path=${encodeURIComponent(path)}`)}" />`
+        return
+      }
+      if (kind === 'pdf') {
+        state.pdf = { path, page: 1, pageCount: 1 }
+        await renderPdf()
+        return
+      }
+      if (['docx', 'xlsx', 'pptx'].includes(kind)) {
+        await renderOffice(path)
+        return
+      }
+      if (['doc', 'xls', 'ppt'].includes(kind)) {
+        body.innerHTML = '<div class="msg">旧版 Office 格式不支持内嵌预览，请在 EAB 桌面端用默认应用打开。</div>'
+        return
+      }
+      const data = await api(`/api/local-projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}&limit=4000`)
+      const text = String(data?.text ?? data?.content ?? '')
+      state.openText = text
+      state.openUpdatedAt = Number(row?.dataset?.updatedAt) || 0
+      const note = data?.truncated ? '<div class="msg" style="margin-bottom:12px">文件较长，这里只显示前面一段。</div>' : ''
+      body.innerHTML = `${note}<pre class="text">${esc(text)}</pre>`
+      if (isTextEditable(path) && state.writable) {
+        setActs('<button class="pv-btn" id="pv-edit" type="button">编辑</button>')
+        el('pv-edit')?.addEventListener('click', () => startEdit())
+      }
+    } catch (error) {
+      const offline = /bridge|device|offline|超时|不在线/i.test(String(error?.message || ''))
+      body.innerHTML = `<div class="msg is-bad">${esc(error?.message || '打不开这个文件')}${offline ? '<br/>这台电脑可能已经离线。' : ''}</div>`
+    }
+  }
+
+  async function renderPdf() {
+    const { path } = state.pdf
+    const data = await api(`/api/local-projects/${encodeURIComponent(projectId)}/pdf?path=${encodeURIComponent(path)}&page=${state.pdf.page}`)
+    state.pdf.page = Number(data?.page) || 1
+    state.pdf.pageCount = Number(data?.pageCount) || 1
+    el('pv-body').innerHTML = `
+      <div class="pdf-bar"><button type="button" id="pdf-prev" ${state.pdf.page <= 1 ? 'disabled' : ''}>上一页</button>
+      <span>第 ${state.pdf.page} / ${state.pdf.pageCount} 页</span>
+      <button type="button" id="pdf-next" ${state.pdf.page >= state.pdf.pageCount ? 'disabled' : ''}>下一页</button></div>
+      <img class="pdf" alt="${esc(path)}" src="${data?.image || ''}" />`
+    el('pdf-prev')?.addEventListener('click', () => { state.pdf.page = Math.max(1, state.pdf.page - 1); void renderPdf() })
+    el('pdf-next')?.addEventListener('click', () => { state.pdf.page = Math.min(state.pdf.pageCount, state.pdf.page + 1); void renderPdf() })
+  }
+
+  async function renderOffice(path) {
+    const data = await api(`/api/local-projects/${encodeURIComponent(projectId)}/office?path=${encodeURIComponent(path)}`)
+    const preview = data?.preview || {}
+    const parts = []
+    const kind = String(preview.kind || ext(path))
+    if (kind === 'docx' && Array.isArray(preview.blocks)) {
+      for (const block of preview.blocks) {
+        if (block?.type === 'heading') {
+          if (String(block.text || '').trim()) parts.push(`<h3>${esc(block.text)}</h3>`)
+        } else if (block?.type === 'paragraph') {
+          if (String(block.text || '').trim()) parts.push(`<p>${esc(block.text)}</p>`)
+        } else if (block?.type === 'table' && Array.isArray(block.cells)) {
+          const rows = block.cells.map((row) => `<tr>${(Array.isArray(row) ? row : []).map((cell) => `<td>${esc(cell)}</td>`).join('')}</tr>`).join('')
+          parts.push(`<table>${rows}</table>`)
+        }
+      }
+    }
+    if (kind === 'xlsx' && Array.isArray(preview.sheets)) {
+      preview.sheets.forEach((sheet) => {
+        const cells = Array.isArray(sheet?.cells) ? sheet.cells : []
+        const maxRow = Math.min(80, Number(sheet?.rows) || 0)
+        const maxCol = Math.min(30, Number(sheet?.columns) || 0)
+        const grid = []
+        for (let r = 1; r <= maxRow; r += 1) {
+          const line = []
+          for (let c = 1; c <= maxCol; c += 1) {
+            const hit = cells.find((cell) => Number(cell.row) === r && Number(cell.column) === c)
+            line.push(`<td>${esc(hit?.text || '')}</td>`)
+          }
+          grid.push(`<tr>${line.join('')}</tr>`)
+        }
+        parts.push(`<h3>工作表 ${esc(sheet?.name || '')}</h3><table>${grid.join('')}</table>`)
+      })
+    }
+    if (kind === 'pptx' && Array.isArray(preview.slides)) {
+      preview.slides.forEach((slide, i) => {
+        const texts = Array.isArray(slide?.paragraphs) ? slide.paragraphs : []
+        parts.push(`<div class="slide"><h3>${esc(slide?.name || `幻灯片 ${i + 1}`)}</h3>${texts.map((t) => `<p>${esc(t)}</p>`).join('')}</div>`)
+      })
+    }
+    el('pv-body').innerHTML = parts.length
+      ? `<div class="office">${parts.join('')}</div>`
+      : '<div class="msg">这个 Office 文档没有可提取的文字，请在 EAB 桌面端用默认应用打开。</div>'
+  }
+
+  /** 文件头的按钮位：默认空，只有能编辑的文本才放「编辑」。 */
+  function setActs(html) {
+    el('pv-acts').innerHTML = html
+  }
+
+  function clearEditorUI() {
+    state.edit = null
+    const body = el('pv-body')
+    if (body) body.classList.remove('is-edit')
+    setActs('')
+  }
+
+  /** 编辑框的输入与快捷键只绑一次，重新加载磁盘内容时只换 value。 */
+  function bindEditor(editor) {
+    editor.addEventListener('input', () => {
+      if (!state.edit) return
+      state.edit.dirty = true
+      const bar = el('save-bar')
+      if (bar) bar.classList.add('is-dirty')
+      const note = el('save-note')
+      if (note) note.textContent = '未保存 · Ctrl+S'
+    })
+    editor.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === 's') {
+        event.preventDefault()
+        void saveText(false)
+      }
+    })
+  }
+
+  function startEdit() {
+    const path = state.activePath
+    if (!path) return
+    state.edit = { path, baseUpdatedAt: state.openUpdatedAt, dirty: false, saving: false }
+    const body = el('pv-body')
+    body.classList.add('is-edit')
+    body.innerHTML =
+      '<div class="save-bar" id="save-bar"><span id="save-note">编辑中 · Ctrl+S</span><span class="spacer"></span>' +
+      '<button class="pv-btn" id="cancel-btn" type="button">取消</button>' +
+      '<button class="pv-btn is-primary" id="save-btn" type="button">保存</button></div>' +
+      '<textarea class="editor" id="editor" spellcheck="false"></textarea>'
+    setActs('')
+    const editor = el('editor')
+    editor.value = state.openText
+    bindEditor(editor)
+    el('save-btn').addEventListener('click', () => void saveText(false))
+    el('cancel-btn').addEventListener('click', () => {
+      if (state.edit?.dirty && !confirm('有未保存的改动，确定放弃？')) return
+      quitEdit(true)
+    })
+    editor.focus()
+  }
+
+  /** 退出编辑态：reload 为真时按磁盘内容重新渲染一次，拿回新的 mtime。 */
+  function quitEdit(reload) {
+    const path = state.activePath
+    const row = state.activeRow
+    clearEditorUI()
+    if (reload) void openFile(path, row)
+  }
+
+  async function saveText(force) {
+    const edit = state.edit
+    if (!edit || edit.saving) return
+    const editor = el('editor')
+    if (!editor) return
+    edit.saving = true
+    const bar = el('save-bar')
+    if (bar) {
+      bar.classList.remove('is-conflict')
+      bar.classList.remove('is-dirty')
+    }
+    const note = el('save-note')
+    if (note) note.textContent = '正在保存…'
+    let result
+    try {
+      result = await sendJson(`/api/local-projects/${encodeURIComponent(projectId)}/file`, 'PUT', {
+        path: edit.path,
+        text: editor.value,
+        baseUpdatedAt: edit.baseUpdatedAt,
+        force: force === true,
+      })
+    } catch (error) {
+      edit.saving = false
+      // 409 是「别人先写进来了」，给「重新加载 / 覆盖保存」两条路，不替用户做决定。
+      if (Number(error?.status) === 409) {
+        renderConflict(error?.message || '文件在别处已经改过了')
+        return
+      }
+      if (note) note.textContent = String(error?.message || '保存失败')
+      if (bar) bar.classList.add('is-dirty')
+      return
+    }
+    edit.saving = false
+    edit.dirty = false
+    state.openText = editor.value
+    state.openUpdatedAt = Number(result?.updatedAt) || Date.now()
+    const row = [...document.querySelectorAll('.node')].find((node) => node.dataset.path === edit.path) || state.activeRow
+    if (row) {
+      row.dataset.updatedAt = String(state.openUpdatedAt)
+      const meta = row.querySelector('.meta')
+      if (meta) meta.textContent = bytes(result?.size)
+    }
+    const path = edit.path
+    clearEditorUI()
+    void openFile(path, row)
+  }
+
+  function renderConflict(message) {
+    const bar = el('save-bar')
+    if (!bar) return
+    bar.classList.add('is-conflict')
+    bar.classList.remove('is-dirty')
+    bar.innerHTML =
+      `<span>${esc(message)}</span><span class="spacer"></span>` +
+      '<button class="pv-btn" id="reload-btn" type="button">重新加载</button>' +
+      '<button class="pv-btn is-primary" id="force-btn" type="button">覆盖保存</button>'
+    el('reload-btn').addEventListener('click', () => void reloadEditorFromDisk())
+    el('force-btn').addEventListener('click', () => void saveText(true))
+  }
+
+  /** 冲突后重新加载：正文换成磁盘上的，mtime 也从父目录再拉一次，别拿旧值继续蒙。 */
+  async function reloadEditorFromDisk() {
+    const edit = state.edit
+    if (!edit) return
+    try {
+      const data = await api(`/api/local-projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(edit.path)}&limit=4000`)
+      const text = String(data?.text ?? data?.content ?? '')
+      state.openText = text
+      edit.baseUpdatedAt = await entryUpdatedAt(edit.path)
+      edit.dirty = false
+      const editor = el('editor')
+      if (editor) editor.value = text
+      const bar = el('save-bar')
+      if (bar) {
+        bar.classList.remove('is-conflict')
+        bar.classList.remove('is-dirty')
+        bar.innerHTML =
+          '<span id="save-note">已重新加载 · Ctrl+S</span><span class="spacer"></span>' +
+          '<button class="pv-btn" id="cancel-btn" type="button">取消</button>' +
+          '<button class="pv-btn is-primary" id="save-btn" type="button">保存</button>'
+        el('save-btn').addEventListener('click', () => void saveText(false))
+        el('cancel-btn').addEventListener('click', () => {
+          if (state.edit?.dirty && !confirm('有未保存的改动，确定放弃？')) return
+          quitEdit(true)
+        })
+      }
+    } catch (error) {
+      const note = el('save-note')
+      if (note) note.textContent = String(error?.message || '重新加载失败')
+    }
+  }
+
+  async function entryUpdatedAt(path) {
+    const slash = path.lastIndexOf('/')
+    const dir = slash >= 0 ? path.slice(0, slash) : ''
+    try {
+      const data = await api(`/api/local-projects/${encodeURIComponent(projectId)}/files?path=${encodeURIComponent(dir)}&depth=0&limit=500`)
+      const entry = (Array.isArray(data?.entries) ? data.entries : []).find((item) => String(item?.path || '') === path)
+      return Number(entry?.updatedAt) || 0
+    } catch {
+      return 0
+    }
+  }
+
+  el('back').addEventListener('click', () => {
+    if (history.length > 1) history.back()
+    else window.close()
+  })
+
+  if (!projectId) {
+    el('tree').innerHTML = '<div class="msg">缺少项目编号，无法打开工作空间。</div>'
+  } else {
+    void listDir('', el('tree'))
+  }
+})()
+</script>
+</body>
+</html>

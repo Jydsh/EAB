@@ -2533,6 +2533,8 @@ const state = {
   browserFrameError: '',
   /** 团队与文件是否并排显示 */
   workbenchSplit: false,
+  /** 用户在标签条上拖出来的顺序；按会话存进标签快照，刷新后照旧 */
+  workbenchTabOrder: [],
   /** 右侧工作台是否折叠为窄条；只收起外观，不丢 tab / 并排状态。默认收起摘要，避免首屏挤占对话区 */
   workbenchCollapsed: true,
   /**
@@ -5379,6 +5381,8 @@ async function openSession(sessionId) {
       projectId: state.spaceKind === 'local' ? state.localProject?.id ?? null : null,
       projectName: state.spaceKind === 'local' ? state.localProject?.name ?? null : null,
     })
+    // 会话切完立刻对一次「打开工作空间」两个入口的可用性，别等右栏重绘。
+    syncSideWorkspaceEntry()
     void loadSessionSummary(data.session.id, { force: true })
     void restoreBrowserTabsForSession(data.session.id)
     resetThread()
@@ -7783,6 +7787,118 @@ function bindSchedulesPage() {
 
 /* ---------------- “更多”浮层 ---------------- */
 
+/** 当前对话是不是工作任务：只有任务对话才有自己的工作空间。 */
+function currentTaskSession() {
+  const session = state.sessions.find((item) => item.id === state.sessionId)
+  if (!session) return null
+  return session.projectMode === 'task' || session.workTask ? session : null
+}
+
+function taskWorkspaceProjectId(session) {
+  const project = projectForSession(session)
+  return String(project?.id || session?.projectId || session?.spaceId || '').trim()
+}
+
+/** 「打开工作空间」只在桌面端的任务对话里出现；普通对话、网页端都不给这个入口。 */
+/**
+ * 「打开工作空间」的两个入口共用同一套判据：侧栏「更多」菜单项 + 新标签页快捷卡。
+ * 有任务项目就能用；桌面端开成工作台标签，网页端开只读页。
+ */
+function syncSideWorkspaceEntry() {
+  const entry = $('#side-more-workspace')
+  const card = $('#web-draft-workspace')
+  const session = currentTaskSession()
+  const projectId = session ? taskWorkspaceProjectId(session) : ''
+  const usable = Boolean(projectId)
+  const host = Boolean(desktopBrowserHost)
+  const availableTip = host
+    ? '在当前任务的工作台标签里打开项目目录'
+    : '网页端以只读方式打开这台电脑的项目目录'
+  if (entry) {
+    entry.hidden = !usable
+    entry.disabled = !usable
+    entry.title = usable ? availableTip : '只有工作任务对话才有自己的工作空间'
+  }
+  if (card) {
+    card.disabled = !usable
+    card.title = usable ? availableTip : '只有工作任务对话才有自己的工作空间'
+  }
+}
+
+/**
+ * 网页端（没有桌面宿主）把工作空间开成右栏的一个标签，内容是只读页 `/workspace` 的 iframe。
+ * 不走 window.open：网页端在浏览器里，新窗口是否被拦、能否回来都不可控。
+ */
+function openWorkspaceReadonlyPage(projectId) {
+  const id = String(projectId || '').trim()
+  if (!id) return
+  const session = currentTaskSession()
+  const url = new URL('/workspace', location.origin)
+  url.searchParams.set('project', id)
+  const company = new URLSearchParams(location.search).get('company')
+  if (company) url.searchParams.set('company', company)
+  const as = new URLSearchParams(location.search).get('as')
+  if (as) url.searchParams.set('as', as)
+  url.searchParams.set('embed', '1')
+  // 文件工作区跟对话走：同一项目在不同对话里各开一条，切走就收起来。
+  const tabId = `workspace_${id}_${String(session?.id || '')}`
+  let tab = state.browserTabs.find((item) => item.tabId === tabId)
+  if (!tab) {
+    tab = {
+      tabId,
+      pageId: tabId,
+      title: '',
+      url: '',
+      favicon: '',
+      width: 0,
+      height: 0,
+      draft: false,
+      createdAt: Date.now(),
+    }
+    state.browserTabs.push(tab)
+  }
+  tab.embed = true
+  tab.draft = false
+  tab.native = false
+  tab.sessionId = String(session?.id || '')
+  tab.fileProjectId = id
+  tab.title = `${String(projectNameForSession(session) || '项目').trim()} · 文件`
+  tab.url = url.toString()
+  tab.updatedAt = Date.now()
+  state.browserPage = tab
+  state.workbenchTab = 'web'
+  state.workbenchCollapsed = false
+  state.workbenchSplit = false
+  state.browserNotice = ''
+  state.browserNoticeBad = false
+  renderWebPane()
+  syncWorkbenchLayout(true)
+}
+
+async function openWorkTaskWorkspace() {
+  const session = currentTaskSession()
+  if (!session) {
+    banner('打开工作空间只在工作任务对话里可用', 'warn')
+    return
+  }
+  const projectId = taskWorkspaceProjectId(session)
+  if (!projectId) {
+    banner('这个任务还没有关联项目，先在任务里选一个项目', 'warn')
+    return
+  }
+  const host = desktopBrowserHost
+  if (!host || typeof host.openFileWorkspace !== 'function') {
+    openWorkspaceReadonlyPage(projectId)
+    return
+  }
+  try {
+    const res = await host.openFileWorkspace(projectId, state.sessionId)
+    if (res && res.ok === false) throw new Error(res.error || '打不开工作空间')
+  } catch (error) {
+    banner(String(error?.message || '打不开工作空间'), 'bad')
+  }
+}
+
 function hideSideMoreMenu(options = {}) {
   const menu = $('#side-more-menu')
   const button = $('#side-more')
@@ -7798,6 +7914,7 @@ function showSideMoreMenu(trigger) {
   const menu = $('#side-more-menu')
   const button = $('#side-more')
   if (!menu || !button) return
+  syncSideWorkspaceEntry()
   menu.hidden = false
   button.setAttribute('aria-expanded', 'true')
   const anchor = (trigger || button).getBoundingClientRect()
@@ -7855,6 +7972,11 @@ function bindSideNav() {
   $('#side-more-cloud')?.addEventListener('click', () => {
     hideSideMoreMenu()
     openCloudSpacePane()
+  })
+  // 「打开工作空间」：只有工作任务对话才有自己的工作空间，普通对话不给这个入口。
+  $('#side-more-workspace')?.addEventListener('click', () => {
+    hideSideMoreMenu()
+    openWorkTaskWorkspace()
   })
   $('#side-more-approval')?.addEventListener('click', () => {
     hideSideMoreMenu()
@@ -11373,6 +11495,81 @@ function openProjectHome(project) {
   renderLocalProjects()
 }
 
+/** 项目文件图标：文件夹单独一档，文件按扩展名分档，只做视觉区分，不改接口语义。 */
+const PROJECT_FILE_GLYPHS = {
+  folder: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.4 4.9a1.4 1.4 0 0 1 1.4-1.4h2.8L6.6 5.3h4a1.4 1.4 0 0 1 1.4 1.4v5.4a1.4 1.4 0 0 1-1.4 1.4H3.8a1.4 1.4 0 0 1-1.4-1.4Z" fill="currentColor" fill-opacity=".18" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>',
+  page: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.7 2.6h4.9l3 3v7.8a1 1 0 0 1-1 1H3.7a1 1 0 0 1-1-1V3.6a1 1 0 0 1 1-1Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M8.5 2.7v3.3h3.1" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
+  text: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.7 2.6h4.9l3 3v7.8a1 1 0 0 1-1 1H3.7a1 1 0 0 1-1-1V3.6a1 1 0 0 1 1-1Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M5.3 8.3h5M5.3 10.7h3.5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
+  sheet: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.7" y="3.1" width="10.6" height="9.8" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M2.9 6.4h10.2M2.9 9.5h10.2M6.4 3.3v9.4M9.8 3.3v9.4" fill="none" stroke="currentColor" stroke-width="1.05"/></svg>',
+  slide: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.6" y="3.2" width="10.8" height="8" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5.2 6h4.2M5.2 8.1h2.7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M6.2 11.4 5.1 13.4M9.8 11.4l1.1 2" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>',
+  image: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3.4" width="11" height="9.2" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="m4.1 11.3 3-3.3 2.1 2.2 1.7-1.6 2 2.7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="5.4" cy="6" r=".9" fill="currentColor"/></svg>',
+  code: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m5.7 4.3-3 3.7 3 3.7M10.3 4.3l3 3.7-3 3.7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+}
+const PROJECT_FILE_KIND_GLYPH = {
+  dir: 'folder',
+  html: 'code',
+  code: 'code',
+  text: 'text',
+  pdf: 'text',
+  sheet: 'sheet',
+  slide: 'slide',
+  image: 'image',
+  page: 'page',
+}
+
+function projectFileKind(name) {
+  const ext = String(name || '').split('.').pop().toLowerCase()
+  if (ext === String(name || '').toLowerCase()) return 'page'
+  if (['html', 'htm'].includes(ext)) return 'html'
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif', 'heic'].includes(ext)) return 'image'
+  if (['xlsx', 'xls', 'csv', 'ods'].includes(ext)) return 'sheet'
+  if (['pptx', 'ppt', 'odp', 'key'].includes(ext)) return 'slide'
+  if (['docx', 'doc', 'odt', 'rtf', 'wps'].includes(ext)) return 'text'
+  if (['pdf'].includes(ext)) return 'pdf'
+  if (['md', 'markdown', 'txt', 'log', 'json', 'yml', 'yaml', 'ini', 'toml'].includes(ext)) return 'text'
+  if (['css', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'sh', 'ps1', 'bat', 'c', 'h', 'cpp', 'hpp', 'java', 'go', 'rs', 'sql', 'xml'].includes(ext)) return 'code'
+  return 'page'
+}
+
+/** 单行渲染：文件夹给实心色块图标 + 加粗名字，文件给类型图标 + 大小。 */
+function projectFileRowHtml(entry, options = {}) {
+  const isDir = entry.type === 'dir'
+  const name = entry.name || localBaseName(entry.path)
+  const kind = isDir ? 'dir' : projectFileKind(name)
+  const isHtml = !isDir && /\.(html?|htm)$/i.test(name)
+  const glyph = PROJECT_FILE_GLYPHS[PROJECT_FILE_KIND_GLYPH[kind]] || PROJECT_FILE_GLYPHS.page
+  const meta = isDir
+    ? `<span class="pf-meta"><span class="pf-count">${options.children || 0} 项</span></span><span class="pf-chev" aria-hidden="true">›</span>`
+    : `<span class="pf-meta">${isHtml ? '<span class="pf-tag">预览</span>' : ''}<span class="pf-size">${localFileSizeLabel(entry.size)}</span></span>`
+  return `<button class="pf-row ${isDir ? 'is-dir' : 'is-file'}" type="button" data-project-file-${isDir ? 'dir' : 'file'}="${esc(entry.path)}" title="${esc(entry.path)}"><span class="pf-glyph is-${kind}" aria-hidden="true">${glyph}</span><span class="pf-name">${esc(name)}</span>${meta}</button>`
+}
+
+/** 当前这一层有几个条目：文件夹不展开，所以只数直接子项，和列表里看到的行数一致。 */
+function projectFileLevelCount(files) {
+  const path = String(files?.path || '')
+  return (Array.isArray(files?.entries) ? files.entries : []).filter((entry) => {
+    const entryPath = String(entry.path || '')
+    const owner = entryPath.includes('/') ? entryPath.slice(0, entryPath.lastIndexOf('/')) : ''
+    return owner === path
+  }).length
+}
+
+/** 面板头部的面包屑：根目录 + 逐级路径，点哪一级就回到哪一级。 */
+function projectFileCrumbsHtml(path) {
+  const segments = path ? path.split('/').filter(Boolean) : []
+  const root = path
+    ? '<button class="pf-crumb" type="button" data-project-file-dir="">项目根目录</button>'
+    : '<span class="pf-crumb is-current"><span class="pf-crumb-text">项目根目录</span></span>'
+  const rest = segments.map((seg, index) => {
+    const target = segments.slice(0, index + 1).join('/')
+    const current = index === segments.length - 1
+    return `<i aria-hidden="true">›</i>${current
+      ? `<span class="pf-crumb is-current"><span class="pf-crumb-text">${esc(seg)}</span></span>`
+      : `<button class="pf-crumb" type="button" data-project-file-dir="${esc(target)}">${esc(seg)}</button>`}`
+  }).join('')
+  return `<span class="pf-crumbs">${root}${rest}</span>`
+}
+
 function renderProjectHomeFiles(project) {
   const files = state.projectHomeFiles
   if (files.projectId !== project.id) {
@@ -11383,19 +11580,21 @@ function renderProjectHomeFiles(project) {
   const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
   const rows = []
   if (path) {
-    rows.push(`<button class="local-file-row local-file-up" type="button" data-project-file-dir="${esc(parent)}">
-      <span class="local-file-icon" aria-hidden="true">↑</span><span class="local-file-name">返回上级</span>
-    </button>`)
+    rows.push(`<button class="pf-row pf-up" type="button" data-project-file-dir="${esc(parent)}"><span class="pf-glyph" aria-hidden="true">↑</span><span class="pf-name">返回上级</span></button>`)
   }
-  for (const entry of current.entries) {
-    const isDir = entry.type === 'dir'
-    const isHtml = !isDir && /\.(html?|htm)$/i.test(entry.name || entry.path)
-    rows.push(`<button class="local-file-row project-file-row" type="button" data-project-file-${isDir ? 'dir' : 'file'}="${esc(entry.path)}" title="${esc(entry.path)}">
-      <span class="local-file-icon ${isDir ? 'is-dir' : 'is-file'}" aria-hidden="true">${isDir ? '▸' : '·'}</span>
-      <span class="local-file-name">${esc(entry.name || localBaseName(entry.path))}</span>
-      ${isHtml ? '<span class="project-file-preview">预览</span>' : ''}
-      ${isDir ? '' : `<span class="local-file-size">${localFileSizeLabel(entry.size)}</span>`}
-    </button>`)
+  // 只列当前这一层：文件夹不展开，点进去才看下一层内容。
+  // 服务端按 depth=1 会把子项一并返回，这里用「子项路径的父目录」把下层条目过滤掉，
+  // 同时用同一批数据算出每个文件夹里有几项，作为右侧的「N 项」。
+  const entries = current.entries
+  const dirOf = (entryPath) => (String(entryPath).includes('/') ? String(entryPath).slice(0, String(entryPath).lastIndexOf('/')) : '')
+  const counts = new Map()
+  for (const entry of entries) {
+    const dir = dirOf(entry.path)
+    counts.set(dir, (counts.get(dir) || 0) + 1)
+  }
+  for (const entry of entries) {
+    if (dirOf(entry.path) !== path) continue
+    rows.push(projectFileRowHtml(entry, { children: counts.get(entry.path) || 0 }))
   }
   const body = current.loading && current.entries.length === 0
     ? '<div class="project-home-empty"><strong>正在读取项目文件…</strong></div>'
@@ -11405,10 +11604,10 @@ function renderProjectHomeFiles(project) {
         ? `<div class="project-files-list">${rows.join('')}</div>`
         : '<div class="project-home-empty"><span class="project-home-empty-icon" aria-hidden="true">▤</span><strong>这个文件夹还是空的</strong><p>在项目目录里创建 HTML 后，点文件名即可在右侧标签页预览。</p></div>'
   return `<div class="project-panel-head">
-      <div><strong>项目文件</strong><span>${esc(path || '项目根目录')}</span></div>
+      <div><strong>项目文件</strong>${projectFileCrumbsHtml(path)}</div>
       <button class="project-panel-new" type="button" data-project-files-refresh>刷新</button>
     </div>
-    <p class="project-files-hint">HTML 文件会在右侧标签页直接运行，CSS、JS、图片等相对资源一起加载；其他文件用系统默认应用打开。</p>
+    <p class="project-files-hint">HTML 会直接在右侧标签页运行，其他文件用系统默认应用打开。</p>
     ${body}`
 }
 
@@ -11590,7 +11789,7 @@ function renderProjectHome() {
     </div>
     <div class="project-home-tabs" role="tablist" aria-label="项目主页">
       <button type="button" role="tab" data-project-tab="chat" aria-selected="${tab === 'chat'}" class="${tab === 'chat' ? 'is-active' : ''}">对话<span>${sessions.length}</span></button>
-      <button type="button" role="tab" data-project-tab="files" aria-selected="${tab === 'files'}" class="${tab === 'files' ? 'is-active' : ''}">文件<span>${state.projectHomeFiles.projectId === project.id ? state.projectHomeFiles.entries.length : ''}</span></button>
+      <button type="button" role="tab" data-project-tab="files" aria-selected="${tab === 'files'}" class="${tab === 'files' ? 'is-active' : ''}">文件<span>${state.projectHomeFiles.projectId === project.id ? projectFileLevelCount(state.projectHomeFiles) : ''}</span></button>
       <button type="button" role="tab" data-project-tab="artifacts" aria-selected="${tab === 'artifacts'}" class="${tab === 'artifacts' ? 'is-active' : ''}">对话产物${artifactCount ? `<span>${artifactCount}</span>` : ''}</button>
       <button type="button" role="tab" data-project-tab="config" aria-selected="${tab === 'config'}" class="${tab === 'config' ? 'is-active' : ''}">项目配置</button>
     </div>
@@ -13555,6 +13754,16 @@ function newBrowserTabId() {
   return id
 }
 
+/** 文件工作区标签跟对话走：别的对话留下的文件/内嵌标签不出现在标签条里。 */
+function visibleBrowserTabs() {
+  // 用标签作用域判断：切会话的瞬间它先更新，state.sessionId 还是旧对话。
+  const sid = String(browserTabsScopeSessionId || state.sessionId || '')
+  return state.browserTabs.filter((tab) => {
+    if (!tab.fileProjectId && !tab.embed) return true
+    return String(tab.sessionId || '') === sid
+  })
+}
+
 function browserTabTitle(tab) {
   const title = String(tab?.title || '').trim()
   if (title) return title
@@ -13608,6 +13817,7 @@ function ensureBrowserTab(page, options = {}) {
   tab.pageId = pageId
   tab.sessionId = browserTabsScopeSessionId
   tab.native = Boolean(page.native)
+  tab.fileProjectId = String(page.fileProjectId || '')
   // Agent 打开的标签跑在无登录态分区里，标签条上要能认出来。
   if (page.kind) tab.agent = String(page.kind) === 'agent'
   tab.title = String(page.title || tab.title || '').trim()
@@ -13767,6 +13977,30 @@ function workbenchTabIcon(kind) {
   return '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.3" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M3 8h10M8 2.8c1.6 1.5 2.3 3.2 2.3 5.2S9.6 12.5 8 13.2C6.4 12.5 5.7 10 5.7 8s.7-3.7 2.3-5.2Z" fill="none" stroke="currentColor" stroke-width="1.05"/></svg>'
 }
 
+/** 页签排序键：网页页签按 tabId 区分，其余面板页签每种只有一个。 */
+function workbenchTabOrderKey(tab) {
+  return tab.kind === 'web' ? `web:${tab.tabId}` : tab.kind
+}
+
+/**
+ * 按用户拖出来的顺序重排页签。
+ * 顺序表里没有的（新开的面板页签、新网页页签）保持自然顺序排在后面。
+ */
+function orderWorkbenchTabs(tabs) {
+  const order = state.workbenchTabOrder
+  if (!Array.isArray(order) || !order.length) return tabs
+  const rank = new Map()
+  order.forEach((key, index) => {
+    if (!rank.has(key)) rank.set(key, index)
+  })
+  return tabs
+    .map((tab, index) => {
+      const key = workbenchTabOrderKey(tab)
+      return { tab, index, rank: rank.has(key) ? rank.get(key) : Infinity }
+    })
+    .sort((a, b) => (a.rank === b.rank ? a.index - b.index : a.rank - b.rank))
+    .map((item) => item.tab)
+}
 function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, hasCloud, hasTerminal, hasTask, hasChanges, changesCount = 0 }) {
   const list = $('#workbench-tab-list')
   if (!list) return
@@ -13837,7 +14071,7 @@ function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, ha
     })
   }
   if (hasWeb) {
-    for (const tab of state.browserTabs) {
+    for (const tab of visibleBrowserTabs()) {
       tabs.push({
         key: tab.tabId,
         kind: 'web',
@@ -13848,6 +14082,8 @@ function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, ha
         draft: Boolean(tab.draft),
         agent: Boolean(tab.agent),
         favicon: tab.favicon || '',
+        // 文件工作区是项目目录，挂文档图标比地球更贴切。
+        iconKind: tab.fileProjectId ? 'file' : 'web',
       })
     }
   }
@@ -13861,7 +14097,8 @@ function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, ha
     })
   }
   list.innerHTML = ''
-  for (const tab of tabs) {
+  // 用户拖过的顺序优先，新出现的页签按自然顺序排在后面。
+  for (const tab of orderWorkbenchTabs(tabs)) {
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'workbench-tab'
@@ -13882,7 +14119,8 @@ function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, ha
     button.setAttribute('aria-selected', active ? 'true' : 'false')
     button.title = tab.title
     const icon = document.createElement('span')
-    icon.className = `workbench-tab-icon is-${tab.kind}`
+    const iconKind = tab.iconKind || tab.kind
+    icon.className = `workbench-tab-icon is-${iconKind}`
     if (tab.favicon) {
       icon.classList.add('has-favicon')
       const image = document.createElement('img')
@@ -13893,11 +14131,11 @@ function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, ha
       image.addEventListener('error', () => {
         image.remove()
         icon.classList.remove('has-favicon')
-        icon.innerHTML = workbenchTabIcon(tab.kind)
+        icon.innerHTML = workbenchTabIcon(iconKind)
       })
       icon.append(image)
     } else {
-      icon.innerHTML = workbenchTabIcon(tab.kind)
+      icon.innerHTML = workbenchTabIcon(iconKind)
     }
     const label = document.createElement('span')
     label.className = 'workbench-tab-label'
@@ -13930,6 +14168,7 @@ function renderWorkbenchTabs({ hasSummary, hasTeam, hasFile, hasPerm, hasWeb, ha
   }
   // 当前页签落在可视区外时只滚动标签条本身，避免整页横向移动，
   // 也避免标签数量减少后保留旧滚动位置，把第一个页签裁成半截。
+  bindWorkbenchTabDrag(list)
   requestAnimationFrame(syncWorkbenchTabStrip)
 }
 
@@ -13950,6 +14189,255 @@ function syncWorkbenchTabStrip() {
   else if (right > viewRight - 4) list.scrollLeft = Math.min(list.scrollWidth - list.clientWidth, right - list.clientWidth + 4)
 }
 
+/**
+ * 页签拖拽排序。
+ * 按住页签拖动时它脱离文档流浮起跟手，槽位留在原处让其它页签实时让位，松手落位；
+ * 松手后的顺序写回 state 并跟着标签快照按会话记住。
+ */
+let workbenchTabDragSuppressClick = false
+
+function bindWorkbenchTabDrag(list) {
+  if (!list || list.dataset.tabDragBound === '1') return
+  list.dataset.tabDragBound = '1'
+  list.addEventListener('pointerdown', onWorkbenchTabPointerDown)
+  // 拖完松开那一下的 click 不能再当成“切换页签”。
+  list.addEventListener('click', (event) => {
+    if (!workbenchTabDragSuppressClick) return
+    workbenchTabDragSuppressClick = false
+    event.preventDefault()
+    event.stopPropagation()
+  }, true)
+}
+
+function onWorkbenchTabPointerDown(event) {
+  if (event.button !== 0 || event.pointerType === 'touch') return
+  if (event.target.closest('.workbench-tab-close')) return
+  const tab = event.target.closest('.workbench-tab')
+  if (!tab) return
+  const list = tab.parentElement
+  if (!list || !list.classList.contains('workbench-tab-list')) return
+  if (list.querySelectorAll('.workbench-tab').length < 2) return
+  workbenchTabDragSuppressClick = false
+  const drag = {
+    tab,
+    list,
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    grabOffset: event.clientX - tab.getBoundingClientRect().left,
+    started: false,
+    slot: null,
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    scrollStep: 0,
+    scrollFrame: 0,
+  }
+  const onMove = (moveEvent) => {
+    if (moveEvent.pointerId !== drag.pointerId) return
+    if (!drag.started) {
+      // 手抖几个像素仍然算点击，别把切换页签变成误拖。
+      if (Math.abs(moveEvent.clientX - drag.startX) < 4 && Math.abs(moveEvent.clientY - drag.startY) < 4) return
+      startWorkbenchTabDrag(drag)
+    }
+    moveWorkbenchTabDrag(drag, moveEvent.clientX, moveEvent.clientY)
+  }
+  const onUp = (upEvent) => {
+    if (upEvent.pointerId !== drag.pointerId) return
+    detach()
+    if (drag.started) finishWorkbenchTabDrag(drag, true)
+  }
+  const onCancel = (cancelEvent) => {
+    if (cancelEvent.pointerId !== drag.pointerId) return
+    detach()
+    if (drag.started) finishWorkbenchTabDrag(drag, false)
+  }
+  // Esc 放弃这次拖动：页签回原位，顺序不写回。
+  const onKey = (keyEvent) => {
+    if (keyEvent.key !== 'Escape' || !drag.started) return
+    keyEvent.preventDefault()
+    detach()
+    finishWorkbenchTabDrag(drag, false)
+  }
+  const detach = () => {
+    window.removeEventListener('pointermove', onMove, true)
+    window.removeEventListener('pointerup', onUp, true)
+    window.removeEventListener('pointercancel', onCancel, true)
+    window.removeEventListener('keydown', onKey, true)
+    if (drag.scrollFrame) cancelAnimationFrame(drag.scrollFrame)
+    drag.scrollFrame = 0
+    drag.scrollStep = 0
+  }
+  window.addEventListener('pointermove', onMove, true)
+  window.addEventListener('pointerup', onUp, true)
+  window.addEventListener('pointercancel', onCancel, true)
+  window.addEventListener('keydown', onKey, true)
+}
+
+function startWorkbenchTabDrag(drag) {
+  const { tab, list } = drag
+  const rect = tab.getBoundingClientRect()
+  const listRect = list.getBoundingClientRect()
+  drag.started = true
+  drag.tabWidth = rect.width
+  // 槽位撑住原来的宽度：被拖页签改成绝对定位后脱离文档流，其它页签才不会塌回去。
+  const slot = document.createElement('div')
+  slot.className = 'workbench-tab-slot'
+  slot.setAttribute('aria-hidden', 'true')
+  slot.style.flex = `0 0 ${rect.width}px`
+  slot.style.width = `${rect.width}px`
+  slot.style.height = `${rect.height}px`
+  list.insertBefore(slot, tab)
+  drag.slot = slot
+  list.classList.add('is-tab-sorting')
+  document.body.classList.add('is-tab-dragging')
+  tab.classList.add('is-dragging')
+  tab.style.position = 'absolute'
+  tab.style.margin = '0'
+  tab.style.width = `${rect.width}px`
+  tab.style.top = `${rect.top - listRect.top}px`
+  tab.style.left = `${rect.left - listRect.left + list.scrollLeft}px`
+}
+
+function moveWorkbenchTabDrag(drag, clientX, clientY) {
+  drag.pointerX = clientX
+  drag.pointerY = clientY
+  applyWorkbenchTabDragPosition(drag)
+  updateWorkbenchTabDragScroll(drag)
+}
+
+function applyWorkbenchTabDragPosition(drag) {
+  const { tab, list } = drag
+  const listRect = list.getBoundingClientRect()
+  tab.style.left = `${drag.pointerX - drag.grabOffset - listRect.left + list.scrollLeft}px`
+  // 轻微上浮：看得出是“拎起来了”，但不会飘出标签条。
+  const lift = Math.max(-6, Math.min(6, drag.pointerY - drag.startY))
+  tab.style.transform = `translateY(${lift}px)`
+  placeWorkbenchTabSlot(drag)
+}
+
+/** 拖到标签条左右边缘时自动滚动，页签多到看不见也能拖过去。 */
+function updateWorkbenchTabDragScroll(drag) {
+  const list = drag.list
+  const listRect = list.getBoundingClientRect()
+  const edge = 26
+  let step = 0
+  if (list.scrollWidth > list.clientWidth + 1) {
+    if (drag.pointerX < listRect.left + edge) step = -9
+    else if (drag.pointerX > listRect.right - edge) step = 9
+  }
+  drag.scrollStep = step
+  if (!step || drag.scrollFrame) return
+  const tick = () => {
+    drag.scrollFrame = 0
+    if (!drag.started || !drag.scrollStep) return
+    const max = Math.max(0, list.scrollWidth - list.clientWidth)
+    const next = Math.max(0, Math.min(max, list.scrollLeft + drag.scrollStep))
+    if (next === list.scrollLeft) {
+      drag.scrollStep = 0
+      return
+    }
+    list.scrollLeft = next
+    applyWorkbenchTabDragPosition(drag)
+    if (drag.scrollStep) drag.scrollFrame = requestAnimationFrame(tick)
+  }
+  drag.scrollFrame = requestAnimationFrame(tick)
+}
+
+/** 判断指针落在哪个页签之间，把槽位挪过去。 */
+function placeWorkbenchTabSlot(drag) {
+  const { tab, list, slot } = drag
+  const children = [...list.children]
+  const slotIndex = children.indexOf(slot)
+  let target = null
+  for (let index = 0; index < children.length; index += 1) {
+    const child = children[index]
+    if (child === tab || child === slot || !child.classList.contains('workbench-tab')) continue
+    const rect = child.getBoundingClientRect()
+    // 槽位自己占着宽度：排在槽位后面的页签整体左移一个槽位再比较，
+    // 等于按“槽位不存在”时的位置判断插入点，左右两个方向的手感才一致。
+    let center = rect.left + rect.width / 2
+    if (index > slotIndex) center -= drag.tabWidth
+    if (drag.pointerX < center) {
+      target = child
+      break
+    }
+  }
+  // 槽位现在排在哪：往后找第一个“别的页签”，跳过被拖的那个（它只剩 DOM 位置，不参与布局）。
+  let current = null
+  for (let index = slotIndex + 1; index < children.length; index += 1) {
+    const child = children[index]
+    if (child === tab || !child.classList.contains('workbench-tab')) continue
+    current = child
+    break
+  }
+  if (current === target) return
+  if (!target && !current) return
+  flipWorkbenchTabs(list, tab, () => {
+    if (target) list.insertBefore(slot, target)
+    else list.append(slot)
+  })
+}
+
+/** 让位时其它页签平滑滑过去，而不是瞬间跳一格。 */
+function flipWorkbenchTabs(list, dragged, mutate) {
+  const tabs = [...list.querySelectorAll('.workbench-tab')].filter((el) => el !== dragged)
+  for (const el of tabs) {
+    el.style.transition = 'none'
+    el.style.transform = ''
+  }
+  const before = tabs.map((el) => el.getBoundingClientRect().left)
+  mutate()
+  const after = tabs.map((el) => el.getBoundingClientRect().left)
+  tabs.forEach((el, index) => {
+    const dx = before[index] - after[index]
+    if (Math.abs(dx) < 0.5) return
+    el.style.transform = `translateX(${dx}px)`
+  })
+  void list.offsetWidth
+  requestAnimationFrame(() => {
+    for (const el of tabs) {
+      if (!el.isConnected) continue
+      el.style.transition = 'transform .18s cubic-bezier(.22,.7,.3,1)'
+      el.style.transform = ''
+    }
+  })
+}
+
+function finishWorkbenchTabDrag(drag, commit) {
+  const { tab, list, slot } = drag
+  drag.started = false
+  if (drag.scrollFrame) cancelAnimationFrame(drag.scrollFrame)
+  drag.scrollFrame = 0
+  drag.scrollStep = 0
+  const order = []
+  for (const child of [...list.children]) {
+    if (child === slot) order.push(tab)
+    else if (child !== tab && child.classList.contains('workbench-tab')) order.push(child)
+  }
+  list.classList.remove('is-tab-sorting')
+  document.body.classList.remove('is-tab-dragging')
+  slot.remove()
+  tab.classList.remove('is-dragging')
+  tab.style.position = ''
+  tab.style.margin = ''
+  tab.style.width = ''
+  tab.style.left = ''
+  tab.style.top = ''
+  tab.style.transform = ''
+  for (const el of list.querySelectorAll('.workbench-tab')) {
+    el.style.transition = ''
+    el.style.transform = ''
+  }
+  workbenchTabDragSuppressClick = true
+  if (commit) {
+    state.workbenchTabOrder = order.map((el) => {
+      const kind = el.dataset.workbenchKind || ''
+      return kind === 'web' ? `web:${el.dataset.browserTab || el.dataset.workbenchKey || ''}` : kind
+    })
+    scheduleBrowserTabsPersist()
+  }
+  syncWorkbenchLayout(true)
+}
 function workbenchLayoutStateSignature() {
   return [
     state.view,
@@ -14051,9 +14539,83 @@ function readLegacyStoredBrowserTabs() {
   }
 }
 
+/**
+ * 文件工作区 / 内嵌的只读工作空间标签「跟对话走」：切走时把它们从标签条收进内存，
+ * 切回同一个对话再放回来。与桌面端一致，不写本地快照，刷新后不恢复。
+ */
+const workspaceTabStash = new Map()
+// 刚切回某个对话、工作空间标签还躺在记忆里：这一轮重绘要把它强制亮出来一次。
+let workspaceRestorePending = ''
+
+function stashWorkspaceTabs(sessionId) {
+  const owner = String(sessionId || '')
+  if (!owner) return
+  for (const tab of state.browserTabs) {
+    if (!tab || (!tab.fileProjectId && !tab.embed)) continue
+    const sid = String(tab.sessionId || owner)
+    const list = workspaceTabStash.get(sid) || []
+    const next = list.filter((item) => item.tabId !== tab.tabId)
+    next.push({ ...tab })
+    workspaceTabStash.set(sid, next)
+  }
+}
+
+function restoreStashedWorkspaceTabs(sessionId) {
+  const target = String(sessionId || '')
+  const list = workspaceTabStash.get(target)
+  if (!target || !list?.length) return false
+  let restored = false
+  for (const tab of list) {
+    if (state.browserTabs.some((item) => item.tabId === tab.tabId)) continue
+    state.browserTabs.push({ ...tab, sessionId: target })
+    restored = true
+  }
+  return restored
+}
+
+/** 用户亲手关掉的标签要从记忆里划掉，免得下次重绘又自动长回来。 */
+function forgetStashedWorkspaceTab(sessionId, tabId) {
+  const target = String(sessionId || '')
+  if (!target || !tabId) return
+  const list = workspaceTabStash.get(target)
+  if (!list?.length) return
+  const next = list.filter((item) => item.tabId !== tabId)
+  if (next.length) workspaceTabStash.set(target, next)
+  else workspaceTabStash.delete(target)
+}
+
+/** 当前对话该有的工作空间标签：标签条里没有就从记忆里补回来。 */
+function restoreWorkspaceTabsForCurrentSession() {
+  // 用标签作用域而不是 state.sessionId：切会话时它先更新，不会把上一个对话的标签补到新对话里。
+  const target = String(browserTabsScopeSessionId || state.sessionId || '')
+  if (!target) return false
+  const has = state.browserTabs.some(
+    (tab) => (tab.embed || tab.fileProjectId) && String(tab.sessionId || '') === target,
+  )
+  if (has) return false
+  return restoreStashedWorkspaceTabs(target)
+}
+
+/** 刚补回来的工作空间标签直接亮在右栏，不用用户再点一次。 */
+function activateRestoredWorkspaceTab() {
+  const target = String(browserTabsScopeSessionId || state.sessionId || '')
+  const workspaceTab = state.browserTabs.find(
+    (tab) => (tab.embed || tab.fileProjectId) && String(tab.sessionId || '') === target,
+  )
+  if (!workspaceTab) return
+  if (state.browserPage && String(state.browserPage.sessionId || '') === target) return
+  state.browserPage = workspaceTab
+  state.workbenchTab = 'web'
+  state.workbenchClosed = false
+  state.workbenchCollapsed = false
+}
+
 function clearBrowserTabState() {
   state.browserTabs = []
+  state.workbenchTabOrder = []
   state.browserPage = null
+  // 内嵌工作空间的 iframe 也一起卸载，否则切走对话后它还在后台拉文件树。
+  hideEmbedFrame()
   state.browserPaused = false
   state.browserNotice = ''
   state.browserNoticeBad = false
@@ -14296,6 +14858,8 @@ function switchBrowserTabScope(nextSessionId) {
     discardDraftBrowserTabs()
   }
   if (state.filePreview) closeWorkspaceFile()
+  // 工作空间类标签跟着上一个对话一起收进内存，清空标签条之前先存好。
+  if (previous) stashWorkspaceTabs(previous)
   clearWorkbenchShell()
   browserTabsScopeSessionId = next
   browserTabsLoadedScope = null
@@ -14319,22 +14883,37 @@ function persistBrowserTabsNow() {
   // 恢复完成前不要写入：切换会话时先清空标签栏，若此时落盘会把旧会话的标签覆盖成空。
   if (browserTabsLoadedScope !== browserTabsScopeSessionId) return
   try {
-    const tabs = state.browserTabs.map((tab) => ({
-      tabId: tab.tabId,
-      pageId: tab.pageId || '',
-      native: Boolean(tab.native),
-      draft: Boolean(tab.draft),
-      title: tab.title || '',
-      url: tab.url || '',
-      favicon: tab.favicon || '',
-      draftInput: tab.draftInput || '',
-      width: Number(tab.width) || 1280,
-      height: Number(tab.height) || 800,
-    }))
+    // 工作空间类标签不落盘：它们跟对话走、只活在内存里，落盘后会在恢复时冒出一份副本。
+    // 空草稿也只留一条：每点一次「+」就多一条的话，标签条会堆出一排「新标签页」。
+    let seenEmptyDraft = false
+    const tabs = state.browserTabs
+      .filter((tab) => !(tab.fileProjectId || tab.embed))
+      .filter((tab) => {
+        if (!tab.draft || tab.pageId || tab.url || String(tab.draftInput || '').trim()) return true
+        if (seenEmptyDraft) return false
+        seenEmptyDraft = true
+        return true
+      })
+      .map((tab) => ({
+        tabId: tab.tabId,
+        pageId: tab.pageId || '',
+        native: Boolean(tab.native),
+        draft: Boolean(tab.draft),
+        title: tab.title || '',
+        url: tab.url || '',
+        favicon: tab.favicon || '',
+        draftInput: tab.draftInput || '',
+        width: Number(tab.width) || 1280,
+        height: Number(tab.height) || 800,
+      }))
+    const persistActive = state.browserPage && !(state.browserPage.fileProjectId || state.browserPage.embed)
+      ? state.browserPage
+      : null
     localStorage.setItem(browserTabsStorageKey(), JSON.stringify({
       tabs,
-      activeTabId: state.browserPage?.tabId || '',
-      activePageId: state.browserPage?.pageId || '',
+      tabOrder: state.workbenchTabOrder.slice(),
+      activeTabId: persistActive?.tabId || '',
+      activePageId: persistActive?.pageId || '',
       workbenchTab: state.workbenchTab || 'web',
       workbenchCollapsed: Boolean(state.workbenchCollapsed),
       workbenchSplit: Boolean(state.workbenchSplit),
@@ -14375,6 +14954,7 @@ async function restoreBrowserTabsForSession(sessionId) {
   const savedTabs = Array.isArray(saved?.tabs) ? saved.tabs : []
   const savedShell = readSavedWorkbenchShell(saved)
   let restored = false
+  let restoredDraftTabs = 0
   if (desktopBrowserHost && typeof desktopBrowserHost.listTabs === 'function') {
     try {
       const payload = await desktopBrowserHost.listTabs(currentUserId(), target)
@@ -14407,8 +14987,14 @@ async function restoreBrowserTabsForSession(sessionId) {
   }
   for (const tab of savedTabs) {
     if (!tab?.tabId) continue
+    // 旧版本把工作空间也写进过快照，这类标签跟对话走、由内存记忆负责，恢复时直接跳过。
+    if (String(tab.tabId).startsWith('workspace_')) continue
     if (tab.draft) {
       // 正式会话里保留用户手动开的空白标签页；刷新后按本地快照补回。
+      // 旧版本每点一次「+」都落一条空草稿，恢复时只补第一条，免得标签条堆一排「新标签页」。
+      const isEmptyDraft = !tab.pageId && !tab.url && !String(tab.draftInput || '').trim()
+      if (isEmptyDraft && restoredDraftTabs > 0) continue
+      if (isEmptyDraft) restoredDraftTabs += 1
       // 旧版本恢复时会沿用重复的 browser_tab_N，这里给重复草稿补一个新编号，
       // 否则两条草稿会被同时判成当前页，关闭按钮也会关错标签。
       let tabId = String(tab.tabId)
@@ -14444,7 +15030,11 @@ async function restoreBrowserTabsForSession(sessionId) {
     if (entry) entry.sessionId = target
     restored = true
   }
+  if (restoreStashedWorkspaceTabs(target)) restored = true
   applyWorkbenchShell(savedShell)
+  state.workbenchTabOrder = Array.isArray(saved?.tabOrder)
+    ? saved.tabOrder.filter((key) => typeof key === 'string' && key)
+    : []
   browserTabsLoadedScope = target
   browserTabsLoadingScopes.delete(target)
   await restoreTerminalForSession(savedShell, target)
@@ -14467,12 +15057,19 @@ async function restoreBrowserTabsForSession(sessionId) {
       })
       .catch(() => undefined)
   }
-  const activeTab = state.browserTabs.find((tab) => tab.tabId === saved?.activeTabId)
+  // 工作空间标签不落盘，本地快照里的 activeTabId 往往是「新标签页」；
+  // 用户切回这个对话时想看的还是工作空间，所以右栏停在 web 时优先亮它。
+  const workspaceTab = state.browserTabs.find(
+    (tab) => (tab.embed || tab.fileProjectId) && String(tab.sessionId || '') === target,
+  )
+  const savedActiveTab = state.browserTabs.find((tab) => tab.tabId === saved?.activeTabId)
     || state.browserTabs.find((tab) => tab.pageId && tab.pageId === saved?.activePageId)
-    || state.browserTabs[state.browserTabs.length - 1]
+  const activeTab = (workspaceTab && (!savedActiveTab || (!savedActiveTab.pageId && !savedActiveTab.embed)))
+    ? workspaceTab
+    : (savedActiveTab || workspaceTab || state.browserTabs[state.browserTabs.length - 1])
   if (activeTab) {
     state.browserPage = activeTab
-    if (savedShell.workbenchTab === 'web') {
+    if (savedShell.workbenchTab === 'web' || activeTab.embed) {
       activateBrowserTab(activeTab.tabId)
       state.workbenchCollapsed = Boolean(savedShell.workbenchCollapsed)
     }
@@ -15407,6 +16004,11 @@ function syncChatHeadLayout() {
 }
 
 function syncWorkbenchLayout(force = false) {
+  // 工作空间标签跟对话走：每次重绘前把本对话切走时收起的那条补回来，再决定右栏亮哪一页。
+  if (restoreWorkspaceTabsForCurrentSession()) {
+    workspaceRestorePending = String(browserTabsScopeSessionId || state.sessionId || '')
+    activateRestoredWorkspaceTab()
+  }
   const rail = $('#workbench-rail')
   const teamPane = $('#team-pane')
   const summaryPane = $('#summary-pane')
@@ -15447,7 +16049,7 @@ function syncWorkbenchLayout(force = false) {
   // 云空间与审批可以在对话页作为分栏，也可以在独立页上作为右侧浮层抽屉打开。
   const hasPerm = state.permOpen
   const hasCloud = state.cloudSpaceOpen
-  const hasWeb = inChat && state.browserTabs.length > 0
+  const hasWeb = inChat && visibleBrowserTabs().length > 0
   // 终端只属于桌面宿主；终端标签打开期间与网页标签并列在右栏。
   const hasTerminal = inChat && Boolean(desktopBrowserHost) && state.terminalOpen
   // 任务详情不是独立页面，只是当前会话在右侧工作台里的一个标签。
@@ -15492,6 +16094,21 @@ function syncWorkbenchLayout(force = false) {
   if (!hasWeb && state.browserPage) {
     state.browserPage = null
     stopBrowserFramePolling()
+  }
+  // 刚切回对话时右栏可能先落了空草稿，这一轮强制亮回工作空间（只做一次）。
+  if (workspaceRestorePending && workspaceRestorePending === String(browserTabsScopeSessionId || state.sessionId || '')) {
+    workspaceRestorePending = ''
+    const wsScope = String(browserTabsScopeSessionId || state.sessionId || '')
+    const wsTab = state.browserTabs.find(
+      (tab) => (tab.embed || tab.fileProjectId) && String(tab.sessionId || '') === wsScope,
+    )
+    if (wsTab) {
+      state.browserPage = wsTab
+      state.workbenchTab = 'web'
+      state.workbenchClosed = false
+      state.workbenchCollapsed = false
+      renderWebPane()
+    }
   }
   const hasWorkbench = hasSummary || hasTeam || hasFile || hasPerm || hasWeb || hasCloud || hasTerminal || hasTask || hasChanges
   rail.hidden = state.projectHomeOpen || !hasWorkbench
@@ -20473,6 +21090,13 @@ function usesNativeBrowser(page = state.browserPage) {
   return Boolean(desktopBrowserHost && page?.native && page.pageId)
 }
 
+/** 文件工作区标签：自带整块页面，不需要地址栏等浏览器零件。 */
+function isFileWorkspacePage(page = state.browserPage) {
+  if (!page) return false
+  if (page.fileProjectId) return true
+  return /file-browser\.html/i.test(String(page.url || ''))
+}
+
 const BROWSER_CONTEXT_POLL_MS = 2500
 
 function stopBrowserContextPoll() {
@@ -22305,7 +22929,25 @@ function renderWebPane() {
   syncWebPaneFoot()
 }
 
+/** 收起右栏里的内嵌工作空间，连 src 一起清掉，免得离屏后还在请求文件树。 */
+function hideEmbedFrame() {
+  const frame = $('#web-embed-frame')
+  if (!frame) return
+  frame.hidden = true
+  frame.removeAttribute('src')
+  delete frame.dataset.pageId
+  delete frame.dataset.srcUrl
+}
+
 function renderWebPaneContent() {
+  // 文件工作区跟对话走：切到别的对话时把上一对话留下的工作空间标签收起来。
+  const owned = state.browserPage
+  const ownedScope = String(browserTabsScopeSessionId || state.sessionId || '')
+  if (owned && (owned.fileProjectId || owned.embed) && String(owned.sessionId || '') !== ownedScope) {
+    state.browserPage = null
+  }
+  // 新标签页里的「打开工作空间」卡跟着当前会话走，重绘时一并刷新可用性。
+  syncSideWorkspaceEntry()
   renderWebContextBar()
   renderRecordPanel()
   const page = state.browserPage
@@ -22352,6 +22994,7 @@ function renderWebPaneContent() {
       img.removeAttribute('src')
     }
     if (empty) empty.hidden = false
+    hideEmbedFrame()
     setWebEmpty('在右侧打开一个网页', 'Agent 打开网页后会自动出现在这里；你也可以输入网址或搜索。画面是服务端浏览器投屏，点击画面即可操作。')
     if (draftInput && draftInput.value) draftInput.value = ''
     if (draftInput) delete draftInput.dataset.tabId
@@ -22393,6 +23036,7 @@ function renderWebPaneContent() {
       img.removeAttribute('src')
     }
     if (empty) empty.hidden = false
+    hideEmbedFrame()
     setWebEmpty('在这里打开一个网页', '粘贴网址或输入关键词后回车；也可以从 Agent 团队、审批、文件之间切换标签。')
     if (draftInput) {
       const value = String(page.draftInput || '')
@@ -22414,17 +23058,65 @@ function renderWebPaneContent() {
     return
   }
 
-  if (usesNativeBrowser(page)) {
-    if (bar) bar.hidden = false
-    if (addressInput) updateBrowserAddress(page.url || '')
-    ensureBrowserContextPoll()
-    if (!state.browserContext || state.browserContext.pageId !== page.pageId) {
-      scheduleBrowserContextRefresh(120)
+  if (page.embed) {
+    // 网页端的工作空间：右栏标签里直接嵌只读页，同样不需要地址栏这些零件。
+    if (bar) {
+      bar.hidden = true
+      delete bar.dataset.workspace
     }
-    if (status) {
-      const text = state.browserNotice || (page.title ? '已连接' : '正在打开…')
-      status.textContent = text
-      status.classList.toggle('is-bad', Boolean(state.browserNoticeBad))
+    if (status) status.hidden = true
+    if (takeover) takeover.hidden = true
+    if (control) {
+      control.hidden = true
+      control.setAttribute('aria-expanded', 'false')
+      control.classList.remove('is-active')
+    }
+    if (pause) pause.hidden = true
+    if (img) {
+      img.hidden = true
+      img.removeAttribute('src')
+    }
+    if (empty) empty.hidden = true
+    const credPanel = $('#web-cred-panel')
+    if (credPanel) credPanel.hidden = true
+    const ctxBar = $('#web-context-bar')
+    if (ctxBar) ctxBar.hidden = true
+    const ctxChip = $('#web-context-elements')
+    if (ctxChip) ctxChip.hidden = true
+    const embedFrame = $('#web-embed-frame')
+    if (embedFrame) {
+      const src = String(page.url || '')
+      if (embedFrame.dataset.pageId !== String(page.pageId || '') || embedFrame.dataset.srcUrl !== src) {
+        embedFrame.dataset.pageId = String(page.pageId || '')
+        embedFrame.dataset.srcUrl = src
+        embedFrame.src = src
+      }
+      embedFrame.hidden = false
+    }
+    requestAnimationFrame(syncDesktopBrowserView)
+    return
+  }
+
+  if (usesNativeBrowser(page)) {
+    // 文件工作区是自带页面，地址栏、状态条这些浏览器零件都不该出现，整块让给页面。
+    const isFileWorkspace = isFileWorkspacePage(page)
+    if (bar) {
+      bar.hidden = isFileWorkspace
+      if (isFileWorkspace) bar.dataset.workspace = '1'
+      else delete bar.dataset.workspace
+    }
+    if (status) status.hidden = isFileWorkspace
+    if (!isFileWorkspace) {
+      if (addressInput) updateBrowserAddress(page.url || '')
+      ensureBrowserContextPoll()
+      if (!state.browserContext || state.browserContext.pageId !== page.pageId) {
+        scheduleBrowserContextRefresh(120)
+      }
+      if (status) {
+        const text = state.browserNotice || (page.title ? '已连接' : '正在打开…')
+        status.textContent = text
+        status.classList.toggle('is-bad', Boolean(state.browserNoticeBad))
+      }
     }
     if (takeover) takeover.hidden = true
     if (control) {
@@ -22446,6 +23138,12 @@ function renderWebPaneContent() {
       credOpen.setAttribute('aria-expanded', 'false')
     }
     if (bar) bar.dataset.native = '1'
+    if (isFileWorkspace) {
+      const ctxBar = $('#web-context-bar')
+      if (ctxBar) ctxBar.hidden = true
+      const ctxChip = $('#web-context-elements')
+      if (ctxChip) ctxChip.hidden = true
+    }
     const backBtn = $('#web-back')
     const forwardBtn = $('#web-forward')
     if (backBtn) backBtn.disabled = page.canGoBack === false
@@ -22454,7 +23152,7 @@ function renderWebPaneContent() {
     return
   }
   if (bar) {
-    bar.hidden = false
+    bar.hidden = isFileWorkspacePage(page)
     delete bar.dataset.native
     const backBtn = $('#web-back')
     const forwardBtn = $('#web-forward')
@@ -24188,6 +24886,11 @@ function bindWebPane() {
       openCloudSpacePane()
       return
     }
+    if (kind === 'workspace') {
+      if (action.disabled) return
+      void openWorkTaskWorkspace()
+      return
+    }
     openWorkbenchKind(kind)
   })
 }
@@ -25279,19 +25982,8 @@ function openWorkbenchKind(kind) {
 }
 
 function newBrowserTabFromToolbar() {
-  // 收起右栏且已有未关闭的网页标签时，加号首先回到现有标签，不新建空标签。
-  if (state.workbenchCollapsed) {
-    const current = state.browserPage && state.browserTabs.some((tab) => tab.tabId === state.browserPage.tabId)
-      ? state.browserPage
-      : state.browserTabs[state.browserTabs.length - 1]
-    if (current) {
-      activateBrowserTab(current.tabId)
-      return
-    }
-  }
-  state.workbenchCollapsed = false
-  state.workbenchTab = 'web'
-  state.workbenchSplit = false
+  // 加号 = 浏览器的新建标签：每点一次就新开一个空白页，不回收、不复用旧空白页；
+  // 数量不设上限，多到放不下由标签条自己横向滚动承接。
   newBrowserDraftTab()
 }
 

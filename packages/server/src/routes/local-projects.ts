@@ -108,6 +108,8 @@ function recycleCloudProjectFiles(
 const OFFICE_PREVIEW_MAX_BYTES = 20 * 1024 * 1024
 /** PDF 按页出图的上限：每页都要解码整份文档，50 MB 已经是「别在这儿看」了。 */
 const PDF_PREVIEW_MAX_BYTES = 50 * 1024 * 1024
+/** 网页端只读浏览时单文件原始下发的上限：图片、字体这类小文件够用，再大就交给默认应用。 */
+const RAW_FILE_MAX_BYTES = 12 * 1024 * 1024
 
 function canReadProjectOnServer(
   deps: ServerDeps,
@@ -561,6 +563,33 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       forced: force,
       mustBeNew,
     })
+  })
+
+  /**
+   * 网页端只读浏览用：按字节把项目里的一个文件原样下发（图片、字体等拿不到文本的内容）。
+   * 与文本/Office/PDF 预览同一条读文件通道，因此绑设备的项目读的也是那台电脑上的文件。
+   */
+  app.get<{
+    Params: { id: string }
+    Querystring: { path?: string }
+  }>('/api/local-projects/:id/raw', async (req, reply) => {
+    const { actor, companyId, userId } = ownerOf(req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_READ)
+    const project = getLocalProject(deps.db, companyId, userId, req.params.id)
+    if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
+    const rawPath = String(req.query.path ?? '').trim()
+    if (!rawPath) throw new EabError(EC.VALIDATION, '缺少文件路径')
+    const file = await readProjectBinary(deps, project, companyId, userId, rawPath, {
+      preferLocalDisk: canReadProjectOnServer(deps, companyId, userId, project),
+    })
+    if (file.size > RAW_FILE_MAX_BYTES) {
+      throw new EabError(EC.VALIDATION, `文件超过 ${RAW_FILE_MAX_BYTES / 1024 / 1024} MB，请用默认应用打开`)
+    }
+    const ext = extname(rawPath).toLowerCase()
+    reply.header('cache-control', 'no-store')
+    reply.header('x-content-type-options', 'nosniff')
+    reply.type(PREVIEW_MIME[ext] || 'application/octet-stream')
+    return reply.send(file.buffer)
   })
 
   /**
