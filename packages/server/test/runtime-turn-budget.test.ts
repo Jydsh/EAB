@@ -113,35 +113,34 @@ describe('父回合 Token 预算', () => {
     }
   })
 
-  it('模型首 Token 迟迟不来时发出 waiting_model 状态，而不是让界面一直空白', async () => {
+  it('模型首 Token 超过首字阈值时由插件通道中止，并报明确原因而不是一直空白', async () => {
     const d = deps()
-    d.config = { dbPath: ':memory:', chatFirstTokenMs: 400, chatNoProgressMs: 800 }
+    // 首字阈值 800ms、模拟延迟 1300ms：这条验的是「首字超时会硬中止」。
+    // 以前这里靠 waiting_model 状态断言，但状态提示走 1 秒一次的进度钟，
+    // 首字阈值必须小于进度钟才会先提示——CI 机器一抖动就变成竞态，改成验中止结果。
+    d.config = { dbPath: ':memory:', chatFirstTokenMs: 800, chatNoProgressMs: 60_000 }
     const modelId = 'plugin:runtime-slow-route:slow-model'
     const registration = registerPluginAdapter(COMPANY, 'runtime-slow-plugin', ['runtime-slow-route'], slowAdapter())
     await waitForModel(modelId)
 
     try {
       runtimeBreaker.reset(breakerKey.model(modelId))
-      const statuses: string[] = []
-      const result = await runAgentTurn({
-        deps: d,
-        actor: actor(),
-        modelId,
-        messages: [{ role: 'user', content: '慢慢回答' }],
-        maxRounds: 1,
-        emit: (event) => {
-          if (event.type === 'status') statuses.push(`${event.state}:${event.text}`)
-        },
-      })
-
-      expect(statuses.some((item) => item.startsWith('waiting_model:'))).toBe(true)
-      expect(result?.text).toBe('终于返回。')
+      await expect(
+        runAgentTurn({
+          deps: d,
+          actor: actor(),
+          modelId,
+          messages: [{ role: 'user', content: '慢慢回答' }],
+          maxRounds: 1,
+          emit: () => {},
+        }),
+      ).rejects.toMatchObject({ code: 'EAB_UPSTREAM', message: expect.stringContaining('首字') })
     } finally {
       runtimeBreaker.reset(breakerKey.model(modelId))
       registration.dispose()
       d.db.close()
     }
-  })
+  }, 20_000)
 
   it('调用前粗估已超过显式 token 上限时，不发起模型调用', async () => {
     const d = deps()

@@ -159,6 +159,7 @@ import {
   editProjectText,
   listMachineDirEntries,
   listProjectEntries,
+  moveProjectEntry,
   planMachineBatch,
   readMachineBinary,
   readMachineTextFile,
@@ -1528,6 +1529,19 @@ export const TOOLS: readonly ToolDef[] = [
     },
   },
   {
+    id: 'project.move',
+    name: '移动本地项目里的文件或文件夹',
+    description:
+      '把当前本地项目里的一个文件或整个文件夹换到另一个目录（名字不变）。path 是要移动的相对路径，to 是目标目录的相对路径；to 传空字符串表示移到项目根。目标必须是已存在的文件夹，撞名会报冲突并且两边都不动，不许移进自己或自己的子文件夹。同盘移动返回 undoId 可撤回；跨盘是复制后删原件，这次不能撤回，结果里 crossDisk=true。项目只读模式下拒绝。',
+    scope: SC.LOCAL_SPACE_WRITE,
+    dangerous: false,
+    risk: 'write',
+    input: {
+      path: { type: 'string', description: '要移动的相对路径（文件或文件夹）', required: true },
+      to: { type: 'string', description: '目标目录的相对路径；空字符串表示项目根', required: true },
+    },
+  },
+  {
     id: 'project.search',
     name: '搜索本地项目文本',
     description:
@@ -1757,6 +1771,22 @@ export const TOOLS: readonly ToolDef[] = [
       ops: {
         type: 'array',
         description: '操作清单：[{op:"move",from:"D:\\旧名.docx",to:"D:\\资料\\新名.docx"} 或 {op:"trash",path:"D:\\临时.txt"}]',
+        maxItems: 200,
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            op: {
+              type: 'string',
+              description: 'move 移动到 from→to；trash 把 path 放进回收站',
+              enum: ['move', 'trash'],
+            },
+            from: { type: 'string', description: 'move 时的原路径（本机绝对路径）' },
+            to: { type: 'string', description: 'move 时的目标路径（含新名字）' },
+            path: { type: 'string', description: 'trash 时要删的路径' },
+          },
+          required: ['op'],
+        },
       },
       planId: { type: 'string', description: 'apply 时必填，plan 返回的令牌' },
       undoId: { type: 'string', description: 'rollback 时必填，apply 返回的撤销编号' },
@@ -5300,6 +5330,33 @@ export async function executeTool(
         ...(deleted.undoId
           ? projectUndoFields(project, deleted.undoId)
           : { undoable: false, undoHint: '这次删除没有留下快照，删掉的内容恢复不了' }),
+      }
+      break
+    }
+    case 'project.move': {
+      const project = localProjectForSpace(space)
+      const opId = `op_${ulid()}`
+      const moved = await moveProjectEntry(
+        deps,
+        project,
+        actor.subject.companyId,
+        actor.subject.userId,
+        args.path,
+        args.to,
+        { opId },
+      )
+      result = {
+        project: project.name,
+        from: moved.from,
+        to: moved.to,
+        name: moved.name,
+        type: moved.type,
+        moved: moved.moved === true,
+        files: moved.files,
+        size: moved.size,
+        ...(moved.crossDisk ? { crossDisk: true, undoable: false, undoNote: '跨磁盘是复制后删原件，这次不能撤回' } : {}),
+        ...(moved.moved === true && moved.undoId ? projectUndoFields(project, moved.undoId) : {}),
+        ...(moved.moved === true ? {} : { hint: '源和目标在同一个地方，没有实际移动' }),
       }
       break
     }

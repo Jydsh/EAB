@@ -715,6 +715,8 @@
       const node = el(id)
       if (node) node.disabled = !canWrite
     }
+    // 行尾「⋯」是重命名/删除/移动的入口，只读时整列收掉。
+    for (const node of el('tree-rows').querySelectorAll('.more')) node.hidden = !canWrite
     const refresh = el('btn-refresh')
     if (refresh) refresh.disabled = !projectId
   }
@@ -797,6 +799,7 @@
 
   /** 行尾「⋯」的小菜单：贴着这一行、靠右对齐，点别处就收。 */
   function openRowMenu(row, entry) {
+    if (state.writable === false) return
     closeMenu()
     const menu = document.createElement('div')
     menu.className = 'node-menu'
@@ -1588,6 +1591,8 @@
     }
   })
   window.eabFiles.onCloseRequest?.(askBeforeClose)
+  // 主进程要回收离屏视图时会先问这一句：有未保存改动就回 false，宁可多占内存也不丢稿。
+  window.eabFiles.onReleaseRequest?.(() => !(state.edit && state.edit.dirty))
 
   // ---------- 另存为 ----------
   /** 默认名：同目录下「原名（副本）.后缀」，撞名就让用户自己改或选覆盖。 */
@@ -2301,6 +2306,7 @@
 
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || !state.moving) return
+    if (!el('ask-mask').hidden) return
     event.preventDefault()
     cancelMove('已取消移动')
   })

@@ -30,6 +30,12 @@ import { readdir as readdirAsync, stat as statAsync } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { once } from 'node:events'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import {
+  buildArchiveBuffer,
+  extractArchive,
+  readArchiveEntries,
+  readArchiveFile,
+} from './archive-codec.mjs'
 
 const MAX_PATH_LENGTH = 500
 const MAX_LIST_LIMIT = 1000
@@ -1311,72 +1317,15 @@ export function trashMachinePath(rawPath, options = {}) {
 /* ------------------------------------------------------------------ *
  * 压缩与解压
  *
- * 只依赖 Windows 自带的 bsdtar（`%SystemRoot%\System32\tar.exe`），不要求用户装 7-Zip：
- * 它能读写 zip / tar / tar.gz，接口稳定、参数少。
+ * 自己读写 zip / tar / tar.gz（见 archive-codec.mjs），不再调系统的 tar.exe：
+ * 英文 Windows 的控制台代码页是 1252，把中文文件名交给外部命令会被转成 `?`，
+ * 在那种机器上打包必然失败。自己解析格式就跟代码页彻底无关，也不用用户装 7-Zip。
  * 解压前先把条目列出来逐条校验（绝对路径、`..`、盘符一律拒绝），不让压缩包把文件写到目标目录外。
  * ------------------------------------------------------------------ */
 
 const ARCHIVE_MAX_ENTRIES = 2000
 
-function tarExecutable() {
-  const sysRoot = String(process.env.SystemRoot ?? '').trim() || 'C:\\Windows'
-  const candidate = join(sysRoot, 'System32', 'tar.exe')
-  return existsSync(candidate) ? candidate : 'tar'
-}
-
-function runTar(args, options = {}) {
-  try {
-    return execFileSync(tarExecutable(), args, {
-      cwd: options.cwd,
-      timeout: 180_000,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-  } catch (error) {
-    const stderr = String(error?.stderr ?? '').trim().slice(0, 600)
-    const message = stderr || String(error?.message ?? error)
-    fail('internal', `压缩命令执行失败：${message}`, '如果文件正被其他程序占用，请先关闭再试。')
-  }
-}
-
-/**
- * 列条目必须拿原始字节自己解码。
- *
- * Windows 的 bsdtar 把 UTF-8 文件名输出成当前代码页（中文机器就是 GBK），
- * 直接按 utf8 收就会拿到一串「����」，后面登记撤回路径、查重全部对不上。
- */
-function runTarLineBuffer(args) {
-  let raw
-  try {
-    raw = execFileSync(tarExecutable(), args, {
-      timeout: 180_000,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-  } catch (error) {
-    const stderr = String(error?.stderr ?? '').trim().slice(0, 600)
-    fail('internal', `读取压缩包内容失败：${stderr || String(error?.message ?? error)}`)
-  }
-  return decodeArchiveListing(raw)
-}
-
-function decodeArchiveListing(buffer) {
-  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer ?? ''), 'utf8')
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-  } catch {
-    try {
-      return new TextDecoder('gbk').decode(bytes)
-    } catch {
-      return new TextDecoder('utf-8').decode(bytes)
-    }
-  }
-}
-
-/** 按扩展名决定 tar 格式；不支持的格式明确报错，不猜。 */
+/** 按扩展名决定压缩格式；不支持的格式明确报错，不猜。 */
 function archiveFormatOf(target) {
   const lower = target.toLowerCase()
   if (lower.endsWith('.zip')) return 'zip'
@@ -1391,8 +1340,7 @@ function archiveFormatOf(target) {
 /**
  * 打包：把一个文件或整个文件夹压成一个压缩包。
  *
- * 用 `-C <上级目录> <名字>` 而不是绝对路径入包，压缩包里就是干净的一层目录，
- * 解压到哪里都不会多出一串 `Users\...`。
+ * 包内是干净的一层 `<名字>/…`，不含盘符和上级目录，解压到哪里都不会多出一串 `Users\...`。
  */
 export function archiveMachinePath(fromRaw, toRaw, options = {}) {
   const overwrite = options.overwrite === true
@@ -1407,12 +1355,22 @@ export function archiveMachinePath(fromRaw, toRaw, options = {}) {
   if (existsSync(target) && !overwrite) {
     fail('conflict', `目标已存在：${target}`, '默认不覆盖；需要覆盖请传 overwrite=true')
   }
-  const parent = dirname(source)
   mkdirSync(dirname(target), { recursive: true })
   const changeSet = openChangeSet(options)
   recordBeforeWrite(changeSet, target, 'write')
-  const flags = format === 'zip' ? ['-a', '-c', '-f'] : format === 'tar.gz' ? ['-c', '-z', '-f'] : ['-c', '-f']
-  runTar([...flags, target, '-C', parent, basename(source)])
+  const tmp = join(dirname(target), `.eab-archive-${process.pid}-${Date.now().toString(36)}.tmp`)
+  try {
+    writeFileSync(tmp, buildArchiveBuffer(source, format))
+    renameSync(tmp, target)
+  } catch (error) {
+    if (existsSync(tmp)) {
+      try { rmSync(tmp, { force: true }) } catch { /* 临时文件删不掉也不影响主流程 */ }
+    }
+    if (String(error?.name) === 'ArchiveCodecError') {
+      fail('internal', `打包失败：${error.message}`, '如果文件正被其他程序占用，请先关闭再试。')
+    }
+    throw error
+  }
   const info = statSync(target)
   if (!info.isFile() || info.size === 0) {
     fail('internal', '压缩包没有生成成功', '目标目录可能不可写，或源文件被占用。')
@@ -1443,50 +1401,56 @@ function assertSafeArchiveEntry(entry) {
   if (clean.length > MAX_PATH_LENGTH) fail('validation', `压缩包条目路径过长：${clean.slice(0, 120)}…`)
 }
 
-function archiveEntries(listText) {
-  return String(listText ?? '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-}
-
 /**
  * 解压：默认解到与压缩包同名的文件夹（已存在则解进去合并）。
  *
- * 解压前先 `tar -t` 列条目做逃逸校验，再逐条登记变更集——
+ * 解压前先列条目做逃逸校验，再逐条登记变更集——
  * 用户说“刚才解压错了”时，`fs.undo` 能把这次解出来的文件删掉，原有文件按备份还原。
  */
 export function unpackMachinePath(archiveRaw, toRaw, options = {}) {
   const { target: archive } = assertMachinePath(archiveRaw, { mustExist: true })
   const archiveInfo = statSync(archive)
   if (!archiveInfo.isFile()) fail('validation', '只能解压文件，不能解压文件夹')
+  const format = archiveFormatOf(archive)
   const fallback = join(dirname(archive), basename(archive).replace(/\.(zip|tar\.gz|tgz|tar)$/i, ''))
   const { target: dest } = assertMachinePath(String(toRaw ?? '').trim() || fallback)
   if (dest === archive) fail('validation', '解压目标不能就是压缩包本身')
-  const listing = runTarLineBuffer(['-t', '-f', archive])
-  const entries = archiveEntries(listing)
-  if (!entries.length) fail('validation', '这个压缩包是空的，没有可解压的内容')
+  let buffer
+  let listed
+  try {
+    buffer = readArchiveFile(archive)
+    listed = readArchiveEntries(buffer, format)
+  } catch (error) {
+    if (String(error?.name) === 'ArchiveCodecError') fail('internal', `读取压缩包内容失败：${error.message}`)
+    throw error
+  }
+  if (!listed.length) fail('validation', '这个压缩包是空的，没有可解压的内容')
   // 先校验再建目录：包不合法时连目标目录都不留。
-  for (const entry of entries) assertSafeArchiveEntry(entry)
+  for (const item of listed) assertSafeArchiveEntry(item.name)
   mkdirSync(dest, { recursive: true })
-  const changeSet = entries.length <= ARCHIVE_MAX_ENTRIES ? openChangeSet(options) : null
+  const changeSet = listed.length <= ARCHIVE_MAX_ENTRIES ? openChangeSet(options) : null
   if (changeSet) {
-    for (const entry of entries) {
-      if (entry.endsWith('/') || entry.endsWith('\\')) continue
-      const target = join(dest, entry)
+    for (const item of listed) {
+      if (item.dir) continue
+      const target = join(dest, item.name)
       if (!pathInside(dest, target) && target !== dest) {
-        fail('forbidden', `压缩包条目会写到目标目录外：${entry}`, '为防路径逃逸，整个包拒绝解压。')
+        fail('forbidden', `压缩包条目会写到目标目录外：${item.name}`, '为防路径逃逸，整个包拒绝解压。')
       }
       recordBeforeWrite(changeSet, target, 'write')
     }
   }
-  runTar(['-x', '-f', archive, '-C', dest])
-  const files = entries.filter((entry) => !entry.endsWith('/') && !entry.endsWith('\\')).length
+  try {
+    extractArchive(buffer, format, dest)
+  } catch (error) {
+    if (String(error?.name) === 'ArchiveCodecError') fail('internal', `解压失败：${error.message}`)
+    throw error
+  }
+  const files = listed.filter((item) => !item.dir).length
   return {
     path: dest,
     archive,
     files,
-    entries: entries.length,
+    entries: listed.length,
     size: archiveInfo.size,
     ...undoPayload(changeSet),
     ...(changeSet ? {} : { undoable: false, undoNote: `条目超过 ${ARCHIVE_MAX_ENTRIES} 个，本次解压不留撤回快照` }),

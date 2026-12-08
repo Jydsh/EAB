@@ -84,6 +84,25 @@ contextBridge.exposeInMainWorld('eabFiles', {
     return () => ipcRenderer.removeListener('eab:file-browser-close-request', listener)
   },
   confirmClose: () => ipcRenderer.send('eab:file-browser-close-confirm'),
+  // 驻留回收前主进程问一句「现在能放掉这个页面吗」：页面有未保存改动就回 safe=false。
+  onReleaseRequest: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = (_event, token, pageId) => {
+      let safe = false
+      try {
+        safe = handler() !== false
+      } catch {
+        safe = false
+      }
+      ipcRenderer.send('eab:file-browser-release-answer', {
+        token: String(token || ''),
+        pageId: String(pageId || ''),
+        safe: Boolean(safe),
+      })
+    }
+    ipcRenderer.on('eab:file-browser-release-request', listener)
+    return () => ipcRenderer.removeListener('eab:file-browser-release-request', listener)
+  },
   // 系统「用 EAB 打开」连续投递到同一个窗口：主进程推相对路径，页面换标签。
   onOpenPath: (handler) => {
     if (typeof handler !== 'function') return () => {}

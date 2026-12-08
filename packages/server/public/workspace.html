@@ -312,6 +312,45 @@
     .pv-body.is-edit { padding: 0; }
     .editor { padding: 12px 14px 20px; }
   }
+  /* 应用内确认卡：和桌面端同一套观感，不再弹浏览器原生 confirm。 */
+  .ask-mask {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(24, 30, 36, .28);
+    animation: ask-fade .12s ease-out;
+  }
+  .ask-mask[hidden] { display: none; }
+  .ask-card {
+    width: 320px;
+    max-width: calc(100vw - 48px);
+    padding: 18px 18px 14px;
+    border-radius: 12px;
+    background: #fff;
+    box-shadow: 0 12px 32px rgba(20, 28, 36, .18);
+    animation: ask-pop .14s ease-out;
+  }
+  .ask-card h3 { margin: 0 0 8px; font-size: 14px; font-weight: 600; color: var(--text); }
+  .ask-card p { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+  .ask-acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .ask-btn {
+    height: 30px;
+    padding: 0 14px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fff;
+    color: #4a545c;
+    font: 12.5px/1 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    cursor: pointer;
+  }
+  .ask-btn:hover { border-color: #d7dee4; color: var(--text); }
+  .ask-btn.is-danger { border-color: #e2b4b4; color: #a32f2f; }
+  .ask-btn.is-danger:hover { background: #fff5f5; }
+  @keyframes ask-fade { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes ask-pop { from { transform: translateY(6px) scale(.98); opacity: .6; } to { transform: none; opacity: 1; } }
 </style>
 </head>
 <body>
@@ -346,6 +385,16 @@
       <div class="pv-body" id="pv-body"><div class="empty">左侧是这个工作任务所在项目的目录，点文件就能查看并编辑。</div></div>
     </div>
   </div>
+<div class="ask-mask" id="ask-mask" hidden>
+  <div class="ask-card" role="dialog" aria-modal="true" aria-labelledby="ask-title">
+    <h3 id="ask-title">确定继续？</h3>
+    <p id="ask-text"></p>
+    <div class="ask-acts">
+      <button class="ask-btn" id="ask-cancel" type="button">取消</button>
+      <button class="ask-btn is-danger" id="ask-ok" type="button">确定</button>
+    </div>
+  </div>
+</div>
 <script>
 (() => {
   const qs = new URLSearchParams(location.search)
@@ -426,6 +475,8 @@
       const node = el(id)
       if (node) node.disabled = !canWrite
     }
+    // 行尾「⋯」本身就是写入口（重命名/删除/移动），只读时整列收掉。
+    for (const node of document.querySelectorAll('#tree .more')) node.hidden = !canWrite
     const refresh = el('btn-refresh')
     if (refresh) refresh.disabled = !projectId
   }
@@ -475,12 +526,89 @@
     node.classList.toggle('is-off', Boolean(off))
   }
 
+  /** 应用内确认卡：网页端不再用原生 confirm（原生框挡在 iframe/内嵌视图里既难看又不可控）。 */
+  let askResolve = null
+  function askConfirm(options) {
+    el('ask-title').textContent = String(options?.title || '确定继续？')
+    el('ask-text').textContent = String(options?.text || '')
+    const ok = el('ask-ok')
+    ok.textContent = String(options?.okText || '确定')
+    ok.classList.toggle('is-danger', options?.danger !== false)
+    el('ask-mask').hidden = false
+    el('ask-cancel').focus()
+    return new Promise((resolve) => { askResolve = resolve })
+  }
+  function settleAsk(value) {
+    if (!askResolve) return
+    const done = askResolve
+    askResolve = null
+    el('ask-mask').hidden = true
+    done(value)
+  }
+  el('ask-cancel').addEventListener('click', () => settleAsk(false))
+  el('ask-ok').addEventListener('click', () => settleAsk(true))
+  el('ask-mask').addEventListener('click', (event) => {
+    if (event.target === el('ask-mask')) settleAsk(false)
+  })
+  document.addEventListener('keydown', (event) => {
+    if (el('ask-mask').hidden) return
+    if (event.key === 'Escape') { event.preventDefault(); settleAsk(false) }
+    else if (event.key === 'Enter') { event.preventDefault(); settleAsk(true) }
+  })
+
+  /* 离线快照：每次成功列目录都把这一层记进本机 localStorage，
+   * 电脑掉线时拿最后一次看到的目录树顶上，只展示不给打开。
+   * 口径：按项目 + 目录路径分开存，只保留最后一次；不缓存文件内容。 */
+  const snapshotKey = (path) => `eab:ws-snap:${projectId}:${path}`
+  function saveSnapshot(path, data) {
+    try {
+      localStorage.setItem(
+        snapshotKey(path),
+        JSON.stringify({
+          at: Date.now(),
+          project: data?.project || null,
+          entries: Array.isArray(data?.entries) ? data.entries : [],
+        }),
+      )
+    } catch {
+      /* 存不进去（隐私模式 / 配额满）就不存，不影响在线路径。 */
+    }
+  }
+  function readSnapshot(path) {
+    try {
+      const raw = localStorage.getItem(snapshotKey(path))
+      const parsed = raw ? JSON.parse(raw) : null
+      return parsed && Array.isArray(parsed.entries) ? parsed : null
+    } catch {
+      return null
+    }
+  }
+  const snapshotTime = (at) => {
+    const stamp = Number(at) || 0
+    if (!stamp) return ''
+    const d = new Date(stamp)
+    const pad = (n) => String(n).padStart(2, '0')
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  }
+
   async function listDir(path, container, depth = 0) {
     let data
     try {
       // depth=0：只要本层。depth=1 会把下一层一起平铺回来，树里会凭空多一份子项。
       data = await api(`/api/local-projects/${encodeURIComponent(projectId)}/files?path=${encodeURIComponent(path)}&depth=0&limit=500`)
     } catch (error) {
+      const snapshot = readSnapshot(path)
+      if (snapshot) {
+        state.writable = false
+        setTools()
+        const when = snapshotTime(snapshot.at)
+        if (depth === 0) badge(`离线快照 · ${when}`, true)
+        container.innerHTML =
+          `<div class="msg is-bad">这台电脑当前不在线，下面是 ${esc(when)} 拉到的最后一次目录快照，只能看，改不了。` +
+          '等它在 EAB 桌面端上线后点刷新。</div>'
+        for (const entry of snapshot.entries) container.appendChild(nodeFor(entry))
+        return
+      }
       if (depth === 0) {
         state.writable = false
         setTools()
@@ -489,6 +617,8 @@
       }
       return
     }
+    // 在线拿到就记一份快照，供掉线时顶上。
+    saveSnapshot(path, data)
     if (data?.project) {
       state.project = data.project
       el('project-name').textContent = data.project.name || '工作空间'
@@ -528,8 +658,11 @@
       `${isDir ? '' : `<span class="meta">${bytes(entry.size)}</span>`}` +
       `<button class="more" type="button" title="重命名或删除" aria-label="更多操作">${ICON_MORE}</button>`
     const more = row.querySelector('.more')
+    // 只读项目不给写入口：行尾按钮直接不出现，比点了再报 403 干净。
+    if (!state.writable) more.hidden = true
     more.addEventListener('click', (event) => {
       event.stopPropagation()
+      if (!state.writable) return
       openRowMenu(row, entry)
     })
     /** 拾取目标期间的点击：文件夹就是落脚点，其它一律当取消。返回 true 表示这次点击已被吃掉。 */
@@ -886,12 +1019,29 @@
     const relPath = String(entry.path || '')
     const isDir = entry.type === 'dir'
     if (isDir) {
-      if (!confirm(`删除「${name}」这个文件夹？里面的文件会一起删掉。`)) return
-    } else if (!confirm(`删除「${name}」？删除后可以在桌面端的任务面板里撤回一次。`)) return
+      const ok = await askConfirm({
+        title: '删除这个文件夹？',
+        text: `「${name}」和它里面的文件会一起删掉，删除后可以在桌面端的任务面板里撤回一次。`,
+        okText: '删除',
+      })
+      if (!ok) return
+    } else {
+      const ok = await askConfirm({
+        title: '删除这个文件？',
+        text: `「${name}」会从这个项目里删掉，删除后可以在桌面端的任务面板里撤回一次。`,
+        okText: '删除',
+      })
+      if (!ok) return
+    }
     // 删文件夹会把里面正在编辑的文件一起带走，有未保存的改动就再问一次。
     const inTarget = (value) => String(value || '') === relPath || (isDir && String(value || '').startsWith(relPath + '/'))
     if (state.edit?.dirty && inTarget(state.edit.path)) {
-      if (!confirm('这个文件有未保存的改动，删掉就一起丢了，继续？')) return
+      const ok = await askConfirm({
+        title: '未保存的改动会丢',
+        text: '这个文件有还没保存的改动，删掉就一起丢了。继续删除？',
+        okText: '继续删除',
+      })
+      if (!ok) return
     }
     try {
       await sendJson(
@@ -916,7 +1066,14 @@
     if (state.edit) {
       // 同一个文件再点一次不该把编辑态丢掉；换文件则先问未保存的改动。
       if (state.edit.path === path) return
-      if (state.edit.dirty && !confirm('有未保存的改动，确定放弃？')) return
+      if (state.edit.dirty) {
+        const ok = await askConfirm({
+          title: '放弃未保存的改动？',
+          text: '当前文件有还没保存的改动，切换文件会丢掉它们。',
+          okText: '放弃改动',
+        })
+        if (!ok) return
+      }
       clearEditorUI()
     }
     state.activePath = path
@@ -1069,8 +1226,15 @@
     editor.value = state.openText
     bindEditor(editor)
     el('save-btn').addEventListener('click', () => void saveText(false))
-    el('cancel-btn').addEventListener('click', () => {
-      if (state.edit?.dirty && !confirm('有未保存的改动，确定放弃？')) return
+    el('cancel-btn').addEventListener('click', async () => {
+      if (state.edit?.dirty) {
+        const ok = await askConfirm({
+          title: '放弃未保存的改动？',
+          text: '这次编辑还没保存，取消会丢掉改动。',
+          okText: '放弃改动',
+        })
+        if (!ok) return
+      }
       quitEdit(true)
     })
     editor.focus()
@@ -1165,8 +1329,15 @@
           '<button class="pv-btn" id="cancel-btn" type="button">取消</button>' +
           '<button class="pv-btn is-primary" id="save-btn" type="button">保存</button>'
         el('save-btn').addEventListener('click', () => void saveText(false))
-        el('cancel-btn').addEventListener('click', () => {
-          if (state.edit?.dirty && !confirm('有未保存的改动，确定放弃？')) return
+        el('cancel-btn').addEventListener('click', async () => {
+          if (state.edit?.dirty) {
+            const ok = await askConfirm({
+              title: '放弃未保存的改动？',
+              text: '这次编辑还没保存，取消会丢掉改动。',
+              okText: '放弃改动',
+            })
+            if (!ok) return
+          }
           quitEdit(true)
         })
       }
@@ -1203,6 +1374,7 @@
   })
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || !state.moving) return
+    if (!el('ask-mask').hidden) return
     event.preventDefault()
     cancelMove('已取消移动')
   })

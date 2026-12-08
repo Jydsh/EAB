@@ -4859,6 +4859,103 @@ function hideAllViews() {
     entry.visible = false
     entry.view.setVisible(false)
   }
+  releaseStaleFileViews()
+}
+
+/**
+ * 文件工作区离屏驻留策略。
+ *
+ * 文件标签跟着对话走：切走就收起，但页面（含树的展开状态、预览滚动位置）留在内存里，
+ * 切回来立刻可用。每条对话都留一份会一直涨内存，所以只保留最近 FILE_VIEW_RESIDENT_LIMIT 个
+ * 离屏的文件视图，超出按「最久没露面」回收。
+ * 回收前向页面问一句：有没保存的改动就别回收，宁可多占内存也不丢稿。
+ */
+const FILE_VIEW_RESIDENT_LIMIT = 2
+const fileViewReleasePending = new Map()
+let fileViewReleaseSeq = 0
+
+function releaseStaleFileViews() {
+  const fileViews = fileBrowserViewEntries()
+  if (fileViews.length <= FILE_VIEW_RESIDENT_LIMIT) return 0
+  const keep = new Set(fileViews
+    .filter((item) => item.visible)
+    .map((item) => item.pageId))
+  // 当前对话的那份无论如何都留，否则切回来要重新拉整棵树。
+  const current = fileViews.filter((item) => String(item.sessionId || '') === activeChatSessionId)
+  current.forEach((item) => keep.add(item.pageId))
+  const candidates = fileViews
+    .filter((item) => !keep.has(item.pageId))
+    .sort((a, b) => Number(a.lastShownAt || a.createdAt || 0) - Number(b.lastShownAt || b.createdAt || 0))
+  let released = 0
+  let remaining = fileViews.length
+  for (const item of candidates) {
+    if (remaining <= FILE_VIEW_RESIDENT_LIMIT) break
+    if (fileViewReleasePending.has(item.pageId)) continue
+    // 先问页面能不能放手；有未保存改动时页面回 false，就留着。
+    void askFileViewRelease(item).then((safe) => {
+      if (!safe) return
+      releaseFileView(item.pageId)
+    })
+    remaining -= 1
+    released += 1
+  }
+  return released
+}
+
+function askFileViewRelease(entry) {
+  const token = `rv_${++fileViewReleaseSeq}`
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      fileViewReleasePending.delete(entry.pageId)
+      resolve(false)
+    }, 1_500)
+    fileViewReleasePending.set(entry.pageId, {
+      token,
+      settle: (safe) => {
+        clearTimeout(timer)
+        fileViewReleasePending.delete(entry.pageId)
+        resolve(safe)
+      },
+    })
+    try {
+      entry.view.webContents.send('eab:file-browser-release-request', token, entry.pageId)
+    } catch {
+      clearTimeout(timer)
+      fileViewReleasePending.delete(entry.pageId)
+      resolve(false)
+    }
+  })
+}
+
+ipcMain.on('eab:file-browser-release-answer', (event, payload) => {
+  const pageId = String(payload?.pageId || '')
+  const pending = pageId ? fileViewReleasePending.get(pageId) : null
+  if (!pending) return
+  if (String(payload?.token || '') !== pending.token) return
+  if (!isFileBrowserSender(event.sender)) return
+  pending.settle(payload?.safe === true)
+})
+
+/** 真正销毁一份文件视图；页面已经没有未保存改动。 */
+function releaseFileView(pageId) {
+  const entry = browserViews.get(pageId)
+  if (!entry) return
+  browserViews.delete(pageId)
+  try {
+    entry.view.webContents.close()
+  } catch {
+    // 已销毁，忽略
+  }
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.contentView.removeChildView(entry.view)
+  } catch {
+    // 视图可能已脱离窗口
+  }
+  if (activeBrowserPageId === pageId) {
+    activeBrowserPageId = [...browserViews.keys()][0] || ''
+  }
+  persistBrowserTabsSoon()
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('eab:browser-closed', { pageId })
 }
 
 function clampRect(rect) {
@@ -5096,6 +5193,9 @@ async function openNativePage(rawUrl, options = {}) {
     previewAbsPath: String(options.previewAbsPath || ''),
     // 文件工作区标签记住它属于哪个本机项目；关闭、鉴权都靠它区分普通网页标签。
     fileProjectId: String(options.fileProjectId || ''),
+    // 驻留回收用它排先后：创建时间兜底，露出画面时刷新 lastShownAt。
+    createdAt: Date.now(),
+    lastShownAt: Date.now(),
   }
   browserViews.set(pageId, entry)
   wireBrowserView(pageId, view)
@@ -8174,6 +8274,9 @@ ipcMain.on('eab:bounds', (_event, payload) => {
     entry.visible = true
     entry.view.setVisible(true)
   }
+  entry.lastShownAt = Date.now()
+  // 画面每露一次顺手回收离屏文件视图：只留最近的几个，别让每条对话都占一份。
+  releaseStaleFileViews()
 })
 
 ipcMain.on('eab:show', (_event, pageId) => {
