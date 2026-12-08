@@ -1467,6 +1467,12 @@ export function unpackMachinePath(archiveRaw, toRaw, options = {}) {
  * ------------------------------------------------------------------ */
 
 const CHANGE_KEEP_MAX = 200
+/** 快照再多也不能一直占盘：超过 30 天的改动集按过期处理，总量超过预算再按最旧往前删。 */
+const CHANGE_KEEP_DAYS = 30
+const CHANGE_TOTAL_BYTES_MAX = 1024 * 1024 * 1024
+/** 预算裁剪时至少留最近这么多批，避免一次大写入把刚做完的改动全删光。 */
+const CHANGE_ALWAYS_KEEP = 20
+const DAY_MS = 24 * 60 * 60 * 1000
 
 function newChangeOpId() {
   return `chg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
@@ -1511,21 +1517,88 @@ function writeChangeManifest(manifestPath, manifest) {
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8')
 }
 
-/** 只保留最近的若干批，避免半年后索引目录被备份吃满。 */
-function pruneChangeSets(indexDir) {
+/**
+ * 清理旧的改动集：条数、年龄、占用三条线一起管。
+ *
+ * - 超过 `keepMax` 批：只留最近的；
+ * - 超过 `keepDays` 天没动过：按过期删（此时撤回报「已过期」，比悄悄占着盘更诚实）；
+ * - 总量超过 `maxBytes`：从最旧往前删，但最近 `alwaysKeep` 批无论如何保留。
+ * 清理失败不影响本次写入，也不回滚任何已写文件。
+ */
+export function pruneChangeSets(indexDir, options = {}) {
+  const keepMax = Number(options.keepMax ?? CHANGE_KEEP_MAX)
+  const keepDays = Number(options.keepDays ?? CHANGE_KEEP_DAYS)
+  const maxBytes = Number(options.maxBytes ?? CHANGE_TOTAL_BYTES_MAX)
+  const alwaysKeep = Number(options.alwaysKeep ?? CHANGE_ALWAYS_KEEP)
+  const now = Number(options.now ?? Date.now())
   try {
     const dir = changeRoot(indexDir)
     if (!existsSync(dir)) return
     const items = readdirSync(dir, { withFileTypes: true })
       .filter((item) => item.isDirectory())
-      .map((item) => ({ name: item.name, at: statSync(join(dir, item.name)).mtimeMs }))
+      .map((item) => {
+        const full = join(dir, item.name)
+        let at = 0
+        let bytes = 0
+        try {
+          at = statSync(full).mtimeMs
+          bytes = measureTreeBytes(full)
+        } catch {
+          at = 0
+        }
+        return { name: item.name, at, bytes, full }
+      })
       .sort((a, b) => b.at - a.at)
-    for (const item of items.slice(CHANGE_KEEP_MAX)) {
-      rmSync(join(dir, item.name), { recursive: true, force: true })
+    const expired = new Set(
+      keepDays > 0 ? items.filter((item) => now - item.at > keepDays * DAY_MS).map((item) => item.name) : [],
+    )
+    // 条数、年龄先划出必删范围；预算只在这两刀之后再补刀。
+    const removable = new Set(
+      items.filter((item, index) => index >= keepMax || expired.has(item.name)).map((item) => item.name),
+    )
+    let total = items.reduce((sum, item) => sum + (removable.has(item.name) ? 0 : item.bytes), 0)
+    for (const item of [...items].reverse()) {
+      if (total <= maxBytes) break
+      const index = items.indexOf(item)
+      if (index < alwaysKeep || removable.has(item.name)) continue
+      removable.add(item.name)
+      total -= item.bytes
+    }
+    for (const item of items) {
+      if (!removable.has(item.name)) continue
+      rmSync(item.full, { recursive: true, force: true })
     }
   } catch {
     // 清理失败不影响本次写入。
   }
+}
+
+/** 统计一个改动集目录的总字节（含 manifest 与所有快照副本）。 */
+function measureTreeBytes(dirPath) {
+  let bytes = 0
+  const stack = [dirPath]
+  while (stack.length) {
+    const dir = stack.pop()
+    let items = []
+    try {
+      items = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const item of items) {
+      const full = join(dir, item.name)
+      if (item.isDirectory()) {
+        stack.push(full)
+        continue
+      }
+      try {
+        bytes += statSync(full).size
+      } catch {
+        // 统计不到大小按 0 算，不影响清理。
+      }
+    }
+  }
+  return bytes
 }
 
 /**
