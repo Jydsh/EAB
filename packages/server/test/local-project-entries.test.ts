@@ -89,6 +89,10 @@ async function remove(app: ReturnType<typeof buildApp>, projectId: string, path:
   })
 }
 
+async function move(app: ReturnType<typeof buildApp>, projectId: string, path: string, to: string) {
+  return app.inject({ method: 'POST', url: `/api/local-projects/${projectId}/move?as=u1`, payload: { path, to } })
+}
+
 describe('项目目录树写操作', () => {
   it('新建文件夹：落盘；同名再建不报错，回 created=false', async () => {
     const { app, root, project } = makeApp()
@@ -186,7 +190,60 @@ describe('项目目录树写操作', () => {
     expect(existsSync(root)).toBe(true)
   })
 
-  it('只读项目：新建、改名、删除都是 403', async () => {
+  it('移动：文件与文件夹都能换层，名字不变；空 to 表示项目根', async () => {
+    const { app, root, project } = makeApp()
+    await app.ready()
+    mkdirSync(join(root, '归档', '深一层'), { recursive: true })
+    mkdirSync(join(root, '外层'), { recursive: true })
+    writeFileSync(join(root, 'a.md'), 'A', 'utf8')
+
+    const file = await move(app, project.id, 'a.md', '归档')
+    expect(file.statusCode).toBe(200)
+    const fileData = (file.json() as { data: { from: string; to: string; moved: boolean; type: string } }).data
+    expect(fileData).toMatchObject({ from: 'a.md', to: '归档/a.md', moved: true, type: 'file' })
+    expect(existsSync(join(root, 'a.md'))).toBe(false)
+    expect(readFileSync(join(root, '归档', 'a.md'), 'utf8')).toBe('A')
+
+    // 整棵文件夹换层：子目录跟着走，回文件数。
+    const dir = await move(app, project.id, '归档', '外层')
+    expect(dir.statusCode).toBe(200)
+    const dirData = (dir.json() as { data: { from: string; to: string; files: number; type: string } }).data
+    expect(dirData).toMatchObject({ from: '归档', to: '外层/归档', type: 'dir', files: 1 })
+    expect(existsSync(join(root, '外层', '归档', '深一层'))).toBe(true)
+    expect(existsSync(join(root, '外层', '归档', 'a.md'))).toBe(true)
+
+    // 空 to 回到项目根，名字保持原样。
+    const back = await move(app, project.id, '外层/归档', '')
+    expect(back.statusCode).toBe(200)
+    expect(existsSync(join(root, '归档', 'a.md'))).toBe(true)
+  })
+
+  it('移动的拒绝面：目标已存在 409、搬进自己子目录 400、目标不存在 404、根目录不能搬 400', async () => {
+    const { app, root, project } = makeApp()
+    await app.ready()
+    mkdirSync(join(root, '甲', '乙'), { recursive: true })
+    mkdirSync(join(root, '目标'), { recursive: true })
+    writeFileSync(join(root, '甲', '同名.md'), '甲', 'utf8')
+    writeFileSync(join(root, '目标', '同名.md'), '目标里的同名', 'utf8')
+
+    // 目标目录里已经有同名条目：409，两边都原样保留。
+    expect((await move(app, project.id, '甲/同名.md', '目标')).statusCode).toBe(409)
+    expect(readFileSync(join(root, '甲', '同名.md'), 'utf8')).toBe('甲')
+    expect(readFileSync(join(root, '目标', '同名.md'), 'utf8')).toBe('目标里的同名')
+
+    // 把文件夹搬进它自己的子目录：400。
+    expect((await move(app, project.id, '甲', '甲/乙')).statusCode).toBe(400)
+    expect(existsSync(join(root, '甲', '乙'))).toBe(true)
+
+    expect((await move(app, project.id, '甲/同名.md', '不存在')).statusCode).toBe(404)
+    expect((await move(app, project.id, '', '目标')).statusCode).toBe(400)
+    // 原地不动按 unchanged 返回，不算失败。
+    const same = await move(app, project.id, '甲/同名.md', '甲')
+    expect(same.statusCode).toBe(200)
+    expect((same.json() as { data: { unchanged: boolean; moved: boolean } }).data).toMatchObject({ unchanged: true, moved: false })
+  })
+
+  it('只读项目：新建、改名、删除、移动都是 403', async () => {
     const { app, db, root, project } = makeApp()
     await app.ready()
     writeFileSync(join(root, 'a.md'), 'A', 'utf8')
@@ -195,6 +252,7 @@ describe('项目目录树写操作', () => {
     expect((await mkdir(app, project.id, '新目录')).statusCode).toBe(403)
     expect((await rename(app, project.id, 'a.md', 'b.md')).statusCode).toBe(403)
     expect((await remove(app, project.id, 'a.md')).statusCode).toBe(403)
+    expect((await move(app, project.id, 'a.md', '')).statusCode).toBe(403)
     expect(existsSync(join(root, '新目录'))).toBe(false)
     expect(existsSync(join(root, 'a.md'))).toBe(true)
   })

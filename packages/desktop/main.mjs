@@ -7646,6 +7646,26 @@ ipcMain.handle('eab:file-browser-delete', async (event, payload) => {
   }
 })
 
+/** 移动：把文件或文件夹搬到项目里另一个目录，名字不变，默认不覆盖。 */
+ipcMain.handle('eab:file-browser-move', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  const relPath = String(payload?.path || '').trim().replace(/\\/g, '/')
+  const toDir = String(payload?.to || '').trim().replace(/\\/g, '/')
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  if (!relPath) return { ok: false, error: '缺少原路径' }
+  try {
+    const moved = await fileBrowserApi(`/api/local-projects/${projectId}/move`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: relPath, to: toDir }),
+    })
+    return { ok: true, ...moved }
+  } catch (error) {
+    return { ok: false, code: String(error?.code || ''), error: String(error?.message || '移动失败') }
+  }
+})
+
 /**
  * 文件浏览器右侧的 AI 栏：一个项目一条会话（页面用 localStorage 记住），
  * 只做「建会话 / 发消息 / 拉最新一页」三件事，会话本身还是走主工作台那一套。

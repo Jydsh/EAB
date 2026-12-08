@@ -20,6 +20,7 @@ import {
   describeDesktopRoot,
   listProjectEntries,
   makeProjectDir,
+  moveProjectEntry,
   readProjectBinary,
   readProjectText,
   renameProjectEntry,
@@ -624,6 +625,37 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       })
     }
     return ok(renamed)
+  })
+
+  /**
+   * 移动：把文件或文件夹搬到项目里另一个目录，名字不变，默认不覆盖。
+   * 空 `to` 代表项目根；桌面端同盘移动可撤回一次，跨盘移动不给撤回。
+   */
+  app.post<{
+    Params: { id: string }
+    Body: { path?: string; to?: string }
+  }>('/api/local-projects/:id/move', async (req) => {
+    const { actor, companyId, userId } = ownerOf(req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_WRITE)
+    const project = getLocalProject(deps.db, companyId, userId, req.params.id)
+    if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
+    const rawPath = String(req.body?.path ?? '').trim()
+    if (!rawPath) throw new EabError(EC.VALIDATION, '缺少原路径')
+    const toDir = String(req.body?.to ?? '').trim()
+    const moved = await moveProjectEntry(deps, project, companyId, userId, rawPath, toDir)
+    if (moved.moved) {
+      appendAudit(deps.db, {
+        companyId,
+        actorUserId: userId,
+        action: 'local_project.file_move',
+        resourceType: 'local_project',
+        resourceId: project.id,
+        result: 'success',
+        detail: { from: moved.from, to: moved.to, type: moved.type, files: moved.files, crossDisk: moved.crossDisk === true },
+        ip: req.ip,
+      })
+    }
+    return ok(moved)
   })
 
   /** 删除一个文件或一个文件夹。文件夹整棵删；绑设备的项目里由桌面端把原件挪进变更集，可撤回一次。 */

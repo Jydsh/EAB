@@ -43,6 +43,12 @@ contextBridge.exposeInMainWorld('eabFiles', {
     projectId: String(projectId || ''),
     path: String(relPath || ''),
   }),
+  // 移动：名字不变，只换所在目录；空 to 表示项目根。
+  move: (projectId, relPath, toDir) => call('eab:file-browser-move', {
+    projectId: String(projectId || ''),
+    path: String(relPath || ''),
+    to: String(toDir || ''),
+  }),
   // 右侧 AI 栏：建会话 / 发消息 / 拉最新一页。
   chat: (action, payload) => call('eab:file-browser-chat', {
     action: String(action || ''),

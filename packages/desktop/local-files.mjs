@@ -10,6 +10,7 @@ import {
   closeSync,
   constants,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   openSync,
@@ -605,6 +606,89 @@ export function renameProjectEntry(rootRealPath, rawPath, newName, options = {})
     type: info.isDirectory() ? 'dir' : 'file',
     renamed: true,
     ...undoPayload(changeSet),
+  }
+}
+
+/**
+ * 项目内移动：把条目搬到项目里另一个目录下，名字不变。
+ *
+ * 和 rename 共用一套边界：路径先落进项目根、只读项目直接拒、默认不覆盖。
+ * 同盘时 rename 原子完成并把 `from → to` 记进变更集，撤回就是再挪回去；
+ * 跨盘 rename 会 EXDEV，那时退化成「复制一份、删原件」，这次不留撤回记录，
+ * 也不给 undoId——不能让用户以为跨盘搬动还能一键还原。
+ */
+export function moveProjectEntry(rootRealPath, rawPath, rawToDir, options = {}) {
+  const allowSensitive = Boolean(options.allowSensitive)
+  if (options.mode === 'read_only') fail('forbidden', '当前项目是只读模式')
+  const value = String(rawPath ?? '').trim()
+  if (!value) fail('validation', 'path 不能为空')
+  const { target: source, root } = resolveInRoot(rootRealPath, value, allowSensitive)
+  if (!existsSync(source)) fail('not_found', `项目文件不存在：${value}`)
+  if (source === root) fail('validation', '项目根目录不能移动')
+  const toDirValue = String(rawToDir ?? '').trim()
+  const { target: destDir } = resolveInRoot(rootRealPath, toDirValue, allowSensitive)
+  if (!existsSync(destDir)) fail('not_found', `目标文件夹不存在：${toDirValue || '项目根目录'}`)
+  if (!statSync(destDir).isDirectory()) fail('validation', `目标不是文件夹：${toDirValue}`)
+  // 把自己的父目录当目标就是原地不动，按「没变」返回，界面不必报红。
+  const info = statSync(source)
+  if (destDir === dirname(source)) {
+    return {
+      from: toRel(root, source),
+      to: toRel(root, source),
+      name: basename(source),
+      type: info.isDirectory() ? 'dir' : 'file',
+      moved: false,
+      unchanged: true,
+    }
+  }
+  if (destDir === source || pathInside(source, destDir)) {
+    fail('validation', '不能把文件夹移动到它自己或它的子文件夹里')
+  }
+  const name = basename(source)
+  const target = join(destDir, name)
+  if (isSensitivePath(toRel(root, target))) fail('forbidden', `敏感文件默认不可访问：${name}`)
+  if (existsSync(target)) fail('conflict', `目标文件夹里已经有「${name}」了`, '移动默认不覆盖，先改名或换个目标文件夹')
+  const from = toRel(root, source)
+  const to = toRel(root, target)
+  const changeSet = openChangeSet(options)
+  let sameDisk = true
+  try {
+    renameSync(source, target)
+  } catch (error) {
+    const code = String(error?.code ?? '')
+    if (code === 'EXDEV') {
+      sameDisk = false
+      try {
+        if (info.isDirectory()) cpSync(source, target, { recursive: true, errorOnExist: true, force: false })
+        else copyFileSync(source, target)
+        rmSync(source, { recursive: true, force: true })
+      } catch (copyError) {
+        // 复制到一半失败：清掉不完整的副本，原件没动过，不留下半棵树。
+        try {
+          rmSync(target, { recursive: true, force: true })
+        } catch {
+          /* 清不掉也只能如实报错，原件仍在 */
+        }
+        fail('internal', `跨磁盘移动失败：${String(copyError?.message || copyError)}`)
+      }
+    } else if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+      fail('conflict', `文件正被其他程序占用，移动失败：${name}`, '请先关闭占用它的程序再试。')
+    } else {
+      fail('internal', `移动失败：${String(error?.message || error)}`)
+    }
+  }
+  if (sameDisk) recordChangeEntry(changeSet, { kind: 'move', from: source, to: target })
+  const measured = info.isDirectory() ? measureTree(target) : { files: 0, bytes: info.size }
+  return {
+    from,
+    to,
+    name,
+    type: info.isDirectory() ? 'dir' : 'file',
+    moved: true,
+    files: measured.files,
+    size: measured.bytes,
+    crossDisk: !sameDisk,
+    ...(sameDisk ? undoPayload(changeSet) : {}),
   }
 }
 
@@ -2328,6 +2412,9 @@ export class DesktopLocalProjects {
           break
         case 'rename':
           result = renameProjectEntry(root, args.path, args.name, common)
+          break
+        case 'move':
+          result = moveProjectEntry(root, args.path, args.to, common)
           break
         case 'readBinary':
           result = readBinary(root, args.path, { allowSensitive: common.allowSensitive })

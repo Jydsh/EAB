@@ -124,6 +124,14 @@
   }
   .node:hover { background: #eceff1; }
   .node.is-active { background: #e4efee; color: #0b7f74; }
+  /* 移动等待期：源条目压暗，能落脚的文件夹亮起来，其余行只做弱化。 */
+  .node.move-src { background: #eceff1; opacity: .6; }
+  .node.move-target { background: #e6f3f0; }
+  .node.move-target .ico { color: var(--accent, #0b7f74); }
+  .node.move-target:hover { background: #dceeea; }
+  .node.move-muted { opacity: .55; }
+  .tree-head.move-target { border-radius: 8px; background: #e6f3f0; cursor: pointer; }
+  .tree-head.move-target .label { color: var(--accent, #0b7f74); }
   .node .ico { width: 16px; height: 16px; flex: 0 0 16px; color: #9aa6b0; }
   .node.is-dir .ico { color: #8aa0ad; }
   .node .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -357,6 +365,8 @@
     edit: null,
     /** 当前停留的目录：树头的新建/刷新都作用在这一层，初始是项目根。 */
     dir: '',
+    /** 移动等待期：{ path, name, type }，等用户点一个目标文件夹。 */
+    moving: null,
   }
 
   const el = (id) => document.getElementById(id)
@@ -423,6 +433,15 @@
   function updateTreeLabel() {
     const label = el('tree-label')
     if (!label) return
+    const head = el('tree')?.closest('.tree-head') || document.querySelector('.tree-head')
+    if (state.moving) {
+      // 拾取目标这一层：树头本身是「项目根目录」这个落脚点，话术直接改成可点的动作。
+      label.textContent = '移到项目根目录'
+      label.title = `把「${state.moving.name}」移到项目根目录`
+      if (head) head.classList.add('move-target')
+      return
+    }
+    if (head) head.classList.remove('move-target')
     label.textContent = state.dir || '项目目录'
     label.title = state.dir || '项目根目录'
   }
@@ -498,6 +517,13 @@
     row.dataset.name = String(entry.name || '')
     // 保存时拿它对 mtime：外部改过就报冲突，不悄悄盖掉别人的改动。
     row.dataset.updatedAt = String(Number(entry.updatedAt) || 0)
+    // 移动等待期：源条目压暗，能落脚的文件夹亮起，其余行弱化（自己和自己的子目录不能落脚）。
+    if (state.moving) {
+      const target = String(entry.path || '')
+      const isSource = target === state.moving.path
+      const blocked = isSource || (state.moving.type === 'dir' && target.startsWith(`${state.moving.path}/`))
+      row.classList.add(isSource ? 'move-src' : (isDir && !blocked ? 'move-target' : 'move-muted'))
+    }
     row.innerHTML = `${isDir ? ICON_DIR : ICON_FILE}<span class="name">${esc(entry.name)}</span>` +
       `${isDir ? '' : `<span class="meta">${bytes(entry.size)}</span>`}` +
       `<button class="more" type="button" title="重命名或删除" aria-label="更多操作">${ICON_MORE}</button>`
@@ -506,8 +532,19 @@
       event.stopPropagation()
       openRowMenu(row, entry)
     })
+    /** 拾取目标期间的点击：文件夹就是落脚点，其它一律当取消。返回 true 表示这次点击已被吃掉。 */
+    const handlePick = () => {
+      const moving = state.moving
+      if (!moving) return false
+      const target = String(entry.path || '')
+      const blocked = target === moving.path || (moving.type === 'dir' && target.startsWith(`${moving.path}/`))
+      if (isDir && !blocked) void moveInto(target)
+      else cancelMove('已取消移动')
+      return true
+    }
     if (!isDir) {
       row.addEventListener('click', () => {
+        if (handlePick()) return
         state.dir = parentOf(String(entry.path || ''))
         updateTreeLabel()
         openFile(String(entry.path || ''), row)
@@ -520,6 +557,7 @@
     children.dataset.path = String(entry.path || '')
     wrap.append(row, children)
     row.addEventListener('click', () => {
+      if (handlePick()) return
       const open = children.classList.toggle('is-open')
       row.classList.toggle('is-active', open)
       state.dir = open ? String(entry.path || '') : parentOf(String(entry.path || ''))
@@ -553,6 +591,7 @@
     menu.className = 'node-menu'
     // 文件夹也能删：整棵一起删，绑设备的项目里桌面端会把原件挪进变更集，仍可撤回一次。
     menu.innerHTML =
+      '<button type="button" data-act="move">移动到…</button>' +
       '<button type="button" data-act="rename">重命名</button>' +
       '<button type="button" data-act="delete" class="is-danger">删除</button>'
     document.body.appendChild(menu)
@@ -568,6 +607,7 @@
       event.stopPropagation()
       closeMenu()
       if (act === 'rename') startRename(row, entry)
+      if (act === 'move') startMove(entry)
       if (act === 'delete') void removeEntry(entry)
     })
     openMenuNode = menu
@@ -583,6 +623,120 @@
     }
     await listDir(path, container)
     container.dataset.loaded = '1'
+  }
+
+  /* ---------------- 移动 ---------------- */
+
+  /** 移动等待期只改类名、不重建树：已经展开的层级不该因为一次移动被收起来。 */
+  function paintPickMode() {
+    const moving = state.moving
+    document.querySelectorAll('.node').forEach((node) => {
+      node.classList.remove('move-src', 'move-target', 'move-muted')
+      if (!moving) return
+      const target = String(node.dataset.path || '')
+      const isDir = node.classList.contains('is-dir')
+      const isSource = target === moving.path
+      const blocked = isSource || (moving.type === 'dir' && target.startsWith(`${moving.path}/`))
+      node.classList.add(isSource ? 'move-src' : (isDir && !blocked ? 'move-target' : 'move-muted'))
+    })
+  }
+
+  /**
+   * 移动第一段：进入「拾取目标」状态。
+   *
+   * 桌面端的树里，文件拖出去走主进程原生拖拽；网页端虽然没有原生拖拽，但两端保持
+   * 同一套手势更省心，所以这里是「点一下目标文件夹」，不用 HTML5 拖放。
+   */
+  function startMove(entry) {
+    if (!state.writable || !projectId) return
+    const relPath = String(entry?.path || '')
+    if (!relPath) {
+      toast('项目根目录本身不用移动')
+      return
+    }
+    closeMenu()
+    const hit = (value) => String(value || '') === relPath ||
+      (entry?.type === 'dir' && String(value || '').startsWith(`${relPath}/`))
+    if (state.edit?.dirty && hit(state.edit.path)) {
+      toast('这个文件还有没保存的改动，先保存再移动')
+      return
+    }
+    state.moving = {
+      path: relPath,
+      name: String(entry?.name || relPath.split('/').pop() || relPath),
+      type: entry?.type === 'dir' ? 'dir' : 'file',
+    }
+    updateTreeLabel()
+    paintPickMode()
+    badge(`把「${state.moving.name}」移到哪一层？点一个文件夹，Esc 取消`, false)
+  }
+
+  function cancelMove(text) {
+    if (!state.moving) return
+    state.moving = null
+    updateTreeLabel()
+    paintPickMode()
+    if (text) badge(text, false)
+  }
+
+  /** 移动第二段：落到目标目录，成功后把打开的文件/预览路径一起换过去。 */
+  async function moveInto(targetDirRaw) {
+    const moving = state.moving
+    if (!moving) return
+    const targetDir = String(targetDirRaw ?? '')
+    state.moving = null
+    updateTreeLabel()
+    paintPickMode()
+    let moved
+    try {
+      moved = await sendJson(`/api/local-projects/${encodeURIComponent(projectId)}/move`, 'POST', {
+        path: moving.path,
+        to: targetDir,
+      })
+    } catch (error) {
+      toast(error?.message || '移动失败')
+      return
+    }
+    if (moved?.unchanged) {
+      badge(`「${moving.name}」本来就在这一层，没有移动`, false)
+      return
+    }
+    const from = String(moved?.from || moving.path)
+    const to = String(moved?.to || '')
+    const isDir = moving.type === 'dir'
+    const mapPath = (value) => {
+      const text = String(value || '')
+      if (text === from) return to
+      if (isDir && text.startsWith(`${from}/`)) return to + text.slice(from.length)
+      return text
+    }
+    // 打开着的文件跟着新路径走，内容没变，只换标题上的路径。
+    if (state.activePath) {
+      const nextActive = mapPath(state.activePath)
+      if (nextActive !== state.activePath) {
+        state.activePath = nextActive
+        el('pv-path').textContent = nextActive
+      }
+    }
+    if (state.edit) state.edit.path = mapPath(state.edit.path)
+    if (state.pdf?.path) state.pdf.path = mapPath(state.pdf.path)
+    state.dir = mapPath(state.dir)
+    updateTreeLabel()
+    const parentDir = parentOf(from)
+    await refreshLayer(parentDir)
+    if (targetDir) {
+      const container = dirContainer(targetDir)
+      if (container) await refreshLayer(targetDir)
+    }
+    const files = Number(moved?.files) || 0
+    const where = targetDir || '项目根目录'
+    const tail = moved?.crossDisk ? '（跨磁盘复制后删原件，这次不能撤回）' : ''
+    badge(
+      isDir
+        ? `已移动文件夹 ${moving.name} 到 ${where}（${files} 个文件）${tail}`
+        : `已移动 ${moving.name} 到 ${where}${tail}`,
+      false,
+    )
   }
 
   /** 行内改名：名字那一格换成输入框，Enter 提交、Esc 或点别处放弃。 */
@@ -1042,6 +1196,15 @@
   el('btn-new-dir')?.addEventListener('click', () => startNew('dir'))
   el('btn-refresh')?.addEventListener('click', () => {
     void refreshLayer(state.dir)
+  })
+  // 树头就是项目根目录：拾取目标时点它，等于把条目移到最外层。
+  document.querySelector('.tree-head')?.addEventListener('click', () => {
+    if (state.moving) void moveInto('')
+  })
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !state.moving) return
+    event.preventDefault()
+    cancelMove('已取消移动')
   })
   updateTreeLabel()
   setTools()

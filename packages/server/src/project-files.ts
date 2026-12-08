@@ -4,8 +4,8 @@
  * 新项目绑定桌面设备，所有文件操作经 desktopBridge 派给客户端电脑执行；
  * 未绑定设备的历史项目继续使用服务端本机目录，保持兼容。
  */
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { basename, dirname, extname, join } from 'node:path'
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, extname, join, relative } from 'node:path'
 import { EC, EabError } from '@eab/domain'
 import type { ServerDeps } from './deps.js'
 import type { LocalProject } from './local-project.js'
@@ -469,6 +469,111 @@ export async function renameProjectEntry(
     name,
     type: info.isDirectory() ? 'dir' : 'file',
     renamed: true,
+  }
+}
+
+function pathInsideDir(dir: string, target: string): boolean {
+  const rel = relative(dir, target)
+  return rel === '' || (!rel.startsWith('..') && !rel.includes(':'))
+}
+
+/**
+ * 项目内移动：名字不变，把条目搬到项目里另一个目录（空串代表项目根）。
+ *
+ * 绑定设备时由桌面端执行：同盘 rename 进变更集可撤回一次，跨盘退化成复制后删原件、
+ * 这次不给撤回。不允许把文件夹搬进它自己或它的子目录，默认不覆盖同名条目。
+ */
+export async function moveProjectEntry(
+  deps: ServerDeps,
+  project: LocalProject,
+  companyId: string,
+  userId: string,
+  rawPath: unknown,
+  rawToDir: unknown,
+  options: { opId?: string } = {},
+): Promise<{
+  from: string
+  to: string
+  name: string
+  type: 'file' | 'dir'
+  moved: boolean
+  files: number
+  size: number
+  crossDisk?: boolean
+  unchanged?: boolean
+  undoId?: string
+}> {
+  const value = String(rawPath ?? '').trim()
+  if (!value) throw new EabError(EC.VALIDATION, 'path 不能为空')
+  if (project.mode === 'read_only') throw new EabError(EC.FORBIDDEN, '当前项目是只读模式')
+  const toDir = String(rawToDir ?? '').trim()
+  if (project.deviceId) {
+    return bridge(deps).call(
+      companyId,
+      userId,
+      assertBridgeProject(project, companyId, userId),
+      'move',
+      project.id,
+      {
+        path: value,
+        to: toDir,
+        mode: project.mode,
+        allowSensitive: project.allowSensitive,
+        opId: options.opId,
+      },
+      30_000,
+    )
+  }
+  const source = resolveLocalProjectPath(project, value)
+  if (!existsSync(source)) throw new EabError(EC.NOT_FOUND, `项目文件不存在：${value}`)
+  const destDir = resolveLocalProjectPath(project, toDir)
+  if (!existsSync(destDir)) throw new EabError(EC.NOT_FOUND, `目标文件夹不存在：${toDir || '项目根目录'}`)
+  if (!statSync(destDir).isDirectory()) throw new EabError(EC.VALIDATION, `目标不是文件夹：${toDir}`)
+  const info = statSync(source)
+  if (destDir === source || pathInsideDir(source, destDir)) {
+    throw new EabError(EC.VALIDATION, '不能把文件夹移动到它自己或它的子文件夹里')
+  }
+  const name = basename(source)
+  const target = join(destDir, name)
+  const type: 'file' | 'dir' = info.isDirectory() ? 'dir' : 'file'
+  if (target === source || dirname(source) === destDir) {
+    return {
+      from: localProjectRelPath(project, source),
+      to: localProjectRelPath(project, source),
+      name,
+      type,
+      moved: false,
+      unchanged: true,
+      files: 0,
+      size: info.size,
+    }
+  }
+  if (existsSync(target)) {
+    throw new EabError(EC.CONFLICT, `目标文件夹里已经有「${name}」了`, { hint: '移动默认不覆盖，先改名或换个目标文件夹。' })
+  }
+  if (isSensitiveLocalPath(localProjectRelPath(project, target))) {
+    throw new EabError(EC.FORBIDDEN, `敏感文件默认不可访问：${name}`)
+  }
+  let crossDisk = false
+  try {
+    renameSync(source, target)
+  } catch (error) {
+    if (String((error as NodeJS.ErrnoException)?.code ?? '') !== 'EXDEV') throw error
+    crossDisk = true
+    if (type === 'dir') cpSync(source, target, { recursive: true, errorOnExist: true, force: false })
+    else cpSync(source, target)
+    rmSync(source, { recursive: true, force: true })
+  }
+  const measured = type === 'dir' ? measureLocalTree(target) : { files: 0, bytes: info.size }
+  return {
+    from: localProjectRelPath(project, source),
+    to: localProjectRelPath(project, target),
+    name,
+    type,
+    moved: true,
+    files: measured.files,
+    size: measured.bytes,
+    ...(crossDisk ? { crossDisk: true } : {}),
   }
 }
 

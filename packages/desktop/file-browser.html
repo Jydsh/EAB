@@ -99,6 +99,13 @@
   .row.dir .label { font-weight: 500; }
   .row.file .label { color: #4b525c; }
   .row.muted .label { color: #b7bdc4; }
+  /* 移动等待期：源条目留个淡色底并压暗，能落脚的文件夹亮起来，其余行按 muted 处理。 */
+  .row.move-src { background: #eef1f3; opacity: .6; }
+  .row.move-target { background: #eef6f4; }
+  .row.move-target .caret { color: var(--accent); }
+  .row.move-target:hover { background: var(--accent-weak); }
+  .tree-head.move-target { border-radius: 8px; background: #eef6f4; cursor: pointer; }
+  .tree-head.move-target .label { color: var(--accent); }
   /* 行尾「⋯」平时不显示，鼠标到这一行才出来，不占视觉重量。 */
   .row .more {
     width: 20px; height: 20px; flex: 0 0 auto;
@@ -603,6 +610,7 @@
     conflict: new Map(),  // 路径 -> 服务端给的冲突原因
     dir: '',              // 树头当前层：新建/刷新都作用在这一层
     writable: true,       // 只读项目不给新建/改名/删除入口
+    moving: null,         // { path, name, type }：正在等用户点目标文件夹
   }
 
   const TEXT_EXT = new Set(['md','markdown','txt','json','js','mjs','cjs','ts','tsx','jsx','css','html','htm','xml','yml','yaml','sql','py','sh','ps1','bat','log','csv','ini','toml','conf','env','vue','java','c','cpp','h','hpp','cs','go','rs','php','rb','kt','swift','dockerfile','gitignore'])
@@ -662,17 +670,24 @@
   function rowsHtml(dir) {
     const entries = sortEntries(directChildren(dir, state.nodes.get(dir) || []))
     if (!entries.length) return dir === '' ? '<div class="tree-empty">这个项目还是空的</div>' : ''
+    const moving = state.moving
     return entries.map((entry) => {
       const isDir = kindOfEntry(entry) === 'dir'
       const open = isDir && state.expanded.has(entry.path)
       const active = !isDir && state.tabs[state.active]?.path === entry.path
       const depth = entry.path.split('/').length - 1
       const pad = 8 + depth * 13
+      // 移动等待期：源条目变暗，能落脚的文件夹亮起；自己和自己的子目录不算落脚点。
+      const moveSrc = Boolean(moving) && entry.path === moving.path
+      const moveTarget = Boolean(moving) && isDir && !moveSrc &&
+        !(moving.type === 'dir' && entry.path.startsWith(moving.path + '/'))
+      const pickMuted = Boolean(moving) && !moveSrc && !moveTarget
       const caret = isDir
         ? '<span class="caret' + (open ? ' open' : '') + '">&#9654;</span>'
         : '<span class="caret leaf">&#9654;</span>'
       return (
-        `<div class="row ${isDir ? 'dir' : 'file'}${active ? ' active' : ''}"` +
+        `<div class="row ${isDir ? 'dir' : 'file'}${active ? ' active' : ''}` +
+        `${moveSrc ? ' move-src' : ''}${moveTarget ? ' move-target' : ''}${pickMuted ? ' muted' : ''}"` +
         ` style="padding-left:${pad}px" data-path="${esc(entry.path)}" data-kind="${isDir ? 'dir' : 'file'}"` +
         ` data-name="${esc(entry.name)}"${isDir ? '' : ' draggable="true"'}>` +
         caret +
@@ -707,6 +722,15 @@
   function updateTreeLabel() {
     const label = el('tree-label')
     if (!label) return
+    const head = el('tree').querySelector('.tree-head')
+    if (state.moving) {
+      // 拾取目标这一层：树头就是「项目根目录」这个落脚点，名字直接改成可点的话术。
+      label.textContent = '移到项目根目录'
+      label.title = `把「${state.moving.name}」移到项目根目录`
+      if (head) head.classList.add('move-target')
+      return
+    }
+    if (head) head.classList.remove('move-target')
     label.textContent = state.dir || '项目目录'
     label.title = state.dir || '项目根目录'
   }
@@ -778,6 +802,7 @@
     menu.className = 'node-menu'
     // 文件和文件夹都能删：文件夹是整棵删，桌面端把整棵树挪进变更集，仍可撤回一次。
     menu.innerHTML =
+      '<button type="button" data-act="move">移动到…</button>' +
       '<button type="button" data-act="rename">重命名</button>' +
       '<button type="button" data-act="delete" class="is-danger">删除</button>'
     document.body.appendChild(menu)
@@ -793,6 +818,7 @@
       event.stopPropagation()
       closeMenu()
       if (act === 'rename') startRename(row, entry)
+      if (act === 'move') startMove(entry)
       if (act === 'delete') void removeEntry(entry)
     })
     openMenuNode = menu
@@ -808,6 +834,83 @@
       setStatus(String(error?.message || '读不到目录'))
     }
     renderTree()
+  }
+
+  /**
+   * 移动第一段：进入「拾取目标」状态。
+   *
+   * 不做拖拽是有原因的：树里的文件拖出去要走主进程原生拖拽（拖到桌面/微信就是真文件），
+   * HTML5 的内部拖放和它会抢同一个手势。改成「点目标文件夹」既不动这条链路，也照顾触控板。
+   */
+  function startMove(entry) {
+    if (!projectId || state.writable === false) return
+    const relPath = String(entry?.path || '')
+    if (!relPath) {
+      toast('项目根目录本身不用移动')
+      return
+    }
+    closeMenu()
+    // 子树正在编辑或没保存的文件不挪走：挪完路径一变，脏标记和撤销都容易错位。
+    const hit = (value) => value === relPath || String(value).startsWith(relPath + '/')
+    const hasDirty = [...state.dirty].some(hit)
+    if (hasDirty) {
+      toast('这个位置还有没保存的改动，先保存再移动')
+      return
+    }
+    state.moving = {
+      path: relPath,
+      name: String(entry?.name || relPath.split('/').pop() || relPath),
+      type: entry?.type === 'dir' ? 'dir' : 'file',
+    }
+    updateTreeLabel()
+    renderTree()
+    setStatus(`把「${state.moving.name}」移到哪一层？点一个文件夹，或点树头的「移到项目根目录」；Esc 取消`)
+  }
+
+  function cancelMove(text) {
+    if (!state.moving) return
+    state.moving = null
+    updateTreeLabel()
+    renderTree()
+    if (text) setStatus(text)
+  }
+
+  /** 移动第二段：落到目标目录，成功后同步标签路径、清缓存、刷新两侧层级。 */
+  async function moveInto(targetDirRaw) {
+    const moving = state.moving
+    if (!moving) return
+    const targetDir = String(targetDirRaw ?? '')
+    state.moving = null
+    updateTreeLabel()
+    renderTree()
+    const res = await window.eabFiles.move(projectId, moving.path, targetDir)
+    if (!res || res.ok === false) {
+      toast(res?.error || '移动失败')
+      setStatus(res?.error || '移动失败')
+      return
+    }
+    if (res.unchanged) {
+      setStatus(`「${moving.name}」本来就在这一层，没有移动`)
+      return
+    }
+    const from = String(res.from || moving.path)
+    const to = String(res.to || '')
+    const parentDir = parentOf(from)
+    // 认路径的地方全部换到新位置：标签、脏标记、编辑集合、冲突原因、展开集合与分层缓存。
+    rekeyPath(from, to, moving.type === 'dir')
+    await refreshLayer(parentDir)
+    if (targetDir) {
+      state.nodes.delete(targetDir)
+      if (state.expanded.has(targetDir)) await refreshLayer(targetDir)
+    }
+    const files = Number(res.files) || 0
+    const where = targetDir || '项目根目录'
+    const tail = res.crossDisk ? '（跨磁盘复制后删原件，这次不能撤回）' : ''
+    setStatus(
+      moving.type === 'dir'
+        ? `已移动文件夹 ${moving.name} 到 ${where}（${files} 个文件）${tail}`
+        : `已移动 ${moving.name} 到 ${where}${tail}`,
+    )
   }
 
   /**
@@ -2177,10 +2280,29 @@
     if (!row) return
     const relPath = row.dataset.path || ''
     const kind = row.dataset.kind
+    // 拾取目标这一段：只有「文件夹且不是源本身、也不是源的子目录」才算落脚点，其余点一下就是取消。
+    if (state.moving) {
+      const moving = state.moving
+      const blocked = relPath === moving.path || (moving.type === 'dir' && relPath.startsWith(moving.path + '/'))
+      if (kind === 'dir' && !blocked) void moveInto(relPath)
+      else cancelMove('已取消移动')
+      return
+    }
     state.dir = kind === 'dir' ? relPath : parentOf(relPath)
     updateTreeLabel()
     if (kind === 'dir') void toggleDir(relPath)
     else void openFile(relPath)
+  })
+
+  // 树头就是项目根目录，拾取目标时它是一个合法的落脚点（把条目移到最外层）。
+  el('tree').querySelector('.tree-head')?.addEventListener('click', () => {
+    if (state.moving) void moveInto('')
+  })
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !state.moving) return
+    event.preventDefault()
+    cancelMove('已取消移动')
   })
 
   el('tabs').addEventListener('click', (event) => {
