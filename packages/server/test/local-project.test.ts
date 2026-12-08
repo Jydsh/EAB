@@ -161,7 +161,7 @@ describe('本地项目空间', () => {
         space,
         { sessionId: 'chat_local_project', channel: 'web' },
       ),
-    ).rejects.toThrow(/只能删除文件/)
+    ).rejects.toThrow(/暂不支持删除整个文件夹/)
   })
 
   it('删除项目时逻辑删除项目内会话，不删除磁盘文件', () => {

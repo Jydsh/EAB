@@ -456,11 +456,84 @@ export function deleteText(rootRealPath, rawPath, options = {}) {
   const { target, root } = resolveInRoot(rootRealPath, value, allowSensitive)
   if (!existsSync(target)) fail('not_found', `项目文件不存在：${value}`)
   const info = statSync(target)
-  if (!info.isFile()) fail('validation', 'project.delete 只能删除文件，目录请手动处理')
+  if (!info.isFile()) fail('validation', '暂不支持删除整个文件夹，请先把里面的文件逐个删掉')
   const changeSet = openChangeSet(options)
   recordBeforeWrite(changeSet, target, 'write')
   unlinkSync(target)
   return { path: toRel(root, target), deleted: true, size: info.size, ...undoPayload(changeSet) }
+}
+
+/**
+ * 项目内建目录。
+ *
+ * 与 writeText 同一条边界：路径先经 resolveInRoot 落进项目根（`..` 逃逸一律拒），
+ * 只读模式直接拒。已经存在的同名目录按「本来就在」返回，不报错——树里连点两次
+ * 不该看到一次红色失败。
+ */
+export function makeProjectDir(rootRealPath, rawPath, options = {}) {
+  const allowSensitive = Boolean(options.allowSensitive)
+  if (options.mode === 'read_only') fail('forbidden', '当前项目是只读模式')
+  const value = String(rawPath ?? '').trim()
+  if (!value) fail('validation', 'path 不能为空')
+  const { target, root } = resolveInRoot(rootRealPath, value, allowSensitive)
+  if (target === root) fail('validation', '已经在项目根目录')
+  if (existsSync(target)) {
+    if (!statSync(target).isDirectory()) fail('conflict', `同一层已经有同名文件：${basename(target)}`)
+    return { path: toRel(root, target), name: basename(target), type: 'dir', created: false, existed: true }
+  }
+  mkdirSync(target, { recursive: true })
+  return { path: toRel(root, target), name: basename(target), type: 'dir', created: true, existed: false }
+}
+
+/**
+ * 项目内改名：只换最后一段名字，不移动位置。
+ *
+ * 默认不覆盖同名条目（整理文件时最容易踩的坑），根目录本身不允许改名。
+ * Windows 上被 Word/Excel 占着会 EPERM/EBUSY，统一报「被占用」而不是报内部错误。
+ */
+export function renameProjectEntry(rootRealPath, rawPath, newName, options = {}) {
+  const allowSensitive = Boolean(options.allowSensitive)
+  if (options.mode === 'read_only') fail('forbidden', '当前项目是只读模式')
+  const value = String(rawPath ?? '').trim()
+  if (!value) fail('validation', 'path 不能为空')
+  const name = String(newName ?? '').trim()
+  if (!name) fail('validation', '新名字不能为空')
+  if (name.length > 255) fail('validation', '名字过长')
+  if (name === '.' || name === '..') fail('validation', '这个名字不能用')
+  // 名字是最后一段，不能带路径分隔符，也不接受 Windows 保留字符。
+  if (/[\\/:*?"<>|\u0000-\u001f]/.test(name)) fail('validation', '名字里不能带 \\ / : * ? " < > | 这些字符')
+  const { target: source, root } = resolveInRoot(rootRealPath, value, allowSensitive)
+  if (!existsSync(source)) fail('not_found', `项目文件不存在：${value}`)
+  if (source === root) fail('validation', '项目根目录不能改名')
+  const target = join(dirname(source), name)
+  if (isSensitivePath(toRel(root, target))) fail('forbidden', `敏感文件默认不可访问：${name}`)
+  const info = statSync(source)
+  const from = toRel(root, source)
+  const to = toRel(root, target)
+  if (target === source) {
+    return { from, to, name, type: info.isDirectory() ? 'dir' : 'file', renamed: false, unchanged: true }
+  }
+  if (existsSync(target)) fail('conflict', `同一层已经有「${name}」了`, '改名默认不覆盖，换个名字再试')
+  const changeSet = openChangeSet(options)
+  try {
+    renameSync(source, target)
+  } catch (error) {
+    const code = String(error?.code ?? '')
+    if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+      fail('conflict', `文件正被其他程序占用，改名失败：${basename(source)}`, '请先关闭占用它的程序再试。')
+    }
+    if (code === 'EXDEV') fail('conflict', '跨磁盘改名请改用移动工具', 'rename 只在同一磁盘内生效。')
+    fail('internal', `改名失败：${String(error?.message || error)}`)
+  }
+  recordChangeEntry(changeSet, { kind: 'move', from: source, to: target })
+  return {
+    from,
+    to,
+    name,
+    type: info.isDirectory() ? 'dir' : 'file',
+    renamed: true,
+    ...undoPayload(changeSet),
+  }
 }
 
 /**
@@ -2177,6 +2250,12 @@ export class DesktopLocalProjects {
           break
         case 'delete':
           result = deleteText(root, args.path, common)
+          break
+        case 'mkdir':
+          result = makeProjectDir(root, args.path, common)
+          break
+        case 'rename':
+          result = renameProjectEntry(root, args.path, args.name, common)
           break
         case 'readBinary':
           result = readBinary(root, args.path, { allowSensitive: common.allowSensitive })

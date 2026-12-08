@@ -5,7 +5,7 @@
  * 未绑定设备的历史项目继续使用服务端本机目录，保持兼容。
  */
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { basename, dirname, extname } from 'node:path'
+import { basename, dirname, extname, join } from 'node:path'
 import { EC, EabError } from '@eab/domain'
 import type { ServerDeps } from './deps.js'
 import type { LocalProject } from './local-project.js'
@@ -301,9 +301,115 @@ export async function deleteProjectEntry(
   const target = resolveLocalProjectPath(project, value)
   if (!existsSync(target)) throw new EabError(EC.NOT_FOUND, `项目文件不存在：${value}`)
   const info = statSync(target)
-  if (!info.isFile()) throw new EabError(EC.VALIDATION, 'project.delete 只能删除文件，目录请手动处理')
+  if (!info.isFile()) throw new EabError(EC.VALIDATION, '暂不支持删除整个文件夹，请先把里面的文件逐个删掉')
   unlinkSync(target)
   return { path: localProjectRelPath(project, target), deleted: true, size: info.size }
+}
+
+/**
+ * 项目内新建目录。绑定设备时由桌面端在那台电脑上建，路径不离开客户端。
+ *
+ * 已经存在的同名目录按「本来就在」返回，不报错：界面连点两次不该看到红色失败。
+ */
+export async function makeProjectDir(
+  deps: ServerDeps,
+  project: LocalProject,
+  companyId: string,
+  userId: string,
+  rawPath: unknown,
+  options: { opId?: string } = {},
+): Promise<{ path: string; name: string; type: 'dir'; created: boolean; existed: boolean; undoId?: string }> {
+  const value = String(rawPath ?? '').trim()
+  if (!value) throw new EabError(EC.VALIDATION, 'path 不能为空')
+  if (project.mode === 'read_only') throw new EabError(EC.FORBIDDEN, '当前项目是只读模式')
+  if (project.deviceId) {
+    return bridge(deps).call(
+      companyId,
+      userId,
+      assertBridgeProject(project, companyId, userId),
+      'mkdir',
+      project.id,
+      {
+        path: value,
+        mode: project.mode,
+        allowSensitive: project.allowSensitive,
+        opId: options.opId,
+      },
+      20_000,
+    )
+  }
+  const target = resolveLocalProjectPath(project, value)
+  if (existsSync(target)) {
+    if (!statSync(target).isDirectory()) throw new EabError(EC.CONFLICT, `同一层已经有同名文件：${value}`)
+    return { path: localProjectRelPath(project, target), name: basename(target), type: 'dir', created: false, existed: true }
+  }
+  mkdirSync(target, { recursive: true })
+  return { path: localProjectRelPath(project, target), name: basename(target), type: 'dir', created: true, existed: false }
+}
+
+/**
+ * 项目内改名：只换最后一段名字，不移动位置；默认不覆盖同名条目。
+ * 绑定设备时由桌面端执行，Windows 上被 Office 占用会明确报「被占用」。
+ */
+export async function renameProjectEntry(
+  deps: ServerDeps,
+  project: LocalProject,
+  companyId: string,
+  userId: string,
+  rawPath: unknown,
+  newName: unknown,
+  options: { opId?: string } = {},
+): Promise<{ from: string; to: string; name: string; type: 'file' | 'dir'; renamed: boolean; undoId?: string }> {
+  const value = String(rawPath ?? '').trim()
+  const name = String(newName ?? '').trim()
+  if (!value) throw new EabError(EC.VALIDATION, 'path 不能为空')
+  if (!name) throw new EabError(EC.VALIDATION, '新名字不能为空')
+  if (name.length > 255) throw new EabError(EC.VALIDATION, '名字过长')
+  if (name === '.' || name === '..') throw new EabError(EC.VALIDATION, '这个名字不能用')
+  if (/[\\/:*?"<>|\u0000-\u001f]/.test(name)) {
+    throw new EabError(EC.VALIDATION, '名字里不能带 \\ / : * ? " < > | 这些字符')
+  }
+  if (project.mode === 'read_only') throw new EabError(EC.FORBIDDEN, '当前项目是只读模式')
+  if (project.deviceId) {
+    return bridge(deps).call(
+      companyId,
+      userId,
+      assertBridgeProject(project, companyId, userId),
+      'rename',
+      project.id,
+      {
+        path: value,
+        name,
+        mode: project.mode,
+        allowSensitive: project.allowSensitive,
+        opId: options.opId,
+      },
+      20_000,
+    )
+  }
+  const source = resolveLocalProjectPath(project, value)
+  if (!existsSync(source)) throw new EabError(EC.NOT_FOUND, `项目文件不存在：${value}`)
+  const target = join(dirname(source), name)
+  if (target === source) {
+    const info = statSync(source)
+    return {
+      from: localProjectRelPath(project, source),
+      to: localProjectRelPath(project, target),
+      name,
+      type: info.isDirectory() ? 'dir' : 'file',
+      renamed: false,
+    }
+  }
+  if (existsSync(target)) throw new EabError(EC.CONFLICT, `同一层已经有「${name}」了`, { hint: '改名默认不覆盖，换个名字再试。' })
+  const info = statSync(source)
+  renameSync(source, target)
+  return {
+    from: localProjectRelPath(project, source),
+    to: localProjectRelPath(project, target),
+    name,
+    type: info.isDirectory() ? 'dir' : 'file',
+    renamed: true,
+  }
 }
 
 /** 二进制文档：Office 内核要的是完整字节，不能按 utf8 读。 */

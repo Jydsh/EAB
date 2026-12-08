@@ -16,10 +16,13 @@ import { verifyPreviewTicket } from '../preview-ticket.js'
 import { assertDesktopOrigin } from '../desktop-bridge.js'
 import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
 import {
+  deleteProjectEntry,
   describeDesktopRoot,
   listProjectEntries,
+  makeProjectDir,
   readProjectBinary,
   readProjectText,
+  renameProjectEntry,
   statProjectEntry,
   writeProjectText,
 } from '../project-files.js'
@@ -563,6 +566,89 @@ export function registerLocalProjectRoutes(app: FastifyInstance, deps: ServerDep
       forced: force,
       mustBeNew,
     })
+  })
+
+  /**
+   * 新建文件夹：网页端目录树上的「+ 文件夹」。
+   * 同名目录已存在时按「本来就在」返回，界面连点两次不该看到红色失败。
+   */
+  app.post<{
+    Params: { id: string }
+    Body: { path?: string }
+  }>('/api/local-projects/:id/mkdir', async (req) => {
+    const { actor, companyId, userId } = ownerOf(req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_WRITE)
+    const project = getLocalProject(deps.db, companyId, userId, req.params.id)
+    if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
+    const rawPath = String(req.body?.path ?? '').trim()
+    if (!rawPath) throw new EabError(EC.VALIDATION, '缺少文件夹路径')
+    const created = await makeProjectDir(deps, project, companyId, userId, rawPath)
+    appendAudit(deps.db, {
+      companyId,
+      actorUserId: userId,
+      action: 'local_project.dir_create',
+      resourceType: 'local_project',
+      resourceId: project.id,
+      result: 'success',
+      detail: { path: created.path, created: created.created },
+      ip: req.ip,
+    })
+    return ok(created)
+  })
+
+  /**
+   * 改名：只换最后一段名字，不移动位置，默认不覆盖同名条目。
+   * 桌面端会核对占用与敏感名，服务端原样把错误抛给界面。
+   */
+  app.post<{
+    Params: { id: string }
+    Body: { path?: string; name?: string }
+  }>('/api/local-projects/:id/rename', async (req) => {
+    const { actor, companyId, userId } = ownerOf(req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_WRITE)
+    const project = getLocalProject(deps.db, companyId, userId, req.params.id)
+    if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
+    const rawPath = String(req.body?.path ?? '').trim()
+    if (!rawPath) throw new EabError(EC.VALIDATION, '缺少原路径')
+    const renamed = await renameProjectEntry(deps, project, companyId, userId, rawPath, req.body?.name)
+    if (renamed.renamed) {
+      appendAudit(deps.db, {
+        companyId,
+        actorUserId: userId,
+        action: 'local_project.file_rename',
+        resourceType: 'local_project',
+        resourceId: project.id,
+        result: 'success',
+        detail: { from: renamed.from, to: renamed.to, type: renamed.type },
+        ip: req.ip,
+      })
+    }
+    return ok(renamed)
+  })
+
+  /** 删除单个文件。目录暂不支持整棵删除，避免一次误删；桌面端把原件留在 EAB 回收站里可撤回。 */
+  app.delete<{
+    Params: { id: string }
+    Querystring: { path?: string }
+  }>('/api/local-projects/:id/file', async (req) => {
+    const { actor, companyId, userId } = ownerOf(req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_WRITE)
+    const project = getLocalProject(deps.db, companyId, userId, req.params.id)
+    if (!project) throw new EabError(EC.NOT_FOUND, '项目不存在或已删除')
+    const rawPath = String(req.query.path ?? '').trim()
+    if (!rawPath) throw new EabError(EC.VALIDATION, '缺少文件路径')
+    const deleted = await deleteProjectEntry(deps, project, companyId, userId, rawPath)
+    appendAudit(deps.db, {
+      companyId,
+      actorUserId: userId,
+      action: 'local_project.file_delete',
+      resourceType: 'local_project',
+      resourceId: project.id,
+      result: 'success',
+      detail: { path: deleted.path, size: deleted.size },
+      ip: req.ip,
+    })
+    return ok({ path: deleted.path, deleted: true, size: deleted.size, undoId: deleted.undoId })
   })
 
   /**

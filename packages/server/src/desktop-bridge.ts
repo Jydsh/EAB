@@ -27,6 +27,9 @@ export type DesktopFileOp =
   | 'write'
   | 'edit'
   | 'delete'
+  /** 项目内建目录与改名：只动项目根内，路径不离开客户端。 */
+  | 'mkdir'
+  | 'rename'
   /** 二进制文档读写：Office 内核要原字节，不能走文本通道。 */
   | 'readBinary'
   | 'writeBinary'
