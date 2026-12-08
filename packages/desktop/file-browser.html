@@ -53,12 +53,34 @@
   .body { display: flex; flex: 1 1 auto; min-height: 0; }
 
   .tree {
-    width: 252px; flex: 0 0 auto; overflow: auto; padding: 8px 6px 24px 6px;
+    width: 252px; flex: 0 0 auto; display: flex; flex-direction: column; min-height: 0;
     background: var(--panel); border-right: 1px solid var(--line);
-    user-select: none;
+    user-select: none; position: relative;
   }
+  .tree-rows { flex: 1 1 auto; overflow: auto; padding: 4px 6px 26px 6px; min-height: 0; }
   .tree-hint { padding: 10px 10px; color: var(--sub); font-size: 12px; }
   .tree-empty { padding: 18px 12px; color: var(--sub); font-size: 12px; }
+
+  /* 树头一行小工具：当前层名字 + 新建文件 / 新建文件夹 / 刷新。窄栏只留图标，名字靠 title。 */
+  .tree-head {
+    display: flex; align-items: center; gap: 4px; flex: 0 0 auto;
+    height: 34px; padding: 0 6px 0 10px;
+    border-bottom: 1px solid #f2f4f6;
+    color: var(--sub); font-size: 11.5px; min-width: 0;
+  }
+  .tree-head .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tree-head .spacer { margin-left: auto; }
+  .tb {
+    width: 24px; height: 24px; flex: 0 0 auto;
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 0; border: 0; border-radius: 7px; background: transparent;
+    color: var(--sub); cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .tb:hover { background: #e9edf0; color: var(--text); }
+  .tb[disabled] { opacity: .35; cursor: default; }
+  .tb[disabled]:hover { background: transparent; color: var(--sub); }
+  .tb svg { width: 15px; height: 15px; }
 
   .row {
     display: flex; align-items: center; gap: 6px;
@@ -73,10 +95,52 @@
   }
   .row .caret.open { transform: rotate(90deg); }
   .row .caret.leaf { visibility: hidden; }
-  .row .label { overflow: hidden; text-overflow: ellipsis; }
+  .row .label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .row.dir .label { font-weight: 500; }
   .row.file .label { color: #4b525c; }
   .row.muted .label { color: #b7bdc4; }
+  /* 行尾「⋯」平时不显示，鼠标到这一行才出来，不占视觉重量。 */
+  .row .more {
+    width: 20px; height: 20px; flex: 0 0 auto;
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 0; border: 0; border-radius: 6px; background: transparent;
+    color: #aeb6be; cursor: pointer; opacity: 0;
+    transition: opacity 120ms ease, background 120ms ease;
+  }
+  .row:hover .more, .row.active .more, .row:focus-within .more { opacity: 1; }
+  .row .more:hover { background: #dfe4e8; color: var(--text); }
+  .row .more svg { width: 14px; height: 14px; }
+  .node-menu {
+    position: fixed; z-index: 30; min-width: 112px;
+    padding: 4px; border: 1px solid var(--line); border-radius: 10px;
+    background: #fff; box-shadow: 0 10px 28px rgba(24, 36, 48, .14);
+    transform-origin: top left; animation: menu-in 120ms ease-out;
+  }
+  @keyframes menu-in {
+    from { opacity: 0; transform: scale(.96) translateY(-2px); }
+    to { opacity: 1; transform: none; }
+  }
+  .node-menu button {
+    display: block; width: 100%; padding: 7px 10px;
+    border: 0; border-radius: 7px; background: transparent;
+    color: #3b444c; font-size: 12px; text-align: left; cursor: pointer;
+  }
+  .node-menu button:hover { background: #f2f5f6; }
+  .node-menu button.is-danger { color: #b43737; }
+  .node-menu button.is-danger:hover { background: #fdf1f1; }
+  /* 行内改名/新建的输入框：只换边框色，不画外圈。 */
+  .name-edit {
+    flex: 1 1 auto; min-width: 0; height: 24px; padding: 0 6px;
+    border: 1px solid var(--accent); border-radius: 6px; outline: 0;
+    background: #fff; color: var(--text); font-size: 12px;
+  }
+  .name-edit::placeholder { color: #b4bbc3; }
+  .tree-toast {
+    position: absolute; left: 8px; right: 8px; bottom: 8px;
+    padding: 8px 10px; border-radius: 8px;
+    border: 1px solid #f3d3d3; background: #fdf1f1; color: #b43737;
+    font-size: 12px; line-height: 1.5; box-shadow: 0 6px 18px rgba(24, 36, 48, .1);
+  }
 
   .main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
 
@@ -269,6 +333,8 @@
   .confirm-card p { margin: 0; font-size: 12.5px; line-height: 1.65; color: #5b636c; }
   .confirm-card .files { margin: 10px 0 0 0; font-size: 12px; color: #8a6416; word-break: break-all; }
   .confirm-card .acts { margin-top: 16px; display: flex; justify-content: flex-end; gap: 8px; }
+  .btn.danger { color: #b43737; border-color: #f1d6d6; background: #fff; }
+  .btn.danger:hover { background: #fdf3f3; border-color: #e8c0c0; color: #a02f2f; }
   .saveas-input {
     width: 100%; margin-top: 12px; padding: 7px 10px; border: 1px solid #e3e6ea; border-radius: 8px;
     background: #fff; color: #2f353c; font: 12.5px/1.5 Consolas, "Courier New", monospace;
@@ -425,7 +491,23 @@
     </div>
   </header>
   <div class="body">
-    <aside class="tree" id="tree"><div class="tree-hint">加载中…</div></aside>
+    <aside class="tree" id="tree">
+      <div class="tree-head">
+        <span class="label" id="tree-label" title="项目根目录">项目目录</span>
+        <span class="spacer"></span>
+        <button class="tb" id="btn-new-file" type="button" title="新建文件" aria-label="新建文件">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 2.3h4.6l3 3v8.4H4.2z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8.8 2.3v3h3" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M8 8.2v4M6 10.2h4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        </button>
+        <button class="tb" id="btn-new-dir" type="button" title="新建文件夹" aria-label="新建文件夹">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 5.1h4.3l1.3 1.7h6.1v6.6c0 .8-.6 1.4-1.4 1.4H3.6c-.8 0-1.4-.6-1.4-1.4z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 8.6v3.6M6.2 10.4h3.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        </button>
+        <button class="tb" id="btn-refresh" type="button" title="刷新" aria-label="刷新">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.6-3.7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path d="M13 2.6v3h-3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+      <div class="tree-rows" id="tree-rows"><div class="tree-hint">加载中…</div></div>
+      <div class="tree-toast" id="tree-toast" hidden></div>
+    </aside>
     <main class="main">
       <div class="tabs" id="tabs"></div>
       <div class="preview" id="preview"></div>
@@ -477,6 +559,16 @@
     </div>
   </div>
 </div>
+<div class="confirm-mask" id="ask-mask" hidden>
+  <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="ask-title">
+    <h3 id="ask-title">删除这个文件？</h3>
+    <p id="ask-text"></p>
+    <div class="acts">
+      <button class="btn ghost" id="ask-cancel">取消</button>
+      <button class="btn danger" id="ask-ok">删除</button>
+    </div>
+  </div>
+</div>
 <div class="confirm-mask" id="saveas-mask" hidden>
   <div class="confirm-card" role="dialog" aria-modal="true">
     <h3>另存为</h3>
@@ -509,6 +601,8 @@
     editing: new Set(),   // 正在编辑的路径
     dirty: new Set(),     // 有未保存改动的路径
     conflict: new Map(),  // 路径 -> 服务端给的冲突原因
+    dir: '',              // 树头当前层：新建/刷新都作用在这一层
+    writable: true,       // 只读项目不给新建/改名/删除入口
   }
 
   const TEXT_EXT = new Set(['md','markdown','txt','json','js','mjs','cjs','ts','tsx','jsx','css','html','htm','xml','yml','yaml','sql','py','sh','ps1','bat','log','csv','ini','toml','conf','env','vue','java','c','cpp','h','hpp','cs','go','rs','php','rb','kt','swift','dockerfile','gitignore'])
@@ -539,6 +633,8 @@
   }
 
   // ---------- 目录树 ----------
+  const ICON_MORE = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.3" cy="8" r="1.2" fill="currentColor"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/><circle cx="12.7" cy="8" r="1.2" fill="currentColor"/></svg>'
+
   function kindOfEntry(entry) {
     return entry.type === 'dir' ? 'dir' : 'file'
   }
@@ -578,9 +674,10 @@
       return (
         `<div class="row ${isDir ? 'dir' : 'file'}${active ? ' active' : ''}"` +
         ` style="padding-left:${pad}px" data-path="${esc(entry.path)}" data-kind="${isDir ? 'dir' : 'file'}"` +
-        `${isDir ? '' : ' draggable="true"'}>` +
+        ` data-name="${esc(entry.name)}"${isDir ? '' : ' draggable="true"'}>` +
         caret +
         `<span class="label" title="${esc(entry.path)}">${esc(entry.name)}</span>` +
+        `<button class="more" type="button" data-more="1" title="更多操作" aria-label="更多操作">${ICON_MORE}</button>` +
         `</div>` +
         (open ? rowsHtml(entry.path) : '')
       )
@@ -588,7 +685,55 @@
   }
 
   function renderTree() {
-    el('tree').innerHTML = rowsHtml('')
+    el('tree-rows').innerHTML = rowsHtml('')
+    setTools()
+  }
+
+  function rowsBox() {
+    return el('tree-rows')
+  }
+
+  /** 写能力：只读项目不给入口；刷新任何时候都能用。 */
+  function setTools() {
+    const canWrite = state.writable !== false && Boolean(projectId)
+    for (const id of ['btn-new-file', 'btn-new-dir']) {
+      const node = el(id)
+      if (node) node.disabled = !canWrite
+    }
+    const refresh = el('btn-refresh')
+    if (refresh) refresh.disabled = !projectId
+  }
+
+  function updateTreeLabel() {
+    const label = el('tree-label')
+    if (!label) return
+    label.textContent = state.dir || '项目目录'
+    label.title = state.dir || '项目根目录'
+  }
+
+  let toastTimer = 0
+  function toast(text) {
+    const node = el('tree-toast')
+    if (!node) return
+    node.textContent = String(text || '')
+    node.hidden = false
+    clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => { node.hidden = true }, 3600)
+  }
+
+  const parentOf = (path) => {
+    const value = String(path || '')
+    const slash = value.lastIndexOf('/')
+    return slash >= 0 ? value.slice(0, slash) : ''
+  }
+  const joinPath = (dir, name) => (dir ? `${dir}/${name}` : name)
+
+  let openMenuNode = null
+  function closeMenu() {
+    if (openMenuNode) {
+      openMenuNode.remove()
+      openMenuNode = null
+    }
   }
 
   async function ensureDir(dirPath) {
@@ -604,6 +749,9 @@
   async function toggleDir(dirPath) {
     if (state.expanded.has(dirPath)) {
       state.expanded.delete(dirPath)
+      // 收起这一层，当前层退回上一级，新建不会落进看不见的目录里。
+      state.dir = parentOf(dirPath)
+      updateTreeLabel()
       renderTree()
       return
     }
@@ -618,7 +766,297 @@
       }
     }
     state.expanded.add(dirPath)
+    state.dir = dirPath
+    updateTreeLabel()
     renderTree()
+  }
+
+  /** 行尾「⋯」的小菜单：贴着这一行、靠右对齐，点别处就收。 */
+  function openRowMenu(row, entry) {
+    closeMenu()
+    const isDir = entry.type === 'dir'
+    const menu = document.createElement('div')
+    menu.className = 'node-menu'
+    // 整目录删除还没做（服务端只删单文件），所以目录只给改名。
+    menu.innerHTML =
+      '<button type="button" data-act="rename">重命名</button>' +
+      (isDir ? '' : '<button type="button" data-act="delete" class="is-danger">删除</button>')
+    document.body.appendChild(menu)
+    const rect = row.getBoundingClientRect()
+    const width = menu.offsetWidth || 112
+    menu.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width))}px`
+    const below = rect.bottom + 4
+    const height = menu.offsetHeight
+    menu.style.top = `${below + height > window.innerHeight - 8 ? Math.max(8, rect.top - height - 4) : below}px`
+    menu.addEventListener('click', (event) => {
+      const act = event.target?.closest?.('button')?.dataset?.act
+      if (!act) return
+      event.stopPropagation()
+      closeMenu()
+      if (act === 'rename') startRename(row, entry)
+      if (act === 'delete') void removeEntry(entry)
+    })
+    openMenuNode = menu
+    setTimeout(() => document.addEventListener('click', closeMenu, { once: true }), 0)
+  }
+
+  /** 重载某一层：新建、改名、删除之后只刷这一层，不重建整棵树。 */
+  async function refreshLayer(dir) {
+    state.nodes.delete(dir)
+    try {
+      await ensureDir(dir)
+    } catch (error) {
+      setStatus(String(error?.message || '读不到目录'))
+    }
+    renderTree()
+  }
+
+  /**
+   * 改名/删除之后，内存里所有认路径的地方都要跟着换名字：
+   * 打开着的标签、脏标记、编辑集合、冲突原因、已展开的目录与已缓存的分层数据。
+   */
+  function rekeyPath(oldPath, newPath, isDir) {
+    const mapPath = (value) => {
+      const text = String(value || '')
+      if (text === oldPath) return newPath
+      if (isDir && text.startsWith(oldPath + '/')) return newPath + text.slice(oldPath.length)
+      return text
+    }
+    for (const tab of state.tabs) {
+      const next = mapPath(tab.path)
+      if (next === tab.path) continue
+      tab.path = next
+      tab.name = next.split('/').pop() || next
+      tab.absPath = absOf(next)
+      tab.ext = extOf(next)
+    }
+    for (const set of [state.dirty, state.editing, state.mdSource]) {
+      const values = [...set].map(mapPath)
+      set.clear()
+      for (const value of values) set.add(value)
+    }
+    const conflicts = [...state.conflict.entries()].map(([key, value]) => [mapPath(key), value])
+    state.conflict.clear()
+    for (const [key, value] of conflicts) state.conflict.set(key, value)
+    if (!isDir) return
+    // 目录改名后，旧键下面缓存的子项里还写死着老路径，不能原样搬到新键：
+    // 直接丢掉这几层缓存，让改名后的 refreshLayer 按新路径重新拉一遍。
+    for (const key of [...state.nodes.keys()]) {
+      if (key === oldPath || key.startsWith(oldPath + '/')) state.nodes.delete(key)
+    }
+    const expanded = [...state.expanded].map(mapPath)
+    state.expanded.clear()
+    for (const value of expanded) state.expanded.add(value)
+  }
+
+  /** 行内改名：名字那一格换成输入框，Enter 提交、Esc 或点别处放弃。 */
+  function startRename(row, entry) {
+    if (row.querySelector('.name-edit')) return
+    closeMenu()
+    const label = row.querySelector('.label')
+    if (!label) return
+    const input = document.createElement('input')
+    input.className = 'name-edit'
+    input.type = 'text'
+    input.spellcheck = false
+    input.value = String(entry.name || '')
+    label.replaceWith(input)
+    input.focus()
+    // 默认只选主文件名，扩展名留着，改名时不用重新打一遍。
+    const dot = input.value.lastIndexOf('.')
+    input.setSelectionRange(0, dot > 0 ? dot : input.value.length)
+    let done = false
+    let restored = false
+    const restore = () => {
+      // done 表示「已经决定不再提交」，restored 单独记，避免失败分支被 done 短路后留一个输入框挂在树上。
+      if (restored) return
+      restored = true
+      done = true
+      const span = document.createElement('span')
+      span.className = 'label'
+      span.textContent = String(entry.name || '')
+      if (input.parentNode) input.replaceWith(span)
+    }
+    const submit = async () => {
+      if (done) return
+      const next = input.value.trim()
+      if (!next || next === String(entry.name || '')) {
+        restore()
+        return
+      }
+      done = true
+      const res = await window.eabFiles.rename(projectId, entry.path, next)
+      if (!res || res.ok === false) {
+        restore()
+        toast(res?.error || '改名失败')
+        return
+      }
+      const dir = parentOf(String(entry.path || ''))
+      const renamed = String(res.to || joinPath(dir, next))
+      rekeyPath(String(entry.path || ''), renamed, entry.type === 'dir')
+      if (entry.type === 'dir' && state.dir === String(entry.path || '')) {
+        state.dir = renamed
+        updateTreeLabel()
+      } else if (state.dir === String(entry.path || '')) {
+        state.dir = dir
+        updateTreeLabel()
+      }
+      if (entry.type === 'dir' && state.expanded.has(renamed)) {
+        // 改名后的那一层缓存被清掉了：重拉一次，子项才对得上新路径。
+        try { await ensureDir(renamed) } catch { /* 拉不到就让这一层空着，下次展开再试 */ }
+      }
+      await refreshLayer(dir)
+      renderTabs()
+      renderPreview()
+      setStatus(`已改名为 ${renamed.split('/').pop()}`)
+    }
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        void submit()
+      } else if (event.key === 'Escape') {
+        event.preventDefault()
+        restore()
+      }
+    })
+    input.addEventListener('click', (event) => { event.stopPropagation() })
+    input.addEventListener('blur', () => { if (!done) restore() })
+  }
+
+  /** 在当前层新建：先落一行输入框，回车才真去请求。 */
+  async function startNew(kind) {
+    if (state.writable === false) return
+    closeMenu()
+    // 当前层可能是刚被删掉或改过名的目录：那种情况下退回根，别把新文件建到看不见的地方。
+    const dir = !state.dir || state.expanded.has(state.dir) ? state.dir : ''
+    state.dir = dir
+    updateTreeLabel()
+    if (dir && !state.expanded.has(dir)) {
+      try {
+        await ensureDir(dir)
+      } catch (error) {
+        toast(String(error?.message || '先展开这个文件夹'))
+        return
+      }
+      state.expanded.add(dir)
+      renderTree()
+    }
+    const box = rowsBox()
+    const existing = box.querySelector('.new-row input')
+    if (existing) {
+      existing.focus()
+      return
+    }
+    const depth = dir ? dir.split('/').length : 0
+    const row = document.createElement('div')
+    row.className = `row new-row${kind === 'dir' ? ' dir' : ' file'}`
+    row.style.paddingLeft = `${8 + depth * 13}px`
+    row.innerHTML =
+      '<span class="caret leaf">&#9654;</span>' +
+      `<input class="name-edit" type="text" spellcheck="false" placeholder="${kind === 'dir' ? '文件夹名' : '文件名，例如 说明.md'}" />`
+    if (!dir) {
+      box.prepend(row)
+    } else {
+      const anchor = box.querySelector(`.row[data-path="${CSS.escape(dir)}"]`)
+      if (anchor) anchor.insertAdjacentElement('afterend', row)
+      else box.prepend(row)
+    }
+    const input = row.querySelector('input')
+    input.focus()
+    let done = false
+    const drop = () => {
+      if (done) return
+      done = true
+      row.remove()
+    }
+    const submit = async () => {
+      if (done) return
+      const name = input.value.trim()
+      if (!name) {
+        drop()
+        return
+      }
+      done = true
+      const full = joinPath(dir, name)
+      // 文件走「另存为」那条（mustBeNew，撞名直接拒，不覆盖已有文件）。
+      const res = kind === 'dir'
+        ? await window.eabFiles.mkdir(projectId, full)
+        : await window.eabFiles.saveAs(projectId, full, '', false)
+      if (!res || res.ok === false) {
+        done = false
+        toast(res?.error || '新建失败')
+        input.focus()
+        return
+      }
+      row.remove()
+      await refreshLayer(dir)
+      if (kind !== 'dir') await openFile(String(res.path || full))
+      setStatus(kind === 'dir' ? `已新建文件夹 ${name}` : `已新建文件 ${name}`)
+    }
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        void submit()
+      } else if (event.key === 'Escape') {
+        event.preventDefault()
+        drop()
+      }
+    })
+    input.addEventListener('blur', () => { if (!done) drop() })
+  }
+
+  /** 应用内确认卡：桌面端不弹原生 confirm，样式与关窗确认卡保持一致。 */
+  let askResolve = null
+  function askConfirm(options) {
+    el('ask-title').textContent = String(options?.title || '确定继续？')
+    el('ask-text').textContent = String(options?.text || '')
+    el('ask-ok').textContent = String(options?.okText || '确定')
+    el('ask-mask').hidden = false
+    el('ask-cancel').focus()
+    return new Promise((resolve) => { askResolve = resolve })
+  }
+  function settleAsk(value) {
+    if (!askResolve) return
+    const done = askResolve
+    askResolve = null
+    el('ask-mask').hidden = true
+    done(value)
+  }
+  el('ask-cancel').addEventListener('click', () => settleAsk(false))
+  el('ask-ok').addEventListener('click', () => settleAsk(true))
+  document.addEventListener('keydown', (event) => {
+    if (el('ask-mask').hidden) return
+    if (event.key === 'Escape') { event.preventDefault(); settleAsk(false) }
+    else if (event.key === 'Enter') { event.preventDefault(); settleAsk(true) }
+  })
+
+  async function removeEntry(entry) {
+    const name = String(entry.name || entry.path || '')
+    const ok = await askConfirm({
+      title: '删除这个文件？',
+      text: `「${name}」会从这个项目里删掉，删除后可以在任务面板里撤回一次。`,
+      okText: '删除',
+    })
+    if (!ok) return
+    const res = await window.eabFiles.remove(projectId, String(entry.path || ''))
+    if (!res || res.ok === false) {
+      toast(res?.error || '删除失败')
+      return
+    }
+    const index = state.tabs.findIndex((tab) => tab.path === entry.path)
+    if (index >= 0) {
+      state.tabs.splice(index, 1)
+      state.dirty.delete(entry.path)
+      state.editing.delete(entry.path)
+      state.conflict.delete(entry.path)
+      state.mdSource.delete(entry.path)
+      if (state.active >= index) state.active = Math.max(0, state.active - 1)
+      if (!state.tabs.length) state.active = -1
+      renderTabs()
+      renderPreview()
+    }
+    await refreshLayer(parentOf(String(entry.path || '')))
+    setStatus(`已删除 ${name}`)
   }
 
   // ---------- 标签 ----------
@@ -852,6 +1290,11 @@
       const editor = document.getElementById('editor')
       if (editor) editor.value = tab.draft !== undefined ? tab.draft : tab.text
       setStatus(`${tab.path} · 编辑中${state.dirty.has(tab.path) ? ' · 未保存' : ''} · ${tab.lines || 0} 行 · ${sizeOf(tab.size)}`)
+      return
+    }
+    if (!String(tab.text || '').trim()) {
+      box.innerHTML = head + '<div class="empty"><div>这个文件还是空的，点上面的「编辑」写点内容。</div></div>'
+      setStatus(`${tab.path} · 空文件`)
       return
     }
     const isMd = MD_EXT.has(extOf(tab.path)) || tab.ext === 'md'
@@ -1697,10 +2140,26 @@
 
   // ---------- 事件 ----------
   el('tree').addEventListener('click', (event) => {
+    const more = event.target.closest('.more')
+    if (more) {
+      event.stopPropagation()
+      const owner = more.closest('.row')
+      if (owner) {
+        openRowMenu(owner, {
+          path: owner.dataset.path || '',
+          name: owner.dataset.name || '',
+          type: owner.dataset.kind === 'dir' ? 'dir' : 'file',
+        })
+      }
+      return
+    }
+    if (event.target.closest('.new-row')) return
     const row = event.target.closest('.row')
     if (!row) return
     const relPath = row.dataset.path || ''
     const kind = row.dataset.kind
+    state.dir = kind === 'dir' ? relPath : parentOf(relPath)
+    updateTreeLabel()
     if (kind === 'dir') void toggleDir(relPath)
     else void openFile(relPath)
   })
@@ -1796,17 +2255,23 @@
   })
 
   el('act-refresh').addEventListener('click', () => { void boot(true) })
+  el('btn-new-file').addEventListener('click', () => { void startNew('file') })
+  el('btn-new-dir').addEventListener('click', () => { void startNew('dir') })
+  // 树头的刷新只刷当前层，展开着的其它目录保持原样。
+  el('btn-refresh').addEventListener('click', () => { void refreshLayer(state.dir) })
 
   async function boot(isRefresh) {
-    el('tree').innerHTML = '<div class="tree-hint">加载中…</div>'
+    el('tree-rows').innerHTML = '<div class="tree-hint">加载中…</div>'
     const res = await window.eabFiles.bootstrap(projectId)
     if (!res || res.ok === false) {
-      el('tree').innerHTML = `<div class="tree-empty">${esc(res?.error || '读不到项目目录')}</div>`
+      el('tree-rows').innerHTML = `<div class="tree-empty">${esc(res?.error || '读不到项目目录')}</div>`
       setStatus('打不开这个项目')
       return
     }
     state.project = res.project || {}
     state.rootPath = state.project.rootPath || ''
+    // 只读项目不给新建 / 改名 / 删除的入口。
+    state.writable = String(state.project.mode || 'read_write') !== 'read_only'
     el('proj-name').textContent = state.project.name || 'EAB 文件'
     el('proj-root').textContent = state.rootPath
     // 嵌进主窗口时标签标题就是项目名，让标签栏能认出这是哪个项目的工作区。
@@ -1820,6 +2285,8 @@
         try { await ensureDir(dir) } catch { /* 单个目录失败不影响整棵树 */ }
       }
     }
+    if (state.dir && !state.expanded.has(state.dir)) state.dir = ''
+    updateTreeLabel()
     renderTree()
     renderPreview()
     // 「打开方式 → EAB」带进来的文件：冷启动从 bootstrap 拿，热启动从 IPC 推。

@@ -29,6 +29,20 @@ contextBridge.exposeInMainWorld('eabFiles', {
     text: String(text ?? ''),
     overwrite: overwrite === true,
   }),
+  // 目录树上的三种写操作：新建文件夹 / 重命名 / 删单文件（都经服务端项目根校验）。
+  mkdir: (projectId, relPath) => call('eab:file-browser-mkdir', {
+    projectId: String(projectId || ''),
+    path: String(relPath || ''),
+  }),
+  rename: (projectId, relPath, name) => call('eab:file-browser-rename', {
+    projectId: String(projectId || ''),
+    path: String(relPath || ''),
+    name: String(name || ''),
+  }),
+  remove: (projectId, relPath) => call('eab:file-browser-delete', {
+    projectId: String(projectId || ''),
+    path: String(relPath || ''),
+  }),
   // 右侧 AI 栏：建会话 / 发消息 / 拉最新一页。
   chat: (action, payload) => call('eab:file-browser-chat', {
     action: String(action || ''),

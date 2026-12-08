@@ -7589,6 +7589,63 @@ ipcMain.handle('eab:file-browser-save-as', async (event, payload) => {
   }
 })
 
+/** 新建目录：服务端在项目根内建；同名目录已存在时返回 existed，不算失败。 */
+ipcMain.handle('eab:file-browser-mkdir', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  const dirPath = String(payload?.path || '').trim().replace(/\\/g, '/')
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  if (!dirPath) return { ok: false, error: '缺少目录路径' }
+  try {
+    const created = await fileBrowserApi(`/api/local-projects/${projectId}/mkdir`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: dirPath }),
+    })
+    return { ok: true, ...created }
+  } catch (error) {
+    return { ok: false, code: String(error?.code || ''), error: String(error?.message || '新建文件夹失败') }
+  }
+})
+
+/** 重命名：只换最后一段名字，默认不覆盖同名条目。 */
+ipcMain.handle('eab:file-browser-rename', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  const relPath = String(payload?.path || '').trim().replace(/\\/g, '/')
+  const name = String(payload?.name || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  if (!relPath || !name) return { ok: false, error: '缺少路径或新名字' }
+  try {
+    const renamed = await fileBrowserApi(`/api/local-projects/${projectId}/rename`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: relPath, name }),
+    })
+    return { ok: true, ...renamed }
+  } catch (error) {
+    return { ok: false, code: String(error?.code || ''), error: String(error?.message || '重命名失败') }
+  }
+})
+
+/** 删除单个文件；目录不允许在这里删（服务端会拒），避免一次误删整棵树。 */
+ipcMain.handle('eab:file-browser-delete', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  const relPath = String(payload?.path || '').trim().replace(/\\/g, '/')
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  if (!relPath) return { ok: false, error: '缺少文件路径' }
+  try {
+    const removed = await fileBrowserApi(
+      `/api/local-projects/${projectId}/file?path=${encodeURIComponent(relPath)}`,
+      { method: 'DELETE' },
+    )
+    return { ok: true, ...removed }
+  } catch (error) {
+    return { ok: false, code: String(error?.code || ''), error: String(error?.message || '删除失败') }
+  }
+})
+
 /**
  * 文件浏览器右侧的 AI 栏：一个项目一条会话（页面用 localStorage 记住），
  * 只做「建会话 / 发消息 / 拉最新一页」三件事，会话本身还是走主工作台那一套。
