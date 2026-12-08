@@ -225,7 +225,7 @@ import {
   splitDocxTableMergedCells,
 } from '../office-content.js'
 import { checkOfficeDocument, isOfficeCheckExt } from '../office-check.js'
-import { describeOfficeTemplates, renderOfficeTemplate } from '../office-template.js'
+import { describeOfficeTemplates, officeTemplatesDir, renderOfficeTemplate } from '../office-template.js'
 
 export interface ToolDef {
   id: string
@@ -2733,7 +2733,7 @@ const TOOL_SEARCH_ALIASES: Record<string, string> = {
   'workspace.read': '读文件 查看文件 打开文件 内容 read file',
   'office.read_outline': '读取文档结构 文档大纲 段落 表格 单元格 工作表 幻灯片 docx xlsx Excel pptx PowerPoint Office 文档结构 read outline document structure paragraph table sheet slide',
   'office.check': '文档体检 回读检查 质量检查 结构检查 生成后检查 打开是坏的 空白 页码 目录 越界 公式报错 重名工作表 check validate lint quality verify docx xlsx pptx',
-  'office.create': '新建文档 新建word 新建Excel 生成docx 生成xlsx 写周报 写会议纪要 写汇报 套模板 用模板 模板库 公文模板 台账模板 任务清单 从零生成 create new docx xlsx template weekly minutes report ledger checklist',
+  'office.create': '新建文档 新建word 新建Excel 生成docx 生成xlsx 写周报 写会议纪要 写汇报 套模板 用模板 模板库 自定义模板 模板目录 公文模板 台账模板 任务清单 从零生成 create new docx xlsx template weekly minutes report ledger checklist',
   'office.read_range': '读取文档范围 读全文 读段落全文 读表格 读单元格 读整行 读整列 文本区间 格式摘要 range read full text paragraph table cell row column runs font format docx',
   'office.find': '文档查找 在文档中找 定位文本 查找段落 查找单元格 查找幻灯片 xlsx pptx Excel PowerPoint find document search cell slide',
   'office.revisions': '读取修订 查看修订 修订记录 插入删除 作者 接受修订 拒绝修订 开启修订 关闭修订 track changes revision accept reject w:ins w:del docx',
@@ -6153,7 +6153,7 @@ export async function executeTool(
         rendered = renderOfficeTemplate(templateId, variables)
         if (!rendered) {
           throw new EabError(EC.VALIDATION, `没有这个模板：${templateId}`, {
-            hint: `可用模板：${describeOfficeTemplates()}；中文名也能认，比如「周报」「会议纪要」「隐患台账」。`,
+            hint: `可用模板：${describeOfficeTemplates()}；中文名也能认，比如「周报」「会议纪要」「隐患台账」。也可以自己写一份带头部（--- / id / name / kind / keywords ---）的 Markdown 放进模板目录：${officeTemplatesDir()}，改完即刻生效、不用重启。`,
           })
         }
         const wanted = ext === '.docx' ? 'docx' : 'xlsx'

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { mkdirSync, mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { describe, expect, it, afterEach, beforeEach } from 'vitest'
+import { mkdirSync, mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { migrate, openDatabase } from '@eab/storage'
@@ -9,7 +9,7 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import type { ActiveSpace } from '../src/space.js'
 import { executeTool } from '../src/routes/tools.js'
-import { describeOfficeTemplates, findOfficeTemplate, listOfficeTemplates, renderOfficeTemplate } from '../src/office-template.js'
+import { describeOfficeTemplates, findOfficeTemplate, listOfficeTemplates, officeTemplatesDir, renderOfficeTemplate } from '../src/office-template.js'
 import { checkOfficeDocument } from '../src/office-check.js'
 import { readDocxOutline } from '../src/office-content.js'
 
@@ -66,6 +66,22 @@ function readZipPart(file: string, part: string): string {
 }
 
 describe('office 模板库目录', () => {
+  // 开发机上 EAB_HOME 往往指到 .eab-dev，目录里可能真有用户的模板文件；
+  // 这一组只验内置五个，必须先指到一个空目录，否则断言会随机器环境飘。
+  const originalDir = process.env.EAB_TEMPLATE_DIR
+  let emptyDir = ''
+
+  beforeEach(() => {
+    emptyDir = mkdtempSync(join(tmpdir(), 'eab-empty-templates-'))
+    process.env.EAB_TEMPLATE_DIR = emptyDir
+  })
+
+  afterEach(() => {
+    if (originalDir === undefined) delete process.env.EAB_TEMPLATE_DIR
+    else process.env.EAB_TEMPLATE_DIR = originalDir
+    if (emptyDir) rmSync(emptyDir, { recursive: true, force: true })
+  })
+
   it('五个模板都能按 id 与中文名找到', () => {
     const ids = listOfficeTemplates().map((item) => item.id)
     expect(ids).toEqual(['weekly', 'minutes', 'report', 'ledger', 'checklist'])
@@ -236,6 +252,161 @@ describe('office.create 走模板', () => {
       expect(texts.some((text) => text.includes('三、下周计划1'))).toBe(false)
       expect(texts).toContain('一、本周完成')
     } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('用户自定义模板目录', () => {
+  const originalDir = process.env.EAB_TEMPLATE_DIR
+
+  afterEach(() => {
+    if (originalDir === undefined) delete process.env.EAB_TEMPLATE_DIR
+    else process.env.EAB_TEMPLATE_DIR = originalDir
+  })
+
+  function useTemplates(files: Record<string, string>): string {
+    const dir = mkdtempSync(join(tmpdir(), 'eab-custom-template-'))
+    for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content, 'utf8')
+    process.env.EAB_TEMPLATE_DIR = dir
+    return dir
+  }
+
+  const MONTHLY = `---
+id: monthly
+name: 月报
+kind: docx
+keywords: 月报, 月度总结
+toc: true
+---
+# {{title}}
+
+{{period}} · {{author}}
+
+## 一、本月完成
+
+1. 
+`
+
+  const SHIFT = `---
+id: shift
+name: 排班表
+kind: xlsx
+sheet: 排班
+---
+| 日期 | 白班 | 夜班 |
+| --- | --- | --- |
+| {{date}} |  |  |
+`
+
+  it('目录位置按 EAB_TEMPLATE_DIR 走', () => {
+    const dir = useTemplates({})
+    try {
+      expect(officeTemplatesDir()).toBe(dir)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('自定义 docx 模板能被名字与关键词找到，变量填满', () => {
+    const dir = useTemplates({ 'monthly.md': MONTHLY })
+    try {
+      expect(listOfficeTemplates().map((item) => item.id)).toContain('monthly')
+      expect(findOfficeTemplate('月报')?.id).toBe('monthly')
+      expect(findOfficeTemplate('帮我写个月度总结')?.id).toBe('monthly')
+      expect(describeOfficeTemplates()).toContain('月报(monthly, docx, 自定义)')
+      const output = renderOfficeTemplate('monthly', { title: '十一月月报', author: '何工' })
+      expect(output?.kind).toBe('docx')
+      if (output?.kind !== 'docx') throw new Error('不是 docx 模板')
+      expect(output.markdown).toContain('# 十一月月报')
+      expect(output.markdown).toContain('何工')
+      expect(output.markdown).not.toContain('{{')
+      expect(output.toc).toBe(true)
+      expect(output.pageNumbers).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('自定义 xlsx 模板按 Markdown 表格出工作表', () => {
+    const dir = useTemplates({ 'shift.md': SHIFT })
+    try {
+      const output = renderOfficeTemplate('排班表', { date: '2026-12-08' })
+      expect(output?.kind).toBe('xlsx')
+      if (output?.kind !== 'xlsx') throw new Error('不是 xlsx 模板')
+      expect(output.sheets[0]?.name).toBe('排班')
+      expect(output.sheets[0]?.rows[0]).toEqual(['日期', '白班', '夜班'])
+      expect(output.sheets[0]?.rows[1]?.[0]).toBe('2026-12-08')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('坏模板不加载：xlsx 没表格、同内置 id、空正文', () => {
+    const dir = useTemplates({
+      'no-table.md': '---\nid: 坏表\nkind: xlsx\n---\n只有一句话\n',
+      'weekly.md': '---\nid: weekly\n---\n# 冒名顶替\n',
+      'empty.md': '---\nid: 空模板\n---\n\n',
+      'good.md': MONTHLY,
+    })
+    try {
+      const ids = listOfficeTemplates().map((item) => item.id)
+      expect(ids).toContain('monthly')
+      expect(ids).not.toContain('坏表')
+      expect(ids).not.toContain('空模板')
+      expect(ids.filter((id) => id === 'weekly')).toHaveLength(1)
+      // 内置周报不被同名自定义模板替换
+      const weekly = renderOfficeTemplate('weekly', { title: '周报' })
+      expect(weekly?.kind).toBe('docx')
+      expect(weekly?.kind === 'docx' ? weekly.markdown : '').toContain('一、本周完成')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('office.create 用自定义模板落地 docx，check 判 ok', async () => {
+    const dir = useTemplates({ 'monthly.md': MONTHLY })
+    const site = setup()
+    try {
+      const result = (await executeTool(
+        site.deps,
+        site.actor as unknown as ActorArg,
+        'office.create',
+        { path: '文档/月报.docx', template: 'monthly', variables: { title: '十一月月报', author: '何工' } },
+        site.space as unknown as SpaceArg,
+      )) as Record<string, unknown>
+      expect(result.ok).not.toBe(false)
+      expect(result.template).toBe('monthly')
+      const file = join(site.root, '文档', '月报.docx')
+      expect(existsSync(file)).toBe(true)
+      expect(readZipPart(file, 'word/document.xml')).toContain('TOC')
+      const report = checkOfficeDocument(readFileSync(file), 'docx')
+      expect(report.verdict).toBe('ok')
+      expect(report.facts.hasPageField).toBe(true)
+    } finally {
+      rmSync(site.dir, { recursive: true, force: true })
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('office.create 用自定义 xlsx 模板落地排班表', async () => {
+    const dir = useTemplates({ 'shift.md': SHIFT })
+    const site = setup()
+    try {
+      const result = (await executeTool(
+        site.deps,
+        site.actor as unknown as ActorArg,
+        'office.create',
+        { path: '文档/排班.xlsx', template: 'shift', variables: { date: '2026-12-08' } },
+        site.space as unknown as SpaceArg,
+      )) as Record<string, unknown>
+      expect(result.sheets).toEqual(['排班'])
+      const file = join(site.root, '文档', '排班.xlsx')
+      expect(existsSync(file)).toBe(true)
+      const report = checkOfficeDocument(readFileSync(file), 'xlsx')
+      expect(report.verdict).not.toBe('fail')
+    } finally {
+      rmSync(site.dir, { recursive: true, force: true })
       rmSync(dir, { recursive: true, force: true })
     }
   })

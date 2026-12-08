@@ -140,7 +140,7 @@ M3 任务工作区与快照、M4 四视图结果区、M6 审批三档 + `EAB.md`
 
 ### P2
 
-M5 独立文件浏览器（已完成，含出包与安装版复验）、`fs.archive/unpack`（已完成 §5.6）、回读质检 G10（已完成，`office.check`，见 §5.9）、内置模板库（已完成，`office.create template`，见 §5.10）；**P2 只剩「资料库检索联动」未开工**。
+M5 独立文件浏览器（已完成，含出包与安装版复验）、`fs.archive/unpack`（已完成 §5.6）、回读质检 G10（已完成，`office.check`，见 §5.9）、内置模板库（已完成，`office.create template`，见 §5.10）、用户自定义模板目录（已完成，见 §5.12）；**P2 只剩「资料库检索联动」未开工**。
 
 ## 4. 风险与取舍
 
@@ -343,7 +343,7 @@ Codex 靠 `AGENTS.md` 让规矩跟着仓库走，WorkBuddy 靠文件体检避免
 | bug 修复 | 已完成 | `office-content.ts` `matchingClose` 把 `<w:p/>`（表格后空段落）当容器，导致「表格后多段」被并成一段（真机预览发现「三、下周计划1.2.」）；新增 `isSelfClosingAt` 后恢复正确分段 |
 | 测试 | 已完成 | `packages/server/test/office-template.test.ts` 10 例；office 13 个测试集 121 例全绿；`tsc --noEmit` 干净 |
 
-边界：模板只解决「骨架 + 页码 + 目录」，内容仍要填；pptx 模板还没做（缺母版与版式）；模板不可由用户自定义（没有模板目录扫描）；`toc` 的目录条目要 Word/WPS 更新域后才出现，缓存行只写一句提示，不做假条目。
+边界：模板只解决「骨架 + 页码 + 目录」，内容仍要填；pptx 模板还没做（缺母版与版式）；自定义模板已支持（目录扫描，见 §5.12）；`toc` 的目录条目要 Word/WPS 更新域后才出现，缓存行只写一句提示，不做假条目。
 
 ### 5.11 文件工作区：从独立窗口到工作台标签，再到网页端可编辑（2026-12-08）
 
@@ -372,3 +372,22 @@ Codex 靠 `AGENTS.md` 让规矩跟着仓库走，WorkBuddy 靠文件体检避免
 补记二（同日）：整目录移动补齐，双端同一条交互——「⋯」→「移动到…」进拾取态，点文件夹或树头落盘，Esc 取消。真机验证在项目 `cs` 上跑通：文件移到子目录（磁盘 `_移动测试/目标/a.md`、状态栏「已移动 a.md 到 _移动测试/目标」）、文件夹带子项换层、移到项目根、Esc 回退；网页端同样的路径，且打开着的文件标题跟着新相对路径走。安装版（2026.12.08 包）里的 `local-files.mjs` 还是移动之前的版本，所以桥会回「不支持的文件操作：move」——**这批改动要等下一次出包才进安装版**。
 
 补记三（同日）：压缩/解压不再调外部 `tar.exe`（英文系统代码页 1252 会把中文名打成 `?`，CI 的 windows runner 就死在这），改走纯 Node 的 `archive-codec.mjs`（zip 自拼 header/中央目录/EOCD，tar 走 ustar 头并解析 pax 扩展头）；离线时不再只提示，改为按「项目 + 目录路径」展示最后一次成功列目录的条目快照（只读、不存内容），口径见 §5.131；文件视图离屏驻留定为「最多 2 份，回收前先问页面有没有未保存改动」；模型侧补 `project.move`（可撤回、跨盘不给 undo）。同一轮还补了只读项目的写入口收口与网页端 6 处原生 `confirm` 的应用内确认卡。
+
+### 5.12 用户自定义模板目录（2026-12-08）
+
+模板库原来是写死在 `office-template.ts` 里的五个常量，用户想加一份「公司自己的周报」只能改代码。这一轮把模板变成**目录里的 Markdown 文件**：丢进目录即可用，改文件即刻生效（按 `文件名 + mtime` 缓存，不重启服务端）。
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| 目录位置 | 已完成 | `officeTemplatesDir()`：`EAB_TEMPLATE_DIR` 显式指定 → `EAB_HOME/templates` → 源码部署 `.eab-dev/templates`；桌面端装完就是用户数据目录下的 `templates` |
+| 文件格式 | 已完成 | 头部 `---` 之间只认 `key: value`（`id` / `name` / `kind` / `keywords` / `toc` / `sheet` / `variables` / `summary`），不引 yaml 库；正文就是原来那一套 Markdown（xlsx 必须是 Markdown 表格） |
+| docx | 已完成 | 变量填 `{{key}}`，`toc: true` 插目录域；页脚页码一律带，成品直接能过 `office.check` |
+| xlsx | 已完成 | `sheet` 指定工作表名（默认用 `name`），正文按 `tablesFromMarkdown` 转二维表；没有表格的模板整份不加载，宁可不出现也不出空表 |
+| 识别 | 已完成 | `listOfficeTemplates` / `findOfficeTemplate` / `renderOfficeTemplate` / `describeOfficeTemplates` 全部合并自定义模板，工具描述里带「自定义」标记；名字、关键词、「帮我写个月度总结」这类模糊说法都能命中 |
+| 冲突与容错 | 已完成 | 与内置同 id 的自定义模板忽略（防止把「周报」入口改坏）；自定义之间同 id 先到先得；空正文、缺文件、读失败一律跳过，不抛错 |
+| 报错引导 | 已完成 | `office.create` 报「没有这个模板」时，提示里直接给模板目录路径与头部写法 |
+| 测试 | 已完成 | `packages/server/test/office-template.test.ts` 加 6 例（目录解析、docx 变量、xlsx 表格、坏模板跳过、自定义模板真落盘 docx 并 `check` 判 ok），该文件 16 例全绿；`pnpm typecheck` 干净 |
+
+真机实证（`.eab-dev/templates/月报模板.md` → `office.create template=月报`）：生成 `月报.docx` 3,406 字节，正文依次为「十一月月报 / 统计周期：2026年12月8日 · 何工 / 一、本月完成 / …」，`word/footer1.xml` 存在（页码域），工具清单显示「月报(monthly, docx, 自定义)」。
+
+边界：模板目录只扫 `.md`（不认 `.docx` 母版，pptx 还没有）；没有模板管理界面，改模板就是改文件；自定义模板不参与「与扩展名不匹配」以外的校验（比如表格列数不做业务约束）。
