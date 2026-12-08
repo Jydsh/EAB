@@ -125,6 +125,7 @@ import {
 } from '../batch-results.js'
 import type { EmbedFn } from '../kb-vector.js'
 import { retrieveKbCore, type KbFreshness, type KbHitLayout, type KbRetrievalImage } from '../kb-retrieval.js'
+import { retrieveSpaceDocs, shouldRetrieveSpace, spaceDocsBlock, type SpaceDocHit } from '../space-retrieval.js'
 import { getDocAsset } from '../kb-assets.js'
 import { memoryContextForPrompt, memoryHitsForMeta, memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldAutoRecallChatMemory, shouldRecallPastConversations, type ChatMemoryHit } from '../chat-memory.js'
 import {
@@ -656,6 +657,8 @@ export interface KbCitationMeta {
   docUpdatedAt: number | null
   docVersion: number | null
   images: readonly KbRetrievalImage[]
+  /** 云空间（资料库）命中：带文件 id 与行号，前端据此一键打开右侧预览。知识库引用没有这个字段。 */
+  space?: { fileId: string | null; path: string; line: number | null }
 }
 
 /**
@@ -726,10 +729,30 @@ function citationFromChunkHit(hit: ChunkHit, index: number): KbCitationMeta {
 }
 
 /** 合并自动检索与 kb_search 工具命中的引用，按切片去重，最终编号从 1 连续排列。 */
-function answerCitations(hits: readonly ChunkHit[], traces: readonly AgentToolTrace[]): KbCitationMeta[] {
+function answerCitations(
+  hits: readonly ChunkHit[],
+  traces: readonly AgentToolTrace[],
+  spaceHits: readonly SpaceDocHit[] = [],
+): KbCitationMeta[] {
   const candidates: KbCitationMeta[] = [
     ...hits.map(citationFromChunkHit),
     ...traces.flatMap((trace) => trace.kbCitations ?? []),
+    ...spaceHits.map((hit, offset) => ({
+      index: offset + 1,
+      collection: '资料库',
+      title: hit.path,
+      excerpt: hit.snippet,
+      docId: hit.fileId,
+      chunkId: null,
+      score: hit.score,
+      source: 'local',
+      layout: null,
+      freshness: null,
+      docUpdatedAt: hit.updatedAt,
+      docVersion: null,
+      images: [] as readonly KbRetrievalImage[],
+      space: { fileId: hit.fileId, path: hit.path, line: hit.line },
+    })),
   ]
   const seen = new Set<string>()
   const merged: KbCitationMeta[] = []
@@ -1413,6 +1436,8 @@ function compileSystemPrompt(opts: {
   /** 本轮知识库检索状态：retrieved=有命中；miss=检索了但为空；skipped=按问题类型跳过；off=不关心。 */
   kbMode?: KnowledgePromptMode
   hits: readonly ChunkHit[]
+  /** 本轮自动从云空间检索到的文件片段；只放片段与路径，不整篇灌进上下文。 */
+  spaceHits?: readonly SpaceDocHit[]
   hasAttachments: boolean
   /** 是否至少有一个附件已落为文本批次；此时消息里只有前 12k，全文要靠 batch_analyze */
   hasBatchAttachments?: boolean
@@ -1484,7 +1509,7 @@ function compileSystemPrompt(opts: {
   /** 当前对话渠道；决定图表能力清单与钉钉原生渲染约束，默认网页。 */
   channel?: ChartChannel
 }): CompiledPrompt {
-  const { actor, chatTools, memories, memoryProfile = '', memoryHits = [], memoryCrossSession = false, sessionSummary = '', conversationReferences = [], userQuestion, kbMode, hits, hasAttachments, hasBatchAttachments = false, pluginPrompts = [], skillPrompts = [], spaceLabel, spaceKind, projectInstructions = '', projectCloudRefs = [], projectDeviceLinked = false, cloudProjectPath = '', projectMode = 'chat', workTaskContext = '', desktopBrowserTabs = null, localTools = [], localCapabilities = [], intentHint = '', activeFile, teamRoster = '', agentCapabilities = '', remoteAgents = '', availableModels = [], currentModelId = null, channel = 'web' } = opts
+  const { actor, chatTools, memories, memoryProfile = '', memoryHits = [], memoryCrossSession = false, sessionSummary = '', conversationReferences = [], userQuestion, kbMode, hits, spaceHits = [], hasAttachments, hasBatchAttachments = false, pluginPrompts = [], skillPrompts = [], spaceLabel, spaceKind, projectInstructions = '', projectCloudRefs = [], projectDeviceLinked = false, cloudProjectPath = '', projectMode = 'chat', workTaskContext = '', desktopBrowserTabs = null, localTools = [], localCapabilities = [], intentHint = '', activeFile, teamRoster = '', agentCapabilities = '', remoteAgents = '', availableModels = [], currentModelId = null, channel = 'web' } = opts
   // 这一轮是不是在要实时数据/需要核实的结论。命中时记忆与摘要都要降级为“只作线索”。
   // 除了问句里出现数据名词，还要看工具目录：像「东环线上有哪些人」不带“排班”二字，
   // 但工具表里就有贴题的排班接口——只要有接口能查，就必须按取数轮处理。
@@ -1677,6 +1702,9 @@ function compileSystemPrompt(opts: {
             : '',
         ].filter(Boolean).join('\n')),
       ].join('\n\n')
+    : ''
+  const spaceDocsText = spaceHits.length > 0
+    ? spaceDocsBlock({ hits: spaceHits, tokens: [], filesScanned: 0, truncated: false })
     : ''
   const promptBlocks: (string | false)[] = [
     `你是「${actor.person.companyName}」的企业智能助手 EAB（Enterprise Agent Base），当前用户是 ${actor.person.name}（${actor.person.deptName}）。`,
@@ -1938,6 +1966,7 @@ function compileSystemPrompt(opts: {
       historyMemoryBlock,
       conversationReferenceBlock,
       knowledgeBlock,
+      spaceDocsText,
     ]),
     promptSection('output', [checklistBlock]),
   ]
@@ -15137,6 +15166,11 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       ? []
       : preHits ?? await retrieveKb(deps.db, deps.config.dbPath, actor, text)
     const kbMode: KnowledgePromptMode = hits.length > 0 ? 'retrieved' : kbAuto ? 'miss' : 'skipped'
+    /* 资料库（云空间）自动检索：与知识库并行，只在问题确实在找资料时才跑。
+     * 命中片段进提示词，出处进引用面板；找不到就什么都不加，不给模型制造“好像有资料”的错觉。 */
+    const spaceHits = shouldRetrieveSpace(text)
+      ? retrieveSpaceDocs(deps, actor, text).hits
+      : []
     const memoryCandidates = deps.db
       .prepare(
         `SELECT id, content, memory_type, scope_type, extraction_source, importance, created_at FROM memories
@@ -15313,6 +15347,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       userQuestion: text,
       kbMode,
       hits,
+      spaceHits,
       hasAttachments: attachments.length > 0,
       hasBatchAttachments,
       pluginPrompts,
@@ -15978,7 +16013,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       autoSelected,
       fallbackFromModelId: agent?.fallbackFromModelId ?? null,
       attachments: attachmentMeta(attachments),
-      citations: answerCitations(hits, agent?.toolCalls ?? []),
+      citations: answerCitations(hits, agent?.toolCalls ?? [], spaceHits),
       tokens: agent ? { prompt: agent.promptTokens, completion: agent.completionTokens } : null,
       runtimePolicy: runtimePolicyForMeta(agent?.runtimePolicy),
       reasoning: capReasoningForStorage(mergedReasoning),

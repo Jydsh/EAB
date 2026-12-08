@@ -35395,11 +35395,19 @@ function kbSourcePanelHtml(input) {
     const freshness = answerSourceFreshness(citation)
     const layout = answerSourceLayoutText(citation.layout)
     const updated = answerSourceUpdatedAt(citation.docUpdatedAt)
-    const meta = [String(citation.collection || '').trim(), layout, updated, freshness?.message]
-      .filter(Boolean)
-      .join(' · ')
+    /* 云空间命中带 space.fileId：整条渲染成可点的按钮，点了在右栏直接打开那份文件。 */
+    const space = citation.space && typeof citation.space === 'object' ? citation.space : null
+    const spaceFileId = space && space.fileId ? String(space.fileId) : ''
+    const spaceLine = space && Number(space.line) > 0 ? Number(space.line) : 0
+    const meta = [
+      spaceFileId ? '云空间' : String(citation.collection || '').trim(),
+      layout,
+      updated,
+      spaceFileId && spaceLine ? `第 ${spaceLine} 行` : '',
+      freshness?.message,
+    ].filter(Boolean).join(' · ')
     const excerpt = String(citation.excerpt || '').trim()
-    return `<div class="kb-source-item">
+    const body = `
       <div class="kb-source-line">
         <span class="kb-source-ref">[${esc(index)}]</span>
         <span class="kb-source-title">${esc(citation.title)}</span>
@@ -35409,8 +35417,11 @@ function kbSourcePanelHtml(input) {
         ${String(citation.source || '') !== 'local' ? '<span class="kb-source-freshness is-unknown">外部</span>' : ''}
       </div>
       ${meta ? `<span class="kb-source-meta">${esc(meta)}</span>` : ''}
-      ${excerpt ? `<span class="kb-source-excerpt">${esc(excerpt)}</span>` : ''}
-    </div>`
+      ${excerpt ? `<span class="kb-source-excerpt">${esc(excerpt)}</span>` : ''}`
+    if (!spaceFileId) return `<div class="kb-source-item">${body}</div>`
+    return `<button class="kb-source-item is-clickable" type="button"
+      data-space-file-id="${esc(spaceFileId)}"${spaceLine ? ` data-space-line="${spaceLine}"` : ''}
+      data-tip="在右侧打开这份文件">${body}<span class="kb-source-open" aria-hidden="true">打开</span></button>`
   }).join('')
   return `<div class="kb-source-panel${collapsed ? ' is-collapsed' : ''}">
     <button class="kb-source-head" type="button" aria-expanded="${collapsed ? 'false' : 'true'}"
@@ -38167,6 +38178,17 @@ function bindToolToggles(node) {
           ? '展开这次工具调用的完整参数与结果'
           : '收起工具详情，只看调用摘要'
       }
+    })
+  }
+  // 来源面板里的云空间命中：点了就在右栏打开那份文件（带行号时定位到该行附近）。
+  for (const item of node.querySelectorAll('.kb-source-item[data-space-file-id]')) {
+    if (item.dataset.bound === 'true') continue
+    item.dataset.bound = 'true'
+    item.addEventListener('click', () => {
+      const fileId = item.dataset.spaceFileId
+      if (!fileId) return
+      const line = Number(item.dataset.spaceLine) || 0
+      void openWorkspaceFile(fileId, { opener: item, line })
     })
   }
   // 侧枝是原生 <details>，不经过按钮。只在用户真实点击 summary 后记录：
