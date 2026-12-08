@@ -149,9 +149,17 @@ export function retrieveSpaceDocs(
   const maxDocs = options.maxDocs ?? 4
   const perToken = options.perToken ?? 6
   const scoreByPath = new Map<string, number>()
+  const tokensByPath = new Map<string, Set<string>>()
+  const nameHitPaths = new Set<string>()
   const bestByPath = new Map<string, { line: number | null; snippet: string; nameHit: boolean }>()
   let filesScanned = 0
   let truncated = false
+
+  const touch = (path: string, token: string) => {
+    const set = tokensByPath.get(path) ?? new Set<string>()
+    set.add(token)
+    tokensByPath.set(path, set)
+  }
 
   for (const token of tokens) {
     let result
@@ -161,6 +169,8 @@ export function retrieveSpaceDocs(
         maxResults: perToken,
         timeLimitMs: 3000,
         maxScanMatches: 60,
+        // 版本快照与内部目录不算「资料」：同名旧版本进来只会把正文重复一遍。
+        skipPath: (relPath) => /^(_versions|\.eab|trash)(\/|\\)/.test(relPath) || /\/_versions\//.test(relPath),
       })
     } catch {
       continue
@@ -170,12 +180,15 @@ export function retrieveSpaceDocs(
     const weight = token.length >= 4 ? 1.5 : 1
     for (const nameHit of result.nameMatches.slice(0, perToken)) {
       scoreByPath.set(nameHit.path, (scoreByPath.get(nameHit.path) ?? 0) + 2 * weight)
+      nameHitPaths.add(nameHit.path)
+      touch(nameHit.path, token)
       if (!bestByPath.has(nameHit.path)) {
         bestByPath.set(nameHit.path, { line: null, snippet: nameHit.name, nameHit: true })
       }
     }
     for (const match of result.matches) {
       scoreByPath.set(match.path, (scoreByPath.get(match.path) ?? 0) + weight)
+      touch(match.path, token)
       const current = bestByPath.get(match.path)
       // 摘要优先挑「正文行」而不是 # 标题/空行：标题几乎不含信息，模型看了等于没看。
       const text = String(match.text ?? '').trim()
@@ -191,6 +204,11 @@ export function retrieveSpaceDocs(
   for (const [path, score] of scoreByPath) {
     const best = bestByPath.get(path)
     if (!best) continue
+    /* 只被一个很短的通用词命中（如「出处」「数字」）的文件不进结果：
+     * 这类命中只能把无关文档塞进上下文，而真正点名的那份资料通常有文件名命中或多个词命中。 */
+    const hitTokens = tokensByPath.get(path) ?? new Set<string>()
+    const strong = nameHitPaths.has(path) || hitTokens.size >= 2 || [...hitTokens].some((token) => token.length >= 4)
+    if (!strong) continue
     const file = rowFileId(deps, actor.subject.companyId, actor.subject.userId, path)
     const picked = expandSnippet(root, path, best.line, best.snippet)
     hits.push({

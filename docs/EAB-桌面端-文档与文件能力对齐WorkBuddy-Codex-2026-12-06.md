@@ -402,13 +402,16 @@ Codex 靠 `AGENTS.md` 让规矩跟着仓库走，WorkBuddy 靠文件体检避免
 | 切词口径 | 已完成 | 中文按「标点 → 停用词」两级切，再削掉首尾虚字（`的/了/写/份/里…`），中文 ≥2 字、英文 ≥3 字、去重后最多 6 个；`云空间里的闸机台账写了什么` → `云空间 / 闸机台账` |
 | 触发条件 | 已完成 | 命中资料类词（资料/文件/文档/表格/台账/合同/报告/纪要/清单/记录/云空间…）且切出词；「帮我写/生成/润色/套模板」这类写任务默认不触发，除非同时点名「有没有 / 在哪 / 上次 / 云空间」 |
 | 片段质量 | 已完成 | 摘要优先取正文行而不是 `#` 标题；命中行是标题时顺延到其后第一条正文行，行号一并订正，保证「路径 + 第 N 行 + 片段」三者对得上 |
+| 噪声过滤 | 已完成（真机复验后补） | ①只被一个很短的通用词（如「出处」「数字」）命中的文件不入选——入选需要文件名命中、或 ≥2 个检索词命中、或单命中词 ≥4 字；②`_versions/`、`.eab/`、`trash/` 以及路径中间的版本目录整段跳过，避免同一份文件的旧版本把正文重复一遍 |
 | 出处解析 | 已完成 | 按 `rel_path` 查 `workspace_files` 取 `fileId` 与 `updated_at`；库里查不到（例如只在磁盘上的文件）则 `fileId` 为空，前端不给「点开」入口，不假装能跳 |
 | 提示词注入 | 已完成 | `compileSystemPrompt` 新增 `spaceHits`，`spaceDocsBlock()` 生成「资料库命中」块：每条 `路径 第 N 行：片段`，要求正文用 `[资料1]` 标注、不够就说「这份资料里没写」、要更多再 `workspace.read` |
 | 引用面板 | 已完成 | `KbCitationMeta` 增加 `space: { fileId, path, line }`；`answerCitations` 合并知识库与资料库命中（切片去重、最多 8 条、编号连续） |
 | 前端可点 | 已完成 | `chat.js` 的 `kbSourcePanelHtml`：带 `space.fileId` 的来源渲染成按钮，meta 显示「云空间 · 第 N 行」，hover 出「打开」；点击调 `openWorkspaceFile(fileId, { line })` 在右栏打开预览。样式沿用来源面板（`#f2f5f3` 悬停底、无 outline） |
 | 边界 | 已完成 | 检索根固定为当前用户自己的云空间（`userScopeDir`），不越权看别人目录；检索失败/超时/无命中一律静默降级，不阻断对话、不编造出处 |
-| 测试 | 已完成 | 新增 `packages/server/test/space-retrieval.test.ts`（7 例：切词与触发、正文命中带 `fileId`/行号/片段、文件名召回排序、无命中不编造、上限 4 份、片段块格式）；与 `chat-system-prompt-space`、`office-template` 合跑 45 例全绿；`pnpm typecheck` 干净 |
+| 测试 | 已完成 | 新增 `packages/server/test/space-retrieval.test.ts`（9 例：切词与触发、正文命中带 `fileId`/行号/片段、文件名召回排序、通用词噪声过滤、版本快照跳过、无命中不编造、上限 4 份、片段块格式）；与 `chat-system-prompt-space`、`office-template` 合跑全绿；`pnpm typecheck` 干净 |
 
-端到端实证（dev 服务 + `as=u_dingtalk_021724185801860353`）：上传 `资料库验证/闸机台账.md` → 提问「云空间里那份闸机台账写了什么？照资料里的数字回答，并告诉我出处」→ 回复引用面板回 `collection:"资料库"`、`docId` 即云文件 id、`excerpt` 为正文行「一号线闸机共 24 台，本周故障 2 台。」，模型随后按路径 `workspace.read` 补全数字并给出出处。
+端到端实证（dev 服务 + `as=u_dingtalk_021724185801860353`）：上传 `资料库验证/闸机台账.md` → 提问「云空间里那份闸机台账写了什么？照资料里的数字回答，并告诉我出处」→ 回复引用面板只回 1 条：`collection:"资料库"`、`title:"资料库验证/闸机台账.md"`、`docId` 即云文件 id、`space.line=3`、`excerpt` 为正文行「一号线闸机共 24 台，本周故障 2 台。」，模型随后按路径 `workspace.read` 补全数字并给出出处。
 
-边界：只搜文本类文件（`searchWorkspaceText` 的 `isTextEditableFile` 口径，docx/xlsx/pdf 不在内，需要时走 `office.*` 读）；每次最多 4 份文件、每词 3 秒预算，大空间只保证「有没有、哪一行」，不保证全量召回；没有「资料库检索」单独开关，判定全在服务端。
+真机截图复验（真实 Chrome 1480×960，页面 `http://127.0.0.1:8787/chat`）：来源面板显示「来源 · 1 条」+ 一条「[1] 资料库验证/闸机台账.md / 云空间 · 12月8日更新 · 第 3 行 / 一号线闸机共 24 台，本周故障 2 台。」，悬停时行底变 `#f2f5f3`、右侧出现「打开」与提示气泡；点击后右栏「文件预览」打开《闸机台账.md》（头像条：132 B · 2026/12/8 19:36:04 · 个人文件 · 资料库验证/闸机台账.md），正文与台账三行一致。截图：`.eab-dev/shot-space-source-1-panel.png`、`-2-hover.png`、`-3-open.png`。
+
+边界：只搜文本类文件（`searchWorkspaceText` 的 `isTextEditableFile` 口径，docx/xlsx/pdf 不在内，需要时走 `office.*` 读）；每次最多 4 份文件、每词 3 秒预算，大空间只保证「有没有、哪一行」，不保证全量召回；`_versions` 旧版本不参与检索；没有「资料库检索」单独开关，判定全在服务端。

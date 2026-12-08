@@ -92,6 +92,26 @@ describe('资料库检索：云空间命中', () => {
     expect(paths.indexOf('合同/维保合同-2026.md')).toBeLessThan(paths.indexOf('备忘.md'))
   })
 
+  it('只被一个很短的通用词命中的文件不进结果（比如「出处」）', () => {
+    const { deps, actor } = testDeps()
+    putFile(deps, actor, '闸机台账.md', '# 闸机台账\n一号线闸机共 24 台。\n')
+    putFile(deps, actor, '杂项.md', '出处：内部资料。\n')
+
+    const result = retrieveSpaceDocs(deps, actor, '云空间里的闸机台账写了什么，给出出处')
+    const paths = result.hits.map((hit) => hit.path)
+    expect(paths).toContain('闸机台账.md')
+    expect(paths).not.toContain('杂项.md')
+  })
+
+  it('版本快照与内部目录不算资料', () => {
+    const { deps, actor } = testDeps()
+    putFile(deps, actor, '台账.md', '# 台账\n一号线闸机台账共 24 台。\n')
+    putFile(deps, actor, '_versions/台账-旧版本.md', '一号线闸机台账共 24 台。\n')
+
+    const result = retrieveSpaceDocs(deps, actor, '云空间里的闸机台账写了什么')
+    expect(result.hits.map((hit) => hit.path)).toEqual(['台账.md'])
+  })
+
   it('没有命中时返回空结果，不编造出处', () => {
     const { deps, actor } = testDeps()
     const result = retrieveSpaceDocs(deps, actor, '云空间里关于火星基地的图纸写了什么')
