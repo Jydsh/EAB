@@ -3778,6 +3778,47 @@ function terminalJobError(error, hint = '') {
   }
 }
 
+async function registerDesktopBridge(base) {
+  const info = desktopInfo()
+  await bridgeRequest('api/desktop/bridge/register', {
+    method: 'POST',
+    timeoutMs: 15_000,
+    body: {
+      deviceId: info.deviceId,
+      name: info.deviceName,
+      platform: info.platform,
+      // 内置工具清单：服务端据此在提示词里告诉模型「这台电脑上有什么、在哪」，
+      // 模型才会直接用本机 ffmpeg 处理本机大文件，而不是让用户先上传。
+      tools: listLocalTools(),
+      // 已装能力包：服务端据此决定 capability_run 能认哪些 id、提示词里写什么。
+      // 清单读取失败不能拖垮注册，退回空数组（= 这台机器当作没装包）。
+      capabilities: await listCapabilities(app.getPath('userData')).catch(() => []),
+    },
+  })
+  bridgeRegisteredBase = base
+  reportBrowserTabsSoon()
+  return info
+}
+
+/**
+ * 能力包装/卸后立刻重报设备清单。
+ * 否则服务器一直用首次连接时的空清单，界面显示“已装”，对话里 Agent 却回“一个都没装”。
+ */
+async function refreshDesktopBridgeCapabilities() {
+  const base = serverBaseUrl()
+  if (!bridgeRunning || !base) return
+  if (bridgeRegisteredBase !== base) {
+    bridgeRegisteredBase = ''
+    return
+  }
+  try {
+    await registerDesktopBridge(base)
+  } catch (error) {
+    console.warn('[bridge] capability refresh failed', error?.message || error)
+    bridgeRegisteredBase = ''
+  }
+}
+
 async function runDesktopBridgeLoop() {
   while (bridgeRunning) {
     try {
@@ -3790,23 +3831,7 @@ async function runDesktopBridgeLoop() {
       if (!base) throw new Error('没有可用的服务器地址')
       if (bridgeRegisteredBase !== base) bridgeRegisteredBase = ''
       if (!bridgeRegisteredBase) {
-        await bridgeRequest('api/desktop/bridge/register', {
-          method: 'POST',
-          timeoutMs: 15_000,
-          body: {
-            deviceId: info.deviceId,
-            name: info.deviceName,
-            platform: info.platform,
-            // 内置工具清单：服务端据此在提示词里告诉模型「这台电脑上有什么、在哪」，
-            // 模型才会直接用本机 ffmpeg 处理本机大文件，而不是让用户先上传。
-            tools: listLocalTools(),
-            // 已装能力包：服务端据此决定 capability_run 能认哪些 id、提示词里写什么。
-            // 清单读取失败不能拖垮注册，退回空数组（= 这台机器当作没装包）。
-            capabilities: await listCapabilities(app.getPath('userData')).catch(() => []),
-          },
-        })
-        bridgeRegisteredBase = base
-        reportBrowserTabsSoon()
+        await registerDesktopBridge(base)
       }
       const jobData = await bridgeRequest(
         `api/desktop/bridge/jobs?deviceId=${encodeURIComponent(info.deviceId)}`,
@@ -9613,6 +9638,7 @@ ipcMain.handle('eab:capability-install', async (event, payload) => {
   }
   try {
     const result = await installCapabilityWithPublisherConsent(userDataDir, archive, payload?.overwrite === true)
+    void refreshDesktopBridgeCapabilities()
     return { ok: true, data: { ...result.installed, trustedPublisher: result.trustedPublisher } }
   } catch (error) {
     const failure = capabilityErrorPayload(error)
@@ -9629,6 +9655,7 @@ ipcMain.handle('eab:capability-install', async (event, payload) => {
     if (confirm.response !== 0) return { ok: false, error: { code: 'EAB_CANCELED', message: '已取消覆盖' } }
     try {
       const result = await installCapabilityWithPublisherConsent(userDataDir, archive, true)
+      void refreshDesktopBridgeCapabilities()
       return { ok: true, data: { ...result.installed, trustedPublisher: result.trustedPublisher } }
     } catch (retryError) {
       return capabilityErrorPayload(retryError)
@@ -9651,7 +9678,9 @@ ipcMain.handle('eab:capability-remove', async (event, payload) => {
   })
   if (confirm.response !== 0) return { ok: false, error: { code: 'EAB_CANCELED', message: '已取消' } }
   try {
-    return { ok: true, data: await removeCapability(userDataDir, id) }
+    const removed = await removeCapability(userDataDir, id)
+    void refreshDesktopBridgeCapabilities()
+    return { ok: true, data: removed }
   } catch (error) {
     return capabilityErrorPayload(error)
   }

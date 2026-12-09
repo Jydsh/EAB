@@ -235,7 +235,7 @@ export function createLeaseGuard({ request, log = () => undefined, now = () => D
    */
   function assertJob(job) {
     const incoming = job?.lease
-    const scope = job?.kind === 'terminal' ? 'shell' : job?.kind === 'browser' ? 'browser' : job?.kind === 'computer' ? 'app' : 'fs'
+    const scope = job?.kind === 'terminal' || job?.kind === 'capability' ? 'shell' : job?.kind === 'browser' ? 'browser' : job?.kind === 'computer' ? 'app' : 'fs'
     if (!incoming?.leaseId) {
       logLine('warn', 'bridge job without lease', { jobId: job?.id || '', kind: job?.kind || '', scope })
       return { ok: true, scope, leaseId: '', mode: 'legacy' }
