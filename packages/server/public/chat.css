@@ -11470,8 +11470,10 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 12px;
-  margin: 0 0 7px;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  line-height: 1.4;
 }
 
 .run-plan-kicker {
@@ -11480,14 +11482,66 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   letter-spacing: .06em;
 }
 
-.run-plan-step {
+.run-plan-count {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.run-plan-bar {
+  height: 2px;
+  margin: 0 0 6px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--line) 82%, transparent);
+  overflow: hidden;
+}
+
+.run-plan-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--brand, #0f7a5a) 62%, var(--line));
+  transition: width 180ms var(--eab-ease, ease);
+}
+
+.run-plan-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.run-plan-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: 26px;
+  padding: 2px 3px;
+  border-radius: 6px;
+}
+
+.run-plan-row.is-running {
+  background: color-mix(in srgb, var(--brand, #0f7a5a) 7%, transparent);
+}
+
+.run-plan-state {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 168px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--line-strong, #d4d7dc);
+}
+
+.run-plan-dot {
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--line-strong, #d4d7dc);
+  border-radius: 50%;
   background: transparent;
   color: var(--muted);
   font-size: 10.5px;
@@ -11496,45 +11550,52 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   overflow: hidden;
 }
 
-.run-plan-step span {
+.run-plan-step-note {
+  flex: 0 1 auto;
+  max-width: 44%;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.45;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.run-plan-step i {
-  flex: 0 0 auto;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--line-strong, #d4d7dc);
+.run-plan-row.is-running .run-plan-step-title {
+  color: var(--ink);
 }
 
-.run-plan-step.is-running {
-  color: var(--brand, #0f7a5a);
-}
-
-.run-plan-step.is-running i {
-  background: var(--brand, #0f7a5a);
-}
-
-.run-plan-step.is-done {
+.run-plan-row.is-done .run-plan-step-title {
   color: var(--ink-2);
 }
 
-.run-plan-step.is-done i {
-  background: color-mix(in srgb, var(--brand, #0f7a5a) 55%, var(--line));
-}
-
-.run-plan-step.is-failed {
+.run-plan-row.is-failed .run-plan-step-title {
   color: var(--deny, #b42318);
 }
 
-.run-plan-step.is-failed i {
-  background: var(--deny, #b42318);
+.run-plan-row.is-skipped {
+  opacity: .58;
 }
 
-.run-plan-step.is-skipped {
-  opacity: .58;
+.run-plan-row.is-skipped .run-plan-step-title {
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--line-strong) 70%, transparent);
+}
+
+[data-theme='dark'] .run-plan {
+  background: color-mix(in srgb, #fff 4.5%, transparent);
+}
+
+[data-theme='dark'] .run-plan-bar {
+  background: color-mix(in srgb, #fff 14%, transparent);
+}
+
+[data-theme='dark'] .run-plan-row.is-running {
+  background: color-mix(in srgb, var(--brand, #0f7a5a) 16%, transparent);
+}
+
+[data-theme='dark'] .run-plan-dot {
+  border-color: color-mix(in srgb, #fff 26%, transparent);
 }
 
 /* 五阶段轨道：只表达真实计划步骤归属；未规划的阶段保持空心，不伪装完成。 */
@@ -11587,7 +11648,15 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   box-sizing: border-box;
 }
 
+/* 目标拆解：步骤清单卡。一条计划 = 进度头 + 每步一行，最多 7 行，不折叠不嵌套。 */
 .run-phase.is-done {
+  margin: 0 0 9px;
+  padding: 7px 9px 6px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--ink, #1b2a26) 3.5%, transparent);
+}
+
+.run-plan-head {
   color: var(--ink-2);
 }
 
@@ -11595,6 +11664,7 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   border-color: color-mix(in srgb, var(--brand, #0f7a5a) 48%, var(--line));
   background: color-mix(in srgb, var(--brand, #0f7a5a) 48%, var(--line));
 }
+  flex: 0 0 auto;
 
 .run-phase.is-running {
   color: var(--brand, #0f7a5a);
@@ -11602,6 +11672,7 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
 
 .run-phase.is-running i {
   border-color: var(--brand, #0f7a5a);
+  flex: 0 0 auto;
   background: var(--brand, #0f7a5a);
   animation: tool-pulse 1s ease-in-out infinite;
 }
@@ -11630,10 +11701,25 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
 
 .run-kinds {
   display: flex;
-  flex-wrap: wrap;
   gap: 10px;
   margin: 0 0 7px;
-  color: var(--muted);
+  box-sizing: border-box;
+}
+
+.run-plan-dot.is-running {
+  border-color: var(--brand, #0f7a5a);
+  background: var(--brand, #0f7a5a);
+  animation: tool-pulse 1s ease-in-out infinite;
+}
+
+.run-plan-check {
+  width: 12px;
+  text-overflow: ellipsis;
+  height: 12px;
+  color: color-mix(in srgb, var(--brand, #0f7a5a) 72%, var(--ink-2));
+}
+
+.run-plan-mark {
   font-size: 10.5px;
 }
 
@@ -11691,7 +11777,21 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   overflow: hidden;
   color: var(--muted);
   font-size: 11.5px;
-  line-height: 1.5;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.run-plan-mark.is-error {
+  color: var(--deny, #b42318);
+  font-weight: 600;
+}
+
+.run-plan-step-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
   text-overflow: ellipsis;
   white-space: nowrap;
   transition: color 160ms var(--eab-ease);
@@ -13305,6 +13405,11 @@ body:has(#clarify-dock.is-open) .run-clarify-jump {
 
 .file-op-head {
   display: flex;
+
+  /* 窄屏优先保住步骤标题，行尾结果整句让位。 */
+  .run-plan-step-note { display: none; }
+
+  .run-plan { padding: 6px 7px 5px; }
   align-items: center;
   gap: 10px;
   padding: 11px 12px 9px;

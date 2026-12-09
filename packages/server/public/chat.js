@@ -33448,18 +33448,63 @@ function runPhasesHtml(plan) {
   return `<div class="run-phases" role="list" aria-label="任务五阶段">${items}</div>`
 }
 
-/** 没有阶段标记的普通计划继续用胶囊，不强行套五阶段。 */
+/** 计划步骤的状态口径：清单行只表达“待办 / 进行中 / 已完成 / 未完成 / 已跳过”。 */
+const RUN_PLAN_STATE_LABELS = {
+  pending: '待办',
+  running: '进行中',
+  done: '已完成',
+  failed: '未完成',
+  skipped: '已跳过',
+}
+
+const RUN_PLAN_STATE_ICONS = {
+  pending: '<i class="run-plan-dot" aria-hidden="true"></i>',
+  running: '<i class="run-plan-dot is-running" aria-hidden="true"></i>',
+  done: '<svg class="run-plan-check" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.4 8.3l3 3 6.2-6.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
+  failed: '<i class="run-plan-mark is-error" aria-hidden="true">!</i>',
+  skipped: '<i class="run-plan-mark" aria-hidden="true">–</i>',
+}
+
+/** 行尾只放一句结果；没写 note 的进行中不占位，失败和跳过硬给一句收口。 */
+function runPlanStepNote(step) {
+  const note = oneLinePreview(String(step?.note || '').trim(), 44)
+  if (note) return note
+  if (step?.status === 'failed') return '这一步没有完成'
+  if (step?.status === 'skipped') return '已跳过'
+  return ''
+}
+
+/**
+ * 目标拆解 P1：步骤清单卡。
+ * 一条计划 = 一行进度头（计划 n/m + 细进度条）+ 每步一行（状态、标题、结果一句话）。
+ * 最多 7 步，不折叠、不嵌套；步骤数据仍来自 plan.write / plan.step 的计划快照。
+ */
 function runPlanHtml(plan) {
   const steps = Array.isArray(plan?.steps) ? plan.steps : []
   if (steps.length === 0) return ''
-  const items = steps.map((step) => {
+  const finished = steps.filter((step) => step.status === 'done' || step.status === 'skipped').length
+  const progress = Math.round((finished / steps.length) * 100)
+  const title = String(plan?.title || '').trim()
+  const rows = steps.map((step, index) => {
     const status = ['running', 'done', 'failed', 'skipped', 'pending'].includes(step.status) ? step.status : 'pending'
-    const detail = String(step.detail || '').trim()
-    return `<span class="run-plan-step is-${status}" role="listitem"${
-      detail ? ` data-tip="${esc(detail)}"` : ''
-    }><i aria-hidden="true"></i><span>${esc(String(step.title || '').trim() || `步骤 ${step.seq}`)}</span></span>`
+    const seq = Number(step.seq) || index + 1
+    const label = String(step.title || '').trim() || `步骤 ${seq}`
+    const note = runPlanStepNote(step)
+    const state = RUN_PLAN_STATE_LABELS[status]
+    return `<li class="run-plan-row is-${status}" data-run-plan-step data-status="${status}" aria-label="${esc(`第 ${seq} 步，${state}：${label}${note ? `，${note}` : ''}`)}">
+      <span class="run-plan-state" aria-hidden="true">${RUN_PLAN_STATE_ICONS[status]}</span>
+      <span class="run-plan-step-title">${esc(label)}</span>
+      ${note ? `<span class="run-plan-step-note">${esc(note)}</span>` : ''}
+    </li>`
   }).join('')
-  return `<div class="run-plan" role="list" aria-label="任务计划"><span class="run-plan-kicker">计划</span>${items}</div>`
+  return `<section class="run-plan" data-run-plan aria-label="${esc(title ? `任务计划：${title}` : '任务计划')}">
+    <div class="run-plan-head">
+      <span class="run-plan-kicker">计划</span>
+      <span class="run-plan-count" aria-hidden="true">${finished}/${steps.length}</span>
+    </div>
+    ${finished < steps.length ? `<div class="run-plan-bar" aria-hidden="true"><i style="width:${progress}%"></i></div>` : ''}
+    <ol class="run-plan-steps">${rows}</ol>
+  </section>`
 }
 
 function runKindSummary(tools) {
@@ -33497,12 +33542,15 @@ function runProcessCategory(trace) {
   if (/web\.(search|fetch)|网页|联网/i.test(`${toolId} ${name}`)) return 'web'
   if (/workspace\.search|kb\.search|搜索代码|检索代码/i.test(`${toolId} ${name}`)) return 'code'
   if (/workspace\.(read|list)|读取|列出|查看文件/i.test(`${toolId} ${name}`)) return 'read'
+  const finishedSteps = steps.filter((step) => step.status === 'done' || step.status === 'skipped').length
   return 'tool'
 }
 
 function runProcessTitle(tools) {
   const order = []
   const counts = new Map()
+      // 收起态也要能看到计划推进到哪一步，不用先展开任务卡。
+      detail: `计划 ${finishedSteps}/${steps.length} 步`,
   for (const trace of tools) {
     const category = runProcessCategory(trace)
     if (!counts.has(category)) {
@@ -34678,7 +34726,8 @@ function runPanelHtml(toolsInput, { plan = null, timeline = [], subflows = [], t
     ? `<div class="run-error" role="status"><span class="run-error-icon" aria-hidden="true">!</span><span class="run-error-text">${esc(errorText)}</span></div>`
     : ''
   const livePhaseHtml = active && !analysisDonePhase ? runLivePhaseHtml(livePhase) : ''
-  const runBodyHtml = [chainHead, phaseRail || planHtml, errorHtml, primaryFlow, livePhaseHtml].filter(Boolean).join('')
+  // 计划清单放在最前：展开任务卡先看“要做什么、做到哪”，再看动作流水与阶段轨道。
+  const runBodyHtml = [planHtml, phaseRail, chainHead, errorHtml, primaryFlow, livePhaseHtml].filter(Boolean).join('')
   // 运行中保留一条实时动作摘要，让“处理中”阶段也有内容在动；失败后保留失败原因，
   // 完成后不再保留这行。
   const collapsedPreviewHtml = active && !analysisDonePhase
