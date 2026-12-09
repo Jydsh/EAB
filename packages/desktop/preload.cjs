@@ -136,6 +136,7 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   capabilityInstall: (args) => ipcRenderer.invoke('eab:capability-install', args || {}),
   capabilityRemove: (id) => ipcRenderer.invoke('eab:capability-remove', { id: String(id || '') }),
   capabilityTrustList: () => ipcRenderer.invoke('eab:capability-trust-list'),
+  capabilityDevKey: () => ipcRenderer.invoke('eab:capability-dev-key'),
   capabilityTrustAdd: (args) => ipcRenderer.invoke('eab:capability-trust-add', args || {}),
   capabilityTrustRemove: (id) => ipcRenderer.invoke('eab:capability-trust-remove', { id: String(id || '') }),
   capabilityRun: (args) => ipcRenderer.invoke('eab:capability-run', args || {}),

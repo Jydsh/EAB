@@ -3,12 +3,13 @@
  * 把能力包源目录打成可安装的 `.tar.gz`。
  *
  * 用法：
- *   node scripts/build-capability-package.mjs <源目录> <输出.tar.gz> [--key <私钥.pem>] [--no-sign]
+ *   node scripts/build-capability-package.mjs <源目录> <输出.tar.gz> [--key <私钥.pem>] [--publisher-id <id>] [--publisher-label <名字>] [--no-sign]
  *
  * 源目录必须已有 `capability.json`。脚本负责：
- *   1) 递归收集文件 → 算 SHA256 → 写 `checksums.json`（含 capability.json 自身）；
- *   2) 用私钥对规范化 checksums 签名 → 写 `signature.bin`；
- *   3) 打 `.tar.gz`（files 首字节对齐无关，tar-stream + gzip）。
+ *   1) 有 `--key` 时从私钥推出公钥，写 `publisher.json`（个人开发包带着自己的公钥走）；
+ *   2) 递归收集文件 → 算 SHA256 → 写 `checksums.json`（含 capability.json 与 publisher.json）；
+ *   3) 用私钥对规范化 checksums 签名 → 写 `signature.bin`；
+ *   4) 打 `.tar.gz`（files 首字节对齐无关，tar-stream + gzip）。
  * 不签（--no-sign）只用于造「验签失败」的负向样本。
  */
 import crypto from 'node:crypto'
@@ -25,10 +26,21 @@ const { createGzip } = await import('node:zlib')
 const MANIFEST = 'capability.json'
 const CHECKSUMS = 'checksums.json'
 const SIGNATURE = 'signature.bin'
+const PUBLISHER = 'publisher.json'
 
 function canonicalChecksums(files) {
   const paths = Object.keys(files).sort()
   return Buffer.from(paths.map((rel) => `${rel}\0${String(files[rel]).toLowerCase()}\n`).join(''), 'utf8')
+}
+
+function fingerprintOf(publicKeyBase64) {
+  const raw = Buffer.from(publicKeyBase64, 'base64')
+  return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32).match(/.{1,4}/g).join(' ')
+}
+
+function flagValue(name) {
+  const index = process.argv.indexOf(name)
+  return index > -1 ? String(process.argv[index + 1] || '') : ''
 }
 
 async function sha256OfFile(target) {
@@ -69,6 +81,35 @@ async function main() {
     process.exit(2)
   }
 
+  let privateKey = null
+  if (!flags.has('--no-sign')) {
+    if (!keyPath) {
+      console.error('缺少 --key <私钥.pem>；只造负向样本时用 --no-sign')
+      process.exit(2)
+    }
+    privateKey = crypto.createPrivateKey(await readFile(keyPath, 'utf8'))
+    const spki = crypto.createPublicKey(privateKey).export({ format: 'der', type: 'spki' })
+    const publicKey = Buffer.from(spki).subarray(12).toString('base64')
+    const fingerprint = fingerprintOf(publicKey)
+    const existing = JSON.parse(await readFile(path.join(sourceDir, PUBLISHER), 'utf8').catch(() => 'null'))
+    const publisherId = flagValue('--publisher-id')
+      || String(existing?.id || '')
+      || `dev-${fingerprint.replace(/\s+/g, '').slice(0, 8)}`
+    const publisherLabel = flagValue('--publisher-label')
+      || String(existing?.label || '')
+      || '个人开发者'
+    if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(publisherId)) {
+      console.error('publisher-id 只能用小写字母、数字与连字符，≤40 字符')
+      process.exit(2)
+    }
+    await writeFile(
+      path.join(sourceDir, PUBLISHER),
+      `${JSON.stringify({ id: publisherId, label: publisherLabel, publicKey }, null, 2)}\n`,
+      'utf8',
+    )
+    console.log(`publisher: ${publisherId} (${publisherLabel}) ${fingerprint}`)
+  }
+
   const files = await collect(sourceDir)
   if (!files.some((file) => file.rel === MANIFEST)) files.push({ rel: MANIFEST, full: manifestPath })
   const checksums = {}
@@ -79,11 +120,6 @@ async function main() {
   if (flags.has('--no-sign')) {
     await writeFile(path.join(sourceDir, SIGNATURE), crypto.randomBytes(64))
   } else {
-    if (!keyPath) {
-      console.error('缺少 --key <私钥.pem>；只造负向样本时用 --no-sign')
-      process.exit(2)
-    }
-    const privateKey = crypto.createPrivateKey(await readFile(keyPath, 'utf8'))
     await writeFile(path.join(sourceDir, SIGNATURE), crypto.sign(null, payload, privateKey))
   }
 

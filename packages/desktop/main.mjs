@@ -35,6 +35,7 @@ import {
   addTrustKey,
   capabilitiesRoot,
   cleanupCapabilityLeftovers,
+  ensureDevKey,
   installCapability,
   listCapabilities,
   removeCapability,
@@ -9556,6 +9557,40 @@ ipcMain.handle('eab:capability-list', async (event) => {
   }
 })
 
+/**
+ * 个人开发包：签名本身没问题，只是本机还没信任这个发布者。
+ * 先让用户看指纹确认一次；确认后把公钥写进本机信任根，再按正常流程安装。
+ * 官方/企业已信任的包不会走到这里。
+ */
+async function installCapabilityWithPublisherConsent(userDataDir, archive, overwrite) {
+  try {
+    return { installed: await installCapability(userDataDir, archive, { overwrite }), trustedPublisher: null }
+  } catch (error) {
+    if (!(error instanceof CapabilityError) || error.code !== 'EAB_UNTRUSTED_PUBLISHER') throw error
+    const publisher = error.details?.publisher
+    const pkg = error.details?.package || {}
+    if (!publisher?.id || !publisher?.publicKey) throw error
+    const confirm = await dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      buttons: ['信任并安装', '取消'],
+      defaultId: 1,
+      cancelId: 1,
+      message: `信任「${publisher.label || publisher.id}」并安装？`,
+      detail: [
+        `这个包（${pkg.name || pkg.id || '能力包'} ${pkg.version || ''}）由未信任的个人开发者签名。`.trim(),
+        `发布者：${publisher.label || publisher.id}（${publisher.id}）`,
+        `公钥指纹：${publisher.fingerprint || ''}`,
+        '',
+        '信任后，这台机器会接受这个开发者以后签的所有能力包。只在你认识这个来源时继续。',
+      ].join('\n'),
+      noLink: true,
+    })
+    if (confirm.response !== 0) throw new CapabilityError('已取消信任这个开发者', { code: 'EAB_CANCELED' })
+    await addTrustKey(userDataDir, publisher)
+    return { installed: await installCapability(userDataDir, archive, { overwrite }), trustedPublisher: publisher.id }
+  }
+}
+
 ipcMain.handle('eab:capability-install', async (event, payload) => {
   assertMainWindowSender(event)
   const userDataDir = app.getPath('userData')
@@ -9571,8 +9606,8 @@ ipcMain.handle('eab:capability-install', async (event, payload) => {
     archive = picked.filePaths[0]
   }
   try {
-    const installed = await installCapability(userDataDir, archive, { overwrite: payload?.overwrite === true })
-    return { ok: true, data: installed }
+    const result = await installCapabilityWithPublisherConsent(userDataDir, archive, payload?.overwrite === true)
+    return { ok: true, data: { ...result.installed, trustedPublisher: result.trustedPublisher } }
   } catch (error) {
     const failure = capabilityErrorPayload(error)
     if (failure.error.code !== 'EAB_CONFLICT') return failure
@@ -9587,8 +9622,8 @@ ipcMain.handle('eab:capability-install', async (event, payload) => {
     })
     if (confirm.response !== 0) return { ok: false, error: { code: 'EAB_CANCELED', message: '已取消覆盖' } }
     try {
-      const installed = await installCapability(userDataDir, archive, { overwrite: true })
-      return { ok: true, data: installed }
+      const result = await installCapabilityWithPublisherConsent(userDataDir, archive, true)
+      return { ok: true, data: { ...result.installed, trustedPublisher: result.trustedPublisher } }
     } catch (retryError) {
       return capabilityErrorPayload(retryError)
     }
@@ -9619,6 +9654,15 @@ ipcMain.handle('eab:capability-remove', async (event, payload) => {
 ipcMain.handle('eab:capability-trust-list', async (event) => {
   assertMainWindowSender(event)
   return { ok: true, data: { keys: await trustKeysOf(app.getPath('userData')) } }
+})
+
+ipcMain.handle('eab:capability-dev-key', async (event) => {
+  assertMainWindowSender(event)
+  try {
+    return { ok: true, data: await ensureDevKey(app.getPath('userData')) }
+  } catch (error) {
+    return capabilityErrorPayload(error)
+  }
 })
 
 ipcMain.handle('eab:capability-trust-add', async (event, payload) => {

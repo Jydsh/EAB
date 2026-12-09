@@ -1661,6 +1661,12 @@
                 <em>让企业自签的包也能装；官方签发的包不用导</em>
               </span>
             </button>
+            <button class="settings-row" id="cap-dev-key" type="button" data-desktop-only>
+              <span class="settings-row-text">
+                <strong>个人开发密钥</strong>
+                <em>生成一把本机 ed25519 私钥，用它给自己的能力包签名；首次安装时确认一次发布者指纹</em>
+              </span>
+            </button>
             <div class="cap-list" id="cap-list"></div>
             <div class="cap-empty" id="cap-empty">还没有装任何能力包。导入一个 .tar.gz 就会开始验签。</div>
             <details class="cap-log-wrap" id="cap-log-wrap" hidden>
@@ -1966,11 +1972,10 @@
     <script src="/ui-overlay.js?v=20261125uiP27G" defer></script>
     <script src="/vendor/xterm/xterm.js?v=20261128term1" defer></script>
     <script src="/vendor/xterm/addon-fit.js?v=20261128term1" defer></script>
-    <script src="/chat.js?v=20261209plan5" defer></script>
+    <script src="/chat.js?v=20261209devkey1" defer></script>
     <script src="/task-workspace.js?v=20261206danger1" defer></script>
   </body>
 </html>
-
 
 
 

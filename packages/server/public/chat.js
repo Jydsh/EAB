@@ -21936,8 +21936,10 @@ function renderCapabilityPanel() {
   const items = capabilityItems
   const install = $('#cap-install')
   const trust = $('#cap-trust')
+  const devKey = $('#cap-dev-key')
   if (install) install.disabled = Boolean(capabilityBusy)
   if (trust) trust.disabled = Boolean(capabilityBusy)
+  if (devKey) devKey.disabled = Boolean(capabilityBusy)
   if (!capabilityLoaded) setCapabilityPill('empty', '读取中')
   else if (items.length === 0) setCapabilityPill('empty', '未装')
   else setCapabilityPill('ready', `已装 ${items.length}`)
@@ -22127,6 +22129,42 @@ async function importCapabilityTrustKey() {
   } finally {
     capabilityBusy = ''
     await refreshCapabilityPanel()
+  }
+}
+
+async function showCapabilityDevKey() {
+  if (!desktopBrowserHost?.capabilityDevKey || capabilityBusy) return
+  capabilityBusy = 'dev-key'
+  renderCapabilityPanel()
+  try {
+    const payload = await desktopBrowserHost.capabilityDevKey()
+    if (payload?.ok === false) {
+      appendCapabilityLog(`✕ ${payload?.error?.message || '开发密钥没生成'}`)
+      banner(String(payload?.error?.message || '开发密钥没生成'), 'bad')
+      return
+    }
+    const data = payload?.data || {}
+    const keyPath = String(data.privateKeyPath || '')
+    const fingerprint = String(data.fingerprint || '')
+    const command = `node packages/desktop/scripts/build-capability-package.mjs <源目录> <输出.tar.gz> --key "${keyPath}"`
+    appendCapabilityLog(`✔ 本机开发密钥 ${data.id || ''} 可用`)
+    appendCapabilityLog(`公钥指纹：${fingerprint || '-'}`)
+    appendCapabilityLog(`打包命令：${command}`)
+    setCapabilityLogState('开发密钥')
+    const wrap = $('#cap-log-wrap')
+    if (wrap) wrap.open = true
+    try {
+      await navigator.clipboard.writeText(command)
+      banner('开发密钥已生成，打包命令已复制')
+    } catch {
+      banner('开发密钥已生成，命令写在下面日志里')
+    }
+  } catch (error) {
+    appendCapabilityLog(`✕ ${error?.message || '开发密钥没生成'}`)
+    banner(String(error?.message || '开发密钥没生成'), 'bad')
+  } finally {
+    capabilityBusy = ''
+    renderCapabilityPanel()
   }
 }
 
@@ -43133,6 +43171,11 @@ function bindSettings() {
       if (event.target.closest?.('#cap-trust')) {
         event.preventDefault()
         void importCapabilityTrustKey()
+        return
+      }
+      if (event.target.closest?.('#cap-dev-key')) {
+        event.preventDefault()
+        void showCapabilityDevKey()
         return
       }
       const button = event.target.closest?.('[data-desktop-value]')

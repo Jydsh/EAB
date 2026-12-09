@@ -15,7 +15,7 @@
  *   signature.bin        对规范化 checksums 摘要的 ed25519 签名（裸 64 字节）
  *   bin/… files/…        载荷
  */
-import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, verify as verifySignature } from 'node:crypto'
 import { createReadStream, createWriteStream, mkdirSync } from 'node:fs'
 import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -30,8 +30,10 @@ const tar = require('tar-stream')
 export const CAPABILITY_MANIFEST = 'capability.json'
 export const CAPABILITY_CHECKSUMS = 'checksums.json'
 export const CAPABILITY_SIGNATURE = 'signature.bin'
+export const CAPABILITY_PUBLISHER = 'publisher.json'
 export const CAPABILITY_INDEX = 'index.json'
 export const CAPABILITY_TRUST_FILE = 'trust-keys.json'
+export const CAPABILITY_DEV_KEY = 'dev-key.pem'
 
 /**
  * 官方信任根。生产发布前替换成正式公钥；当前是开发测试对，
@@ -85,6 +87,60 @@ function spkiKeyOf(rawBase64) {
   if (raw.length !== 32) throw new CapabilityError('公钥格式不对（应为 32 字节 ed25519）')
   const prefix = Buffer.from('302a300506032b6570032100', 'hex')
   return createPublicKey({ key: Buffer.concat([prefix, raw]), format: 'der', type: 'spki' })
+}
+
+/** 从 ed25519 公钥算一个短指纹，给「信任这个开发者」对话框看，不泄露私钥。 */
+export function keyFingerprint(rawBase64) {
+  const raw = Buffer.from(String(rawBase64 || ''), 'base64')
+  if (raw.length !== 32) throw new CapabilityError('公钥格式不对（应为 32 字节 ed25519）')
+  const hex = createHash('sha256').update(raw).digest('hex')
+  return hex.slice(0, 32).match(/.{1,4}/g).join(' ')
+}
+
+/** 包内 `publisher.json`：让个人开发者的包能带着自己的公钥走，安装时由用户确认信任。 */
+function validatePublisher(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const id = String(raw.id || '').trim()
+  const publicKey = String(raw.publicKey || '').trim()
+  if (!ID_PATTERN.test(id)) return null
+  try {
+    spkiKeyOf(publicKey)
+  } catch {
+    return null
+  }
+  return { id, label: String(raw.label || id), publicKey, fingerprint: keyFingerprint(publicKey) }
+}
+
+/**
+ * 本机开发密钥：第一次调用生成 ed25519 私钥，之后复用。
+ * 私钥只落在 `<userData>\capabilities\dev-key.pem`，返回值只带路径与公钥，
+ * 打包脚本拿这个路径签名；安装时仍要用户确认一次「信任这个开发者」。
+ */
+export async function ensureDevKey(userDataDir) {
+  const root = capabilitiesRoot(userDataDir)
+  await mkdir(root, { recursive: true })
+  const keyPath = path.join(root, CAPABILITY_DEV_KEY)
+  let privateKeyPem = ''
+  try {
+    privateKeyPem = await readFile(keyPath, 'utf8')
+  } catch {
+    const pair = generateKeyPairSync('ed25519')
+    privateKeyPem = pair.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString()
+    await writeFile(keyPath, privateKeyPem, { encoding: 'utf8', mode: 0o600 })
+  }
+  const privateKey = createPrivateKey(privateKeyPem)
+  const spki = createPublicKey(privateKey).export({ format: 'der', type: 'spki' })
+  const publicKey = Buffer.from(spki).subarray(12).toString('base64')
+  const fingerprint = keyFingerprint(publicKey)
+  const id = `dev-${fingerprint.replace(/\s+/g, '').slice(0, 8)}`
+  return {
+    id,
+    label: '本机开发密钥',
+    publicKey,
+    fingerprint,
+    privateKeyPath: keyPath,
+    algorithm: 'ed25519',
+  }
 }
 
 async function readJsonFile(target, fallback) {
@@ -267,6 +323,14 @@ function verifyWithKeys(files, signature, keys) {
   return null
 }
 
+function verifyWithPublisher(files, signature, publisher) {
+  try {
+    return verifySignature(null, canonicalChecksums(files), spkiKeyOf(publisher.publicKey), signature)
+  } catch {
+    return false
+  }
+}
+
 /**
  * 解包 + 校验，返回 { manifest, keyId, dir }。
  * 调用方负责在 finally 里删掉 dir（staging）。
@@ -303,7 +367,10 @@ export async function unpackAndVerify(userDataDir, archivePath, options = {}) {
 
     const keys = options.trustKeys || (await trustKeysOf(userDataDir))
     const signer = verifyWithKeys(files, signature, keys)
-    if (!signer) {
+    const publisherRaw = await readJsonFile(path.join(staging, CAPABILITY_PUBLISHER), null)
+    const publisher = validatePublisher(publisherRaw)
+    const personalPublisher = !signer && publisher && verifyWithPublisher(files, signature, publisher) ? publisher : null
+    if (!signer && !personalPublisher) {
       throw new CapabilityError('签名验不过：这个包不是信任根里的公钥签的', {
         code: 'EAB_FORBIDDEN',
         details: { trustKeyIds: keys.map((key) => key.id) },
@@ -359,6 +426,20 @@ export async function unpackAndVerify(userDataDir, archivePath, options = {}) {
     if (!declared.has(entryRel)) throw new CapabilityError('入口文件不在 checksums.json 里')
     const entryStat = await stat(path.join(staging, entryRel)).catch(() => null)
     if (!entryStat || !entryStat.isFile()) throw new CapabilityError('入口文件不存在')
+
+    if (personalPublisher) {
+      throw new CapabilityError(
+        `这个包由「${personalPublisher.label}」签名，本机还没信任这个开发者`,
+        {
+          code: 'EAB_UNTRUSTED_PUBLISHER',
+          details: {
+            publisher: personalPublisher,
+            package: { id: manifest.id, name: manifest.name, version: manifest.version },
+            trustKeyIds: keys.map((key) => key.id),
+          },
+        },
+      )
+    }
 
     return { manifest, keyId: signer.id, keyLabel: signer.label, dir: staging, fileCount: Object.keys(files).length }
   } catch (error) {
