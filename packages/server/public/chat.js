@@ -33280,6 +33280,21 @@ const RUN_PREVIEW_ICONS = {
 
 /** 折叠态只留一条“最新动作”，随思考、工具、正文推进而换；多任务时也落成一条真实状态，不做并行汇总。 */
 function runCollapsedPreview(timeline, tools, plan, active, subflows = [], startedAt = 0, livePhase = null) {
+  // 有计划时优先报计划进度：任务卡默认收起，收起态就该看到“做到哪一步”，
+  // 而不是只看到最后一条工具动作或阶段文案。全部步骤结束后再回落到工具/正文摘要。
+  const planSteps = Array.isArray(plan?.steps) ? plan.steps : []
+  const planFinished = planSteps.filter((step) => step.status === 'done' || step.status === 'skipped').length
+  const planCurrent = planSteps.find((step) => step.status === 'running')
+    || planSteps.find((step) => step.status !== 'done' && step.status !== 'skipped')
+  if (planCurrent?.title) {
+    return {
+      icon: RUN_STEP_ICONS.tool,
+      label: planCurrent.title,
+      detail: `计划 ${planFinished}/${planSteps.length} 步`,
+      kind: 'plan',
+      active: Boolean(active),
+    }
+  }
   if (active && String(livePhase?.text || '').trim()) {
     return {
       icon: RUN_PREVIEW_ICONS.think,
@@ -33368,17 +33383,6 @@ function runCollapsedPreview(timeline, tools, plan, active, subflows = [], start
         kind: 'tool',
         active: Boolean(active && trace.status === 'running'),
       }
-    }
-  }
-  const steps = Array.isArray(plan?.steps) ? plan.steps : []
-  const current = steps.find((step) => step.status === 'running')
-    || steps.find((step) => step.status !== 'done' && step.status !== 'skipped')
-  if (current?.title) {
-    return {
-      icon: RUN_STEP_ICONS.tool,
-      label: current.title,
-      kind: 'plan',
-      active: Boolean(active),
     }
   }
   if (active) return { icon: RUN_PREVIEW_ICONS.think, label: '思考中', kind: 'think', active: true }
@@ -33542,15 +33546,12 @@ function runProcessCategory(trace) {
   if (/web\.(search|fetch)|网页|联网/i.test(`${toolId} ${name}`)) return 'web'
   if (/workspace\.search|kb\.search|搜索代码|检索代码/i.test(`${toolId} ${name}`)) return 'code'
   if (/workspace\.(read|list)|读取|列出|查看文件/i.test(`${toolId} ${name}`)) return 'read'
-  const finishedSteps = steps.filter((step) => step.status === 'done' || step.status === 'skipped').length
   return 'tool'
 }
 
 function runProcessTitle(tools) {
   const order = []
   const counts = new Map()
-      // 收起态也要能看到计划推进到哪一步，不用先展开任务卡。
-      detail: `计划 ${finishedSteps}/${steps.length} 步`,
   for (const trace of tools) {
     const category = runProcessCategory(trace)
     if (!counts.has(category)) {
