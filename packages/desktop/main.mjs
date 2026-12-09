@@ -9586,6 +9586,12 @@ async function installCapabilityWithPublisherConsent(userDataDir, archive, overw
       noLink: true,
     })
     if (confirm.response !== 0) throw new CapabilityError('已取消信任这个开发者', { code: 'EAB_CANCELED' })
+    const existing = (await trustKeysOf(userDataDir)).find((key) => key?.id === publisher.id)
+    if (existing && existing.publicKey !== publisher.publicKey) {
+      throw new CapabilityError('这个发布者 id 已信任另一把公钥，不能直接覆盖；先移除旧信任再装', {
+        code: 'EAB_TRUST_CONFLICT',
+      })
+    }
     await addTrustKey(userDataDir, publisher)
     return { installed: await installCapability(userDataDir, archive, { overwrite }), trustedPublisher: publisher.id }
   }
