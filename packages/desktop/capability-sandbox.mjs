@@ -164,7 +164,12 @@ export async function trustKeysOf(userDataDir) {
     seen.add(key.id)
     merged.push({ id: key.id, label: String(key.label || key.id), publicKey: key.publicKey })
   }
-  return merged
+  // 设置页需要展示指纹并区分「官方内置 / 本地信任」；公钥本身可以公开，私钥不在返回值里。
+  return merged.map((key) => ({
+    ...key,
+    fingerprint: keyFingerprint(key.publicKey),
+    builtin: OFFICIAL_TRUST_KEYS.some((item) => item.id === key.id),
+  }))
 }
 
 export async function addTrustKey(userDataDir, input) {

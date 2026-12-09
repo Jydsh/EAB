@@ -8,6 +8,7 @@ import {
   ensureDevKey,
   installCapability,
   listCapabilities,
+  removeTrustKey,
   trustKeysOf,
 } from '../../desktop/capability-sandbox.mjs'
 import { runCapability } from '../../desktop/capability-run.mjs'
@@ -81,4 +82,17 @@ describe('个人开发能力包：本机自签 + 首次确认信任', () => {
     expect(result.code).toBe(0)
     expect(result.events.some((event: { text?: string }) => String(event.text || '').includes('personal-ok'))).toBe(true)
   }, 30000)
+
+  it('信任列表带指纹并能移除本地发布者，官方内置公钥保持受信', async () => {
+    const key = await ensureDevKey(userDataDir)
+    type TrustKey = { id?: string; builtin?: boolean; fingerprint?: string }
+    const before = (await trustKeysOf(userDataDir)) as TrustKey[]
+    const local = before.find((item) => item.id === key.id)
+    expect(local).toMatchObject({ id: key.id, builtin: false })
+    expect(local?.fingerprint).toBe(key.fingerprint)
+    expect(before.some((item) => item.builtin)).toBe(true)
+    const after = (await removeTrustKey(userDataDir, key.id)) as TrustKey[]
+    expect(after.some((item) => item.id === key.id)).toBe(false)
+    expect(after.some((item) => item.builtin)).toBe(true)
+  })
 })

@@ -9695,10 +9695,25 @@ ipcMain.handle('eab:capability-trust-add', async (event, payload) => {
 
 ipcMain.handle('eab:capability-trust-remove', async (event, payload) => {
   assertMainWindowSender(event)
+  const userDataDir = app.getPath('userData')
   const id = String(payload?.id || '')
   if (!id) return { ok: false, error: { code: 'EAB_VALIDATION', message: '缺少公钥 id' } }
+  const target = (await trustKeysOf(userDataDir)).find((key) => key.id === id)
+  if (!target) return { ok: false, error: { code: 'EAB_NOT_FOUND', message: `没有信任过 ${id}` } }
+  if (target.builtin) {
+    return { ok: false, error: { code: 'EAB_VALIDATION', message: '官方内置公钥不能移除' } }
+  }
+  const confirm = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['不再信任', '取消'],
+    defaultId: 1,
+    cancelId: 1,
+    message: `不再信任「${target.label || target.id}」？`,
+    detail: '以后这个开发者签的能力包需要重新确认发布者指纹；已经装好的包不会被卸载。',
+  })
+  if (confirm.response !== 0) return { ok: false, error: { code: 'EAB_CANCELED', message: '已取消' } }
   try {
-    return { ok: true, data: { keys: await removeTrustKey(app.getPath('userData'), id) } }
+    return { ok: true, data: { keys: await removeTrustKey(userDataDir, id) } }
   } catch (error) {
     return capabilityErrorPayload(error)
   }

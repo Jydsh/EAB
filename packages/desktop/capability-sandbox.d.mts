@@ -16,14 +16,23 @@ export interface CapabilityEntry {
   [key: string]: unknown
 }
 
+export interface CapabilityTrustKey {
+  id: string
+  label?: string
+  publicKey: string
+  fingerprint?: string
+  builtin?: boolean
+}
+
 export class CapabilityError extends Error {
   code: string
   details?: Record<string, unknown>
 }
 
 export function ensureDevKey(userDataDir: string): Promise<CapabilityDevKey>
-export function addTrustKey(userDataDir: string, key: CapabilityDevKey): Promise<void>
-export function trustKeysOf(userDataDir: string): Promise<Array<Record<string, unknown>>>
+export function addTrustKey(userDataDir: string, key: CapabilityDevKey): Promise<CapabilityTrustKey[]>
+export function removeTrustKey(userDataDir: string, id: string): Promise<CapabilityTrustKey[]>
+export function trustKeysOf(userDataDir: string): Promise<CapabilityTrustKey[]>
 export function listCapabilities(userDataDir: string): Promise<CapabilityEntry[]>
 export function installCapability(
   userDataDir: string,

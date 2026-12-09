@@ -21845,6 +21845,7 @@ if (desktopBrowserHost?.onVoiceModelProgress) {
 
 /* D14 本地能力包：装在 <userData>\capabilities，页面只认主进程报的状态，不猜路径也不缓存到 localStorage。 */
 let capabilityItems = []
+let capabilityTrustKeys = []
 let capabilityRuntime = null
 let capabilityRoot = ''
 let capabilityLoaded = false
@@ -21996,13 +21997,58 @@ function renderCapabilityPanel() {
   }
   const root = $('#cap-root')
   if (root) root.textContent = `目录：${capabilityRoot || '-'}`
+  renderCapabilityTrustList()
+}
+
+function renderCapabilityTrustList() {
+  const list = $('#cap-trust-list')
+  if (!list) return
+  const local = capabilityTrustKeys.filter((key) => !key.builtin)
+  const headline = $('#cap-trust-headline')
+  if (headline) headline.textContent = local.length ? `本机信任 ${local.length} 个发布者` : '本机还没信任外部发布者'
+  list.textContent = ''
+  if (local.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'cap-empty'
+    empty.textContent = '还没有导入企业公钥，也没有信任过个人开发者；首次装个人包时会在这里留下指纹。'
+    list.append(empty)
+    return
+  }
+  for (const key of local) {
+    const row = document.createElement('div')
+    row.className = 'cap-row'
+    const copy = document.createElement('div')
+    copy.className = 'cap-copy'
+    const name = document.createElement('div')
+    name.className = 'cap-name'
+    name.textContent = key.label || key.id
+    const meta = document.createElement('div')
+    meta.className = 'cap-meta'
+    const fingerprint = String(key.fingerprint || '').trim()
+    meta.textContent = [key.id, fingerprint].filter(Boolean).join(' · ')
+    copy.append(name, meta)
+    const acts = document.createElement('div')
+    acts.className = 'cap-acts'
+    const removeButton = document.createElement('button')
+    removeButton.type = 'button'
+    removeButton.className = 'cap-act is-danger'
+    removeButton.textContent = capabilityBusy === `trust:${key.id}` ? '移除中…' : '不再信任'
+    removeButton.disabled = Boolean(capabilityBusy)
+    removeButton.addEventListener('click', () => void removeCapabilityTrust(key))
+    acts.append(removeButton)
+    row.append(copy, acts)
+    list.append(row)
+  }
 }
 
 async function refreshCapabilityPanel() {
   void refreshBundledTools()
   if (!desktopBrowserHost?.capabilityList) return
   try {
-    const payload = await desktopBrowserHost.capabilityList()
+    const [payload, trustPayload] = await Promise.all([
+      desktopBrowserHost.capabilityList(),
+      desktopBrowserHost.capabilityTrustList ? desktopBrowserHost.capabilityTrustList().catch(() => null) : Promise.resolve(null),
+    ])
     if (payload?.ok === false) {
       setCapabilityPill('bad', '读不出来')
       appendCapabilityLog(`✕ ${payload?.error?.message || '读取能力包列表失败'}`)
@@ -22012,6 +22058,8 @@ async function refreshCapabilityPanel() {
       capabilityRuntime = data.runtime || null
       capabilityRoot = data.root || ''
     }
+    const keys = trustPayload?.data?.keys
+    if (Array.isArray(keys)) capabilityTrustKeys = keys
   } catch (error) {
     setCapabilityPill('bad', '读不出来')
     appendCapabilityLog(`✕ ${error?.message || '读取能力包列表失败'}`)
@@ -22126,6 +22174,30 @@ async function importCapabilityTrustKey() {
     }
   } catch (error) {
     appendCapabilityLog(`✕ ${error?.message || '公钥没导进来'}`)
+  } finally {
+    capabilityBusy = ''
+    await refreshCapabilityPanel()
+  }
+}
+
+async function removeCapabilityTrust(key) {
+  if (!desktopBrowserHost?.capabilityTrustRemove || capabilityBusy) return
+  capabilityBusy = `trust:${key.id}`
+  renderCapabilityPanel()
+  try {
+    const payload = await desktopBrowserHost.capabilityTrustRemove(key.id)
+    if (payload?.ok === false) {
+      if (payload?.error?.code !== 'EAB_CANCELED') {
+        appendCapabilityLog(`✕ ${payload?.error?.message || '移除信任失败'}`)
+        banner(String(payload?.error?.message || '移除信任失败'), 'bad')
+      }
+    } else {
+      appendCapabilityLog(`✔ 已不再信任 ${key.label || key.id}`)
+      banner(`已不再信任 ${key.label || key.id}`)
+    }
+  } catch (error) {
+    appendCapabilityLog(`✕ ${error?.message || '移除信任失败'}`)
+    banner(String(error?.message || '移除信任失败'), 'bad')
   } finally {
     capabilityBusy = ''
     await refreshCapabilityPanel()
