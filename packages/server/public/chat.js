@@ -22088,7 +22088,7 @@ async function removeCapabilityItem(item) {
   capabilityBusy = item.id
   renderCapabilityPanel()
   try {
-    const payload = await desktopBrowserHost.capabilityRemove({ id: item.id })
+    const payload = await desktopBrowserHost.capabilityRemove(item.id)
     if (payload?.ok === false) {
       if (payload?.error?.code !== 'EAB_CANCELED') {
         appendCapabilityLog(`✕ ${payload?.error?.message || '卸载失败'}`)
