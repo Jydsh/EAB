@@ -330,6 +330,14 @@ export function createVirtualDesktopManager(options = {}) {
     }, timeoutMs))
   }
 
+  /** Alt 助记键：直接读当前窗口的经典菜单栏结构，不依赖鼠标点击。 */
+  async function menuBar(name, args = {}, timeoutMs = 10_000) {
+    return withoutRequestId(await request(name, {
+      cmd: 'menuBar',
+      windowId: Number(args.windowId) || 0,
+    }, timeoutMs))
+  }
+
   /** 预览窗「已开窗口」列表切换：把目标窗口还原并抬到本桌面最上层。 */
   async function focusWindow(name, args = {}, timeoutMs = 10_000) {
     return withoutRequestId(await request(name, {
@@ -436,6 +444,7 @@ export function createVirtualDesktopManager(options = {}) {
     probe,
     frame,
     input,
+    menuBar,
     menuCommand,
     focusWindow,
     stats,

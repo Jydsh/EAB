@@ -7517,6 +7517,21 @@ ipcMain.handle('eab:virtual-desktop-input', async (event, payload = {}) => {
   }
 })
 
+ipcMain.handle('eab:virtual-desktop-menu-bar', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以读取菜单栏' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) {
+    return { ok: false, error: '虚拟桌面还没启动' }
+  }
+  try {
+    return await virtualDesktops.menuBar(name, { windowId: Number(payload?.windowId) || 0 })
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
 ipcMain.handle('eab:virtual-desktop-menu-command', async (event, payload = {}) => {
   if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以执行菜单命令' }

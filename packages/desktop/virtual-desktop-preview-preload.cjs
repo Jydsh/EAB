@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 contextBridge.exposeInMainWorld('eabVirtualDesktop', {
   frame: (payload) => ipcRenderer.invoke('eab:virtual-desktop-frame', payload),
   input: (payload) => ipcRenderer.invoke('eab:virtual-desktop-input', payload),
+  menuBar: (payload) => ipcRenderer.invoke('eab:virtual-desktop-menu-bar', payload),
   menuCommand: (payload) => ipcRenderer.invoke('eab:virtual-desktop-menu-command', payload),
   focusWindow: (payload) => ipcRenderer.invoke('eab:virtual-desktop-focus-window', payload),
   stats: (payload) => ipcRenderer.invoke('eab:virtual-desktop-stats', payload),

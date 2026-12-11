@@ -2345,6 +2345,14 @@ function Test-WindowAlive([IntPtr]$h) {
   try { return [EabVdHost]::IsWindow($h) } catch { return $false }
 }
 
+function Get-Mnemonic([string]$raw) {
+  $amp = $raw.IndexOf('&')
+  if ($amp -lt 0 -or $amp + 1 -ge $raw.Length) { return '' }
+  $char = [string]$raw[$amp + 1]
+  if ($char -eq '&') { return '' }
+  return $char.ToUpperInvariant()
+}
+
 function Convert-MenuLabel([string]$raw) {
   $text = ($raw -replace '&', '').Trim()
   $tab = [char]9
@@ -2357,30 +2365,47 @@ function Convert-MenuLabel([string]$raw) {
 
 # 隐藏桌面上 GetMenuItemRect 对所有项都返回失败，命中不到具体菜单栏项。
 # 用菜单文字宽度做一次近似：Windows 经典菜单每项宽 ≈ 文本宽 + 左右内边距。
-# 只用于把鼠标 x 落到 0..N-1 的栏目，选中后仍以真实菜单命令号执行。
-function Get-MenuBarIndexApprox($window, [int]$screenX) {
+# 这里同时给鼠标命中和 Alt 助记键浮层提供栏目位置。
+function Get-MenuBarLayout($window) {
+  $bars = @()
+  if (-not $window) { return $bars }
   $hwnd = [IntPtr][int64]$window.windowId
   $count = [EabVdHost]::MenuBarCount($hwnd)
-  if ($count -le 0) { return -1 }
+  if ($count -le 0) { return $bars }
   $graphics = $null
   $font = $null
   try {
     $graphics = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
     try { $font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9) }
     catch { $font = New-Object System.Drawing.Font('Segoe UI', 9) }
-    $left = [double][int]$window.x
-    $cursor = $left
+    $cursor = [double][int]$window.clientScreenX
     for ($i = 0; $i -lt $count; $i++) {
-      $item = Convert-MenuLabel ([EabVdHost]::MenuBarLabel($hwnd, $i))
+      $raw = [string][EabVdHost]::MenuBarLabel($hwnd, $i)
+      $item = Convert-MenuLabel $raw
       if (-not $item.label) { continue }
       $textWidth = [double]$graphics.MeasureString($item.label, $font).Width
       $itemWidth = [Math]::Max(34.0, $textWidth + 18.0)
-      if ($screenX -ge $cursor -and $screenX -lt ($cursor + $itemWidth)) { return $i }
+      $bars += [pscustomobject]@{
+        index = $i
+        label = $item.label
+        shortcut = $item.shortcut
+        mnemonic = (Get-Mnemonic $raw)
+        x = [int][Math]::Round($cursor)
+        y = [int]$window.clientScreenY
+        width = [int][Math]::Round($itemWidth)
+      }
       $cursor += $itemWidth
     }
   } catch { } finally {
     if ($font) { $font.Dispose() }
     if ($graphics) { $graphics.Dispose() }
+  }
+  return $bars
+}
+
+function Get-MenuBarIndexApprox($window, [int]$screenX) {
+  foreach ($bar in @(Get-MenuBarLayout $window)) {
+    if ($screenX -ge $bar.x -and $screenX -lt ($bar.x + $bar.width)) { return [int]$bar.index }
   }
   return -1
 }
@@ -2420,7 +2445,8 @@ function Get-MenuBar($window, [int]$barIndex) {
   $hwnd = [IntPtr][int64]$window.windowId
   $count = [EabVdHost]::MenuBarCount($hwnd)
   if ($barIndex -lt 0 -or $barIndex -ge $count) { return $null }
-  $top = Convert-MenuLabel ([EabVdHost]::MenuBarLabel($hwnd, $barIndex))
+  $raw = [string][EabVdHost]::MenuBarLabel($hwnd, $barIndex)
+  $top = Convert-MenuLabel $raw
   if (-not $top.label) { $top.label = "菜单 $($barIndex + 1)" }
   $root = [EabVdHost]::RootMenuHandle($hwnd)
   $items = @(Get-MenuItems ([EabVdHost]::ChildMenuHandle($root, $barIndex)) 0)
@@ -2428,7 +2454,57 @@ function Get-MenuBar($window, [int]$barIndex) {
     index = $barIndex
     label = $top.label
     shortcut = $top.shortcut
+    mnemonic = (Get-Mnemonic $raw)
     items = $items
+  }
+}
+
+# Alt 助记键需要一个不依赖鼠标点击的入口：直接读当前窗口的菜单栏结构。
+# 返回每一栏的近似屏幕位置和完整菜单树，预览页按 Alt 后本地浮层打开。
+function Invoke-MenuBar($req) {
+  $windows = @(Get-Windows | Where-Object { $_.title -ne 'Program Manager' -and $_.width -ge 2 -and $_.height -ge 2 })
+  $window = $null
+  $targetId = [int64]$req.windowId
+  if ($targetId -gt 0) {
+    $window = @($windows | Where-Object { $_.windowId -eq $targetId } | Select-Object -First 1)[0]
+  }
+  if (-not $window) {
+    $inputId = 0
+    try { $inputId = [int64]$script:InputWindow.ToInt64() } catch { }
+    if ($inputId -gt 0) {
+      $window = @($windows | Where-Object { $_.windowId -eq $inputId } | Select-Object -First 1)[0]
+    }
+  }
+  if (-not $window) {
+    $window = @($windows | Where-Object { $_.active } | Select-Object -First 1)[0]
+  }
+  if (-not $window) { return @{ id = $req.id; ok = $false; error = '当前没有可读取菜单的窗口' } }
+  $layout = @(Get-MenuBarLayout $window)
+  if ($layout.Count -eq 0) { return @{ id = $req.id; ok = $false; error = '当前窗口没有经典菜单栏' } }
+  $screenWidth = [int][EabVdHost]::ScreenWidth()
+  $screenHeight = [int][EabVdHost]::ScreenHeight()
+  if ($screenWidth -lt 2 -or $screenHeight -lt 2) { return @{ id = $req.id; ok = $false; error = '拿不到桌面尺寸' } }
+  $bars = @()
+  foreach ($bar in $layout) {
+    $menu = Get-MenuBar $window ([int]$bar.index)
+    if (-not $menu) { continue }
+    $bars += [pscustomobject]@{
+      index = [int]$bar.index
+      label = [string]$bar.label
+      mnemonic = [string]$bar.mnemonic
+      xRatio = [double]$bar.x / $screenWidth
+      yRatio = [double]$bar.y / $screenHeight
+      menu = $menu
+    }
+  }
+  return @{
+    id = $req.id
+    ok = $true
+    windowId = [int64]$window.windowId
+    title = [string]$window.title
+    desktopWidth = $screenWidth
+    desktopHeight = $screenHeight
+    bars = @($bars)
   }
 }
 
@@ -3185,6 +3261,7 @@ try {
       elseif ($cmd -eq 'iconMetrics') { $response = Invoke-IconMetrics $req }
       elseif ($cmd -eq 'openApp') { $response = Invoke-OpenApp $req }
       elseif ($cmd -eq 'appIcons') { $response = Invoke-AppIcons $req }
+      elseif ($cmd -eq 'menuBar') { $response = Invoke-MenuBar $req }
       elseif ($cmd -eq 'menuCommand') { $response = Invoke-MenuCommand $req }
       elseif ($cmd -eq 'focusWindow') { $response = Invoke-FocusWindow $req }
       elseif ($cmd -eq 'stats') { $response = Invoke-Stats $req }

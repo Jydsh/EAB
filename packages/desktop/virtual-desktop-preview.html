@@ -382,7 +382,7 @@
       <strong>Agent 正在准备虚拟桌面</strong>
       <span>它会在独立桌面里打开资源管理器和应用，这里显示整块桌面。</span>
     </div>
-    <span id="hint" class="hint">点击桌面上的窗口或图标即可操作</span>
+    <span id="hint" class="hint">点击桌面上的窗口或图标即可操作，Alt 打开菜单</span>
     <span id="badge" class="badge" hidden></span>
     <div id="sharePanel" class="share-panel" hidden>
       <img id="shareQr" alt="手机扫码查看共享画面" width="116" height="116" />
@@ -492,6 +492,9 @@
   let submenuItems = []
   let submenuWindowId = 0
   let submenuActive = -1
+  let altMenuMode = false
+  let altMenuBars = []
+  let altMenuWindowId = 0
   const startEl = document.getElementById('start')
   const startGrid = document.getElementById('startGrid')
   const startCount = document.getElementById('startCount')
@@ -561,11 +564,11 @@
     stage.classList.remove('stale')
   }
 
-  function flashHint(text) {
+  function flashHint(text, holdMs = 1300) {
     if (text) hint.textContent = text
     hint.classList.add('on')
     clearTimeout(hintTimer)
-    hintTimer = setTimeout(() => hint.classList.remove('on'), 1300)
+    hintTimer = setTimeout(() => hint.classList.remove('on'), holdMs)
   }
 
   const shareBtn = document.getElementById('share')
@@ -1258,6 +1261,49 @@
     menuEl.style.top = `${top}px`
   }
 
+  // Alt 助记键：宿主不点鼠标也能读出当前窗口的菜单栏，这里按 Alt 显示可用字母，
+  // 再按字母直接把对应菜单画出来。菜单本身仍是本地浮层，命令号照旧回传宿主执行。
+  function exitAltMenu() {
+    altMenuMode = false
+    altMenuBars = []
+    altMenuWindowId = 0
+  }
+
+  async function enterAltMenu() {
+    if (stopped) return
+    if (!menuEl.hidden) {
+      hideMenu()
+      exitAltMenu()
+      flashHint('已关闭菜单')
+      return
+    }
+    try {
+      const result = await api.menuBar({ desktopName, windowId: activeWindowId })
+      if (!result || result.ok === false || !Array.isArray(result.bars) || !result.bars.length) {
+        exitAltMenu()
+        flashHint((result && result.error) || '当前窗口没有菜单栏')
+        return
+      }
+      altMenuBars = result.bars
+      altMenuWindowId = Number(result.windowId) || activeWindowId || 0
+      altMenuMode = true
+      const names = altMenuBars.map((bar) => String(bar.label || '')).filter(Boolean).join(' · ')
+      flashHint(`Alt 菜单：${names}`, 2600)
+    } catch (error) {
+      exitAltMenu()
+      flashHint(String((error && error.message) || error))
+    }
+  }
+
+  function openAltMenu(bar) {
+    if (!bar || !bar.menu) return
+    const rect = frame.getBoundingClientRect()
+    const x = rect.left + Math.max(0, Math.min(1, Number(bar.xRatio) || 0)) * rect.width
+    const y = rect.top + Math.max(0, Math.min(1, Number(bar.yRatio) || 0)) * rect.height
+    showMenu(bar.menu, altMenuWindowId, x, y)
+    exitAltMenu()
+  }
+
   function ratioFromEvent(event) {
     const rect = frame.getBoundingClientRect()
     if (!rect.width || !rect.height) return null
@@ -1505,6 +1551,29 @@
   keyboard.addEventListener('keydown', (event) => {
     if (stopped) return
     if (composing || event.isComposing) return
+    // 单独按 Alt 进入菜单栏助记键模式，不把裸 Alt 丢给隐藏桌面。
+    if (event.key === 'Alt' && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      event.preventDefault()
+      void enterAltMenu()
+      return
+    }
+    if (altMenuMode && event.key.length === 1 && event.altKey && !event.ctrlKey && !event.metaKey) {
+      const letter = event.key.toUpperCase()
+      const bar = altMenuBars.find((item) => String(item.mnemonic || '').toUpperCase() === letter)
+      if (bar) {
+        event.preventDefault()
+        openAltMenu(bar)
+        return
+      }
+      exitAltMenu()
+    }
+    // 菜单已打开时，再按 Alt 直接收起，符合 Windows 菜单栏的开关习惯。
+    if (event.key === 'Alt' && menuWindowId && !menuEl.hidden) {
+      event.preventDefault()
+      hideMenu()
+      flashHint('已关闭菜单')
+      return
+    }
     const modifiers = []
     if (event.ctrlKey) modifiers.push('ctrl')
     if (event.altKey) modifiers.push('alt')
@@ -1525,6 +1594,14 @@
       event.preventDefault()
       void sendInput({ kind: 'key', key: event.key })
     }
+  })
+
+  keyboard.addEventListener('keyup', (event) => {
+    if (event.key === 'Alt') exitAltMenu()
+  })
+
+  window.addEventListener('blur', () => {
+    if (altMenuMode) exitAltMenu()
   })
 
   keyboard.addEventListener('input', () => {
