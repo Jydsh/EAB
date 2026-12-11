@@ -88,6 +88,9 @@ const CONTENT_TYPES: Record<string, string> = {
   'voice-pcm-player-worklet.js': 'text/javascript; charset=utf-8',
   'chat.css': 'text/css; charset=utf-8',
   'm-relay.html': 'text/html; charset=utf-8',
+  'm.html': 'text/html; charset=utf-8',
+  'm.css': 'text/css; charset=utf-8',
+  'm.js': 'text/javascript; charset=utf-8',
   'plugin-host.html': 'text/html; charset=utf-8',
   'plugin-kernel.html': 'text/html; charset=utf-8',
   'dsh-runtime.js': 'text/javascript; charset=utf-8',
@@ -446,6 +449,21 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
      * 它自己带着交接码去 /api/chat/relay/claim 换 cookie，换到 cookie 再跳到 /chat。
      */
     app.get('/m/relay', async (_req, reply) => servePublic('m-relay.html', reply))
+    /**
+     * 移动端独立页面（B0/B1）。
+     * 手机不复用 chat.html：桌面页里的终端、网页标签、右栏工作台在手机上不存在，
+     * 这里是一套按手机 IA 重写的轻量页面，只共享服务端协议。
+     */
+    app.get('/m', async (_req, reply) => {
+      reply.header('cache-control', 'no-store')
+      return servePublic('m.html', reply)
+    })
+    app.get('/m.html', async (_req, reply) => {
+      reply.header('cache-control', 'no-store')
+      return servePublic('m.html', reply)
+    })
+    app.get('/m.css', async (_req, reply) => servePublic('m.css', reply))
+    app.get('/m.js', async (_req, reply) => servePublic('m.js', reply))
     app.get('/chat.js', async (_req, reply) => servePublic('chat.js', reply))
   app.get('/task-workspace.js', async (_req, reply) => servePublic('task-workspace.js', reply))
     // AudioWorklet 模块必须由同源脚本 URL 加载，不能塞进普通 JS 闭包。

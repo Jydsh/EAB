@@ -22,6 +22,19 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(NetCheckPlugin.class);
         super.onCreate(savedInstanceState);
+        // 给 WebView 打一个可识别的 UA 标记：远端 /m 页面据此判断"我在壳里"，
+        // 才在「我的 → 服务环境」里给出切换地址的入口。浏览器打开时 UA 没有这个标记。
+        try {
+            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+            if (webView != null) {
+                String ua = webView.getSettings().getUserAgentString();
+                if (ua != null && !ua.contains("EABShell")) {
+                    webView.getSettings().setUserAgentString(ua + " EABShell");
+                }
+            }
+        } catch (Throwable ignored) {
+            // UA 打标失败不影响主流程，页面会退化成"浏览器环境"
+        }
     }
 
     @Override

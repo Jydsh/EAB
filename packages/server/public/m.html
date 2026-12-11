@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#ffffff" />
+<meta name="format-detection" content="telephone=no" />
+<title>EAB 工作台</title>
+<link rel="stylesheet" href="/m.css?v=20261211m1" />
+</head>
+<body>
+
+<main class="app" id="app">
+
+  <!-- ══════════ 对话：会话列表 ══════════ -->
+  <section class="screen" id="screen-list" data-screen="list">
+    <header class="hdr">
+      <div class="hdr-row">
+        <span class="logo">EAB</span>
+        <h1 class="hdr-name">工作台</h1>
+        <button class="icon-btn" id="btn-new" type="button" aria-label="新建对话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <p class="hdr-note">AI 生成可能有误，关键信息请核对</p>
+    </header>
+
+    <div class="notice" id="notice" hidden></div>
+
+    <div class="scroll" id="list-scroll">
+      <ul class="sessions" id="session-list" aria-label="会话"></ul>
+      <div class="empty" id="list-empty" hidden>
+        <p class="empty-t">还没有对话</p>
+        <p class="empty-s">问点什么，或者让它帮你跑一个任务</p>
+        <button class="btn-primary" id="btn-new-empty" type="button">开始新的对话</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 任务 ══════════ -->
+  <section class="screen" id="screen-task" data-screen="task" hidden>
+    <header class="hdr">
+      <div class="hdr-row">
+        <h1 class="hdr-name">任务</h1>
+        <button class="icon-btn" id="btn-task-refresh" type="button" aria-label="刷新">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+      <p class="hdr-note">进行中与最近完成，细节点开看</p>
+    </header>
+    <div class="scroll" id="task-scroll">
+      <h2 class="sec-title" id="task-running-title" hidden>待处理与进行中</h2>
+      <ul class="tasks" id="task-running"></ul>
+      <h2 class="sec-title" hidden id="task-done-title">最近</h2>
+      <ul class="tasks" id="task-done"></ul>
+      <div class="empty" id="task-empty" hidden>
+        <p class="empty-t">没有进行中的任务</p>
+        <p class="empty-s">在对话里让它跑事，进度会出现在这里</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 我的 ══════════ -->
+  <section class="screen" id="screen-me" data-screen="me" hidden>
+    <header class="hdr">
+      <div class="hdr-row"><h1 class="hdr-name">我的</h1></div>
+      <p class="hdr-note" id="me-identity">—</p>
+    </header>
+    <div class="scroll">
+      <div class="rows" id="me-rows"></div>
+      <p class="ver" id="me-version"></p>
+    </div>
+  </section>
+
+  <!-- ══════════ 对话：消息页 ══════════ -->
+  <section class="screen screen-chat" id="screen-chat" data-screen="chat" hidden>
+    <header class="hdr hdr-chat">
+      <button class="icon-btn back" id="btn-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="hdr-mid">
+        <h2 class="chat-title" id="chat-title">新对话</h2>
+        <p class="chat-sub">AI 生成可能有误</p>
+      </div>
+      <button class="icon-btn" id="btn-chat-more" type="button" aria-label="更多">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/></svg>
+      </button>
+    </header>
+
+    <div class="msgs" id="msgs" aria-live="polite"></div>
+
+    <form class="composer" id="composer" autocomplete="off">
+      <button class="mic" id="btn-mic" type="button" aria-label="语音输入">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+      </button>
+      <textarea id="input" rows="1" placeholder="发消息" enterkeyhint="send"></textarea>
+      <button class="send" id="btn-send" type="submit" aria-label="发送" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </form>
+  </section>
+
+  <!-- ══════════ 底部三 Tab ══════════ -->
+  <nav class="tabbar" id="tabbar" aria-label="主导航">
+    <button class="tab is-on" type="button" data-go="chat">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8.5 8.5 0 0 1-12.4 7.6L4 21l1.4-4.6A8.5 8.5 0 1 1 21 12z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+      <span>对话</span>
+    </button>
+    <button class="tab" type="button" data-go="task">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <span>任务</span>
+    </button>
+    <button class="tab" type="button" data-go="me">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4.8 20c1.2-3.6 4-5.4 7.2-5.4s6 1.8 7.2 5.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <span>我的</span>
+    </button>
+  </nav>
+
+  <!-- 遮罩与底部弹层（删除确认 / 更多） -->
+  <div class="sheet-mask" id="sheet-mask" hidden>
+    <div class="sheet" id="sheet" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+</main>
+
+<script src="/m.js?v=20261211m1"></script>
+</body>
+</html>

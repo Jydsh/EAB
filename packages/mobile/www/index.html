@@ -200,7 +200,7 @@
         <button type="submit" class="primary" id="f-save">保存并连接</button>
       </div>
     </form>
-    <p class="foot">只填域名或 IP 也行：会自动补 https 和 /chat，内网 IP 走 http。</p>
+    <p class="foot">只填域名或 IP 也行：会自动补 https 和 /m，内网 IP 走 http。</p>
   </section>
 </main>
 
@@ -218,7 +218,7 @@
   const STORE = 'eab.mobile.servers.v1'
   const KEY_PENDING = 'eab.shell.pending'
   const KEY_ATTEMPTED = 'eab.shell.attempted'
-  const SEED = { name: '公司正式环境', url: 'https://eabchat.dynv6.net:8443/chat' }
+  const SEED = { name: '公司正式环境', url: 'https://eabchat.dynv6.net:8443/m' }
 
   const $ = (id) => document.getElementById(id)
   const listEl = $('env-list')
@@ -271,7 +271,9 @@
     try { parsed = new URL(text) } catch { throw new Error('地址格式不对，例如 eabchat.dynv6.net:8443') }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('只支持 http / https')
     if (parsed.username || parsed.password) throw new Error('地址里不要带账号密码')
-    if (!parsed.pathname || parsed.pathname === '/') parsed.pathname = '/chat'
+    if (!parsed.pathname || parsed.pathname === '/') parsed.pathname = '/m'
+    // 旧记录（/chat）指向桌面页，进 App 会看到桌面布局；统一改到移动页
+    if (parsed.pathname === '/chat' || parsed.pathname === '/chat.html') parsed.pathname = '/m'
     parsed.hash = ''
     return parsed.toString()
   }
