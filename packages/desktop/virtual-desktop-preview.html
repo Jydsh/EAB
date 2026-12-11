@@ -1475,6 +1475,21 @@
       const panel = subOpen ? submenuEl : menuItems
       const items = subOpen ? submenuItems : menuData
       const current = subOpen ? submenuActive : menuActive
+      // 菜单项助记键：菜单已经打开时，字母不再漏给隐藏桌面，命中项直接执行。
+      if (key.length === 1 && !event.ctrlKey && !event.metaKey) {
+        event.preventDefault()
+        event.stopPropagation()
+        const letter = key.toUpperCase()
+        const found = items.findIndex((item) => String(item.mnemonic || '').toUpperCase() === letter)
+        if (found >= 0 && !items[found].separator) {
+          if (subOpen) submenuActive = found
+          else menuActive = found
+          paintActive(panel, found)
+          const button = panel.querySelector(`.vd-menu-item[data-index="${found}"]`)
+          if (button) button.click()
+        }
+        return
+      }
       if (key === 'Escape') {
         event.preventDefault()
         if (subOpen) {

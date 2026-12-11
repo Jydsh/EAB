@@ -2419,7 +2419,8 @@ function Get-MenuItems([IntPtr]$menu, [int]$depth = 0) {
       $items += [pscustomobject]@{ separator = $true }
       continue
     }
-    $item = Convert-MenuLabel ([EabVdHost]::MenuHandleLabel($menu, $i))
+    $raw = [string][EabVdHost]::MenuHandleLabel($menu, $i)
+    $item = Convert-MenuLabel $raw
     if (-not $item.label) { continue }
     $children = @()
     if ([EabVdHost]::MenuHandleHasChildren($menu, $i)) {
@@ -2430,6 +2431,7 @@ function Get-MenuItems([IntPtr]$menu, [int]$depth = 0) {
       id = [int][EabVdHost]::MenuHandleCommand($menu, $i)
       label = $item.label
       shortcut = $item.shortcut
+      mnemonic = (Get-Mnemonic $raw)
       enabled = [bool][EabVdHost]::MenuHandleEnabled($menu, $i)
       submenu = [bool][EabVdHost]::MenuHandleHasChildren($menu, $i)
       children = @($children)
