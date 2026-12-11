@@ -367,7 +367,7 @@ export class PostgresChatStore implements ChatStore {
   async listSessions(query: ChatSessionListQuery): Promise<ChatSessionListRow[]> {
     const result = await this.pg.query(
       `SELECT s.id, s.title, s.source, s.space_kind, s.space_id, s.project_mode,
-              s.environment, s.device_id, s.created_at, s.updated_at, s.last_message_at,
+              s.environment, s.device_id, s.desktop_mode, s.created_at, s.updated_at, s.last_message_at,
               s.last_read_at, s.pinned_at,
               EXISTS(
                 SELECT 1 FROM eab_chat_messages m

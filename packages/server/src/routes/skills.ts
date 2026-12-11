@@ -22,6 +22,7 @@ import {
   ensureSkillInstallApproval,
   installSkillPackage,
   listQuarantineEntries,
+  listReclaimableSkillArtifacts,
   listSkillArtifacts,
   listSkillAuditDegraded,
   loadAdminPersonalSkills,
@@ -34,6 +35,7 @@ import {
   setCompanySkillPolicy,
   setPersonalSkillEnabled,
   skillAuditHealth,
+  reclaimSkillArtifacts,
   uninstallCompanySkill,
   uninstallPersonalSkill,
   type SkillRecord,
@@ -538,6 +540,55 @@ export function registerSkillRoutes(app: FastifyInstance, deps: ServerDeps): voi
           result.action === 'delete'
             ? '隔离元数据已删除；危险包正文从未保留，不能从此处还原执行。如需该技能，请重新提供完整包并重新扫描。'
             : '已标记为人工复核完成；隔离记录仍保留，供审计追查。',
+      })
+    },
+  )
+
+  /**
+   * 制品回收：卸载只标安装行，磁盘目录和注册行会留。
+   * 这里只列「没有任何未移除安装引用」的制品，先看清单再决定删不删。
+   */
+  app.get('/api/console/skills/artifacts/reclaimable', async (req) => {
+    ensureConsole(req, deps)
+    const { subject } = resolveActor(deps.db, deps.config, req)
+    requireScope(subject, SC.SKILL_LIST)
+    const entries = listReclaimableSkillArtifacts(deps.db)
+    return ok({
+      count: entries.length,
+      bytes: entries.reduce((sum, entry) => sum + entry.bytes, 0),
+      entries,
+      hint: '只列已经没有任何有效安装引用的制品；回收会同时删掉磁盘目录和注册行，dryRun 时不动盘。',
+    })
+  })
+
+  /** 真正回收：dryRun 默认 true，必须显式 dryRun:false 才删目录。 */
+  app.post<{ Body: { skillIds?: unknown; dryRun?: unknown } }>(
+    '/api/console/skills/artifacts/reclaim',
+    async (req) => {
+      ensureConsole(req, deps)
+      const { subject } = resolveActor(deps.db, deps.config, req)
+      requireScope(subject, SC.SKILL_APPROVE)
+      const body = (req.body ?? {}) as { skillIds?: unknown; dryRun?: unknown }
+      if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+        throw new EabError(EC.VALIDATION, 'dryRun 必须是布尔值')
+      }
+      const skillIds = Array.isArray(body.skillIds)
+        ? body.skillIds.map((item) => String(item ?? '').trim()).filter(Boolean)
+        : undefined
+      if (body.skillIds !== undefined && !Array.isArray(body.skillIds)) {
+        throw new EabError(EC.VALIDATION, 'skillIds 必须是字符串数组')
+      }
+      const result = reclaimSkillArtifacts(deps.db, {
+        skillIds,
+        dryRun: body.dryRun !== false,
+        actorId: subject.userId,
+        companyId: subject.companyId,
+      })
+      return ok({
+        ...result,
+        hint: result.dryRun
+          ? '这是预览：没有删除任何目录。确认清单后再带 dryRun:false 提交。'
+          : `已回收 ${result.removed.length} 个制品，共 ${result.reclaimedBytes} 字节。`,
       })
     },
   )

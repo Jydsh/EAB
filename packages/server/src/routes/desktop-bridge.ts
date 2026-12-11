@@ -10,6 +10,7 @@ import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor } from '../session.js'
 import { assertDesktopOrigin } from '../desktop-bridge.js'
+import { getRemoteExecState, setRemoteExecEnabled } from '../desktop-remote-exec.js'
 
 function ownerOf(deps: ServerDeps, req: FastifyRequest) {
   const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
@@ -117,5 +118,32 @@ export function registerDesktopBridgeRoutes(app: FastifyInstance, deps: ServerDe
     const deviceId = String(req.query.deviceId ?? '')
     if (!deviceId) return ok({ online: false, device: null })
     return ok({ online: await bridge.isOnlineAsync(companyId, userId, deviceId), device: await bridge.statusAsync(companyId, userId, deviceId) })
+  })
+
+  /**
+   * 「允许远程执行」开关：只有桌面客户端能读/改自己这台设备。
+   * 关闭后 IM 渠道立刻不能再把回合放到这台电脑上，绑定关系保留。
+   */
+  app.get('/api/desktop/remote-exec', async (req) => {
+    assertDesktopOrigin(req.headers as Record<string, unknown>)
+    const { actor, companyId, userId } = ownerOf(deps, req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_READ)
+    const deviceId = String((req.headers as Record<string, unknown>)['x-eab-desktop-device'] ?? '')
+    if (!deviceId) throw new EabError(EC.VALIDATION, '缺少桌面设备标识')
+    return ok({ state: getRemoteExecState(deps.db, { companyId, userId, deviceId }) })
+  })
+
+  app.post<{ Body: { enabled?: unknown } }>('/api/desktop/remote-exec', async (req) => {
+    assertDesktopOrigin(req.headers as Record<string, unknown>)
+    const { actor, companyId, userId } = ownerOf(deps, req)
+    requireScope(actor.subject, SC.LOCAL_SPACE_READ)
+    const deviceId = String((req.headers as Record<string, unknown>)['x-eab-desktop-device'] ?? '')
+    if (!deviceId) throw new EabError(EC.VALIDATION, '缺少桌面设备标识')
+    const enabled = req.body?.enabled
+    if (typeof enabled !== 'boolean') {
+      throw new EabError(EC.VALIDATION, 'enabled 需要是布尔值', { hint: '请求体形如 {"enabled": true}。' })
+    }
+    const state = setRemoteExecEnabled(deps.db, { companyId, userId, deviceId, enabled, actorId: userId })
+    return ok({ state })
   })
 }

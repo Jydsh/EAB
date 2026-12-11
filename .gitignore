@@ -22,3 +22,8 @@ Thumbs.db
 *.tsbuildinfo
 packages/desktop/tools/
 secrets.json
+secrets.json.bak
+
+# 安卓打包产物（APK 走服务器下载页分发，不入库）
+release/android/
+packages/mobile/android/local.properties

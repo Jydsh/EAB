@@ -15,6 +15,11 @@ import { EC, EabError, SC, ulid } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor } from '../session.js'
+import {
+  clearChannelDesktopBinding,
+  getChannelDesktopBinding,
+  setChannelDesktopBinding,
+} from '../channel-desktop.js'
 import { executeChannelUnbind, previewChannelUnbind } from '../channel-unbind.js'
 import { refreshFeishuStream } from '../feishu-bot.js'
 import { refreshDingTalkStream } from '../dingtalk-bot.js'
@@ -374,5 +379,77 @@ export function registerChannelRoutes(app: FastifyInstance, deps: ServerDeps): v
     }
 
     return ok({ bindings: listBindings(scope), ...result, streamRefreshFailed })
+  })
+
+  /**
+   * 桌面执行绑定：员工在某渠道下指定「在这台电脑上跑」。
+   * 只读自己的绑定，绑定不跨人；是否在线由桌面桥心跳判定。
+   */
+  app.get('/api/channel/desktop-binding', async (req) => {
+    const { subject } = resolveActor(deps.db, deps.config, req)
+    requireScope(subject, SC.CHAT_USE)
+    const provider = parseProvider((req.query as { provider?: unknown } | undefined)?.provider)
+    const binding = getChannelDesktopBinding(deps.db, {
+      companyId: subject.companyId,
+      provider,
+      userId: subject.userId,
+    })
+    const online = binding && deps.desktopBridge
+      ? await deps.desktopBridge.isOnlineAsync(subject.companyId, subject.userId, binding.deviceId)
+      : false
+    return ok({ binding, online })
+  })
+
+  /**
+   * 绑定设备。允许先绑、开机后自动生效，所以不要求此刻在线；
+   * 执行时仍会再判一次在线，且只认「本人名下」的设备。
+   */
+  app.post('/api/channel/desktop-binding', async (req) => {
+    const { subject } = resolveActor(deps.db, deps.config, req)
+    requireScope(subject, SC.CHAT_USE)
+    const body = (req.body ?? {}) as { provider?: unknown; deviceId?: unknown }
+    const provider = parseProvider(body.provider)
+    const deviceId = String(body.deviceId ?? '').trim()
+    if (!deviceId) throw new EabError(EC.VALIDATION, 'deviceId 不能为空')
+    let binding: ReturnType<typeof setChannelDesktopBinding>
+    try {
+      binding = setChannelDesktopBinding(deps.db, {
+        companyId: subject.companyId,
+        provider,
+        userId: subject.userId,
+        deviceId,
+        actorId: subject.userId,
+        channel: 'channel',
+      })
+    } catch (error) {
+      // 授权闸的拒绝要给业务错误，不要落成 500「系统异常」。
+      throw new EabError(EC.CONFLICT, error instanceof Error ? error.message : String(error), {
+        hint: '在桌面端打开「允许远程执行」后再绑这台电脑。',
+      })
+    }
+    const online = deps.desktopBridge
+      ? await deps.desktopBridge.isOnlineAsync(subject.companyId, subject.userId, deviceId)
+      : false
+    return ok({
+      binding,
+      online,
+      hint: online ? '这台电脑在线，渠道消息会在这台电脑上执行。' : '已记下，但这台电脑当前不在线；开机上线后自动生效。',
+    })
+  })
+
+  /** 解绑：只影响本人 + 该渠道，不回忆、不复用旧设备。 */
+  app.post('/api/channel/desktop-binding/clear', async (req) => {
+    const { subject } = resolveActor(deps.db, deps.config, req)
+    requireScope(subject, SC.CHAT_USE)
+    const body = (req.body ?? {}) as { provider?: unknown }
+    const provider = parseProvider(body.provider)
+    const cleared = clearChannelDesktopBinding(deps.db, {
+      companyId: subject.companyId,
+      provider,
+      userId: subject.userId,
+      actorId: subject.userId,
+      channel: 'channel',
+    })
+    return ok({ cleared, hint: cleared ? '已解绑，之后渠道消息回到服务器执行。' : '本来就没有绑定。' })
   })
 }

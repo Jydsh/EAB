@@ -1,15 +1,16 @@
 /**
- * 安全边界回归：认证入口、重放、代理伪造、跨租户参数。
+ * 安全边界回归：认证入口、代理伪造、跨租户参数。
  *
  * 这些用例对应设计里最容易“改一处就漏”的几道闸门：
- * 1. 登录信封用过一次就不能再用（否则抓包重放等于拿到凭据）；
- * 2. 只有本机直连才允许发明文信封（反代后 req.ip 恒为 127.0.0.1，不能骗过闸门）；
- * 3. 平台控制台登录同样只认本机直连；
- * 4. `?company=` 改参数不能把身份切到别的公司；
- * 5. 员工接口没会话就是没会话，不能靠改地址读到数据。
+ * 1. 平台控制台登录只认本机直连；
+ * 2. `?company=` 改参数不能把身份切到别的公司；
+ * 3. 员工接口没会话就是没会话，不能靠改地址读到数据。
+ *
+ * 员工账号密码链路已改为前端派生材料 + 服务端二次 scrypt，不再有信封 nonce 闸门；
+ * 静态派生材料在纯 HTTP 下的被动重放风险属于档1 已知残余，彻底防中间人仍需 HTTPS。
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import { constants, createCipheriv, publicEncrypt, randomBytes } from 'node:crypto'
+import { constants, createCipheriv, pbkdf2Sync, publicEncrypt, randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -19,7 +20,7 @@ import { SC } from '@eab/domain'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { hashPassword } from '../src/password.js'
+import { hashClientVerifier } from '../src/password.js'
 import { createEmployeeSession } from '../src/employee-session.js'
 
 const dirs: string[] = []
@@ -33,6 +34,10 @@ afterEach(async () => {
 })
 
 const PASSWORD = 'member-pass-123'
+
+function derive(pw: string): string {
+  return pbkdf2Sync(pw, 'eab-client-v1:v1', 50000, 32, 'sha256').toString('hex')
+}
 
 function makeApp(options: { devAuth?: boolean; surface?: 'chat' | 'console' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'eab-security-boundary-'))
@@ -53,7 +58,7 @@ function makeApp(options: { devAuth?: boolean; surface?: 'chat' | 'console' } = 
     db.prepare(
       `INSERT INTO users (id, company_id, dept_id, dept_path, name, employee_no, password_hash, status, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-    ).run(id, companyId, deptId, `/${companyId}/${deptId}/`, id, employeeNo, hashPassword(PASSWORD), now, now)
+    ).run(id, companyId, deptId, `/${companyId}/${deptId}/`, id, employeeNo, hashClientVerifier(derive(PASSWORD)), now, now)
   }
   addUser('u1', 'c1', 'd1', 'M001')
   addUser('u2', 'c2', 'd2', 'M002')
@@ -122,40 +127,7 @@ function staffCookie(db: Db, userId: string) {
   return `eab_session=${encodeURIComponent(cookie)}`
 }
 
-describe('登录信封与认证入口', () => {
-  it('同一份加密登录包重放一次就被拒', async () => {
-    const { app } = makeApp({ devAuth: false })
-    const envelope = await encrypt(app, { account: 'M001', password: PASSWORD })
-    const first = await app.inject({ method: 'POST', url: '/api/auth/login', payload: envelope })
-    expect(first.statusCode).toBe(200)
-
-    const replay = await app.inject({ method: 'POST', url: '/api/auth/login', payload: envelope })
-    expect(replay.statusCode).toBe(401)
-    expect(replay.json().message).toContain('已经被使用过')
-  })
-
-  it('带转发头的请求即使来自回环地址也不能发明文', async () => {
-    const { app } = makeApp({ devAuth: false })
-    for (const header of ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip']) {
-      const res = await app.inject({
-        method: 'POST',
-        url: '/api/auth/login',
-        headers: { [header]: '203.0.113.7' },
-        payload: { account: 'M001', password: PASSWORD },
-      })
-      expect(res.statusCode, header).toBe(401)
-      expect(res.json().message).toContain('加密传输')
-    }
-
-    // 真本机直连（没有转发头）仍保留命令行兼容入口
-    const local = await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: { account: 'M001', password: PASSWORD },
-    })
-    expect(local.statusCode).toBe(200)
-  })
-
+describe('控制台认证入口', () => {
   it('伪造转发头不能把控制台登录伪装成本机', async () => {
     const { app } = makeApp({ devAuth: false, surface: 'console' })
     const res = await app.inject({

@@ -2326,3 +2326,168 @@
 #view .role-rail-empty[hidden] {
   display: none;
 }
+
+/* ==========================================================================
+ * 后台现代精致化覆盖层（示范：系统与运维）
+ * 置于本文件末尾；仅作用于后台 #view，不改页面结构，不影响员工对话页。
+ * 取向：白底控件 + 淡线分层、规整留白与圆角、柔和卡片阴影；
+ * 聚焦只换品牌边框色，不画 outline 或外圈光晕。
+ * ========================================================================== */
+
+/* 卡片：更柔和的分层阴影，圆角保持 */
+#view .panel {
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow:
+    0 1px 2px rgba(17, 34, 30, 0.05),
+    0 10px 28px rgba(17, 34, 30, 0.06);
+}
+
+#view .panel-head {
+  padding: 18px 22px 12px;
+}
+
+#view .panel-head h2 {
+  font-weight: 650;
+  letter-spacing: 0;
+}
+
+/* 表单录入控件：白底 + 淡线。
+   注意：本文件上方后台全局输入规则带 5 个 :not() 属性伪类，特异性较高，
+   这里的选择器需带上同构 :not 链才能覆盖灰底 / 透明边框。 */
+#view .field input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
+#view .form-grid input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
+#view .net-field input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
+#view .field select,
+#view .form-grid select,
+#view .field textarea {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 11px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 13px;
+  font-family: inherit;
+  box-sizing: border-box;
+  transition: border-color 0.16s ease;
+}
+
+#view .field input:not([type="checkbox"]):hover,
+#view .form-grid input:not([type="checkbox"]):hover,
+#view .net-field input:not([type="checkbox"]):hover,
+#view .field select:hover,
+#view .form-grid select:hover {
+  border-color: var(--line-strong);
+}
+
+#view .field input:not([type="checkbox"]):focus,
+#view .form-grid input:not([type="checkbox"]):focus,
+#view .net-field input:not([type="checkbox"]):focus,
+#view .field select:focus,
+#view .form-grid select:focus,
+#view .field textarea:focus {
+  outline: 0;
+  border-color: var(--brand);
+  background: var(--surface);
+  box-shadow: none;
+}
+
+#view .field > span,
+#view .form-grid label {
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* 存储位置行：白底淡线，悬停浅面 */
+#view .storage-rows .storage-row {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+#view .storage-rows .storage-row:hover {
+  background: var(--surface-2);
+}
+
+/* 运行日志输出块：淡边框 + 圆角 */
+#view #logs-output {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+/* 信息网格（kv-grid）分隔线收敛 */
+#view .kv-grid {
+  border-color: color-mix(in srgb, var(--line) 60%, transparent);
+  border-radius: var(--r-md);
+}
+
+#view .kv-grid > div {
+  background: var(--surface);
+}
+
+#view .kv-grid > div > span {
+  color: var(--muted);
+}
+
+/* ==========================================================================
+ * 邮件服务（验证码）面板专属美化
+ * ========================================================================== */
+
+#view .mail-panel .mail-form-grid {
+  gap: 16px 18px;
+  align-items: start;
+}
+
+#view .mail-panel .field > span {
+  margin-bottom: 2px;
+  color: var(--ink-2);
+}
+
+/* 顶部启停条：浅底圆角，开关与说明分居两侧 */
+#view .mail-enable-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+#view .mail-enable-bar .net-switch {
+  gap: 9px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+#view .mail-enable-hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* 表单控件：统一 40px 高、10px 圆角，留白更舒展 */
+#view .mail-panel .field input,
+#view .mail-panel .field select {
+  min-height: 40px;
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  font-size: 13px;
+}
+
+#view .mail-panel .panel-actions {
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 0;
+  border-top: 0;
+}
+
+#view .mail-panel #mail-state {
+  margin-top: 12px;
+}

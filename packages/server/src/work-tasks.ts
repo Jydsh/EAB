@@ -172,12 +172,16 @@ export interface WorkTaskSessionSummary {
   readonly sessionId: string
   readonly title: string
   readonly status: WorkTaskStatus
+  /** 本会话所有任务合起来的结论：只要还有在跑的就算 running，全完成才算 completed。 */
+  readonly aggregateStatus: WorkTaskStatus
   readonly acceptanceStatus: WorkTaskAcceptanceStatus
   readonly stepDone: number
   readonly stepTotal: number
   readonly artifactCount: number
   readonly taskCount: number
   readonly updatedAt: number
+  /** 本会话所有任务里最近一次状态变化时间；用于判断问题状态是否已被用户打开看过。 */
+  readonly latestUpdatedAt: number
 }
 
 
@@ -1016,7 +1020,7 @@ export async function listWorkTasksByProject(
        AND (t.project_id = ? OR (t.project_id IS NULL AND s.space_kind = 'local' AND s.space_id = ?))
        AND t.deleted_at IS NULL
        ${search}
-     ORDER BY t.updated_at DESC, t.created_at DESC
+     ORDER BY t.sort_order ASC, t.task_seq ASC, t.created_at ASC
      LIMIT ? OFFSET ?`,
     [companyId, userId, projectId, projectId, ...searchParams, limit, offset],
   )
@@ -1121,6 +1125,11 @@ export async function getWorkTaskSessionSummaries(
     step_total: number
     step_done: number
     artifact_count: number
+    running_count: number
+    waiting_count: number
+    bad_count: number
+    paused_count: number
+    latest_updated_at: number
   }>(
     `WITH ranked AS (
        SELECT t.id, t.session_id, t.title, t.status, t.acceptance_status, t.updated_at,
@@ -1137,7 +1146,12 @@ export async function getWorkTaskSessionSummaries(
          ) AS rn,
          COALESCE((SELECT COUNT(*) FROM agent_plan_steps s WHERE s.plan_id = t.plan_id), 0) AS step_total,
          COALESCE((SELECT COUNT(*) FROM agent_plan_steps s WHERE s.plan_id = t.plan_id AND s.status IN ('done','skipped')), 0) AS step_done,
-         COALESCE((SELECT COUNT(*) FROM work_task_artifacts a WHERE a.task_id = t.id AND a.status = 'active'), 0) AS artifact_count
+         COALESCE((SELECT COUNT(*) FROM work_task_artifacts a WHERE a.task_id = t.id AND a.status = 'active'), 0) AS artifact_count,
+         SUM(CASE WHEN t.status IN ('running','planning') THEN 1 ELSE 0 END) OVER (PARTITION BY t.session_id) AS running_count,
+         SUM(CASE WHEN t.status IN ('waiting_user','waiting_approval','waiting_plan_confirm','draft') THEN 1 ELSE 0 END) OVER (PARTITION BY t.session_id) AS waiting_count,
+         SUM(CASE WHEN t.status IN ('failed','partial') THEN 1 ELSE 0 END) OVER (PARTITION BY t.session_id) AS bad_count,
+         SUM(CASE WHEN t.status = 'paused' THEN 1 ELSE 0 END) OVER (PARTITION BY t.session_id) AS paused_count,
+         MAX(t.updated_at) OVER (PARTITION BY t.session_id) AS latest_updated_at
        FROM work_tasks t
        WHERE t.company_id = ? AND t.user_id = ? AND t.deleted_at IS NULL
          AND t.session_id IN (${placeholders})
@@ -1146,17 +1160,31 @@ export async function getWorkTaskSessionSummaries(
     [companyId, userId, ...ids],
   )
   for (const row of rows) {
+    // 侧栏状态点表达「这条会话还要不要看」：有任何在跑就算在跑，其次待补充，
+    // 再其次出过问题，最后才落到全部完成——全完成时前端不再画点。
+    const aggregateStatus: WorkTaskStatus =
+      Number(row.running_count) > 0
+        ? 'running'
+        : Number(row.waiting_count) > 0
+          ? 'waiting_user'
+          : Number(row.bad_count) > 0
+            ? 'failed'
+            : Number(row.paused_count) > 0
+              ? 'paused'
+              : 'completed'
     result.set(String(row.session_id), {
       id: row.id,
       sessionId: row.session_id,
       title: row.title,
       status: row.status,
+      aggregateStatus,
       acceptanceStatus: row.acceptance_status,
       stepDone: Number(row.step_done) || 0,
       stepTotal: Number(row.step_total) || 0,
       artifactCount: Number(row.artifact_count) || 0,
       taskCount: Number(row.task_count) || 1,
       updatedAt: Number(row.updated_at) || 0,
+      latestUpdatedAt: Number(row.latest_updated_at) || 0,
     })
   }
   return result
@@ -2143,6 +2171,37 @@ export async function markWorkTaskPaused(store: RelationalStore, taskId: string,
 
 export async function markWorkTaskCancelled(store: RelationalStore, taskId: string, reason: string): Promise<WorkTask> {
   return setWorkTaskStatus(store, taskId, 'cancelled', { reason, patch: { active_run_id: null, active_chat_run_id: null } })
+}
+
+/**
+ * 批量调整任务手动顺序。前端把当前视图里任务的目标 id 顺序整包回传，
+ * 服务端逐一校验归属当前公司/成员后，事务内按下标重写 sort_order（步长 100，便于后续相邻插入）。
+ * 作用域隔离由前端保证（同一会话或同一项目内），这里不做跨会话限制。
+ */
+export async function reorderWorkTasks(
+  store: RelationalStore,
+  companyId: string,
+  userId: string,
+  orderedIds: readonly string[],
+): Promise<WorkTask[]> {
+  const ids = [...new Set(orderedIds.map((id) => String(id || '').trim()).filter(Boolean))]
+  if (ids.length === 0) throw new EabError(EC.VALIDATION, '缺少任务顺序')
+  if (ids.length > 500) throw new EabError(EC.VALIDATION, '单次排序任务过多')
+  const now = Date.now()
+  return store.transaction(async (tx) => {
+    const rows = await Promise.all(ids.map((id) => readTaskRow(tx, companyId, userId, id)))
+    const ordered: TaskRow[] = ids.map((id) => rows.find((row) => row.id === id)!)
+    for (let index = 0; index < ordered.length; index += 1) {
+      const sortOrder = index * 100 + 1
+      await tx.execute(
+        'UPDATE work_tasks SET sort_order = ?, updated_at = ? WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
+        [sortOrder, now, ordered[index].id, companyId, userId],
+      )
+    }
+    return ordered.map((row, index) =>
+      taskFromRow({ ...row, sort_order: index * 100 + 1, updated_at: now } as TaskRow),
+    )
+  })
 }
 
 export async function renameWorkTask(

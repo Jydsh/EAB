@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDatabase, type Db } from '@eab/storage'
@@ -11,12 +11,16 @@ import {
   evaluateSkillToolCall,
   installSkillPackage,
   listQuarantineEntries,
+  listReclaimableSkillArtifacts,
+  cleanupSkillTempDirs,
   listSkillAuditDegraded,
   listSkillArtifacts,
+  listSkillTempDirs,
   loadAdminPersonalSkills,
   loadPersonalSkills,
   loadSkillsForActor,
   previewSkillInstall,
+  reclaimSkillArtifacts,
   recordSkillApprovalDecision,
   reviewQuarantineEntry,
   sanitizeSkillPromptBody,
@@ -30,6 +34,8 @@ import {
   skillPromptText,
   skillPromptTexts,
   skillRoot,
+  uninstallCompanySkill,
+  uninstallPersonalSkill,
   validateSkillToolArguments,
 } from '../src/skills.js'
 
@@ -88,6 +94,51 @@ describe('skills security scanner', () => {
     expect(scan.risk).toBe('low')
     expect(scan.manifest?.id).toBe('fixed-field-edit')
     expect(scan.checksum).toHaveLength(20)
+  })
+
+  function makeCozePackage(name: string, body: Record<string, unknown>): string {
+    const dir = join(root, 'packages', name)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'prompt.json'), JSON.stringify(body, null, 2))
+    return dir
+  }
+
+  it('derives an L0 prompt skill from a Coze agent config JSON', () => {
+    const dir = makeCozePackage('coze-agent', {
+      name: '中餐大厨助手',
+      description: '分步教做菜',
+      prompt_info: { prompt: '你是中餐大厨，按食材和口味给出步骤。' },
+      variables: [{ keyword: 'question', description: '用户问题' }],
+    })
+    const scan = scanSkillPackage(dir)
+    expect(scan.valid).toBe(true)
+    expect(scan.risk).toBe('low')
+    expect(scan.manifest?.level).toBe('L0')
+    expect(scan.manifest?.tools).toEqual([])
+    expect(scan.manifest?.scopes).toEqual([])
+    expect(scan.instructions).toContain('中餐大厨')
+    expect(scan.manifest?.description).toContain('question')
+    expect(scan.findings.some((finding) => finding.code === 'coze-derived-manifest')).toBe(true)
+  })
+
+  it('derives an L0 prompt skill from a Coze prompt resource JSON with top-level prompt', () => {
+    const dir = makeCozePackage('prompt-resource', {
+      name: 'translator',
+      description: '通用翻译',
+      prompt: '把用户内容翻译成目标语言，保留语气。',
+    })
+    const scan = scanSkillPackage(dir)
+    expect(scan.valid).toBe(true)
+    expect(scan.manifest?.id).toBe('translator')
+    expect(scan.manifest?.name).toBe('translator')
+    expect(scan.instructions).toContain('目标语言')
+  })
+
+  it('rejects a Coze JSON without any prompt body', () => {
+    const dir = makeCozePackage('coze-bad', { name: '空提示词包' })
+    const scan = scanSkillPackage(dir)
+    expect(scan.valid).toBe(false)
+    expect(scan.manifest).toBeNull()
   })
 
   it('blocks destructive shell commands before install', () => {
@@ -622,5 +673,336 @@ describe('skills security scanner', () => {
     expect(list.every((item) => item.installedAt > 0 && item.updatedAt > 0)).toBe(true)
     expect(list.every((item) => item.key === `${item.userId}:${item.skill.id}`)).toBe(true)
     expect(loadAdminPersonalSkills(db, 'c2')).toHaveLength(0)
+  })
+})
+describe('OpenClaw / ClawHub 技能兼容', () => {
+  let db: Db
+  let root: string
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'eab-skills-openclaw-'))
+    setSkillRoot(join(root, 'skills'))
+    db = openDatabase({ path: ':memory:' })
+    migrate(db)
+  })
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true })
+    db.close()
+  })
+
+  function makeOpenClawPackage(
+    frontmatter: string,
+    body: string,
+    name = 'pdf-tools',
+  ): string {
+    const dir = join(root, 'packages', name)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'SKILL.md'), `---\n${frontmatter}\n---\n\n${body}\n`)
+    return dir
+  }
+
+  it('只有 SKILL.md 时按 frontmatter 推导纯提示词清单', () => {
+    const dir = makeOpenClawPackage(
+      'name: pdf-tools\ndescription: 把 PDF 转成文本或图片',
+      '# PDF 工具\n\n先用 pdftotext 提取正文，再按需要把页面转成图片。',
+    )
+    const scan = scanSkillPackage(dir)
+    expect(scan.valid).toBe(true)
+    expect(scan.risk).toBe('low')
+    expect(scan.manifest?.id).toBe('pdf-tools')
+    expect(scan.manifest?.name).toBe('pdf-tools')
+    expect(scan.manifest?.version).toBe('0.0.0')
+    expect(scan.manifest?.level).toBe('L0')
+    expect(scan.manifest?.scopes).toEqual([])
+    expect(scan.manifest?.tools).toEqual([])
+    expect(scan.instructions).toContain('pdftotext')
+    expect(scan.findings.some((finding) => finding.code === 'openclaw-derived-manifest')).toBe(true)
+  })
+
+  it('识别 OpenClaw 专属字段并给出未映射提示，但不阻断安装', () => {
+    const dir = makeOpenClawPackage(
+      'name: github-cli\ndescription: GitHub 命令行操作\nrequires:\n  bins: [gh]\nuser-invocable: true',
+      '# GitHub CLI\n\n用 gh 查看 issue 与 PR。',
+      'github-cli',
+    )
+    const scan = scanSkillPackage(dir)
+    expect(scan.valid).toBe(true)
+    const finding = scan.findings.find((item) => item.code === 'openclaw-unmapped-fields')
+    expect(finding).toBeTruthy()
+    expect(finding?.message).toContain('requires')
+    expect(scan.manifest?.level).toBe('L0')
+  })
+
+  it('目录名不是 slug 时明确拒绝并说明原因', () => {
+    const dir = makeOpenClawPackage('name: Bad_Skill\ndescription: 测试', '# 测试', 'Bad_Skill')
+    const scan = scanSkillPackage(dir)
+    expect(scan.valid).toBe(false)
+    expect(scan.error).toContain('slug')
+    expect(scan.findings.some((finding) => finding.code === 'invalid-manifest')).toBe(true)
+  })
+
+  it('有 skill.json 时仍然优先使用原生清单', () => {
+    const dir = makePackage(root, 'fixed-field-edit', { body: '---\nname: ignored\n---\n\n正文在这里。' })
+    const scan = scanSkillPackage(dir)
+    expect(scan.valid).toBe(true)
+    expect(scan.manifest?.level).toBe('L2')
+    expect(scan.manifest?.tools).toEqual(['office.find', 'office.replace'])
+    expect(scan.findings.some((finding) => finding.code === 'openclaw-derived-manifest')).toBe(false)
+  })
+
+  it('OpenClaw 包可以直接安装并被个人技能列表读到', () => {
+    const dir = makeOpenClawPackage(
+      'name: doc-summary\ndescription: 文档摘要',
+      '# 文档摘要\n\n先读全文，再按三段式输出摘要。',
+      'doc-summary',
+    )
+    const installed = installSkillPackage(db, dir, {
+      companyId: 'c1',
+      installedBy: 'u1',
+      scope: 'user',
+      userId: 'u1',
+    })
+    expect(installed.skill.id).toBe('doc-summary')
+    expect(installed.skill.level).toBe('L0')
+    const listed = loadPersonalSkills(db, 'c1', 'u1').find((skill) => skill.id === 'doc-summary')
+    expect(listed?.valid).toBe(true)
+    expect(listed?.enabled).toBe(true)
+  })
+
+  it('浏览器暂存的临时目录名不会被当成技能 id', () => {
+    const dir = makeOpenClawPackage(
+      'name: pdf-tools\ndescription: PDF 处理',
+      '# PDF 工具\n\n先提取文本再看图。',
+      'eab-skill-upload-kvtvsv',
+    )
+    const scan = scanSkillPackage(dir)
+    expect(scan.valid).toBe(true)
+    expect(scan.manifest?.id).toBe('pdf-tools')
+  })
+
+  it('frontmatter 的 name 优先于目录名作为 id，安装按 id 落盘', () => {
+    const dir = makeOpenClawPackage(
+      'name: weekly-report\ndescription: 周报生成',
+      '# 周报\n\n按本周记录汇总周报。',
+      'pdf-tools',
+    )
+    const scan = scanSkillPackage(dir)
+    expect(scan.valid).toBe(true)
+    expect(scan.manifest?.id).toBe('weekly-report')
+    const installed = installSkillPackage(db, dir, {
+      companyId: 'c1',
+      installedBy: 'u1',
+      scope: 'user',
+      userId: 'u1',
+    })
+    expect(installed.skill.id).toBe('weekly-report')
+    const listed = loadPersonalSkills(db, 'c1', 'u1').find((skill) => skill.id === 'weekly-report')
+    expect(listed?.valid).toBe(true)
+  })
+})
+
+describe('skill artifact reclaim', () => {
+  let db: Db
+  let root: string
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'eab-skill-reclaim-'))
+    setSkillRoot(join(root, 'skills'))
+    db = openDatabase({ path: ':memory:' })
+    migrate(db)
+  })
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true })
+    db.close()
+  })
+
+  /** 返回安装落盘目录（skills/<id>），不是上传的源包目录。 */
+  function installAsUser(id: string): string {
+    const source = makePackage(root, id)
+    installSkillPackage(db, source, { companyId: 'c1', installedBy: 'u1', scope: 'user', userId: 'u1' })
+    return join(skillRoot(), id)
+  }
+
+  function artifactRow(id: string): unknown {
+    return db.prepare('SELECT id FROM skill_installs WHERE id = ?').get(id)
+  }
+
+  it('dryRun 只报清单不动盘，真回收把目录和注册行一起删掉', () => {
+    const kept = installAsUser('keep-skill')
+    const stale = installAsUser('stale-skill')
+    uninstallPersonalSkill(db, { companyId: 'c1', userId: 'u1', skillId: 'stale-skill', actorId: 'u1' })
+
+    const listed = listReclaimableSkillArtifacts(db)
+    expect(listed.map((entry) => entry.skillId)).toEqual(['stale-skill'])
+    expect(listed[0].files).toBeGreaterThan(0)
+    expect(listed[0].bytes).toBeGreaterThan(0)
+
+    // 缺省是预览：清单出来了，盘上什么都没动。
+    const preview = reclaimSkillArtifacts(db, {})
+    expect(preview.dryRun).toBe(true)
+    expect(preview.removed.map((entry) => entry.skillId)).toEqual(['stale-skill'])
+    expect(preview.reclaimedBytes).toBeGreaterThan(0)
+    expect(existsSync(stale)).toBe(true)
+    expect(artifactRow('stale-skill')).toBeTruthy()
+
+    const done = reclaimSkillArtifacts(db, { dryRun: false })
+    expect(done.dryRun).toBe(false)
+    expect(existsSync(stale)).toBe(false)
+    expect(artifactRow('stale-skill')).toBeUndefined()
+    expect(listReclaimableSkillArtifacts(db)).toHaveLength(0)
+
+    // 还装着的不受影响，回收事件落库。
+    expect(existsSync(kept)).toBe(true)
+    expect(artifactRow('keep-skill')).toBeTruthy()
+    expect(
+      db.prepare("SELECT event FROM skill_events WHERE skill_id = 'stale-skill' AND event = 'artifact_reclaim'").get(),
+    ).toBeTruthy()
+  })
+
+  it('还有有效安装引用时跳过，不误删', () => {
+    const dir = installAsUser('in-use-skill')
+    const result = reclaimSkillArtifacts(db, { dryRun: false })
+    expect(result.removed).toHaveLength(0)
+    expect(result.skipped).toEqual([{ skillId: 'in-use-skill', reason: 'referenced' }])
+    expect(existsSync(dir)).toBe(true)
+    expect(artifactRow('in-use-skill')).toBeTruthy()
+  })
+
+  it('dir 越出技能根时只跳过，目录一律不动', () => {
+    const installed = installAsUser('outside-skill')
+    uninstallPersonalSkill(db, { companyId: 'c1', userId: 'u1', skillId: 'outside-skill', actorId: 'u1' })
+    const outside = join(root, 'outside')
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(outside, 'SKILL.md'), 'x')
+    db.prepare('UPDATE skill_installs SET dir = ? WHERE id = ?').run(outside, 'outside-skill')
+
+    const result = reclaimSkillArtifacts(db, { dryRun: false })
+    expect(result.removed).toHaveLength(0)
+    expect(result.skipped).toEqual([{ skillId: 'outside-skill', reason: 'outside-root' }])
+    expect(existsSync(outside)).toBe(true)
+    expect(existsSync(installed)).toBe(true)
+    expect(artifactRow('outside-skill')).toBeTruthy()
+  })
+
+  it('目录已经不在时只删注册行，并标记 missingDir', () => {
+    installAsUser('gone-skill')
+    uninstallPersonalSkill(db, { companyId: 'c1', userId: 'u1', skillId: 'gone-skill', actorId: 'u1' })
+    rmSync(join(skillRoot(), 'gone-skill'), { recursive: true, force: true })
+
+    const result = reclaimSkillArtifacts(db, { dryRun: false })
+    expect(result.removed.map((entry) => entry.skillId)).toEqual(['gone-skill'])
+    expect(result.removed[0].missingDir).toBe(true)
+    expect(result.reclaimedBytes).toBe(0)
+    expect(artifactRow('gone-skill')).toBeUndefined()
+  })
+
+  it('skillIds 只处理点名的那几个', () => {
+    installAsUser('pick-a')
+    installAsUser('pick-b')
+    uninstallPersonalSkill(db, { companyId: 'c1', userId: 'u1', skillId: 'pick-a', actorId: 'u1' })
+    uninstallPersonalSkill(db, { companyId: 'c1', userId: 'u1', skillId: 'pick-b', actorId: 'u1' })
+
+    const result = reclaimSkillArtifacts(db, { skillIds: ['pick-a'], dryRun: false })
+    expect(result.removed.map((entry) => entry.skillId)).toEqual(['pick-a'])
+    expect(artifactRow('pick-b')).toBeTruthy()
+  })
+})
+
+describe('技能临时目录与卸载自动回收', () => {
+  let db: Db
+  let root: string
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'eab-skill-temp-'))
+    setSkillRoot(join(root, 'skills'))
+    mkdirSync(skillRoot(), { recursive: true })
+    db = openDatabase({ path: ':memory:' })
+    migrate(db)
+    delete process.env.EAB_SKILL_AUTO_RECLAIM
+  })
+
+  afterEach(() => {
+    delete process.env.EAB_SKILL_AUTO_RECLAIM
+    rmSync(root, { recursive: true, force: true })
+    db.close()
+  })
+
+  function ageDir(name: string, hours: number): string {
+    const dir = join(skillRoot(), name)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'x.md'), 'x')
+    const when = new Date(Date.now() - hours * 3600_000)
+    utimesSync(dir, when, when)
+    return dir
+  }
+
+  function installAsUser(id: string, scope: 'user' | 'company' = 'user'): string {
+    const source = makePackage(root, id)
+    const base = { companyId: 'c1', installedBy: 'u1', overwrite: true, scope }
+    if (scope === 'user') {
+      installSkillPackage(db, source, { ...base, scope: 'user', userId: 'u1' })
+    } else {
+      installSkillPackage(db, source, { ...base, scope: 'company' })
+    }
+    return join(skillRoot(), id)
+  }
+
+  it('只清超过时限的 .staging-* / .trash-*，.quarantine 与新目录不动', () => {
+    const oldStaging = ageDir('.staging-a-1', 3)
+    const oldTrash = ageDir('.trash-a-1', 2)
+    const freshTrash = ageDir('.trash-a-2', 0)
+    const quarantine = ageDir('.quarantine', 5)
+
+    const listed = listSkillTempDirs({ minAgeMs: 3600_000 })
+    expect(listed.map((entry) => entry.name).sort()).toEqual(['.staging-a-1', '.trash-a-1'])
+    expect(listed.find((entry) => entry.name === '.staging-a-1')?.kind).toBe('staging')
+    expect(listed.every((entry) => entry.bytes > 0)).toBe(true)
+
+    const preview = cleanupSkillTempDirs({ dryRun: true })
+    expect(preview.dryRun).toBe(true)
+    expect(preview.removed).toHaveLength(2)
+    expect(existsSync(oldStaging)).toBe(true)
+
+    const done = cleanupSkillTempDirs({ dryRun: false })
+    expect(done.removed).toHaveLength(2)
+    expect(done.skippedNew.map((entry) => entry.name)).toEqual(['.trash-a-2'])
+    expect(existsSync(oldStaging)).toBe(false)
+    expect(existsSync(oldTrash)).toBe(false)
+    expect(existsSync(freshTrash)).toBe(true)
+    expect(existsSync(quarantine)).toBe(true)
+  })
+
+  it('默认卸载只标库，不删制品（开关关闭）', () => {
+    const dir = installAsUser('keep-after-uninstall')
+    uninstallPersonalSkill(db, { companyId: 'c1', userId: 'u1', skillId: 'keep-after-uninstall', actorId: 'u1' })
+    expect(existsSync(dir)).toBe(true)
+    expect(db.prepare('SELECT id FROM skill_installs WHERE id = ?').get('keep-after-uninstall')).toBeTruthy()
+  })
+
+  it('打开 EAB_SKILL_AUTO_RECLAIM 后，个人卸载即回收制品', () => {
+    const dir = installAsUser('auto-on-skill')
+    process.env.EAB_SKILL_AUTO_RECLAIM = '1'
+    uninstallPersonalSkill(db, { companyId: 'c1', userId: 'u1', skillId: 'auto-on-skill', actorId: 'u1' })
+    expect(existsSync(dir)).toBe(false)
+    expect(db.prepare('SELECT id FROM skill_installs WHERE id = ?').get('auto-on-skill')).toBeUndefined()
+    expect(
+      db.prepare("SELECT event FROM skill_events WHERE skill_id = 'auto-on-skill' AND event = 'artifact_reclaim'").get(),
+    ).toBeTruthy()
+  })
+
+  it('开关打开但个人还装着时，公司卸载不会删目录', () => {
+    installAsUser('shared-skill', 'company')
+    const dir = installAsUser('shared-skill', 'user')
+    process.env.EAB_SKILL_AUTO_RECLAIM = '1'
+
+    uninstallCompanySkill(db, { companyId: 'c1', skillId: 'shared-skill', actorId: 'u1' })
+    // 个人仍装着：目录必须还在。
+    expect(existsSync(dir)).toBe(true)
+    expect(db.prepare('SELECT id FROM skill_installs WHERE id = ?').get('shared-skill')).toBeTruthy()
+
+    uninstallPersonalSkill(db, { companyId: 'c1', userId: 'u1', skillId: 'shared-skill', actorId: 'u1' })
+    expect(existsSync(dir)).toBe(false)
   })
 })

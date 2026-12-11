@@ -308,6 +308,62 @@ describe('会话执行位置接口', () => {
     expect(bad.statusCode).toBe(400)
   })
 
+  it('本地电脑自动标记虚拟桌面，页面不再传 desktopMode；离开本地电脑回当前桌面', async () => {
+    const { app, db } = makeApp()
+    await app.ready()
+    await registerDesktop(app)
+    const sessionId = await createSession(app)
+
+    const local = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      headers: desktopHeaders,
+      payload: { target: 'local', projectId: null },
+    })
+    expect(local.statusCode).toBe(200)
+    expect((local.json() as { data: { session: { environment: string; desktopMode: string } } }).data.session)
+      .toMatchObject({ environment: 'local', desktopMode: 'virtual' })
+    expect(db.prepare('SELECT desktop_mode FROM chat_sessions WHERE id = ?').get(sessionId))
+      .toEqual({ desktop_mode: 'virtual' })
+
+    // 即使旧客户端还传 current，也按桌面端内置虚拟桌面落库，避免页面又把选择权放回来。
+    const legacy = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      headers: desktopHeaders,
+      payload: { target: 'local', projectId: null, desktopMode: 'current' },
+    })
+    expect(legacy.statusCode).toBe(200)
+    expect(db.prepare('SELECT desktop_mode FROM chat_sessions WHERE id = ?').get(sessionId))
+      .toEqual({ desktop_mode: 'virtual' })
+
+    // 虚拟桌面只属于本地电脑：切云电脑必须回当前桌面，避免云端会话残留隔离标记。
+    const cloud = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      payload: { target: 'cloud' },
+    })
+    expect(cloud.statusCode).toBe(200)
+    expect((cloud.json() as { data: { session: { desktopMode: string; environment: string } } }).data.session)
+      .toMatchObject({ desktopMode: 'current', environment: 'cloud' })
+    expect(db.prepare('SELECT desktop_mode FROM chat_sessions WHERE id = ?').get(sessionId))
+      .toEqual({ desktop_mode: 'current' })
+  })
+
+  it('非法 desktopMode 被拒绝', async () => {
+    const { app } = makeApp()
+    await app.ready()
+    await registerDesktop(app)
+    const sessionId = await createSession(app)
+    const bad = await app.inject({
+      method: 'PATCH',
+      url: `/api/chat/sessions/${sessionId}/runtime?as=u1`,
+      headers: desktopHeaders,
+      payload: { target: 'local', projectId: null, desktopMode: 'sandbox' },
+    })
+    expect(bad.statusCode).toBe(400)
+  })
+
   it('设备列表不会混入其他员工的电脑', async () => {
     const { app, db } = makeApp()
     await app.ready()

@@ -23,8 +23,8 @@
 
 - **不另建一套账号体系**：密码仍写在 `users.password_hash`，钉钉身份仍写在 `user_identities`；不新增 `user_credentials` 表，避免同一个人出现两条账号记录。
 - **钉钉 ID 是登录标识，不是密码载体**：登录时按 `user_identities.external_user_id` 反查 `users.id`，密码校验仍作用于 `users.password_hash`。
-- **邮箱必须验证后才可用于重置密码**：只“填了邮箱”不够，验证码校验通过后写 `users.email_verified_at`。
-- **重置密码不暴露账号是否存在**：请求验证码时统一返回“如果该账号已绑定邮箱，验证码已发送”。
+- **邮箱必须验证后才可用于邮件重置**：只“填了邮箱”不够，验证码校验通过后写 `users.email_verified_at`；钉钉降级渠道不强制邮箱验证（见 5.1）。
+- **重置密码不暴露账号是否存在**：请求验证码时统一返回中性文案，不暴露本次走邮件还是钉钉。
 - **重置后强制吊销全部会话**，当前浏览器重新登录；修改密码沿用现有“吊销全部 + 给当前浏览器重签”的做法。
 - **单公司实例**：所有查询都带 `company_id`，登录页不增加公司选择器。
 
@@ -96,7 +96,43 @@ POST /api/auth/password { oldPassword, newPassword }
 | 修改 | 非空 | `{ oldPassword, newPassword }` | 旧密码必须正确 |
 | 管理员重置 | 任意 | 控制台现有接口 | 写哈希并吊销全部会话 |
 
-密码策略沿用 `password.ts`：8–128 位，scrypt 哈希，不存明文；新密码不能和旧密码相同。
+密码策略沿用 `password.ts`：8–128 位，服务端 scrypt 加盐哈希，不存明文；新密码不能和旧密码相同。
+
+### 3.4 口令派生传输模型（档1：前端派生 + 服务端二次加盐）
+
+**目标**：HTTP / HTTPS 下，原始密码 `P` 从头到尾不出浏览器；网络报文里只有派生材料，数据库里只有加盐哈希。不再依赖浏览器 `crypto.subtle`（HTTP 局域网/域名/IPv6 非安全上下文下它被禁用）。
+
+派生链路：
+
+```
+浏览器端                                          服务端
+P（只留在输入框/内存）
+ │ PBKDF2-HMAC-SHA256(P, salt="eab-client-v1:v1", 50000, 32B)
+ ▼
+C（客户端派生材料，hex 64）
+ ── account + C ───────────────────────────────▶  按 scheme 校验
+                                                  写入：V = scrypt(serverSalt, C)
+                                                  password_hash = "cscrypt$N$r$p$salt$V"
+```
+
+- **前端派生**：`C = PBKDF2-HMAC-SHA256(P, "eab-client-v1:v1", 50000, 32 字节)`，hex 编码。salt 固定、不混入账号：改密/绑定页拿不到明文登录账号，固定盐即可；抗彩虹表由服务端专属 scrypt 盐承担。网页端用自包含纯 JS 实现（不依赖 WebCrypto）；桌面端可走 preload 暴露的 Node `crypto.pbkdf2`。
+- **服务端二次哈希**：拿到 `C` 后再做一次随机盐 scrypt 入库（`cscrypt$...` 前缀，与旧 `scrypt$...` 区分）；校验时用收到的 `C` 走 `verifyClientVerifier` 固定时间比较。
+- **登录**：提交 `account + C`，服务端按哈希 scheme 校验；失败统一文案，防账号枚举。
+- **改密 / 绑资料**：已登录会话下，提交旧密码派生材料 `oldC` 校验通过后，再写入新 `newC`；绑资料只校验 `oldC`。
+- **报文边界**：任何接口都不收原始密码 `P`；服务端日志、审计、回包不出现 `P` 与 `C` 以外的口令材料。
+- **管理员/工具代设密码**：后台新建成员、重置成员密码、初始化公司管理员、`admin.password.reset` 工具等代设入口，服务端先用同一口径 `deriveClientVerifier(P)` 得到 `C`，再 `hashClientVerifier(C)` 存 `cscrypt$`，不再产生新的旧 `scrypt$` 明文哈希；代设账号同样可在员工对话页与后台成员登录走新链路。历史旧 `scrypt$` 账号仍由 `verifyAny` 在后台成员登录兜底，员工对话页引导走忘记密码重置。
+
+**残余风险（如实记录）**：
+- `C` 是静态值（同一密码 + 账号每次派生结果相同），HTTP 被动抓包拿到 `C` 理论上可重放登录；档1 接受此风险，适用于可信内网。后续加固档2 再加一次性挑战 + HMAC 应答让旧应答重放失效。
+- 纯 HTTP 下应用层派生挡不住中间人篡改页面脚本；彻底防中间人仍需 HTTPS 证书或可信反代。TLS 仍是独立防线，生产环境应启用。
+
+### 3.5 后台管理登录口径
+
+后台登录页（admin-gate）按身份分两条通道：
+
+- **公司成员**：与对话页同一套账号，前端同样用纯 JS PBKDF2 派生 `C`，请求体带 `verifier: C`；服务端 `loginMemberByPassword` 用 `verifyAny` 同时兼容旧 `scrypt$` 明文哈希与新 `cscrypt$` 派生材料。`/api/console/member/login` 与 `/api/console/unified-login` 均接收 `verifier`。
+- **平台超管**：口令来自服务端配置明文，仍保留原 RSA-OAEP-256 + AES-256-GCM 信封链路；超管登录成功仍受本机直连/远程放行限制兜底。
+- **非安全上下文降级**：HTTP 局域网/域名/IPv6 下浏览器不暴露 `crypto.subtle`，前端信封加密不可用时不再报错拦截，降级为直接提交；成员侧以派生材料 `verifier` 校验，超管侧由本机/网络限制兜底。
 
 ## 4. 邮箱绑定与验证
 
@@ -182,10 +218,12 @@ CREATE INDEX IF NOT EXISTS idx_auth_email_codes_user
   → 输入账号（工号 / 邮箱 / 钉钉 UserID）
   → POST /api/auth/password/reset/request { account }
   → 服务端解析成员：
-       - 不存在 / 已停用 / 没有已验证邮箱 → 仍然返回统一成功文案，不发送
-       - 有已验证邮箱 → 生成 reset_password 验证码并发送
-  → 输入邮箱收到的验证码 + 新密码
-  → POST /api/auth/password/reset/confirm { account, code, newPassword }
+       - 不存在 / 已停用 / 已删除 → 仍然返回统一成功文案，不发送
+       - 邮件服务已配置且邮箱已验证 → 走 SMTP 发码；SMTP 发送失败按上游错误抛出，不降级
+       - 邮件服务未配置 → 降级用钉钉机器人给本人单发验证码
+       - 邮件已配置但邮箱未验证 → 静默不发，不降级钉钉
+  → 输入收到的验证码 + 新密码
+  → POST /api/auth/password/reset/confirm { account, code, newVerifier }
   → 校验验证码 → 写新哈希 → 吊销全部会话
   → 审计 auth.password.reset
   → 前端回到登录页，提示“密码已重置，请用新密码登录”
@@ -193,9 +231,31 @@ CREATE INDEX IF NOT EXISTS idx_auth_email_codes_user
 
 统一文案：
 
-> 如果该账号已绑定并验证过邮箱，验证码已经发送，请检查邮箱。
+> 如果该账号可接收验证码，验证码已发送，请留意邮件或钉钉通知。
 
-这条文案避免把“账号不存在 / 未绑定邮箱 / 已停用”变成账号枚举接口。
+这条文案避免把“账号不存在 / 未绑定邮箱 / 已停用”变成账号枚举接口，同时不暴露本次实际走了哪个渠道。
+
+### 5.1 邮件不可用时的钉钉降级
+
+**触发时机**：仅当后台未配置邮件服务（SMTP）时降级到钉钉；SMTP 已配置但发送时出现网络/认证错误，仍按既有上游错误抛出，不自动降级钉钉。
+
+**准入**：成员为 `active` 且 `disabled_at`、`deleted_at` 均为空即可进入发码；钉钉降级不强制邮箱已验证。
+
+**发送链路**：
+
+```text
+channel_configs(provider='dingtalk') 取 app_id / secret_ref / robot_code
+  → resolveSecret 取钉钉 Secret
+  → 身份反查：优先 user_identities(external_user_id)，回退 channel_identities(external_id)
+  → dingTalkAccessToken 取 access_token（复用现有缓存）
+  → POST /v1.0/robot/oToMessages/batchSend（sampleText 单发）
+```
+
+**边界与审计**：
+
+- 渠道未绑定、成员无钉钉身份、Token 获取失败或接口发送失败，都返回 `false`，不抛异常；调用方据此记审计。
+- 审计 `auth.password.reset.request` 的 `result` 为 `success / failure`，`channel` 记 `mail / dingtalk / none`；验证码明文仍只在内存用于本次发送，不落库、不进日志。
+- 降级只承担验证码通知，不签会话、不替代邮件绑定验证流程。
 
 失败与限流：
 
@@ -209,7 +269,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_email_codes_user
 
 ### 6.1 依赖与模块
 
-新增 `nodemailer`（Node 没有内置 SMTP 客户端，手写 SMTP 协议不划算）。新增模块：
+不引第三方 SMTP 库，用 Node 内置 `net`/`tls` 实现最小客户端。模块：
 
 ```text
 packages/server/src/mailer.ts
@@ -221,7 +281,7 @@ packages/server/src/mailer.ts
 - 密码从 `secrets.json` 取（沿用 `storeSecret` / `resolveSecret`）；
 - `sendMail({ to, subject, text, html })`；
 - 发送失败返回可分类错误，不把 SMTP 密码写进日志；
-- 提供 `verifyMailConfig()` 供控制台“测试发送”使用。
+- 传输加密：`secure=true` 走 465 隐式 TLS；`secure=false` 走 587/25，EHLO 后先 `STARTTLS` 升级 TLS 再重新 EHLO，随后 `AUTH LOGIN`。
 
 ### 6.2 配置存放
 
@@ -244,7 +304,7 @@ packages/server/src/mailer.ts
 
 - `secretRef` 只存引用名，真实密码在 `.eab-dev/secrets.json` 或环境变量。
 - 控制台接口只返回 `configured` / `secretConfigured`，不回显密码。
-- 没有配置 SMTP 时，绑定邮箱和重置密码接口返回 `MAIL_NOT_CONFIGURED`，前端提示“邮件服务未配置，请联系管理员”。
+- 绑定邮箱流程仍要求 SMTP：未配置时发码返回 `MAIL_NOT_CONFIGURED`，前端提示“邮件服务未配置，请联系管理员”；忘记密码重置发码在 SMTP 未配置时按 5.1 降级钉钉。
 - 开发机可选 `EAB_MAIL_DEV_LOG=1`，把验证码写进服务端日志，仅限本地调试；正式环境不要打开。
 
 ### 6.3 控制台入口
@@ -264,8 +324,9 @@ packages/server/src/mailer.ts
 
 | 方法 | 路径 | 变更 |
 |---|---|---|
-| `POST` | `/api/auth/login` | `account` 增加钉钉 UserID 解析；文案更新 |
-| `POST` | `/api/auth/password` | `password_hash` 为空时允许只传 `newPassword`；有密码时仍要求 `oldPassword` |
+| `POST` | `/api/auth/login` | `account` 支持工号/邮箱/手机/身份证/钉钉 UserID；提交 `account + verifier(C)`，服务端按 scheme 校验 |
+| `POST` | `/api/auth/password` | 已登录设密/改密：提交 `newVerifier(newC)`；已有密码时再带 `oldVerifier(oldC)`；不再收明文密码 |
+| `POST` | `/api/me/contact` | 绑定手机/邮箱/身份证：提交 `verifier(oldC)` 做当前密码确认 |
 
 ### 7.2 新增接口
 
@@ -275,7 +336,7 @@ packages/server/src/mailer.ts
 | `POST` | `/api/auth/email/code` | 已登录 | 向待绑定邮箱发送验证码 |
 | `POST` | `/api/auth/email/verify` | 已登录 | 校验验证码并写入 `email/email_verified_at` |
 | `POST` | `/api/auth/password/reset/request` | 未登录 | 按账号解析成员并发重置验证码 |
-| `POST` | `/api/auth/password/reset/confirm` | 未登录 | 验证码 + 新密码，重置并吊销会话 |
+| `POST` | `/api/auth/password/reset/confirm` | 未登录 | 验证码 + 新派生材料 `newVerifier`，重置并吊销会话 |
 | `GET` | `/api/console/mail` | 控制台 | 读取邮件配置（不回显密码） |
 | `PUT` | `/api/console/mail` | 控制台 | 保存配置，密码写 secrets |
 | `POST` | `/api/console/mail/test` | 控制台 | 发送测试邮件 |
@@ -384,9 +445,10 @@ packages/server/src/mailer.ts
 - 钉钉扫码登录但无密码的成员，可在设置页首次设置密码；设置后可用钉钉 UserID + 新密码登录。
 - 已有密码成员改密码必须旧密码正确；修改后其他浏览器会话失效。
 - 绑定邮箱收到 6 位验证码；错误码/过期码/超次数都被拒绝；验证成功后 `email_verified_at` 落库。
-- 忘记密码：有已验证邮箱才发码；账号不存在/未验证邮箱也返回统一文案。
+- 忘记密码：邮件已配置且邮箱已验证走 SMTP；SMTP 未配置时降级钉钉单发；账号不存在/未验证邮箱也返回统一文案。
 - 重置成功后旧密码失效、所有会话失效、新密码可登录。
-- SMTP 未配置时接口返回明确错误；控制台测试邮件可收到。
+- 钉钉降级：渠道未绑定/成员无身份/发送失败时记审计 `failure`、`channel=none`，不抛异常。
+- SMTP 未配置时绑定邮箱发码返回明确错误；控制台测试邮件可收到。
 - 重复邮箱、已停用成员、已删除成员、跨公司标识都不能登录。
 
 ## 11. 需要确认的四个口径

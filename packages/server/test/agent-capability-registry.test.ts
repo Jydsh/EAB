@@ -4,6 +4,7 @@ import {
   agentCardBrief,
   builtinAgentCards,
   listAgentCards,
+  resolvePreferredRoles,
   runtimeAgentCard,
 } from '../src/agent-capability-registry.js'
 
@@ -111,6 +112,41 @@ describe('Agent 能力卡注册表', () => {
 
     const bad = cards.find((card) => card.agentKey === 'bad-json')
     expect(bad).toMatchObject({ skills: [], tools: [], limits: {}, endpoint: { kind: 'internal' } })
+  })
+
+  it('resolvePreferredRoles：去重去空白并截断到前 6 个', () => {
+    const db = makeDb()
+    const raw = [' researcher ', 'researcher', '', '   ', null, undefined, 'builder', 'critic']
+    const result = resolvePreferredRoles(db, 'c1', raw)
+    expect(result.roleKeys).toEqual(['researcher', 'builder', 'critic'])
+    expect(result.roleNames).toEqual(['检索员', '实现员', '验收员'])
+  })
+
+  it('resolvePreferredRoles：只保留存在、启用、非离线的内部岗位；未知/离线/停用项忽略', () => {
+    const db = makeDb()
+    const now = Date.now()
+    // 覆盖 critic 为离线、producer 为停用
+    db.prepare(`INSERT INTO agent_cards
+      (id, company_id, agent_key, kind, name, version, description, skills_json, tools_json, limits_json, endpoint_json, health, enabled, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run('card-critic-off', 'c1', 'critic', 'builtin', '离线验收', '1', '', '[]', '[]', '{}', '{"kind":"internal"}', 'offline', 1, now, now)
+    db.prepare(`INSERT INTO agent_cards
+      (id, company_id, agent_key, kind, name, version, description, skills_json, tools_json, limits_json, endpoint_json, health, enabled, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run('card-producer-off', 'c1', 'producer', 'builtin', '停用内容', '1', '', '[]', '[]', '{}', '{"kind":"internal"}', 'healthy', 0, now, now)
+
+    const result = resolvePreferredRoles(db, 'c1', ['researcher', 'critic', 'producer', 'ghost-role'])
+    expect(result.roleKeys).toEqual(['researcher'])
+    expect(result.roleNames).toEqual(['检索员'])
+  })
+
+  it('resolvePreferredRoles：非数组入参降级为空集合，不抛错', () => {
+    const db = makeDb()
+    for (const bad of [undefined, null, 'string', 42, { role: 'builder' }]) {
+      const result = resolvePreferredRoles(db, 'c1', bad)
+      expect(result.roleKeys).toEqual([])
+      expect(result.roleNames).toEqual([])
+    }
   })
 
   it('运行时卡表达岗位、团队归属和退役状态', () => {

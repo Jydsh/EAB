@@ -233,7 +233,7 @@ export function renderUiSnapshotText(
   const total = Number(payload.count) || elements.length
   lines.push(`元素：读到 ${total} 个${payload.truncated ? '（已截断，只列前一部分）' : ''}`)
   if (interactive.length) {
-    lines.push('可交互元素（ref 可直接传给 axInvoke / axSetValue / axFocus；坐标为元素中心点）：')
+    lines.push('可交互元素（知道名字可先用 axFind 精确定位；ref 也可直接传给 axInvoke / axSetValue / axFocus；坐标为元素中心点）：')
     for (const line of interactive.slice(0, limit)) lines.push(`- ${line}`)
   }
   if (labels.length) {

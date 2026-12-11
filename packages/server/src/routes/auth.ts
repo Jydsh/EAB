@@ -11,7 +11,7 @@ import { EC, EabError, normalizeMobile } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { hashPassword, verifyPassword } from '../password.js'
+import { hashClientVerifier, verifyClientVerifier } from '../password.js'
 import { resolveSecret } from '../secrets.js'
 import {
   SESSION_COOKIE,
@@ -34,7 +34,11 @@ import {
   nationalIdLast4,
   normalizeNationalId,
 } from '../national-id.js'
-import { readSecurePayload, secureLoginPublicKey } from '../secure-login.js'
+import { secureLoginPublicKey } from '../secure-login.js'
+import { issueEmailCode, verifyEmailCode, assertSendAllowed } from '../email-codes.js'
+import { sendMail, isMailConfigured } from '../mailer.js'
+import { sendDingTalkText } from '../dingtalk-code-notify.js'
+import { readConsoleSettings } from '../settings.js'
 import { requestIsSecure } from '../security-headers.js'
 
 const MAX_FAILS = 5
@@ -785,6 +789,7 @@ function beginDingTalkLogin(
   appId: string
   corpId: string | null
   expiresAt: number
+  expiresIn: number
   callback: string
 } {
   const company = deps.db.prepare('SELECT id FROM companies WHERE id = ? AND deleted_at IS NULL').get(companyId)
@@ -832,6 +837,7 @@ function beginDingTalkLogin(
     appId: app.appId,
     corpId: app.tenantId,
     expiresAt: now + LOGIN_STATE_TTL_MS,
+    expiresIn: LOGIN_STATE_TTL_MS,
     callback,
   }
 }
@@ -925,17 +931,17 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
   app.post<{ Body: { account?: string; password?: string } }>(
     '/api/auth/login',
     async (req, reply) => {
-      const payload = await readSecurePayload<{ account?: unknown; password?: unknown }>(req)
-      const account = String(payload.account ?? '').trim()
-      const password = String(payload.password ?? '')
-      if (!account || !password) {
+      const body = (req.body ?? {}) as { account?: unknown; verifier?: unknown }
+      const account = String(body.account ?? '').trim()
+      const verifier = String(body.verifier ?? '')
+      if (!account || !verifier) {
         throw new EabError(EC.VALIDATION, '请输入账号和密码')
       }
       const key = failKey(req, account)
       checkLock(deps.db, key)
 
       const row = findUserByLoginAccount(deps.db, account, deps.config.dbPath)
-      if (!row || !verifyPassword(row.password_hash, password)) {
+      if (!row || !verifyClientVerifier(row.password_hash, verifier)) {
         recordFail(deps.db, key)
         throw new EabError(EC.AUTH_REQUIRED, '账号或密码不正确', {
           hint: '账号是工号、邮箱、手机号或身份证号；连续错 5 次会锁定 10 分钟',
@@ -1027,6 +1033,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
         /** 飞书扫码登录链路尚未接入，前端只展示入口与说明。 */
         implemented: false,
       },
+      mail: { configured: isMailConfigured(readConsoleSettings().mail) },
       defaultMethod: configured('dingtalk') ? 'dingtalk' : configured('feishu') ? 'feishu' : null,
     })
   })
@@ -1607,16 +1614,16 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
   }>('/api/me/contact', async (req) => {
     const userId = readSessionUserId(deps.db, req)
     if (!userId) throw new EabError(EC.AUTH_REQUIRED, '未登录')
-    const payload = await readSecurePayload<{
+    const body = (req.body ?? {}) as {
       phone?: unknown
       email?: unknown
       nationalId?: unknown
-      password?: unknown
+      verifier?: unknown
       clearPhone?: unknown
       clearEmail?: unknown
       clearNationalId?: unknown
-    }>(req)
-    const password = String(payload.password ?? '')
+    }
+    const verifier = String(body.verifier ?? '')
     const key = failKey(req, `contact:${userId}`)
     checkLock(deps.db, key)
 
@@ -1643,21 +1650,21 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
         hint: '在设置页「账号安全 → 修改密码」里先设置密码；绑定需要密码确认。',
       })
     }
-    if (!password || !verifyPassword(row.password_hash, password)) {
+    if (!verifier || !verifyClientVerifier(row.password_hash, verifier)) {
       recordFail(deps.db, key)
       throw new EabError(EC.VALIDATION, '当前密码不正确')
     }
 
-    const has = (field: string) => Object.prototype.hasOwnProperty.call(payload, field)
+    const has = (field: string) => Object.prototype.hasOwnProperty.call(body, field)
     let phone = row.login_phone ?? ''
     let email = row.login_email ?? ''
     let nationalHash = row.national_id_hash ?? ''
     let nationalLast4 = row.national_id_last4 ?? ''
 
-    if (payload.clearPhone === true) {
+    if (body.clearPhone === true) {
       phone = ''
     } else if (has('phone')) {
-      const raw = String(payload.phone ?? '').trim()
+      const raw = String(body.phone ?? '').trim()
       if (raw) {
         phone = normalizeMobile(raw)
         if (!/^\d{6,15}$/.test(phone)) {
@@ -1670,10 +1677,10 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       }
     }
 
-    if (payload.clearEmail === true) {
+    if (body.clearEmail === true) {
       email = ''
     } else if (has('email')) {
-      const raw = String(payload.email ?? '').trim().toLowerCase()
+      const raw = String(body.email ?? '').trim().toLowerCase()
       if (raw) {
         if (raw.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
           throw new EabError(EC.VALIDATION, '邮箱格式不正确')
@@ -1684,11 +1691,11 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       }
     }
 
-    if (payload.clearNationalId === true) {
+    if (body.clearNationalId === true) {
       nationalHash = ''
       nationalLast4 = ''
     } else if (has('nationalId')) {
-      const raw = String(payload.nationalId ?? '').trim()
+      const raw = String(body.nationalId ?? '').trim()
       if (raw) {
         if (!isValidNationalId(raw)) {
           throw new EabError(EC.VALIDATION, '身份证号格式或校验位不正确')
@@ -1762,17 +1769,18 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
     return ok({ contact: contactViewOf(deps.db, userId) })
   })
 
-  /** 改自己的密码：校验旧密码 → 换新哈希 → 吊销其它会话 → 给当前浏览器重新签一个 */
-  app.post<{ Body: { oldPassword?: string; newPassword?: string } }>(
+  /** 改自己的密码：校验旧派生材料 → 换新哈希 → 吊销其它会话 → 给当前浏览器重新签一个 */
+  app.post<{ Body: { oldVerifier?: string; newVerifier?: string } }>(
     '/api/auth/password',
     async (req, reply) => {
       const userId = readSessionUserId(deps.db, req)
       if (!userId) throw new EabError(EC.AUTH_REQUIRED, '未登录')
-      const payload = await readSecurePayload<{ oldPassword?: unknown; newPassword?: unknown }>(req)
-      const oldPassword = String(payload.oldPassword ?? '')
-      const newPassword = String(payload.newPassword ?? '')
-      if (newPassword.length < 8) throw new EabError(EC.VALIDATION, '新密码至少 8 位')
-      if (newPassword.length > 128) throw new EabError(EC.VALIDATION, '新密码最多 128 位')
+      const body = (req.body ?? {}) as { oldVerifier?: unknown; newVerifier?: unknown }
+      const oldVerifier = String(body.oldVerifier ?? '')
+      const newVerifier = String(body.newVerifier ?? '')
+      if (!newVerifier || newVerifier.length < 32 || newVerifier.length > 128) {
+        throw new EabError(EC.VALIDATION, '新密码派生材料无效，请重试')
+      }
       const row = deps.db
         .prepare(
           'SELECT password_hash, password_set_at, company_id FROM users WHERE id = ? AND deleted_at IS NULL',
@@ -1783,12 +1791,12 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       if (!row) throw new EabError(EC.AUTH_REQUIRED, '成员不存在')
       const passwordConfigured = row.password_hash !== null && row.password_set_at !== null
       if (passwordConfigured) {
-        if (!oldPassword) throw new EabError(EC.VALIDATION, '请输入当前密码')
-        if (!verifyPassword(row.password_hash, oldPassword)) {
+        if (!oldVerifier) throw new EabError(EC.VALIDATION, '请输入当前密码')
+        if (!verifyClientVerifier(row.password_hash, oldVerifier)) {
           throw new EabError(EC.VALIDATION, '当前密码不正确')
         }
       }
-      const hash = hashPassword(newPassword)
+      const hash = hashClientVerifier(newVerifier)
       const now = Date.now()
       deps.db
         .prepare('UPDATE users SET password_hash = ?, password_set_at = ?, updated_at = ? WHERE id = ?')
@@ -1807,6 +1815,193 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
         channel: 'web',
       })
       return ok({ changed: true, firstSet: !passwordConfigured })
+    },
+  )
+
+  /** 已登录：仅预检当前旧密码是否正确（不改密、不记审计），供前端输入时实时反馈。 */
+  app.post<{ Body: { oldVerifier?: unknown } }>('/api/auth/password/verify', async (req) => {
+    const userId = readSessionUserId(deps.db, req)
+    if (!userId) throw new EabError(EC.AUTH_REQUIRED, '未登录')
+    const oldVerifier = String((req.body as { oldVerifier?: unknown })?.oldVerifier ?? '')
+    const row = deps.db
+      .prepare('SELECT password_hash FROM users WHERE id = ? AND deleted_at IS NULL')
+      .get(userId) as { password_hash: string | null } | undefined
+    if (!row) throw new EabError(EC.AUTH_REQUIRED, '成员不存在')
+    const matched = verifyClientVerifier(row.password_hash, oldVerifier)
+    return ok({ ok: matched })
+  })
+
+  /* ---------------- 邮箱绑定验证 ---------------- */
+
+  /** 已登录：向待绑定邮箱发送 6 位验证码。 */
+  app.post<{ Body: { email?: unknown } }>('/api/auth/email/code', async (req) => {
+    const userId = readSessionUserId(deps.db, req)
+    if (!userId) throw new EabError(EC.AUTH_REQUIRED, '未登录')
+    const email = String((req.body as { email?: unknown })?.email ?? '').trim().toLowerCase()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new EabError(EC.VALIDATION, '邮箱格式不正确')
+    }
+    assertSendAllowed(deps.db, { userId, ip: req.ip })
+
+    const code = issueEmailCode(deps.db, {
+      companyId: deps.companyId,
+      userId,
+      emailNorm: email,
+      purpose: 'verify_email',
+      ip: req.ip ?? null,
+      ua: String(req.headers['user-agent'] ?? '').slice(0, 200),
+    })
+    await sendMail(deps.config.dbPath, readConsoleSettings().mail, {
+      to: email,
+      subject: '【EAB】邮箱验证验证码',
+      text: `你的邮箱验证验证码是 ${code}，10 分钟内有效。如非本人操作请忽略。`,
+    })
+    appendAudit(deps.db, {
+      companyId: deps.companyId,
+      actorUserId: userId,
+      action: 'auth.email.code',
+      resourceType: 'user',
+      resourceId: userId,
+      result: 'success',
+      ip: req.ip ?? null,
+      channel: 'web',
+    })
+    return ok({ sent: true })
+  })
+
+  /** 已登录：校验验证码通过后，写入绑定邮箱与验证时间。 */
+  app.post<{ Body: { email?: unknown; code?: unknown } }>('/api/auth/email/verify', async (req) => {
+    const userId = readSessionUserId(deps.db, req)
+    if (!userId) throw new EabError(EC.AUTH_REQUIRED, '未登录')
+    const body = (req.body ?? {}) as { email?: unknown; code?: unknown }
+    const email = String(body.email ?? '').trim().toLowerCase()
+    const code = String(body.code ?? '').trim()
+    if (!email || !code) throw new EabError(EC.VALIDATION, '请填写邮箱和验证码')
+    if (!verifyEmailCode(deps.db, { userId, purpose: 'verify_email', code })) {
+      throw new EabError(EC.VALIDATION, '验证码不正确或已过期', { details: { code: 'EMAIL_CODE_INVALID' } })
+    }
+    const duplicate = deps.db
+      .prepare('SELECT id FROM users WHERE company_id = ? AND id <> ? AND lower(login_email) = ? AND deleted_at IS NULL LIMIT 1')
+      .get(deps.companyId, userId, email) as { id: string } | undefined
+    if (duplicate) throw new EabError(EC.CONFLICT, '该邮箱已被其他成员绑定')
+
+    const now = Date.now()
+    deps.db
+      .prepare('UPDATE users SET login_email = ?, email_verified_at = ?, updated_at = ? WHERE id = ?')
+      .run(email, now, now, userId)
+    appendAudit(deps.db, {
+      companyId: deps.companyId,
+      actorUserId: userId,
+      action: 'auth.email.verify',
+      resourceType: 'user',
+      resourceId: userId,
+      result: 'success',
+      ip: req.ip ?? null,
+      channel: 'web',
+    })
+    return ok({ contact: contactViewOf(deps.db, userId) })
+  })
+
+  /* ---------------- 忘记密码：邮箱验证码重置 ---------------- */
+
+  /**
+   * 未登录：按账号解析成员并发重置码。
+   * 渠道优先级：已配置 SMTP 且邮箱已验证 → 邮件；邮件服务未配置 → 降级钉钉机器人单发。
+   * 统一返回成功文案，避免账号枚举；两渠道都不可达时只记审计、不向前端暴露账号是否存在。
+   */
+  app.post<{ Body: { account?: unknown } }>('/api/auth/password/reset/request', async (req) => {
+    const account = String((req.body as { account?: unknown })?.account ?? '').trim()
+    if (account) {
+      const row = findUserByLoginAccount(deps.db, account, deps.config.dbPath)
+      const email = row?.login_email || row?.email || ''
+      const eligible = row && row.status === 'active' && row.disabled_at === null && row.deleted_at === null
+      if (eligible) {
+        assertSendAllowed(deps.db, { userId: row!.id, ip: req.ip })
+        const code = issueEmailCode(deps.db, {
+          companyId: row!.company_id,
+          userId: row!.id,
+          emailNorm: email,
+          purpose: 'reset_password',
+          ip: req.ip ?? null,
+          ua: String(req.headers['user-agent'] ?? '').slice(0, 200),
+        })
+        const mailReady = isMailConfigured(readConsoleSettings().mail)
+        let channel: 'mail' | 'dingtalk' | 'none' = 'none'
+        let delivered = false
+
+        if (mailReady && row!.email_verified_at != null) {
+          // 邮件服务已配置且邮箱已验证：走 SMTP；发送失败按既有上游错误抛出，不降级钉钉。
+          await sendMail(deps.config.dbPath, readConsoleSettings().mail, {
+            to: email,
+            subject: '【EAB】重置登录密码验证码',
+            text: `重置登录密码的验证码是 ${code}，10 分钟内有效。如非本人操作请忽略。`,
+          })
+          channel = 'mail'
+          delivered = true
+        } else if (!mailReady) {
+          // 邮件服务未配置：降级用钉钉机器人给本人单发验证码。
+          delivered = await sendDingTalkText(
+            deps.db,
+            deps.config.dbPath,
+            row!.company_id,
+            row!.id,
+            `【EAB】重置登录密码的验证码是 ${code}，10 分钟内有效。如非本人操作请忽略。`,
+          )
+          channel = delivered ? 'dingtalk' : 'none'
+        }
+
+        appendAudit(deps.db, {
+          companyId: row!.company_id,
+          actorUserId: row!.id,
+          action: 'auth.password.reset.request',
+          resourceType: 'user',
+          resourceId: row!.id,
+          result: delivered ? 'success' : 'failure',
+          ip: req.ip ?? null,
+          channel,
+        })
+      }
+    }
+    // 无论账号是否存在、是否已验证邮箱，都返回同一文案，不暴露账号枚举信息。
+    return ok({ sent: true, message: '如果该账号可接收验证码，验证码已发送，请留意邮件或钉钉通知。' })
+  })
+
+  /** 未登录：校验验证码 + 新派生材料，重置密码并吊销全部会话。 */
+  app.post<{ Body: { account?: unknown; code?: unknown; newVerifier?: unknown } }>(
+    '/api/auth/password/reset/confirm',
+    async (req) => {
+      const body = (req.body ?? {}) as { account?: string; code?: string; newVerifier?: string }
+      const account = String(body.account ?? '').trim()
+      const code = String(body.code ?? '').trim()
+      const newVerifier = String(body.newVerifier ?? '')
+      if (!account || !code || !newVerifier) {
+        throw new EabError(EC.VALIDATION, '请填写账号、验证码和新密码')
+      }
+      const row = findUserByLoginAccount(deps.db, account, deps.config.dbPath)
+      if (!row) throw new EabError(EC.VALIDATION, '验证码不正确或已过期')
+      if (!verifyEmailCode(deps.db, { userId: row.id, purpose: 'reset_password', code })) {
+        throw new EabError(EC.VALIDATION, '验证码不正确或已过期', { details: { code: 'EMAIL_CODE_INVALID' } })
+      }
+      if (newVerifier.length < 32 || newVerifier.length > 128) {
+        throw new EabError(EC.VALIDATION, '新密码派生材料无效，请重试')
+      }
+      const hash = hashClientVerifier(newVerifier)
+      const now = Date.now()
+      deps.db
+        .prepare('UPDATE users SET password_hash = ?, password_set_at = ?, updated_at = ? WHERE id = ?')
+        .run(hash, now, now, row.id)
+      revokeAllSessions(deps.db, row.id)
+      appendAudit(deps.db, {
+        companyId: row.company_id,
+        actorUserId: row.id,
+        action: 'auth.password.reset',
+        resourceType: 'user',
+        resourceId: row.id,
+        result: 'success',
+        ip: req.ip ?? null,
+        channel: 'web',
+      })
+      return ok({ reset: true })
     },
   )
 }

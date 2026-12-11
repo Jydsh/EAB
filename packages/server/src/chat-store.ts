@@ -91,6 +91,7 @@ export interface ChatSessionListRow {
   readonly project_mode: string | null
   readonly environment: string | null
   readonly device_id: string | null
+  readonly desktop_mode?: string | null
   readonly created_at: number | string
   readonly updated_at: number | string
   readonly last_message_at: number | string | null

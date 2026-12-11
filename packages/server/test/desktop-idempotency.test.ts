@@ -98,6 +98,7 @@ describe('isTransientComputerError', () => {
 
   it('只有读动作允许自动重试', () => {
     expect(isReadonlyComputerAction('axSnapshot')).toBe(true)
+    expect(isReadonlyComputerAction('axFind')).toBe(true)
     expect(isReadonlyComputerAction('click')).toBe(false)
     expect(isReadonlyComputerAction('type')).toBe(false)
   })

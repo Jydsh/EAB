@@ -26,8 +26,10 @@ export interface WorkTaskFileEntry {
   writes: number
   lastToolId: string
   lastAt: number
-  /** 有台账记录时才给，供撤回/状态展示用。 */
+  /** 最新一条台账记录（状态展示用它，可能是已撤回）。 */
   opId: string | null
+  /** 最新一条仍可撤回的记录；已全撤回时为空，供文件行直接给撤回按钮。 */
+  undoOpId: string | null
   status: string
   note: string
 }
@@ -147,6 +149,7 @@ export async function listWorkTaskFiles(
       lastToolId: toolId,
       lastAt: at,
       opId: null,
+      undoOpId: null,
       status: '',
       note: '',
     }
@@ -175,6 +178,8 @@ export async function listWorkTaskFiles(
     entry.kind = 'file'
     entry.access = DELETE_TOOLS.has(change.tool_id) ? 'delete' : 'write'
     entry.opId = change.op_id
+    // 撤回按钮指向最新一条仍 active 的记录：最新那条撤回后，前一条还能继续撤回。
+    if (change.status === 'active') entry.undoOpId = change.op_id
     entry.status = change.status
     entry.note = change.note || ''
     if (change.created_at >= entry.lastAt) {

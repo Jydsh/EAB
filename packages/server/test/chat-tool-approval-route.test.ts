@@ -206,3 +206,122 @@ describe('聊天内工具审批接口', () => {
     expect((db.prepare('SELECT status FROM approvals WHERE id = ?').get('approval-dingtalk-expired') as { status: string }).status).toBe('expired')
   })
 })
+
+describe('电脑接管授权卡（本人授权）', () => {
+  function insertControlPending(db: Db, id: string, requester = 'u-requester'): void {
+    const now = Date.now()
+    db.prepare(
+      `INSERT INTO approvals (id, company_id, requester_user_id, action, resource_type, resource_id, payload_json, status, created_at, expires_at)
+       VALUES (?, 'c1', ?, 'computer-control', 'computer-control', ?, ?, 'pending', ?, ?)`,
+    ).run(
+      id,
+      requester,
+      'computer-control',
+      JSON.stringify({
+        toolId: 'computer-control', toolName: '电脑接管授权', risk: 'exec', argsSummary: 'click x=1 y=2',
+        sessionId: 's1', messageId: 'm1', expiresAt: now + 60_000,
+      }),
+      now,
+      now + 60_000,
+    )
+  }
+
+  it('本人对自己会话的接管授权点通过，记录落 approved', async () => {
+    const { app, db } = makeApp()
+    insertControlPending(db, 'control-ok')
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/chat/computer-control-approvals/control-ok/decide?as=u-requester',
+      payload: { decision: 'approved', scope: 'once' },
+    })
+    expect(response.statusCode).toBe(200)
+    const row = db.prepare('SELECT status, decided_by FROM approvals WHERE id = ?').get('control-ok') as {
+      status: string
+      decided_by: string
+    }
+    expect(row.status).toBe('approved')
+    expect(row.decided_by).toBe('u-requester')
+  })
+
+  it('非本人不能处理别人发起的接管授权，保持 pending', async () => {
+    const { app, db } = makeApp()
+    insertControlPending(db, 'control-other')
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/chat/computer-control-approvals/control-other/decide?as=u-member',
+      payload: { decision: 'approved', scope: 'session' },
+    })
+    expect(response.statusCode).toBe(403)
+    expect((db.prepare('SELECT status FROM approvals WHERE id = ?').get('control-other') as { status: string }).status).toBe('pending')
+  })
+
+  it('普通工具审批记录不能走接管授权接口', async () => {
+    const { app, db } = makeApp()
+    insertPending(db, 'control-mismatch')
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/chat/computer-control-approvals/control-mismatch/decide?as=u-requester',
+      payload: { decision: 'approved', scope: 'once' },
+    })
+    expect(response.statusCode).toBe(409)
+  })
+
+  it('拒绝后记录落 rejected', async () => {
+    const { app, db } = makeApp()
+    insertControlPending(db, 'control-reject')
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/chat/computer-control-approvals/control-reject/decide?as=u-requester',
+      payload: { decision: 'rejected' },
+    })
+    expect(response.statusCode).toBe(200)
+    expect((db.prepare('SELECT status FROM approvals WHERE id = ?').get('control-reject') as { status: string }).status).toBe('rejected')
+  })
+
+  it('once 档通过生成一次性 grantId，不落会话持久档位', async () => {
+    const { app, db } = makeApp()
+    insertControlPending(db, 'control-once')
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/chat/computer-control-approvals/control-once/decide?as=u-requester',
+      payload: { decision: 'approved', scope: 'once' },
+    })
+    expect(response.statusCode).toBe(200)
+    const body = await response.json()
+    const data = (body && typeof body === 'object' && 'data' in body ? body.data : body) as {
+      scope: string
+      grantId: string | null
+      ttlMs: number | null
+    }
+    expect(data.scope).toBe('once')
+    expect(typeof data.grantId).toBe('string')
+    expect(data.grantId && data.grantId.length > 0).toBe(true)
+    expect(data.ttlMs).toBe(60_000)
+    const row = db.prepare('SELECT payload_json FROM approvals WHERE id = ?').get('control-once') as { payload_json: string }
+    const payload = JSON.parse(row.payload_json) as { approvalScope: string; grantId: string }
+    expect(payload.approvalScope).toBe('once')
+    expect(payload.grantId).toBe(data.grantId)
+  })
+
+  it('session 档通过不生成 grantId，口径落 session', async () => {
+    const { app, db } = makeApp()
+    insertControlPending(db, 'control-session')
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/chat/computer-control-approvals/control-session/decide?as=u-requester',
+      payload: { decision: 'approved', scope: 'session' },
+    })
+    expect(response.statusCode).toBe(200)
+    const body = await response.json()
+    const data = (body && typeof body === 'object' && 'data' in body ? body.data : body) as {
+      scope: string
+      grantId: string | null
+    }
+    expect(data.scope).toBe('session')
+    expect(data.grantId).toBeNull()
+    const row = db.prepare('SELECT payload_json FROM approvals WHERE id = ?').get('control-session') as { payload_json: string }
+    const payload = JSON.parse(row.payload_json) as { approvalScope: string; grantId: string | null }
+    expect(payload.approvalScope).toBe('session')
+    expect(payload.grantId).toBeNull()
+  })
+})

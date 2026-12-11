@@ -195,6 +195,41 @@ describe('任务碰过的文件清单', () => {
     expect(clamped.truncated).toBe(false)
   })
 
+  it('最新一条已撤回时，撤回入口指向上一条仍生效的记录', async () => {
+    const task = await ensureWorkTask(ctx.store, {
+      companyId: 'c1',
+      userId: 'u1',
+      sessionId: 's1',
+      title: '连写两版',
+      goal: '改两次同一份文件',
+      environment: 'local',
+      permissionMode: 'smart',
+    })
+    await recordWorkTaskChange(ctx.store, {
+      taskId: task.id,
+      opId: 'op_v1',
+      path: 'docs/说明.md',
+      toolId: 'project.write',
+      now: task.createdAt + 10,
+    })
+    await recordWorkTaskChange(ctx.store, {
+      taskId: task.id,
+      opId: 'op_v2',
+      path: 'docs/说明.md',
+      toolId: 'project.write',
+      now: task.createdAt + 20,
+    })
+    const latest = await getWorkTaskChangeByOp(ctx.store, task.id, 'op_v2')
+    await markWorkTaskChange(ctx.store, String(latest?.id), 'undone', '恢复 1 项', task.createdAt + 30)
+
+    const result = await listWorkTaskFiles(ctx.store, task.id)
+    const [file] = result.files
+    expect(file.opId).toBe('op_v2')
+    expect(file.status).toBe('undone')
+    // 已撤回的那条不该再出现在撤回入口上，否则点了只会重复撤回。
+    expect(file.undoOpId).toBe('op_v1')
+  })
+
   it('不在本会话运行里的步骤、以及没有 path 的调用都不进清单', async () => {
     const task = await ensureWorkTask(ctx.store, {
       companyId: 'c1',

@@ -25,7 +25,7 @@ import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { resolveActor } from '../session.js'
 import { isConsoleRequest } from '../console-auth.js'
-import { hashPassword } from '../password.js'
+import { deriveClientVerifier, hashClientVerifier } from '../password.js'
 import { revokeAllSessions } from '../employee-session.js'
 import { resolveSecret, storeSecret } from '../secrets.js'
 import { companyAssistantView, resolveAssistantDataDir, saveCompanyAssistant } from '../company-assistant.js'
@@ -696,7 +696,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
     if (exists) throw new EabError(EC.VALIDATION, `工号 ${employeeNo} 已存在`)
 
     const password = req.body?.password === undefined ? null : String(req.body.password)
-    const passwordHash = password ? hashPassword(password) : null
+    const passwordHash = password ? hashClientVerifier(deriveClientVerifier(password)) : null
     const passwordSetAt = password ? Date.now() : null
     const now = Date.now()
     const id = `u_${ulid()}`
@@ -869,7 +869,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
       const now = Date.now()
       deps.db
         .prepare('UPDATE users SET password_hash = ?, password_set_at = ?, updated_at = ? WHERE id = ?')
-        .run(hashPassword(password), now, now, user.id)
+        .run(hashClientVerifier(deriveClientVerifier(password)), now, now, user.id)
       const revoked = revokeAllSessions(deps.db, user.id)
       audit(deps, req, companyId, 'org.member.password.reset', 'user', user.id, { revoked })
       return ok({ reset: true, revokedSessions: revoked })
@@ -1131,7 +1131,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
             adminName,
             adminAccount,
             '公司管理员',
-            hashPassword(adminPassword),
+            hashClientVerifier(deriveClientVerifier(adminPassword)),
             now,
             now,
             now,

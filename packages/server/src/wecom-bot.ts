@@ -14,6 +14,25 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { appendAudit, type Db } from '@eab/storage'
 import { actorFor, findActivePerson, type RequestActor } from './session.js'
+import { channelDesktopTurn } from './channel-desktop-turn.js'
+import {
+  CHANNEL_STOP_IDLE_TEXT,
+  channelStopDoneText,
+  isChannelStopCommand,
+  registerChannelTurn,
+  requestStopChannelTurn,
+} from './channel-turn-stop.js'
+import { isChannelUndoCommand, undoLatestChannelChange } from './channel-undo.js'
+import { getActiveChatThread } from './channel-thread.js'
+import { cancelChatRunsForUser } from './chat-runs.js'
+import { consumeChannelExecTicket } from './channel-exec-ticket.js'
+import {
+  channelConfirmMissText,
+  decideChannelConfirmIntent,
+  parseChannelConfirmCommand,
+  recordIntentForApprovalError,
+  takeChannelConfirmIntent,
+} from './channel-confirm.js'
 import type { ServerDeps } from './deps.js'
 import { resolveSecret } from './secrets.js'
 import type { ChatMessage as LlmMessage } from './llm.js'
@@ -22,7 +41,7 @@ import {
   acquireTurn,
   buildSystemPrompt,
   bumpUsage,
-  ensureChannelSession,
+  resolveChannelThread,
   historyOf,
   loadModelCatalogCached,
   modelFailoverNotice,
@@ -41,6 +60,13 @@ import { toolSpecsForAgent } from './routes/tools.js'
 import { wecomSignatureMatches } from './wecom-crypt.js'
 
 const WECOM_API = 'https://qyapi.weixin.qq.com/cgi-bin'
+
+/** 被「停止」打断的回合：runAgentTurn 抛 AbortError，这里按同一族判断。 */
+function isAbortErrorLike(error: unknown): boolean {
+  const name = (error as Error | undefined)?.name
+  const message = String((error as Error | undefined)?.message ?? '')
+  return name === 'AbortError' || message.includes('停止了')
+}
 /** 企微文本消息上限 2048 字节，留出余量按 1800 切。 */
 const WECOM_TEXT_LIMIT = 1800
 
@@ -328,7 +354,7 @@ export async function handleWeComTextMessage(
     return { handled: false, text: null, sessionId: null, reason: 'channel-unconfigured' }
   }
   const fromUser = String(params.fromUser ?? '').trim()
-  const rawText = String(params.text ?? '').trim()
+  let rawText = String(params.text ?? '').trim()
   if (!fromUser || !rawText) return { handled: false, text: null, sessionId: null, reason: 'empty-message' }
 
   const reply = async (text: string): Promise<WeComSendResult> =>
@@ -346,6 +372,90 @@ export async function handleWeComTextMessage(
       '你的企业微信账号还没绑定 EAB 成员。请管理员在 EAB 控制台「渠道 → 企业微信」先同步通讯录，或在「外部账号绑定」里把你的企业微信 UserID 绑到成员后再试。'
     await reply(text)
     return { handled: true, text, sessionId: null, reason: 'identity-unbound' }
+  }
+
+  // 「停止」先于确认码与会话锁处理：在跑的那一轮占着同一会话，排到后面就永远轮不到。
+  if (isChannelStopCommand(rawText)) {
+    const stopped = requestStopChannelTurn({
+      db: deps.db,
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      provider: 'wecom',
+    })
+    const webStopped = cancelChatRunsForUser(actor.subject.companyId, actor.person.id)
+    const text = stopped.stopped
+      ? channelStopDoneText(stopped.elapsedMs)
+      : webStopped.cancelled > 0
+        ? '已停止：网页/桌面上的这一轮也一起停了。'
+        : CHANNEL_STOP_IDLE_TEXT
+    await reply(text)
+    return {
+      handled: false,
+      text,
+      sessionId: null,
+      reason: stopped.stopped || webStopped.cancelled > 0 ? 'turn-stopped' : 'turn-stop-idle',
+    }
+  }
+
+  // 撤回：退掉这条对话最近一次还能撤的改动（旧内容只在那台电脑的本地备份里）。
+  if (isChannelUndoCommand(rawText)) {
+    const activeSession = getActiveChatThread(deps.db, {
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+    })?.sessionId ?? null
+    const undone = await undoLatestChannelChange(deps, {
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      sessionId: activeSession,
+      provider: 'wecom',
+    })
+    await reply(undone.text)
+    return {
+      handled: false,
+      text: undone.text,
+      sessionId: undone.change?.sessionId ?? activeSession,
+      reason: undone.ok ? 'change-undone' : 'change-undo-miss',
+    }
+  }
+
+  // 确认码：用户回复「确认 <码>」时，凭原审批单重放这一轮。
+  // 必须在会话/消息落库前拦下——确认不是新问题，不该多出一条用户消息。
+  let replayApprovalId: string | undefined
+  const confirmCommand = parseChannelConfirmCommand(rawText)
+  if (confirmCommand) {
+    const taken = takeChannelConfirmIntent(deps.db, {
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      provider: 'wecom',
+      code: confirmCommand.code,
+    })
+    const missText = confirmCommand.decision === 'approve' && !taken.intent
+      ? channelConfirmMissText(taken.reason === 'missing' ? 'missing' : 'not-found')
+      : null
+    if (!taken.intent || taken.reason !== 'ok') {
+      const text = missText ?? (confirmCommand.decision === 'reject'
+        ? '没有待取消的动作，这边什么都没改。'
+        : channelConfirmMissText(taken.reason === 'expired' ? 'expired' : taken.reason === 'missing' ? 'missing' : 'not-found'))
+      await reply(text)
+      return { handled: true, text, sessionId: null, reason: 'confirm-miss' }
+    }
+    const decided = decideChannelConfirmIntent(deps.db, {
+      intent: taken.intent,
+      actorUserId: actor.person.id,
+      decision: confirmCommand.decision,
+    })
+    if (!decided.ok) {
+      const text = channelConfirmMissText(decided.reason ?? 'already-decided')
+      await reply(text)
+      return { handled: true, text, sessionId: null, reason: 'confirm-rejected' }
+    }
+    if (confirmCommand.decision === 'reject') {
+      const text = `已取消，「${taken.intent.toolName}」这次没有执行。`
+      await reply(text)
+      return { handled: true, text, sessionId: null, reason: 'confirm-cancelled' }
+    }
+    replayApprovalId = taken.intent.approvalId
+    rawText = taken.intent.question
   }
 
   const writeStore = chatWriteStoreOf(deps)
@@ -372,7 +482,7 @@ export async function handleWeComTextMessage(
     return { handled: true, text, sessionId: null, reason: 'no-model' }
   }
 
-  const sessionId = await ensureChannelSession(deps, actor, 'wecom', fromUser, rawText)
+  const sessionId = (await resolveChannelThread(deps, actor, 'wecom', fromUser, rawText)).sessionId
   const started = Date.now()
   const firstMessage =
     Number(
@@ -399,7 +509,8 @@ export async function handleWeComTextMessage(
     content: string
   }>
   const chatTools = toolSpecsForAgent(deps.db, actor, { kind: 'none' }, rawText)
-  const channelHistory = historyOf(deps.db, sessionId, 8, 'wecom')
+  // 多端同步：同一线程里的网页/桌面消息一起回放。
+  const channelHistory = historyOf(deps.db, sessionId, 8)
   const memoryCrossSession = shouldRecallPastConversations(rawText)
   const memoryHits = await searchChatMemoryForDeps(deps, {
     db: deps.db,
@@ -449,6 +560,17 @@ export async function handleWeComTextMessage(
   let agentResult: AgentTurnResult | null = null
   let effectiveModel = model
   let failoverNote = ''
+  const desktopTurn = await channelDesktopTurn(deps, {
+    companyId: actor.subject.companyId,
+    provider: 'wecom',
+    userId: actor.person.id,
+  })
+  const desktopNotice = desktopTurn.notice ? desktopTurn.notice + "\n\n" : ''
+  const channelTurn = registerChannelTurn({
+    companyId: actor.subject.companyId,
+    userId: actor.person.id,
+    provider: 'wecom',
+  })
   try {
     agentResult = await runAgentTurn({
       deps,
@@ -464,6 +586,11 @@ export async function handleWeComTextMessage(
       messages,
       sessionId,
       space: { kind: 'none' },
+      desktopDeviceId: desktopTurn.desktopDeviceId,
+      desktopAutoPick: false,
+      desktopTicketId: desktopTurn.desktopTicketId,
+      approvalId: replayApprovalId,
+      signal: channelTurn.signal,
       emit: () => undefined,
     })
     if (agentResult) {
@@ -473,8 +600,21 @@ export async function handleWeComTextMessage(
       agentText = result.text.trim()
     }
   } catch (error) {
-    agentText = `这次回答没有成功：${error instanceof Error ? error.message : '模型调用失败'}。可以换个问法再试。`
+    if (isAbortErrorLike(error)) {
+      agentText = '已停止这一轮，后面的步骤没有再执行。'
+    } else {
+      agentText = recordIntentForApprovalError(deps.db, {
+        companyId: actor.subject.companyId,
+        userId: actor.person.id,
+        provider: 'wecom',
+        sessionId,
+        question: rawText,
+        error,
+      }) ?? `这次回答没有成功：${error instanceof Error ? error.message : '模型调用失败'}。可以换个问法再试。`
+    }
   } finally {
+    channelTurn.finish()
+    consumeChannelExecTicket(deps.db, desktopTurn.desktopTicketId ?? '')
     releaseTurn(sessionId, turnToken)
   }
   if (!agentText) agentText = '模型没有返回内容，请换个说法再试。'
@@ -483,7 +623,7 @@ export async function handleWeComTextMessage(
     firstMessage && !/EAB|企业智能助手/.test(agentText)
       ? `你好，${actor.person.name}。我是「${actor.person.companyName}」的 EAB 企业智能助手。企业微信里的对话和 EAB 网页工作台是同一份历史。\n\n`
       : ''
-  const answerText = `${failoverNote}${greeting}${agentText}`
+  const answerText = `${desktopNotice}${failoverNote}${greeting}${agentText}`
   const assistantCreatedAt = Date.now()
   const assistantMessageId = `msg_${randomUUID()}`
   const assistantMeta = {

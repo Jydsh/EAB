@@ -44,12 +44,16 @@ import { registerWorkTaskRoutes } from './routes/work-tasks.js'
 import { registerContentRoutes } from './routes/content.js'
 import { registerLocalProjectRoutes } from './routes/local-projects.js'
 import { registerDesktopBridgeRoutes } from './routes/desktop-bridge.js'
+import { registerDesktopObserveRoutes } from './routes/desktop-observe.js'
 import { registerDesktopLeaseRoutes } from './routes/desktop-lease.js'
 import { leaseIssuerFor } from './capability-lease.js'
 import { createDesktopBridgeHub } from './desktop-bridge.js'
 import { registerConsoleRoutes } from './routes/console.js'
 import { registerConsoleDatabaseRoutes } from './routes/console-databases.js'
 import { registerConsoleMcpRoutes } from './routes/console-mcp.js'
+import { registerConsoleRemoteBotRoutes } from './routes/console-remote-bots.js'
+import { registerConnectorRoutes } from './routes/connectors.js'
+import { registerExpertRoutes } from './routes/experts.js'
 import { registerConsoleA2ARoutes } from './routes/console-a2a.js'
 import { registerA2AInboundRoutes } from './routes/a2a-inbound.js'
 import { registerConsoleOnlyOfficeRoutes } from './routes/console-onlyoffice.js'
@@ -90,6 +94,7 @@ const CONTENT_TYPES: Record<string, string> = {
   'plugin-kernel-lab.html': 'text/html; charset=utf-8',
   'vendor/react.production.min.js': 'text/javascript; charset=utf-8',
   'vendor/react-dom.production.min.js': 'text/javascript; charset=utf-8',
+  'vendor/pbkdf2-sha256.js': 'text/javascript; charset=utf-8',
 }
 
 /** 静态文件按扩展名兜底；显式表优先，避免新增 lab 文件时反复补白名单。 */
@@ -425,6 +430,9 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     app.get('/index.html', async (req, reply) => toChat(req, reply))
     app.get('/chat', async (_req, reply) => servePublic('chat.html', reply))
     app.get('/chat.html', async (_req, reply) => servePublic('chat.html', reply))
+    // R3-B0 只读共享查看页：页面公开，数据接口按登录账号和会话归属再校验。
+    app.get('/observe', async (_req, reply) => servePublic('observe.html', reply))
+    app.get('/observe.html', async (_req, reply) => servePublic('observe.html', reply))
     /**
      * 网页端只读工作空间：项目目录 + 文本 / 图片 / Office / PDF 预览。
      * 页面本身只是壳，真正取数的接口按员工身份与项目归属再校验一次。
@@ -497,6 +505,11 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     }
   }
 
+  // 前端口令派生库：对话页与控制台门页共用，两处 HTML 都引用它。
+  app.get('/vendor/pbkdf2-sha256.js', async (_req, reply) =>
+    servePublic('vendor/pbkdf2-sha256.js', reply, 'private, max-age=3600, must-revalidate'),
+  )
+
   // Phase 0 插件内核原型：只服务 lab 页面和它自己的内核静态文件。
   app.get('/plugin-kernel-lab.html', async (_req, reply) => servePublic('plugin-kernel-lab.html', reply))
   // 正式插件页：官方 Cordis + slots + renderer 内核；员工端与控制台共用同一份页面。
@@ -554,15 +567,19 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerWorkTaskRoutes(app, bridgeDeps)
   registerLocalProjectRoutes(app, bridgeDeps)
   registerDesktopBridgeRoutes(app, bridgeDeps)
+  registerDesktopObserveRoutes(app, bridgeDeps)
   registerDesktopLeaseRoutes(app, bridgeDeps)
   if (surface !== 'console') registerContentRoutes(app, runtimeDeps)
   registerMemoryRoutes(app, deps)
   registerPluginRoutes(app, deps)
   registerSkillRoutes(app, deps)
+  registerConnectorRoutes(app, deps)
+  registerExpertRoutes(app, deps)
   registerConsoleAccessRoutes(app, deps)
   registerConsoleRoutes(app, deps)
   registerConsoleDatabaseRoutes(app, deps)
   registerConsoleMcpRoutes(app, deps)
+  registerConsoleRemoteBotRoutes(app, deps)
   registerConsoleA2ARoutes(app, deps)
   registerConsoleOnlyOfficeRoutes(app, deps)
   registerConsoleScheduleRoutes(app, deps)

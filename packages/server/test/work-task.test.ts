@@ -18,9 +18,11 @@ import {
   listWorkTasksBySession,
   softDeleteWorkTask,
   markWorkTaskPaused,
+  setWorkTaskStatus,
   registerWorkTaskArtifacts,
   renameConversationSession,
   renameWorkTask,
+  reorderWorkTasks,
   softDeleteWorkTaskForSession,
   syncWorkTaskPlan,
   type WorkTaskPlan,
@@ -156,6 +158,33 @@ describe('WorkTask P0 存储与验收', () => {
     const summary = summaries.get('s1')
     expect(summary?.id).toBe(first.id)
     expect(summary?.taskCount).toBe(2)
+  })
+
+  it('会话任务摘要按合并结论给状态：全完成才算完成，还有在跑就是还在跑', async () => {
+    createSession('s1', '合并结论')
+    const a = await createTask()
+    const b = await createWorkTask(store, {
+      companyId: 'c1',
+      userId: 'u1',
+      sessionId: 's1',
+      title: '并行的第二个任务',
+      goal: '验证合并状态',
+      environment: 'local',
+      permissionMode: 'smart',
+    })
+    await setWorkTaskStatus(store, a.id, 'completed')
+    await setWorkTaskStatus(store, b.id, 'completed')
+    expect((await getWorkTaskSessionSummaries(store, 'c1', 'u1', ['s1'])).get('s1')?.aggregateStatus)
+      .toBe('completed')
+    // 只要还有一个在跑，侧栏就不能因为“当前任务已完成”而把状态点收掉。
+    await setWorkTaskStatus(store, a.id, 'running')
+    expect((await getWorkTaskSessionSummaries(store, 'c1', 'u1', ['s1'])).get('s1')?.aggregateStatus)
+      .toBe('running')
+    // 待用户补充优先级高于失败：有需要人处理的事先亮黄点。
+    await setWorkTaskStatus(store, a.id, 'completed')
+    await setWorkTaskStatus(store, b.id, 'waiting_user')
+    expect((await getWorkTaskSessionSummaries(store, 'c1', 'u1', ['s1'])).get('s1')?.aggregateStatus)
+      .toBe('waiting_user')
   })
 
   it('任务板查询支持标题/目标搜索、分页与全量状态计数', async () => {
@@ -525,7 +554,10 @@ describe('WorkTask P0 存储与验收', () => {
     const summaries = await getWorkTaskSessionSummaries(store, 'c1', 'u1', ['s7', 's8'])
     expect(summaries.get('s7')?.id).toBe(first.id)
     expect(summaries.get('s7')?.artifactCount).toBe(1)
+    expect(summaries.get('s7')?.latestUpdatedAt).toBeGreaterThan(0)
+    expect(summaries.get('s7')?.latestUpdatedAt).toBeGreaterThanOrEqual(summaries.get('s7')?.updatedAt || 0)
     expect(summaries.get('s8')?.id).toBe(second.id)
+    expect(summaries.get('s8')?.latestUpdatedAt).toBeGreaterThan(0)
 
     await store.transaction((tx) => softDeleteWorkTaskForSession(tx, 'c1', 'u1', 's7', '用户删除了任务'))
     expect((await getWorkTaskSessionSummaries(store, 'c1', 'u1', ['s7', 's8'])).has('s7')).toBe(false)
@@ -569,5 +601,31 @@ describe('WorkTask P0 存储与验收', () => {
     expect(db.prepare("SELECT status FROM approvals WHERE id = 'a9'").get()).toEqual({ status: 'cancelled' })
     expect(db.prepare('SELECT COUNT(*) AS n FROM work_task_artifacts WHERE task_id = ? AND status = ?').get(task.id, 'active')).toEqual({ n: 1 })
     expect(db.prepare('SELECT deleted_at FROM work_tasks WHERE id = ?').get(task.id)).toMatchObject({ deleted_at: expect.any(Number) })
+  })
+
+  it('手动排序：重排后清单按新顺序返回，不存在的任务被拒绝', async () => {
+    createSession('s-r')
+    const mk = (title: string) => createWorkTask(store, {
+      companyId: 'c1',
+      userId: 'u1',
+      sessionId: 's-r',
+      title,
+      goal: '手动排序用例',
+      environment: 'local',
+      permissionMode: 'smart',
+    })
+    const a = await mk('任务 A')
+    const b = await mk('任务 B')
+    const c = await mk('任务 C')
+
+    const before = await listWorkTasksBySession(store, 'c1', 'u1', 's-r')
+    expect(before.map((task) => task.id)).toEqual([a.id, b.id, c.id])
+
+    await reorderWorkTasks(store, 'c1', 'u1', [c.id, a.id, b.id])
+    const after = await listWorkTasksBySession(store, 'c1', 'u1', 's-r')
+    expect(after.map((task) => task.id)).toEqual([c.id, a.id, b.id])
+
+    await expect(reorderWorkTasks(store, 'c1', 'u1', ['wt_not_exist'])).rejects.toThrow()
+    await expect(reorderWorkTasks(store, 'c1', 'u1', [])).rejects.toThrow()
   })
 })

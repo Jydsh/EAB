@@ -150,7 +150,7 @@ export class SqliteChatStore implements ChatStore, ChatTxStore {
   async listSessions(query: ChatSessionListQuery): Promise<ChatSessionListRow[]> {
     return this.db
       .prepare(
-        `SELECT id, title, source, space_kind, space_id, project_mode, environment, device_id,
+        `SELECT id, title, source, space_kind, space_id, project_mode, environment, device_id, desktop_mode,
                 created_at, updated_at, last_message_at, last_read_at, pinned_at,
                 EXISTS(
                   SELECT 1 FROM chat_messages m

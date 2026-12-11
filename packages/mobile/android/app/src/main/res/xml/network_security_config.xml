@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  明文流量策略（2026-12-11 调整）：
+  服务地址改由用户在 App 内自己填，可能指向内网 http（例如 http://192.168.1.4:8787），
+  所以不能再全局禁明文，否则真机上加完地址也连不上。
+  默认仍然优先 https：界面对 http 地址会打「不加密」标记，提醒用户这是明文连接。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -70,19 +70,32 @@ interface EncryptedEnvelope {
   data?: unknown
 }
 
+export interface SecurePayloadOptions {
+  /**
+   * 允许非回环地址以明文进入。仅用于「已登录后修改自己密码」这类场景：
+   * 会话 Cookie 已完成身份校验，即便降级明文也不再是未登录口令裸奔；
+   * 登录、绑定手机号/邮箱/身份证等入口不得打开这个开关。
+   */
+  allowPlaintext?: boolean
+}
+
 /**
  * 只允许两类请求进入：
  * - `__enc=v1` 的密文信封；
- * - 本机直连的明文（给 CLI、脚本和服务器本机运维保留的兼容入口）。
- * 非本机直连发明文会直接拒绝，避免“前端忘改一处就裸奔”。
+ * - 本机直连的明文（给 CLI、脚本和服务器本机运维保留的兼容入口）；
+ * - 显式声明 `allowPlaintext` 的已登录改密请求（见上）。
+ * 其余非本机直连发明文会直接拒绝，避免“前端忘改一处就裸奔”。
  *
  * 注意判断的是「本机直连」而不是 `req.ip`：反代后面的外部请求 IP 也是 127.0.0.1，
  * 只看 IP 会让这道闸门对外网失效（详见 isDirectLoopback）。
  */
-export async function readSecurePayload<T extends Record<string, unknown>>(req: FastifyRequest): Promise<T> {
+export async function readSecurePayload<T extends Record<string, unknown>>(
+  req: FastifyRequest,
+  options?: SecurePayloadOptions,
+): Promise<T> {
   const body = (req.body ?? {}) as EncryptedEnvelope
   if (body.__enc !== 'v1') {
-    if (!isDirectLoopback(req)) {
+    if (!isDirectLoopback(req) && !options?.allowPlaintext) {
       throw new EabError(EC.AUTH_REQUIRED, '登录请求必须使用加密传输，请刷新页面后重试', {
         hint: '当前客户端版本过旧或页面被缓存；刷新页面即可获取新的加密公钥。',
       })

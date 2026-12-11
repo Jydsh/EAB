@@ -35,6 +35,8 @@ import {
   type StorageSettingKey,
   type ConsoleSettings,
 } from '../settings.js'
+import { deleteSecret, secretConfigured, storeSecret } from '../secrets.js'
+import { sendMail } from '../mailer.js'
 import {
   agentTeamSettingsView,
   effectiveAgentTeamSettings,
@@ -468,6 +470,7 @@ export function registerSettingsRoutes(app: FastifyInstance, deps: ServerDeps): 
         },
         localAddresses: localAddresses(),
       },
+      mail: { ...settings.mail, secretConfigured: secretConfigured(deps.config.dbPath, settings.mail.secretRef) },
       logs: {
         syncRuns: count(deps.db, 'SELECT COUNT(*) AS n FROM org_sync_runs'),
         syncDiffs: count(deps.db, 'SELECT COUNT(*) AS n FROM org_sync_diffs'),
@@ -505,6 +508,83 @@ export function registerSettingsRoutes(app: FastifyInstance, deps: ServerDeps): 
         ),
       },
     })
+  })
+
+  /* ---------------- 邮件 SMTP 配置 ---------------- */
+
+  app.get('/api/console/mail', async (req) => {
+    requireConsole(req, deps)
+    const mail = readConsoleSettings().mail
+    return ok({
+      mail: { ...mail, secretConfigured: secretConfigured(deps.config.dbPath, mail.secretRef) },
+    })
+  })
+
+  app.put<{
+    Body: {
+      enabled?: unknown
+      host?: unknown
+      port?: unknown
+      secure?: unknown
+      username?: unknown
+      fromName?: unknown
+      fromAddress?: unknown
+      password?: unknown
+      clearPassword?: unknown
+    }
+  }>('/api/console/mail', async (req) => {
+    requireConsole(req, deps)
+    const current = readConsoleSettings().mail
+    const body = req.body ?? {}
+    const enabled = body.enabled === true
+    const host = String(body.host ?? '').trim()
+    const port = body.port === undefined ? current.port : readPort(body.port, 'SMTP 端口')
+    const secure = body.secure === true
+    const username = String(body.username ?? '').trim()
+    const fromName = String(body.fromName ?? '').trim()
+    const fromAddress = String(body.fromAddress ?? '').trim()
+    if (enabled) {
+      if (!validHost(host)) throw new EabError(EC.VALIDATION, 'SMTP 服务器地址格式不正确')
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fromAddress)) {
+        throw new EabError(EC.VALIDATION, '发件邮箱格式不正确')
+      }
+    }
+    let secretRef = current.secretRef
+    const password = typeof body.password === 'string' ? body.password : ''
+    if (body.clearPassword === true) {
+      if (secretRef) deleteSecret(deps.config.dbPath, secretRef)
+      secretRef = null
+    } else if (password) {
+      secretRef = storeSecret(deps.config.dbPath, secretRef, password, 'EAB_MAIL')
+    }
+    const mail = { enabled, host, port, secure, username, fromName, fromAddress, secretRef }
+    writeConsoleSettings({ mail })
+    audit(deps, req, 'ops.settings.mail', {
+      enabled,
+      host,
+      port,
+      secure,
+      username,
+      fromAddress,
+      password: password ? '[set]' : null,
+    })
+    return ok({ mail: { ...mail, secretConfigured: secretConfigured(deps.config.dbPath, secretRef) } })
+  })
+
+  app.post<{ Body: { to?: unknown } }>('/api/console/mail/test', async (req) => {
+    requireConsole(req, deps)
+    const to = String(req.body?.to ?? '').trim()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+      throw new EabError(EC.VALIDATION, '收件邮箱格式不正确')
+    }
+    const mail = readConsoleSettings().mail
+    await sendMail(deps.config.dbPath, mail, {
+      to,
+      subject: '【EAB】邮件服务测试',
+      text: '这是一封 EAB 邮件服务测试邮件。如果你收到这封信，说明 SMTP 配置可用。',
+    })
+    audit(deps, req, 'ops.settings.mail.test', { to })
+    return ok({ sent: true })
   })
 
   app.put<{

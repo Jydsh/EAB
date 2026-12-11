@@ -1,4 +1,4 @@
-param()
+﻿param()
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -34,6 +34,9 @@ public class EabWin {
   [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  // 独立桌面里的窗口在跨桌面查询 IsWindowVisible 时可能恒为 false；
+  // 判断目标是否还存在只能用 IsWindow，不能拿“可见”当“还活着”。
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
   [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
@@ -415,7 +418,7 @@ public class EabWin {
     return sb.ToString();
   }
 }
-'@
+'@ -ReferencedAssemblies System.Drawing
 
   # 尽早声明 DPI 感知：之后窗口矩形 / 光标 / 鼠标坐标都是物理像素，和 UIA、截图同一坐标空间。
   try { [void][EabWin]::SetProcessDPIAware() } catch { }
@@ -642,15 +645,35 @@ public class EabWin {
     $windowId = [int64]($request.windowId)
     if ($windowId -gt 0) {
       $ptr = [IntPtr]$windowId
+      # 独立桌面只认自己的窗口列表。显式句柄即使来自当前桌面且可见，也不能跨桌面使用。
+      if ($script:Isolated) {
+        $virtual = @(Get-VdWindows)
+        if (@($virtual | Where-Object { [int64]$_.windowId -eq $windowId }).Count -gt 0) { return $ptr }
+        return [IntPtr]::Zero
+      }
       if ([EabWin]::IsWindowVisible($ptr)) { return $ptr }
     }
     $pidValue = [int]($request.pid)
     if ($pidValue -gt 0) {
+      if ($script:Isolated) {
+        $virtual = @(Get-VdWindows)
+        $byPid = @($virtual | Where-Object { [int]$_.pid -eq $pidValue }) | Select-Object -First 1
+        if ($byPid) { return [IntPtr]$byPid.windowId }
+        return [IntPtr]::Zero
+      }
       $process = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
       if ($process -and $process.MainWindowHandle -ne 0) { return [IntPtr]$process.MainWindowHandle }
     }
     $needle = ([string]$request.window).Trim().ToLowerInvariant()
     if ($needle) {
+      if ($script:Isolated) {
+        $virtual = @(Get-VdWindows)
+        $byTitle = @($virtual | Where-Object {
+          ([string]$_.title).ToLowerInvariant().Contains($needle) -or ([string]$_.process).ToLowerInvariant().Contains($needle)
+        }) | Select-Object -First 1
+        if ($byTitle) { return [IntPtr]$byTitle.windowId }
+        return [IntPtr]::Zero
+      }
       foreach ($window in Get-TopWindows) {
         if ($window.title.ToLowerInvariant().Contains($needle) -or $window.process.ToLowerInvariant().Contains($needle)) {
           return [IntPtr]$window.windowId
@@ -916,6 +939,51 @@ public class EabWin {
     return @($items)
   }
 
+  # 语义查找用的控件类型别名：模型说「按钮 / 输入框 / 下拉框」时，不需要它记住 UIA 的英文类型名。
+  function Ax-ControlTypesFor([string]$word) {
+    $w = $word.Trim().ToLowerInvariant()
+    switch -Regex ($w) {
+      '^(按钮|按键|button|pushbutton)$' { return @('Button', 'SplitButton') }
+      '^(复选框|勾选框|checkbox)$' { return @('CheckBox') }
+      '^(单选框|radio|radiobutton)$' { return @('RadioButton') }
+      '^(输入框|文本框|编辑框|edit|textbox|input)$' { return @('Edit', 'Document') }
+      '^(下拉框|下拉菜单|组合框|combo|combobox)$' { return @('ComboBox') }
+      '^(列表|列表项|list|listitem)$' { return @('List', 'ListItem') }
+      '^(标签页|选项卡|tab|tabitem)$' { return @('Tab', 'TabItem') }
+      '^(菜单|菜单项|menubar|menu|menuitem)$' { return @('Menu', 'MenuBar', 'MenuItem') }
+      '^(链接|hyperlink|link)$' { return @('Hyperlink') }
+      '^(滑块|slider)$' { return @('Slider') }
+      '^(树|树节点|tree|treeitem)$' { return @('Tree', 'TreeItem') }
+      '^(文本|标签|text|label)$' { return @('Text') }
+      '^(窗口|window)$' { return @('Window') }
+    }
+    return @()
+  }
+
+  function Ax-TextHit([string]$text, [string]$needle, [bool]$exact) {
+    if (-not $needle) { return $false }
+    if ($exact) { return [string]::Equals($text, $needle, [System.StringComparison]::OrdinalIgnoreCase) }
+    return $text.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+  }
+
+  # UIA 的 ControlType 有时只有 Pane，真正身份在 Win32 类名里（画图状态栏的「放大」就是 Pane + class Button）。
+  function Ax-RoleMatch($element, $roleTypes) {
+    if ($roleTypes.Count -eq 0) { return $true }
+    $type = [string]$element.type
+    $class = [string]$element.className
+    if ($roleTypes -contains $type) { return $true }
+    if ($roleTypes -contains 'Button' -and $class -match '(?i)^(Button|.*Button.*)$') { return $true }
+    if ($roleTypes -contains 'CheckBox' -and $class -match '(?i)^(Button)$') { return $true }
+    if ($roleTypes -contains 'Edit' -and $class -match '(?i)^(Edit|RichEdit|RICHEDIT\d|Scintilla)$') { return $true }
+    if ($roleTypes -contains 'ComboBox' -and $class -match '(?i)^(ComboBox|ComboBoxEx32)$') { return $true }
+    if ($roleTypes -contains 'List' -and $class -match '(?i)^(SysListView32|ListBox|DirectUIHWND)$') { return $true }
+    if ($roleTypes -contains 'Text' -and $class -match '(?i)^(Static|TextBlock)$') { return $true }
+    if ($roleTypes -contains 'Slider' -and $class -match '(?i)^(msctls_trackbar32)$') { return $true }
+    if ($roleTypes -contains 'Tab' -and $class -match '(?i)^(SysTabControl32)$') { return $true }
+    if ($roleTypes -contains 'Tree' -and $class -match '(?i)^(SysTreeView32)$') { return $true }
+    return $false
+  }
+
   function Ax-CachePath([int64]$windowId) { Join-Path $script:AxCacheDir ("win-$windowId.json") }
 
   function Ax-SaveCache([int64]$windowId, $elements) {
@@ -990,15 +1058,37 @@ public class EabWin {
   }
 
   function Ax-Target {
-    $windowId = [int64]$request.windowId
-    if ($windowId -le 0) {
-      $handle = Find-Window
-      if ($handle -ne [IntPtr]::Zero) { $windowId = $handle.ToInt64() }
+    $requestedId = [int64]$request.windowId
+    # 必须先走 Find-Window：独立桌面路径会在里面 OpenDesktop/EnumDesktopWindows，
+    # 让本进程拿到隐藏桌面的关联；只拿一个裸句柄直接 FromHandle 在跨桌面时会报「无法识别的错误」。
+    $handle = Find-Window
+    if ($handle -eq [IntPtr]::Zero) {
+      if ($requestedId -le 0) {
+        $cachedId = Ax-LatestWindowId
+        if ($cachedId -gt 0) {
+          if (-not $script:Isolated) {
+            $requestedId = $cachedId
+            $handle = [IntPtr]$requestedId
+          } else {
+            $virtual = @(Get-VdWindows)
+            if (@($virtual | Where-Object { [int64]$_.windowId -eq $cachedId }).Count -gt 0) {
+              $requestedId = $cachedId
+              $handle = [IntPtr]$requestedId
+            }
+          }
+        }
+      }
     }
-    if ($windowId -le 0) { $windowId = Ax-LatestWindowId }
-    if ($windowId -le 0) { throw '不知道要操作哪个窗口：请先 axSnapshot，或传 windowId' }
-    $handle = [IntPtr]$windowId
-    if (-not [EabWin]::IsWindowVisible($handle)) { throw '目标窗口已经关闭，请重新 axSnapshot' }
+    if ($handle -eq [IntPtr]::Zero) {
+      if ($requestedId -gt 0) { throw '目标窗口已经关闭，请重新 axSnapshot' }
+      throw '不知道要操作哪个窗口：请先 axSnapshot，或传 windowId'
+    }
+    if ($requestedId -gt 0 -and $handle.ToInt64() -ne $requestedId) {
+      throw '目标窗口已经关闭，请重新 axSnapshot'
+    }
+    $windowId = $handle.ToInt64()
+    # 当前桌面的窗口可以严格判活；隐藏桌面句柄跨进程 IsWindow 不可靠，交给 Ax-FromPath。
+    if (-not $script:Isolated -and -not [EabWin]::IsWindow($handle)) { throw '目标窗口已经关闭，请重新 axSnapshot' }
     $ref = ([string]$request.ref).Trim()
     if (-not $ref) { throw '需要 ref（axSnapshot 里给的元素编号，如 e3）' }
     $item = Ax-LoadItem $windowId $ref
@@ -1446,6 +1536,10 @@ public class EabWin {
         }
         if ($handle -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = $script:VdError } }
       }
+      $requestedId = [int64]$request.windowId
+      if ($requestedId -gt 0 -and $handle.ToInt64() -ne $requestedId) {
+        Reply @{ ok = $false; error = '目标窗口已经关闭，请重新 axSnapshot' }
+      }
       $maxElements = [int]$request.maxElements
       if ($maxElements -le 0) { $maxElements = 120 }
       if ($maxElements -gt 400) { $maxElements = 400 }
@@ -1475,6 +1569,143 @@ public class EabWin {
         desktop = $(if ($script:Isolated) { 'isolated' } else { 'current' })
         hint = $hint
         elements = @($elements)
+      }
+    }
+    'axFind' {
+      Ax-RequireUia
+      $handle = Find-Window
+      if ($handle -eq [IntPtr]::Zero) {
+        if ($script:Isolated) {
+          $virtual = @(Get-VdWindows)
+          if ($virtual.Count -gt 0) { $handle = [IntPtr]$virtual[0].windowId }
+        } else {
+          $foreground = [EabWin]::GetForegroundWindow()
+          if ($foreground -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = '没有找到目标窗口' } }
+          $handle = $foreground
+        }
+        if ($handle -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = $script:VdError } }
+      }
+      $requestedId = [int64]$request.windowId
+      if ($requestedId -gt 0 -and $handle.ToInt64() -ne $requestedId) {
+        Reply @{ ok = $false; error = '目标窗口已经关闭，请重新 axSnapshot' }
+      }
+      $queryText = ([string]$request.query).Trim()
+      $originalQuery = $queryText
+      $autoId = ([string]$request.automationId).Trim()
+      $explicitType = ([string]$request.controlType).Trim()
+      $exact = [bool]$request.exact
+      $maxResults = [int]$request.maxResults
+      if ($maxResults -le 0) { $maxResults = 8 }
+      if ($maxResults -gt 30) { $maxResults = 30 }
+      $maxElements = [int]$request.maxElements
+      if ($maxElements -le 0) { $maxElements = 400 }
+      if ($maxElements -gt 400) { $maxElements = 400 }
+      $maxDepth = [int]$request.depth
+      if ($maxDepth -le 0) { $maxDepth = 20 }
+      if ($maxDepth -gt 30) { $maxDepth = 30 }
+      # 角色别名：支持「确定按钮」「按钮」这类说法，也支持 controlType=Button。
+      $roleTypes = @()
+      if ($explicitType) {
+        $roleTypes = @(Ax-ControlTypesFor $explicitType)
+        if ($roleTypes.Count -eq 0) { $roleTypes = @($explicitType) }
+      } else {
+        foreach ($suffix in @('下拉菜单', '输入框', '文本框', '编辑框', '复选框', '单选框', '标签页', '选项卡', '列表项', '菜单项', '按钮', '菜单', '列表', '链接', '滑块', '树节点', '窗口')) {
+          if ($queryText.Length -gt $suffix.Length -and $queryText.EndsWith($suffix)) {
+            $roleTypes = @(Ax-ControlTypesFor $suffix)
+            $queryText = $queryText.Substring(0, $queryText.Length - $suffix.Length).Trim()
+            break
+          }
+        }
+        if ($roleTypes.Count -eq 0 -and $queryText) {
+          $parts = @($queryText -split '\s+')
+          if ($parts.Count -gt 1) {
+            $tailRole = @(Ax-ControlTypesFor $parts[$parts.Count - 1])
+            if ($tailRole.Count -gt 0) {
+              $roleTypes = $tailRole
+              $queryText = ($parts[0..($parts.Count - 2)] -join ' ').Trim()
+            }
+          }
+        }
+        if ($roleTypes.Count -eq 0 -and $queryText) {
+          $wholeRole = @(Ax-ControlTypesFor $queryText)
+          if ($wholeRole.Count -gt 0) { $roleTypes = $wholeRole; $queryText = '' }
+        }
+      }
+      if (-not $queryText -and -not $autoId -and $roleTypes.Count -eq 0) {
+        Reply @{ ok = $false; error = 'axFind 需要 query（控件名）或 automationId / controlType' }
+      }
+      $elements = @(Ax-Snapshot $handle $maxElements $maxDepth)
+      $windowId = $handle.ToInt64()
+      Ax-SaveCache $windowId $elements
+      $title = [System.Text.StringBuilder]::new(512)
+      [void][EabWin]::GetWindowText($handle, $title, 512)
+      $hits = New-Object System.Collections.ArrayList
+      foreach ($element in $elements) {
+        $score = 0
+        if ($autoId) {
+          if (-not [string]::Equals([string]$element.automationId, $autoId, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+          $score += 80
+        }
+        if ($roleTypes.Count -gt 0) {
+          if (-not (Ax-RoleMatch $element $roleTypes)) { continue }
+          $score += 25
+        }
+        if ($queryText) {
+          $nameHit = Ax-TextHit ([string]$element.name) $queryText $exact
+          $autoHit = Ax-TextHit ([string]$element.automationId) $queryText $exact
+          $valueHit = Ax-TextHit ([string]$element.value) $queryText $exact
+          $classHit = Ax-TextHit ([string]$element.className) $queryText $exact
+          if (-not ($nameHit -or $autoHit -or $valueHit -or $classHit)) { continue }
+          if ($nameHit) {
+            if ($exact) { $score += 100 }
+            elseif (([string]$element.name).StartsWith($queryText, [System.StringComparison]::OrdinalIgnoreCase)) { $score += 75 }
+            else { $score += 45 }
+          }
+          if ($autoHit) { $score += 80 }
+          if ($valueHit) { $score += 20 }
+          if ($classHit) { $score += 10 }
+        }
+        if ($element.patterns -or $element.focusable) { $score += 12 }
+        $hits.Add([pscustomobject]@{
+          ref = $element.ref
+          type = $element.type
+          name = $element.name
+          automationId = $element.automationId
+          className = $element.className
+          patterns = $element.patterns
+          state = $element.state
+          bounds = $element.bounds
+          value = $element.value
+          score = $score
+        }) | Out-Null
+      }
+      $sorted = @($hits | Sort-Object -Property @{ Expression = { $_.score }; Descending = $true }, @{ Expression = { $_.name }; Descending = $false })
+      $results = @($sorted | Select-Object -First $maxResults)
+      $suggestions = @()
+      if ($results.Count -eq 0) {
+        $suggestions = @($elements | Where-Object { $_.name -or $_.patterns -or $_.focusable } | Select-Object -First 6 | ForEach-Object {
+          [pscustomobject]@{ ref = $_.ref; type = $_.type; name = $_.name; patterns = $_.patterns }
+        })
+      }
+      $hint = $(if ($results.Count -gt 0) {
+        '结果里的 ref 可直接传给 axInvoke / axSetValue / axFocus / axSelect；ref 失效时重新 axFind 或 axSnapshot'
+      } else {
+        '没有匹配的控件：可以换 query，或先 axSnapshot 看完整控件树；上面的 suggestions 是当前窗口里较可用的元素'
+      })
+      Reply @{
+        ok = $true
+        windowId = $windowId
+        title = $title.ToString()
+        query = $originalQuery
+        text = $(if ($originalQuery -ne $queryText -and $queryText) { $queryText } else { $null })
+        automationId = $(if ($autoId) { $autoId } else { $null })
+        controlType = $(if ($roleTypes.Count -gt 0) { ($roleTypes -join ',') } else { $null })
+        count = $hits.Count
+        truncated = ($hits.Count -gt $maxResults)
+        desktop = $(if ($script:Isolated) { 'isolated' } else { 'current' })
+        hint = $hint
+        results = @($results)
+        suggestions = @($suggestions)
       }
     }
     'axFocus' {

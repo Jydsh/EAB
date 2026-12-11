@@ -19,6 +19,7 @@ export interface LoginUserRow {
   national_id_last4: string | null
   password_hash: string | null
   password_set_at: number | null
+  email_verified_at: number | null
   status: string
   disabled_at: number | null
   deleted_at: number | null
@@ -34,7 +35,7 @@ export interface LoginContactView {
 const LOGIN_SELECT = `
   SELECT id, company_id, name, employee_no, email, mobile,
          login_phone, login_email, national_id_hash, national_id_last4,
-         password_hash, password_set_at, status, disabled_at, deleted_at,
+         password_hash, password_set_at, email_verified_at, status, disabled_at, deleted_at,
          CASE
            WHEN lower(employee_no) = lower(?) THEN 0
            WHEN lower(login_email) = lower(?) THEN 1

@@ -22,6 +22,7 @@ import { isWithinRoot, safeJoin } from '@eab/workspace'
 import type { Db } from '@eab/storage'
 import { SqliteChatStore } from './backends/sqlite-chat-store.js'
 import type { ChatTxStore } from './chat-tx-store.js'
+import type { ActiveSpace } from './space.js'
 
 export const MAX_LOCAL_PROJECTS = 20
 const MAX_NAME_LENGTH = 60
@@ -618,6 +619,106 @@ export function resolveLocalProjectPath(project: LocalProject, rawPath: unknown)
 
 export function localProjectRelPath(project: LocalProject, absPath: string): string {
   return relative(project.rootRealPath, absPath).replace(/\\/g, '/')
+}
+
+/** 模式 B 会话临时引用根的构造入参：来自本轮附件的本地路径引用条目。 */
+export interface LocalRefProjectInput {
+  conversationId: string
+  deviceId: string
+  rootPath: string
+  name?: string
+  localKind?: 'file' | 'folder'
+}
+
+/**
+ * 模式 B：把会话临时引用根条目构造成本地项目形态。
+ * 只在内存中复用既有桌面桥派发与路径闸口，不写项目台账、不进项目列表；
+ * 真正的路径边界在桌面端二次收口。
+ */
+export function localRefLocalProject(input: LocalRefProjectInput): LocalProject {
+  const conversationId = String(input.conversationId ?? '').trim()
+  const deviceId = String(input.deviceId ?? '').trim()
+  const rootPath = String(input.rootPath ?? '').trim()
+  if (!conversationId) throw new EabError(EC.VALIDATION, '会话标识为空')
+  if (!deviceId) throw new EabError(EC.VALIDATION, '本地引用缺少归属设备')
+  if (!rootPath) throw new EabError(EC.VALIDATION, '本地引用缺少引用根路径')
+  const leaf = rootPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || rootPath
+  return {
+    id: conversationId,
+    name: String(input.name ?? '').trim() || leaf,
+    origin: 'local',
+    rootPath,
+    rootRealPath: rootPath,
+    mode: 'read_write',
+    allowSensitive: false,
+    deviceId,
+    instructions: '',
+    cloudRefs: [],
+    createdAt: 0,
+    updatedAt: 0,
+    lastUsedAt: null,
+  }
+}
+
+/**
+ * 从本轮附件列表里挑首个有效本地路径引用（`source=local-ref` 且归属设备、引用根齐全），
+ * 构造成引用根项目；没有可用条目返回 null。非法条目跳过，不阻断其余附件解析。
+ */
+export function localRefProjectFromAttachments(
+  attachments: readonly unknown[],
+  conversationId: string,
+): LocalProject | null {
+  for (const raw of attachments) {
+    if (!raw || typeof raw !== 'object') continue
+    const item = raw as Record<string, unknown>
+    if (String(item.source ?? '') !== 'local-ref') continue
+    const deviceId = String(item.deviceId ?? '').trim()
+    const rootPath = String(item.rootPath ?? '').trim()
+    if (!deviceId || !rootPath) continue
+    const name = String(item.name ?? '').trim()
+    const localKind = item.localKind === 'file' || item.localKind === 'folder' ? item.localKind : undefined
+    try {
+      return localRefLocalProject({ conversationId, deviceId, rootPath, name, localKind })
+    } catch {
+      continue
+    }
+  }
+  return null
+}
+
+/** 引用根项目映射成 local 形态对话空间，复用既有 local 空间的工具放行与桌面桥双路。 */
+export function localRefActiveSpace(project: LocalProject): ActiveSpace {
+  return {
+    kind: 'local',
+    id: project.id,
+    name: project.name,
+    root: project.rootRealPath,
+    mode: project.mode,
+    allowSensitive: project.allowSensitive,
+    deviceId: project.deviceId,
+    instructions: project.instructions,
+    cloudRefs: project.cloudRefs,
+  }
+}
+
+/** 会话本地项目解析结果：区分台账项目与会话临时引用根，落库/恢复按来源分别处理。 */
+export type ResolvedLocalProject =
+  | { project: LocalProject; source: 'ledger' }
+  | { project: LocalProject; source: 'ref' }
+
+/**
+ * 解析本轮生效的本地项目：已登记的台账项目优先；没有台账项目时，
+ * 退回从本轮附件里提取的会话临时引用根；两者都没有返回 null。
+ * 引用根不落台账，落库 spaceId 置空，会话恢复时再从历史附件重建。
+ */
+export function resolveSessionLocalProject(
+  ledger: LocalProject | null,
+  attachments: readonly unknown[],
+  sessionId: string,
+): ResolvedLocalProject | null {
+  if (ledger) return { project: ledger, source: 'ledger' }
+  const ref = localRefProjectFromAttachments(attachments, sessionId)
+  return ref ? { project: ref, source: 'ref' } : null
 }
 
 /**

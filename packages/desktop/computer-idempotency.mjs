@@ -25,7 +25,7 @@ const FINGERPRINT_SKIP_KEYS = new Set([
 ])
 
 // 读动作没有副作用，瞬时失败可以安全重试一次。
-const READONLY_ACTIONS = new Set(['windows', 'status', 'clipboardRead', 'axSnapshot', 'virtualStatus', 'menuList'])
+const READONLY_ACTIONS = new Set(['windows', 'status', 'clipboardRead', 'axFind', 'axSnapshot', 'virtualStatus', 'menuList'])
 
 const TRANSIENT_ERROR = /超时|timeout|忙|0x8001010A|RPC_E|目标应用|正在准备|稍后重试/i
 

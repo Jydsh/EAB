@@ -14173,7 +14173,7 @@ function bootPanelHtml(boot) {
       <div class="boot-hero-intro">
         <div class="boot-hero-kicker"><span class="boot-hero-dot" aria-hidden="true"></span>启动体验<span class="pill">登录后播放</span></div>
         <div class="boot-hero-title-row">
-          <h2>登录后启动动画</h2>
+          <h2>启动动画</h2>
           ${hintBadge('启动说明', '管理端固定使用全局配置；员工端先读全局默认，公司覆盖开启后按公司自己的片源、文案和规则播放。片源只允许从媒体库选择，不能填任意 URL。')}
           <span id="boot-global-state" class="boot-surface-badge is-state${global.enabled ? '' : ' is-off'}" data-boot-rev="${esc(String(global.revision))}">${global.enabled ? '已启用' : '已停用'} · rev ${esc(String(global.revision))}</span>
         </div>
@@ -14654,6 +14654,7 @@ async function loadSys() {
     const traceDetail = state.traceDetail?.trace?.id === state.traceId ? state.traceDetail : null
     const agentRuns = await optional('Agent 运行', '/api/console/agent-runs?limit=50')
     const mcp = await optional('MCP 工具', '/api/console/mcp')
+    const bots = await optional('远程专家', '/api/console/remote-bots')
     const a2a = await optional('A2A 任务', '/api/console/a2a')
     const jobs = await optional('后台作业', '/api/console/jobs?limit=30')
     const jobRows = jobs?.jobs ?? []
@@ -14716,8 +14717,11 @@ async function loadSys() {
           : '默认值'
     const agentCardHealthLabel = { healthy: '健康', degraded: '降级', offline: '离线', unknown: '未知' }
     const mcpHealthLabel = { healthy: '健康', degraded: '降级', offline: '已停用', unknown: '未同步' }
+    const remoteBotHealthLabel = { healthy: '健康', degraded: '降级', offline: '离线', unknown: '未接入' }
     const mcpServers = Array.isArray(mcp?.servers) ? mcp.servers : []
     const mcpEditor = state.mcpEditor ?? null
+    const remoteBots = Array.isArray(bots?.bots) ? bots.bots : []
+    const botEditor = state.botEditor ?? null
     const a2aHealthLabel = { healthy: '健康', degraded: '降级', offline: '已停用', unknown: '未同步' }
     const a2aStateLabel = { submitted: '已提交', working: '执行中', 'input-required': '等输入', 'auth-required': '等授权', completed: '已完成', canceled: '已取消', failed: '失败', rejected: '已拒绝', unknown: '未知' }
     const a2aPeers = Array.isArray(a2a?.peers) ? a2a.peers : []
@@ -14731,6 +14735,10 @@ async function loadSys() {
     let recordRetentionDays = settings?.recordRetentionDays ?? 0
     let workspaceRecycleDays = settings?.workspaceRecycleDays ?? 30
     const kbTestRetentionDays = settings?.kbTestRetentionDays ?? 30
+    const mailSettings = settings?.mail ?? {
+      enabled: false, host: null, port: null, secure: false,
+      username: null, fromName: null, fromAddress: null, secretRef: null, secretConfigured: false,
+    }
     const logs = settings?.logs ?? {}
     const logSource = ['auto', 'local', 'loki'].includes(state.logSource) ? state.logSource : 'auto'
     const logLevel = ['trace', 'debug', 'info', 'warn', 'error', 'fatal'].includes(state.logLevel) ? state.logLevel : ''
@@ -15014,6 +15022,65 @@ async function loadSys() {
                     </tr>`
                   }).join('')
                   : '<tr><td colspan="7" class="muted">还没有 MCP Server；登记后主 Agent 才能通过 tool_search 发现只读工具</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="agent-manage-block">
+          <div class="panel-head">
+            <div class="panel-title-line"><h3 class="agent-manage-subtitle">远程专家（远程 Bot）</h3>${hintBadge('远程专家说明', '公司级登记外部对话 API（方舟 Managed Agent / Coze Bot / 自建问答服务），保存后作为纯问答工具进入模型目录，由对话中 tool_search 按需调用。')}${hintBadge('配置边界', '请求体模板用 {{message}} 带入本轮问题；响应按配置路径抽文本，留空则兜底常见字段；凭证只存引用，不落明文。')}</div>
+            <div class="panel-actions">
+              <span class="pill ${remoteBots.some((bot) => bot.health === 'healthy') ? 'ok' : 'warn'}">${remoteBots.length} 个 Bot</span>
+              <button class="btn sm primary" type="button" id="bot-new">登记 Bot</button>
+            </div>
+          </div>
+          ${botEditor ? `<div style="border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px;background:var(--panel-2)">
+            <div class="panel-head" style="margin-bottom:10px">
+              <div><h3 class="agent-manage-subtitle">${botEditor.id ? '编辑远程 Bot' : '登记远程 Bot'}</h3></div>
+              <button class="btn sm ghost" type="button" id="bot-cancel">取消</button>
+            </div>
+            <div class="kv-grid kv-2">
+              <label class="field"><span>名称</span><input id="bot-name" value="${esc(botEditor.name ?? '')}" placeholder="例如：制度专家" autocomplete="off" /></label>
+              <label class="field"><span>鉴权</span><select id="bot-auth">
+                <option value="none"${(botEditor.authType ?? 'none') === 'none' ? ' selected' : ''}>无</option>
+                <option value="bearer"${botEditor.authType === 'bearer' ? ' selected' : ''}>Bearer Token</option>
+                <option value="header"${botEditor.authType === 'header' ? ' selected' : ''}>自定义 Header</option>
+              </select></label>
+            </div>
+            <label class="field" style="margin-top:10px"><span>端点</span><input id="bot-endpoint" value="${esc(botEditor.endpoint ?? '')}" placeholder="https://api.example.com/chat" autocomplete="off" /></label>
+            <label class="field" style="margin-top:10px"><span>专家说明</span><input id="bot-description" value="${esc(botEditor.description ?? '')}" placeholder="一句话说明这个专家擅长回答什么" autocomplete="off" /></label>
+            <div class="kv-grid kv-2" style="margin-top:10px">
+              <label class="field"><span>密钥${botEditor.id ? '（留空保持不变）' : ''}</span><input id="bot-secret" type="password" placeholder="${botEditor.id && botEditor.secretConfigured ? '已配置，留空不变' : 'Bearer 填 Token；Header 填「Header-Name: 值」'}" autocomplete="off" /></label>
+              <label class="field"><span>响应文本路径</span><input id="bot-response-path" value="${esc(botEditor.responsePath ?? '')}" placeholder="留空兜底；如 choices.0.message.content" autocomplete="off" /></label>
+            </div>
+            <label class="field" style="margin-top:10px"><span>请求体模板（JSON 对象，{{message}} 占位本轮问题；留空默认 { message }）</span><textarea id="bot-template" rows="3" placeholder='{ "input": "{{message}}" }'>${esc(botEditor.requestTemplate ?? '')}</textarea></label>
+            <div class="panel-actions" style="margin-top:10px;justify-content:flex-start">
+              <label style="display:flex;align-items:center;gap:6px"><input id="bot-enabled" type="checkbox"${botEditor.enabled === false ? '' : ' checked'} /> 启用</label>
+              ${botEditor.id ? `<label style="display:flex;align-items:center;gap:6px"><input id="bot-clear-secret" type="checkbox" /> 清除已保存密钥</label>` : ''}
+              <button class="btn sm primary" type="button" id="bot-save">${botEditor.id ? '保存' : '保存'}</button>
+            </div>
+          </div>` : ''}
+          <div class="table-scroll">
+            <table class="data">
+              <thead><tr><th>名称 / 说明</th><th>端点</th><th>鉴权</th><th>健康</th><th>最近调用</th><th>操作</th></tr></thead>
+              <tbody>
+                ${remoteBots.length
+                  ? remoteBots.map((bot) => {
+                    const healthClass = bot.health === 'healthy' ? 'ok' : 'warn'
+                    const authText = bot.authType === 'none' ? '无' : bot.authType === 'bearer' ? 'Bearer' : 'Header'
+                    return `<tr>
+                      <td><strong>${esc(bot.name)}</strong><div class="desc">${esc(bot.description || '远程专家问答')}</div></td>
+                      <td class="mono" style="max-width:260px;white-space:normal">${esc(bot.endpoint)}</td>
+                      <td>${authText}<div class="desc">${bot.secretConfigured ? '已配置' : '未配置'}</div></td>
+                      <td><span class="pill ${healthClass}">${esc(remoteBotHealthLabel[bot.health] ?? '未知')}</span>${bot.lastError ? `<div class="desc" title="${esc(bot.lastError)}">${esc(bot.lastError.slice(0, 70))}</div>` : ''}</td>
+                      <td>${bot.lastSyncAt ? fmtDateTime(bot.lastSyncAt) : '—'}<div class="desc">失败 ${bot.failureCount ?? 0} 次${bot.cooldownUntil ? ` · 冷却至 ${fmtDateTime(bot.cooldownUntil)}` : ''}</div></td>
+                      <td style="white-space:nowrap">
+                        <button class="btn sm ghost" type="button" data-bot-edit="${esc(bot.id)}">编辑</button>
+                        <button class="btn sm ghost" type="button" data-bot-delete="${esc(bot.id)}">删除</button>
+                      </td>
+                    </tr>`
+                  }).join('')
+                  : '<tr><td colspan="6" class="muted">还没有远程专家；登记后模型可在对话中通过 tool_search 调用</td></tr>'}
               </tbody>
             </table>
           </div>
@@ -15342,7 +15409,7 @@ async function loadSys() {
       <section class="panel" data-section-panel="data">
         <div class="panel-head">
           <div class="panel-title-line"><h2>运行日志</h2>${hintBadge('集中查询', '按实例、traceId、级别查询。source=auto 时配置了 Loki 先查 Loki，失败自动回退本机 JSONL；最多返回 50 条。')}</div>
-          <span class="pill">${esc(runtimeLogs?.source === 'loki' ? 'Loki' : runtimeLogs?.source === 'local' ? '本机 JSONL' : '未取到')} · ${fmtNum(runtimeLogs?.total ?? 0)} 条</span>
+          <span class="pill" id="logs-pill">${esc(runtimeLogs?.source === 'loki' ? 'Loki' : runtimeLogs?.source === 'local' ? '本机 JSONL' : '未取到')} · ${fmtNum(runtimeLogs?.total ?? 0)} 条</span>
         </div>
         <div class="form-grid" style="align-items:end">
           <label class="field"><span>来源</span>
@@ -15419,6 +15486,51 @@ async function loadSys() {
           </div>
         </div>
         <div class="inline-note" id="retention-state" style="margin-top:10px"></div>
+      </section>
+      <section class="panel mail-panel" data-section-panel="data">
+        <div class="panel-head">
+          <div class="panel-title-line"><h2>邮件服务（验证码）</h2>${hintBadge('说明', '用于账号绑定邮箱验证与忘记密码重置的验证码发送；授权码只存引用名，接口与回包都不回显。')}</div>
+          <span class="pill">${mailSettings.enabled ? '已启用' : '未启用'}</span>
+        </div>
+        <div class="mail-enable-bar">
+          <label class="net-switch mail-enabled-switch">
+            <input id="mail-enabled" type="checkbox" ${mailSettings.enabled ? 'checked' : ''} />
+            <span class="net-switch-track"><span class="net-switch-thumb"></span></span>
+            <span class="net-switch-text">启用邮件服务</span>
+          </label>
+          <span class="mail-enable-hint">关闭后将不再发送邮箱验证码与密码重置邮件</span>
+        </div>
+        <div class="form-grid mail-form-grid" style="align-items:end;margin-top:16px">
+          <label class="field"><span>SMTP 服务器</span>
+            <input id="mail-host" type="text" value="${esc(mailSettings.host ?? '')}" placeholder="smtp.example.com" autocomplete="off" />
+          </label>
+          <label class="field"><span>端口</span>
+            <input id="mail-port" type="number" min="1" max="65535" value="${mailSettings.port ?? 587}" />
+          </label>
+          <label class="field"><span>用户名</span>
+            <input id="mail-username" type="text" value="${esc(mailSettings.username ?? '')}" autocomplete="off" />
+          </label>
+          <label class="field"><span>发件人名称</span>
+            <input id="mail-from-name" type="text" value="${esc(mailSettings.fromName ?? '')}" autocomplete="off" />
+          </label>
+          <label class="field"><span>发件邮箱</span>
+            <input id="mail-from-address" type="email" value="${esc(mailSettings.fromAddress ?? '')}" autocomplete="off" />
+          </label>
+          <label class="field"><span>授权码 / 密码${mailSettings.secretConfigured ? '（已保存，留空保持不变）' : ''}</span>
+            <input id="mail-password" type="password" autocomplete="new-password" />
+          </label>
+          <label class="field"><span>连接加密</span>
+            <select id="mail-secure">
+              <option value="0" ${!mailSettings.secure ? 'selected' : ''}>STARTTLS（587/25）</option>
+              <option value="1" ${mailSettings.secure ? 'selected' : ''}>隐式 TLS（465）</option>
+            </select>
+          </label>
+          <div class="panel-actions" style="align-self:end">
+            <button class="btn sm primary" type="button" id="mail-save">保存配置</button>
+            <button class="btn sm ghost" type="button" id="mail-test">发送测试邮件</button>
+          </div>
+        </div>
+        <div class="inline-note" id="mail-state" style="margin-top:10px"></div>
       </section>
       <section class="panel" data-section-panel="runtime">
         <div class="panel-head"><div class="panel-title-line"><h2>配置边界</h2>${hintBadge('边界说明', '哪些东西在这里配，哪些不在这里配；进程托管、日志级别、环境变量与防火墙属于部署侧。')}</div></div>
@@ -15873,6 +15985,91 @@ async function loadSys() {
         }
       })
     }
+    const botNew = $('#bot-new')
+    if (botNew) {
+      botNew.addEventListener('click', () => {
+        state.botEditor = { id: '', name: '', description: '', endpoint: '', authType: 'none', requestTemplate: '', responsePath: '', enabled: true }
+        PAGES.system.render()
+      })
+      const cancel = $('#bot-cancel')
+      cancel?.addEventListener('click', () => {
+        delete state.botEditor
+        PAGES.system.render()
+      })
+      view.querySelectorAll('[data-bot-edit]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const bot = remoteBots.find((row) => row.id === button.dataset.botEdit)
+          if (!bot) return
+          state.botEditor = {
+            id: bot.id,
+            name: bot.name,
+            description: bot.description,
+            endpoint: bot.endpoint,
+            authType: bot.authType,
+            requestTemplate: bot.requestTemplate,
+            responsePath: bot.responsePath,
+            enabled: bot.enabled,
+            secretConfigured: bot.secretConfigured,
+          }
+          PAGES.system.render()
+        })
+      })
+      view.querySelectorAll('[data-bot-delete]').forEach((button) => {
+        button.addEventListener('click', async () => {
+          const bot = remoteBots.find((row) => row.id === button.dataset.botDelete)
+          if (!bot) return
+          const okDeleteBot = await confirmCard({
+            title: `删除远程专家「${bot.name}」？`,
+            message: '已保存密钥会一起删除。',
+            detail: '主 Agent 将不再能调用这个远程 Bot。',
+            confirmText: '删除 Bot',
+          })
+          if (!okDeleteBot) return
+          button.disabled = true
+          try {
+            await apiSend('DELETE', `/api/console/remote-bots/${encodeURIComponent(bot.id)}`)
+            showTopToast('远程专家已删除')
+            await PAGES.system.render()
+          } catch (err) {
+            showTopToast(err.message || '删除失败', { tone: 'warn' })
+            button.disabled = false
+          }
+        })
+      })
+      const save = $('#bot-save')
+      save?.addEventListener('click', async () => {
+        const name = String($('#bot-name')?.value ?? '').trim()
+        const endpoint = String($('#bot-endpoint')?.value ?? '').trim()
+        if (!name) return showTopToast('请填写远程专家名称', { tone: 'warn' })
+        if (!endpoint) return showTopToast('请填写远程专家端点', { tone: 'warn' })
+        const body = {
+          name,
+          description: String($('#bot-description')?.value ?? '').trim(),
+          endpoint,
+          authType: String($('#bot-auth')?.value ?? 'none'),
+          responsePath: String($('#bot-response-path')?.value ?? '').trim(),
+          requestTemplate: String($('#bot-template')?.value ?? '').trim(),
+          enabled: Boolean($('#bot-enabled')?.checked),
+        }
+        const secret = String($('#bot-secret')?.value ?? '').trim()
+        if (secret) body.secret = secret
+        if ($('#bot-clear-secret')?.checked) body.clearSecret = true
+        save.disabled = true
+        save.textContent = '保存中…'
+        try {
+          const result = botEditor.id
+            ? await apiSend('PATCH', `/api/console/remote-bots/${encodeURIComponent(botEditor.id)}`, body)
+            : await apiPost('/api/console/remote-bots', body)
+          showTopToast(`远程专家已保存：${result?.bot?.name ?? name}`, { tone: 'ok' })
+          delete state.botEditor
+          await PAGES.system.render()
+        } catch (err) {
+          showTopToast(err.message || '远程专家保存失败', { tone: 'warn' })
+          save.disabled = false
+          save.textContent = '保存'
+        }
+      })
+    }
     const a2aInboundSave = $('#a2a-inbound-save')
     if (a2aInboundSave) {
       a2aInboundSave.addEventListener('click', async () => {
@@ -16101,6 +16298,124 @@ async function loadSys() {
           retentionSave.disabled = false
         }
       })
+    }
+    const mailSave = $('#mail-save')
+    if (mailSave) {
+      const note = $('#mail-state')
+      const setNote = (text, bad = false) => {
+        if (!note) return
+        note.textContent = text
+        note.classList.toggle('bad-text', bad)
+      }
+      mailSave.addEventListener('click', async () => {
+        const payload = {
+          enabled: $('#mail-enabled')?.checked === true,
+          host: String($('#mail-host')?.value ?? '').trim(),
+          port: Number($('#mail-port')?.value),
+          secure: $('#mail-secure')?.value === '1',
+          username: String($('#mail-username')?.value ?? '').trim(),
+          fromName: String($('#mail-from-name')?.value ?? '').trim(),
+          fromAddress: String($('#mail-from-address')?.value ?? '').trim(),
+          password: String($('#mail-password')?.value ?? ''),
+        }
+        if (!payload.host) return setNote('请填写 SMTP 服务器', true)
+        if (!payload.fromAddress) return setNote('请填写发件邮箱', true)
+        mailSave.disabled = true
+        try {
+          await apiSend('PUT', '/api/console/mail', payload)
+          setNote('邮件配置已保存')
+        } catch (err) {
+          setNote(err.message, true)
+        } finally {
+          mailSave.disabled = false
+        }
+      })
+      const mailTest = $('#mail-test')
+      mailTest?.addEventListener('click', () => {
+        const overlay = modelModal(`
+          <div class="modal-head"><h3>发送测试邮件</h3><button class="modal-x" type="button">×</button></div>
+          <div class="field-stack">
+            <label class="field"><span>收件邮箱</span><input id="mail-test-to" type="email" placeholder="用于接收测试邮件" autocomplete="off" /></label>
+          </div>
+          <div class="modal-state" id="mail-test-state"></div>
+          <div class="modal-actions">
+            <button class="btn primary" type="button" id="mail-test-send">发送</button>
+            <button class="btn ghost" type="button" id="mail-test-cancel">取消</button>
+          </div>`)
+        const close = () => overlay.remove()
+        overlay.querySelector('.modal-x').addEventListener('click', close)
+        overlay.querySelector('#mail-test-cancel').addEventListener('click', close)
+        const input = overlay.querySelector('#mail-test-to')
+        const state = overlay.querySelector('#mail-test-state')
+        const sendBtn = overlay.querySelector('#mail-test-send')
+        input?.focus()
+        const send = async () => {
+          const to = String(input?.value ?? '').trim()
+          if (!to) { state.textContent = '请填写收件邮箱'; state.classList.add('bad'); return }
+          sendBtn.disabled = true
+          try {
+            await apiPost('/api/console/mail/test', { to })
+            setNote('测试邮件已发送，请查收')
+            close()
+          } catch (err) {
+            state.textContent = err.message
+            state.classList.add('bad')
+          } finally {
+            sendBtn.disabled = false
+          }
+        }
+        sendBtn.addEventListener('click', send)
+        input?.addEventListener('keydown', (event) => { if (event.key === 'Enter') send() })
+      })
+    }
+    const logsRefresh = $('#logs-refresh')
+    if (logsRefresh) {
+      const logsOutput = $('#logs-output')
+      const logsNote = $('#logs-state')
+      const logsPill = $('#logs-pill')
+      const formatLogLine = (line) => {
+        try {
+          const item = JSON.parse(line)
+          return `${item.time || ''} ${String(item.levelName || item.level || '').toUpperCase()} ${item.instance || ''} ${item.traceId ? `trace=${item.traceId} ` : ''}${item.msg || ''}`
+        } catch {
+          return String(line)
+        }
+      }
+      const renderLogs = (logs) => {
+        const lines = logs?.lines ?? []
+        if (logsOutput) logsOutput.textContent = lines.map(formatLogLine).join('\n')
+        if (logsNote) {
+          logsNote.textContent = `来源 ${esc(logs?.source ?? '未知')}，共 ${fmtNum(logs?.total ?? 0)} 条，显示最后 ${lines.length} 条`
+          logsNote.classList.remove('bad-text')
+        }
+        if (logsPill) {
+          logsPill.textContent = `${logs?.source === 'loki' ? 'Loki' : logs?.source === 'local' ? '本机 JSONL' : '未取到'} · ${fmtNum(logs?.total ?? 0)} 条`
+        }
+      }
+      const reloadLogs = async () => {
+        const source = ['auto', 'local', 'loki'].includes($('#logs-source')?.value) ? $('#logs-source').value : 'auto'
+        const level = ['trace', 'debug', 'info', 'warn', 'error', 'fatal'].includes($('#logs-level')?.value) ? $('#logs-level').value : ''
+        const instance = String($('#logs-instance')?.value ?? '').trim()
+        const trace = String($('#logs-trace')?.value ?? '').trim()
+        state.logSource = source
+        state.logLevel = level
+        state.logInstance = instance
+        state.logTrace = trace
+        const query = new URLSearchParams({ source, limit: '50' })
+        if (level) query.set('level', level)
+        if (instance) query.set('instance', instance)
+        if (trace) query.set('trace', trace)
+        try {
+          const logs = await api(`/api/console/logs?${query.toString()}`)
+          renderLogs(logs)
+        } catch (err) {
+          if (logsNote) {
+            logsNote.textContent = err?.message || '运行日志读取失败，请检查日志目录或 Loki 配置'
+            logsNote.classList.add('bad-text')
+          }
+        }
+      }
+      logsRefresh.addEventListener('click', () => { void reloadLogs() })
     }
     const retentionRun = $('#retention-run')
     if (retentionRun) {
@@ -24868,6 +25183,19 @@ function skillPersonalRailItem(item, selected) {
   </button>`
 }
 
+const SKILL_ARTIFACT_UNITS = ['B', 'KB', 'MB', 'GB']
+
+function skillArtifactBytes(bytes) {
+  let value = Number(bytes || 0)
+  if (!Number.isFinite(value) || value <= 0) return '0 B'
+  let unit = 0
+  while (value >= 1024 && unit < SKILL_ARTIFACT_UNITS.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${unit === 0 ? Math.round(value) : value.toFixed(1)} ${SKILL_ARTIFACT_UNITS[unit]}`
+}
+
 function skillRailHtml(data) {
   const companyId = data.companyId || state.company
   const companyName = state.companies?.find((item) => item.id === companyId)?.name || state.me?.company?.name || companyId || '当前公司'
@@ -24877,6 +25205,7 @@ function skillRailHtml(data) {
   const quarantine = data.quarantine || []
   const auditDegraded = Number(data.audit?.degradedCount || 0)
   const policy = data.policy || {}
+  const reclaim = state.skillReclaim || { count: 0, bytes: 0 }
   return `<div class="plugin-scope-block">
       <div class="plugin-scope-kicker">
         <span class="plugin-scope-eyebrow">当前公司</span>
@@ -24889,10 +25218,12 @@ function skillRailHtml(data) {
       <div><strong>${list.length}</strong><span>制品</span></div>
       <div><strong>${installed}</strong><span>公司安装</span></div>
       <div><strong>${quarantine.length}</strong><span>隔离</span></div>
+      <div><strong>${reclaim.count}</strong><span>可回收</span></div>
     </div>
     <div class="plugin-rail-actions">
       <button class="btn primary sm" type="button" data-skill-install>安装技能…</button>
       <button class="btn ghost sm" type="button" data-skill-refresh>刷新</button>
+      <button class="btn ghost sm" type="button" data-skill-reclaim${reclaim.count ? '' : ' disabled'} title="${reclaim.count ? `卸载后没人引用，可删目录 ${esc(skillArtifactBytes(reclaim.bytes))}` : '没有可回收的制品：在册的都被有效安装引用着'}">回收未引用${reclaim.count ? ` ${reclaim.count}` : ''}</button>
     </div>
     <div class="side-head">技能制品 <span class="muted">${list.length}</span></div>
     <div class="plugin-rail-search">
@@ -25008,6 +25339,9 @@ function bindSkillRail() {
   }
   for (const button of document.querySelectorAll('[data-skill-refresh]')) {
     button.addEventListener('click', () => loadSkillsPage())
+  }
+  for (const button of document.querySelectorAll('[data-skill-reclaim]')) {
+    button.addEventListener('click', () => reclaimSkillArtifacts(button))
   }
   filterSkillRail()
 }
@@ -25663,7 +25997,7 @@ function openSkillInstallModal(prefillPath = '', prefillSkill = null) {
 
     <div class="install-panel" data-skill-install-panel="git">
       <div class="install-grid">
-        <label class="install-field install-span-2"><span class="install-label">GitHub 仓库 ${hintBadge('访问范围', '当前只支持公开仓库匿名下载；仓库里必须有 skill.json 和 SKILL.md。只取包内容，不执行仓库脚本或 Git hooks。', 'GitHub 仓库访问范围')}</span>
+        <label class="install-field install-span-2"><span class="install-label">GitHub 仓库 ${hintBadge('访问范围', '当前只支持公开仓库匿名下载；包内可为 skill.json 原生清单、OpenClaw SKILL.md 或 Coze 提示词导出 JSON。只取包内容，不执行仓库脚本或 Git hooks。', 'GitHub 仓库访问范围')}</span>
           <input id="skill-git-repo" value="${esc(gitPrefill?.repo || '')}" placeholder="owner/repo，例如 Jydsh/eab-skills" autocomplete="off" />
         </label>
         <label class="install-field"><span class="install-label">分支 / 标签</span>
@@ -25682,7 +26016,7 @@ function openSkillInstallModal(prefillPath = '', prefillSkill = null) {
     </div>
 
     <div class="install-panel" data-skill-install-panel="server-path">
-      <label class="install-field"><span class="install-label">技能包目录（服务器绝对路径） ${hintBadge('包格式', '目录内必须有 skill.json 和 SKILL.md。目录名不必等于技能 id；安装后按 skill.json 的 id 落盘。', '服务器目录技能包格式')}</span>
+      <label class="install-field"><span class="install-label">技能包目录（服务器绝对路径） ${hintBadge('包格式', '目录内可为 skill.json、OpenClaw SKILL.md 或 Coze 提示词导出 JSON。目录名不必等于技能 id；安装后按清单 id 落盘。', '服务器目录技能包格式')}</span>
         <input id="skill-install-path" value="${esc(serverPathPrefill)}" placeholder="例如 D:\\AI kaifa\\EAB\\skills\\eab-fixed-doc-edit" autocomplete="off" />
       </label>
     </div>
@@ -25721,9 +26055,9 @@ function openSkillInstallModal(prefillPath = '', prefillSkill = null) {
   let progressStartedAt = 0
 
   const sourceNotes = {
-    git: 'GitHub：下载仓库 tarball 后解包；仓库里必须有 skill.json 和 SKILL.md。只取内容，不执行仓库脚本。',
+    git: 'GitHub：下载仓库 tarball 后解包；支持 skill.json 原生清单、OpenClaw SKILL.md frontmatter、Coze 提示词 JSON 三种包格式。只取内容，不执行仓库脚本。',
     http: '压缩包 URL：只支持 tar.gz / zip；解包后照常静态扫描。默认只允许公网 https，内网来源需服务端显式开启。',
-    'server-path': '服务器目录：直接扫描本机绝对路径；目录名不必等于技能 id，安装后按 skill.json 的 id 落盘。',
+    'server-path': '服务器目录：直接扫描本机绝对路径；目录名不必等于技能 id，安装后按清单 id 落盘。',
   }
 
   const stopProgressClock = () => {
@@ -25882,7 +26216,11 @@ async function loadSkillsPage() {
   renderLoading(view)
   setSide('', true)
   try {
-    const data = await api('/api/console/skills')
+    const [data, reclaim] = await Promise.all([
+      api('/api/console/skills'),
+      api('/api/console/skills/artifacts/reclaimable').catch(() => null),
+    ])
+    state.skillReclaim = { count: Number(reclaim?.count || 0), bytes: Number(reclaim?.bytes || 0) }
     state.skillConsoleData = data
     if (state.skillSelected && !(data.skills || []).some((skill) => skill.id === state.skillSelected)) {
       state.skillSelected = null
@@ -25897,6 +26235,66 @@ async function loadSkillsPage() {
     state.skillConsoleData = null
     renderNavRail()
     renderDenied(view, err)
+  }
+}
+
+/**
+ * 回收未被任何安装引用的技能制品。
+ * 卸载只把安装行标 removed_at，磁盘目录和注册行会一直留；这里是唯一能清掉的入口。
+ * 先 dryRun 拉清单给人看，确认后才真删；仍在用的制品后端会自己跳过。
+ */
+async function reclaimSkillArtifacts(trigger) {
+  const button = trigger instanceof HTMLElement ? trigger : document.querySelector('[data-skill-reclaim]')
+  let preview
+  try {
+    if (button) button.disabled = true
+    preview = await apiPost('/api/console/skills/artifacts/reclaim', { dryRun: true })
+  } catch (err) {
+    showTopToast(err.message || '回收清单读取失败', { tone: 'danger' })
+    if (button) button.disabled = false
+    return
+  }
+  const removed = preview.removed || []
+  if (!removed.length) {
+    showTopToast('没有可回收的制品：在册的都被有效安装引用着', { tone: 'info' })
+    if (button) button.disabled = true
+    return
+  }
+  const names = removed
+    .slice(0, 5)
+    .map((item) => `${item.name}${item.missingDir ? '（目录已缺失）' : `（${skillArtifactBytes(item.bytes)}）`}`)
+    .join('、')
+  const more = removed.length > 5 ? ` 等 ${removed.length} 个` : ''
+  const summary = `${names}${more}`
+  let confirmed = false
+  if (window.EABOverlay?.popconfirm && button) {
+    confirmed = await window.EABOverlay.popconfirm(button, {
+      title: `回收 ${removed.length} 个技能制品？`,
+      message: `会删掉磁盘目录和注册行：${summary}`,
+      detail: '只回收「已经没有任何公司/个人安装引用」的制品，仍在用的不会被动。',
+      confirmText: '回收',
+      tone: 'danger',
+    })
+  } else {
+    confirmed = window.confirm(`回收 ${removed.length} 个技能制品？\n${summary}`)
+  }
+  if (!confirmed) {
+    if (button) button.disabled = false
+    return
+  }
+  try {
+    const done = await apiPost('/api/console/skills/artifacts/reclaim', {
+      dryRun: false,
+      skillIds: removed.map((item) => item.skillId),
+    })
+    const skipped = (done.skipped || []).length ? `，跳过 ${done.skipped.length} 个` : ''
+    showTopToast(`已回收 ${done.removed.length} 个制品，释放 ${skillArtifactBytes(done.reclaimedBytes)}${skipped}`, {
+      tone: 'success',
+    })
+    await loadSkillsPage()
+  } catch (err) {
+    showTopToast(err.message || '回收失败', { tone: 'danger' })
+    if (button) button.disabled = false
   }
 }
 
@@ -27165,9 +27563,9 @@ function openPasswordModal() {
         ? `${hintNote('环境变量管理', '当前密码由环境变量 EAB_ADMIN_PASSWORD 管理，控制台内不能修改。请改部署环境变量后重启服务。')}
            <div class="modal-actions"><button class="btn ghost" type="button" id="pw-close">关闭</button></div>`
         : `<div class="field-stack">
-             <label class="field"><span>当前密码</span><input id="pw-current" type="password" autocomplete="current-password" /></label>
-             <label class="field"><span>新密码（8–72 位）</span><input id="pw-new" type="password" autocomplete="new-password" /></label>
-             <label class="field"><span>再输一遍新密码</span><input id="pw-confirm" type="password" autocomplete="new-password" /></label>
+             <label class="field pwd-field"><span class="pwd-label">当前密码</span><span class="pwd-control"><input id="pw-current" type="password" autocomplete="current-password" /><button type="button" class="pwd-eye" aria-label="显示或隐藏当前密码"></button></span></label>
+             <label class="field pwd-field"><span class="pwd-label">新密码（8–72 位）</span><span class="pwd-control"><input id="pw-new" type="password" autocomplete="new-password" /><button type="button" class="pwd-eye" aria-label="显示或隐藏新密码"></button></span></label>
+             <label class="field pwd-field"><span class="pwd-label">再输一遍新密码</span><span class="pwd-control"><input id="pw-confirm" type="password" autocomplete="new-password" /><button type="button" class="pwd-eye" aria-label="显示或隐藏确认密码"></button></span></label>
            </div>
            ${hintNote('生效说明', '改完后其它设备上的控制台会话立即失效，当前会话保留；新密码会写入 .eab-dev/admin-credentials.txt。')}
            <div class="modal-state" id="pw-state"></div>
@@ -27180,6 +27578,73 @@ function openPasswordModal() {
   overlay.querySelector('.modal-x').addEventListener('click', close)
   overlay.querySelector('#pw-close')?.addEventListener('click', close)
   overlay.querySelector('#pw-cancel')?.addEventListener('click', close)
+
+  // 复用员工端密码弹窗的徽章 / 眼睛样式与交互。
+  overlay.querySelector('.modal')?.classList.add('password-modal')
+  const pwCurrent = overlay.querySelector('#pw-current')
+  const pwNew = overlay.querySelector('#pw-new')
+  const pwConfirm = overlay.querySelector('#pw-confirm')
+
+  const eyeOpen = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1.5 8S3.5 3.5 8 3.5 14.5 8 14.5 8 12.5 12.5 8 12.5 1.5 8 1.5 8Z"/><circle cx="8" cy="8" r="2.2" fill="currentColor" stroke="none"/></svg>'
+  const eyeOff = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1.5 8S3.5 3.5 8 3.5 14.5 8 14.5 8 12.5 12.5 8 12.5 1.5 8 1.5 8Z"/><path d="M3 3l10 10" stroke-linecap="round"/></svg>'
+  const bindEye = (input) => {
+    const eye = input?.closest('.pwd-control')?.querySelector('.pwd-eye')
+    if (!input || !eye) return
+    eye.innerHTML = eyeOpen
+    eye.addEventListener('click', () => {
+      const show = input.type === 'password'
+      input.type = show ? 'text' : 'password'
+      eye.innerHTML = show ? eyeOff : eyeOpen
+      eye.setAttribute('aria-pressed', show ? 'true' : 'false')
+    })
+  }
+  ;[pwCurrent, pwNew, pwConfirm].forEach(bindEye)
+
+  const badgeBase =
+    'flex:none;width:16px;height:16px;display:inline-flex;align-items:center;' +
+    'justify-content:center;border-radius:50%;'
+  const badgeOkIcon =
+    '<svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 8.6l2.1 2.1L11.5 5.4"/></svg>'
+  const badgeBadIcon =
+    '<svg viewBox="0 0 16 16" width="10" height="10" fill="#fff" aria-hidden="true"><path d="M8 2.8a1.15 1.15 0 0 1 1.15 1.15v3.7l.62 2.7a.92.92 0 0 1-.9.95H7.13a.92.92 0 0 1-.9-.95l.62-2.7V3.95A1.15 1.15 0 0 1 8 2.8Zm0 9.4a1.15 1.15 0 1 1 0 2.3 1.15 1.15 0 0 1 0-2.3Z"/></svg>'
+  const badgeTips = {
+    'pw-new': { ok: '符合密码要求', bad: '密码至少 8 位' },
+    'pw-confirm': { ok: '两次输入一致', bad: '两次输入的新密码不一致' },
+  }
+  const setStatus = (input, kind) => {
+    if (!input) return
+    const field = input.closest('.pwd-field')
+    const labelWrap = field?.querySelector('.pwd-label')
+    if (!field || !labelWrap) return
+    field.classList.remove('is-ok', 'is-bad')
+    labelWrap.querySelector('.pwd-status')?.remove()
+    if (kind === 'idle') return
+    const status = document.createElement('span')
+    status.className = 'pwd-status'
+    const tip = (badgeTips[input.id] || {})[kind] || ''
+    if (tip) status.dataset.tip = tip
+    if (kind === 'ok') {
+      field.classList.add('is-ok')
+      status.innerHTML = badgeOkIcon
+      status.style.cssText = `${badgeBase}background:#17795e;`
+    } else {
+      field.classList.add('is-bad')
+      status.innerHTML = badgeBadIcon
+      status.style.cssText = `${badgeBase}background:#a33a2b;`
+    }
+    labelWrap.appendChild(status)
+  }
+  const refreshLocal = () => {
+    const next = pwNew.value
+    const current = pwCurrent.value
+    setStatus(pwNew, next.length >= 8 && next.length <= 72 && next !== current ? 'ok' : next ? 'bad' : 'idle')
+    setStatus(pwConfirm, pwConfirm.value && pwConfirm.value === next ? 'ok' : pwConfirm.value ? 'bad' : 'idle')
+  }
+  ;[pwCurrent, pwNew, pwConfirm].forEach((input) => {
+    input.addEventListener('input', refreshLocal)
+    input.addEventListener('blur', refreshLocal)
+  })
+
   const save = overlay.querySelector('#pw-save')
   if (!save) return
   save.addEventListener('click', async () => {

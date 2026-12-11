@@ -213,7 +213,7 @@
         <button type="submit" id="submit">接力</button>
       </form>
       <button class="ghost" id="retry" type="button" hidden>重试</button>
-      <p class="foot">接力码 3 分钟内有效、只能用一次。手机需要和电脑在同一个 Wi-Fi。</p>
+      <p class="foot">接力码 3 分钟内有效、只能用一次。手机要能打开这个地址——同一 Wi-Fi，或已经连上公网入口都行。</p>
     </main>
     <script>
       ;(() => {
@@ -297,10 +297,10 @@
           } catch {
             settle({
               heading: '网络没通',
-              hint: '确认手机和电脑在同一个 Wi-Fi，再试一次。',
+              hint: '确认手机能打开这个地址（同一 Wi-Fi，或已连上公网入口），再试一次。',
               showCode: true,
               showRetry: true,
-              statusText: '连不上电脑上的 EAB 服务',
+              statusText: '连不上 EAB 服务',
               statusTone: 'bad',
             })
           } finally {

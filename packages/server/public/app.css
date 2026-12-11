@@ -2038,6 +2038,85 @@ table.data tr.clickable:hover td {
   color: #75868a;
 }
 
+/* 修改/设置密码弹窗：标题后校验徽章与框内眼睛 */
+.password-modal .pwd-control {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.password-modal .pwd-control input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 34px;
+}
+
+.password-modal .pwd-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.password-modal .pwd-eye {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  translate: 0 -50%;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--muted, #7a8782);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.password-modal .pwd-control:hover .pwd-eye,
+.password-modal .pwd-control:focus-within .pwd-eye {
+  opacity: 1;
+}
+
+.password-modal .pwd-eye:hover {
+  color: var(--text, #1f2937);
+}
+
+.password-modal .pwd-status {
+  position: relative;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  pointer-events: auto;
+}
+
+.password-modal .pwd-status[data-tip]:hover::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(33, 41, 54, 0.95);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  padding: 5px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
+  z-index: 30;
+  pointer-events: none;
+}
+
 /* 系统页：网络与访问入口。访问开关热生效，监听项单独成组，避免和保存按钮挤在一行。 */
 .net-access {
   display: flex;
@@ -6485,8 +6564,9 @@ table.role-matrix .role-matrix-cell:hover { outline: 1px solid #b9dcd3; outline-
   border-top: 1px dashed #edf2f2;
 }
 .permission-tree-modern .perm-page-row.is-section strong {
-  color: #2f4b45;
-  font-weight: 500;
+  color: #203f3a;
+  font-size: 12.5px;
+  font-weight: 600;
 }
 .permission-tree-modern .perm-page-row.is-section strong::before {
   content: none;

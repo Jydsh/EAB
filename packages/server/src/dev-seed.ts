@@ -4,11 +4,11 @@
  * 造的东西够页面看得懂就行：一家公司、6 个部门、7 个人、6 个知识库。
  * 生产环境不会走这里（company 表非空即跳过，且 main.ts 里只在 devAuth 时调用）。
  */
-import { randomUUID } from 'node:crypto'
+import { pbkdf2Sync, randomUUID } from 'node:crypto'
 import { BUILTIN_ROLES } from '@eab/authz'
 import type { Classification } from '@eab/domain'
 import { withTransaction, type Db } from '@eab/storage'
-import { hashPassword } from './password.js'
+import { hashClientVerifier } from './password.js'
 
 export const COMPANY_ID = 'c1'
 export const COMPANY_NAME = '甲科技'
@@ -523,10 +523,12 @@ export function ensureDemoPasswords(db: Db): DemoAccount[] {
     company_name: string
   }>
   if (rows.length === 0) return []
+  // 与前端 EabKdf 同口径派生，种子账号也走 cscrypt 入库。
+  const verifier = pbkdf2Sync(PASSWORD, 'eab-client-v1:v1', 50000, 32, 'sha256').toString('hex')
   const update = db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
   const now = Date.now()
   return rows.map((row) => {
-    update.run(hashPassword(PASSWORD), now, row.id)
+    update.run(hashClientVerifier(verifier), now, row.id)
     return {
       companyId: row.company_id,
       companyName: row.company_name,

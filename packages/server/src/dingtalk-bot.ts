@@ -42,6 +42,17 @@ import { extractMemoryShadow } from './memory-extractor.js'
 import { publishChatEvent, type ChatLiveToolEventPayload } from './chat-events.js'
 import { mergeContinuationRun } from './chat-continuation.js'
 import { findActivePerson, findPerson, actorFor, type RequestActor } from './session.js'
+import { channelDesktopTurn } from './channel-desktop-turn.js'
+import {
+  CHANNEL_STOP_IDLE_TEXT,
+  channelStopDoneText,
+  isChannelStopCommand,
+  registerChannelTurn,
+  requestStopChannelTurn,
+} from './channel-turn-stop.js'
+import { isChannelUndoCommand, undoLatestChannelChange } from './channel-undo.js'
+import { getActiveChatThread } from './channel-thread.js'
+import { consumeChannelExecTicket } from './channel-exec-ticket.js'
 import type { ServerDeps } from './deps.js'
 import { chatWriteStoreOf } from './chat-write.js'
 import { resolveSecret } from './secrets.js'
@@ -56,6 +67,7 @@ import {
   bumpUsage,
   createTurnTimingTracker,
   ensureChannelSession,
+  resolveChannelThread,
   historyOf,
   loadModelCatalogCached,
   forceReleaseTurnLock,
@@ -69,6 +81,7 @@ import {
   visibleModelsFor,
   type AgentTurnResult,
 } from './routes/chat.js'
+import { cancelChatRunsForUser } from './chat-runs.js'
 import {
   invalidateModelSpeedStats,
   rankModelsBySpeed,
@@ -988,6 +1001,54 @@ export async function handleDingTalkMessage(
   if (!scopeAllows(actor.subject.scopes, SC.MODEL_USE)) {
     return { handled: false, text: '当前身份没有使用模型的权限（model:use）。', sessionId: null, reason: 'scope-denied' }
   }
+
+  /**
+   * 「停止」要早于会话锁：正在跑的那一轮还占着同一会话的锁，
+   * 排到它后面处理就永远轮不到。这里直接把那一轮 abort 掉并回话。
+   */
+  if (isChannelStopCommand(rawText)) {
+    const stopped = requestStopChannelTurn({
+      db: deps.db,
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      provider: 'dingtalk',
+    })
+    const webStopped = cancelChatRunsForUser(actor.subject.companyId, actor.person.id)
+    const text = stopped.stopped
+      ? channelStopDoneText(stopped.elapsedMs)
+      : webStopped.cancelled > 0
+        ? '已停止：网页/桌面上的这一轮也一起停了。'
+        : CHANNEL_STOP_IDLE_TEXT
+    return {
+      handled: false,
+      text,
+      sessionId: null,
+      reason: stopped.stopped || webStopped.cancelled > 0 ? 'turn-stopped' : 'turn-stop-idle',
+    }
+  }
+
+  /**
+   * 「撤回」：退掉这条对话最近一次还能撤的改动。
+   * 撤回必须回到写入时那台电脑（旧内容只在它的本地备份里），所以不在会话锁里跑。
+   */
+  if (isChannelUndoCommand(rawText)) {
+    const activeSession = getActiveChatThread(deps.db, {
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+    })?.sessionId ?? null
+    const undone = await undoLatestChannelChange(deps, {
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      sessionId: activeSession,
+      provider: 'dingtalk',
+    })
+    return {
+      handled: false,
+      text: undone.text,
+      sessionId: undone.change?.sessionId ?? activeSession,
+      reason: undone.ok ? 'change-undone' : 'change-undo-miss',
+    }
+  }
   const catalog = await loadModelCatalogCached(
     deps.db,
     actor.subject.companyId,
@@ -1181,7 +1242,7 @@ export async function handleDingTalkMessage(
         )
         .get(options.sessionId, actor.subject.companyId, actor.person.id, externalId) as { id: string } | undefined)?.id
     : undefined
-  const sessionId = forcedSessionId ?? (await ensureChannelSession(deps, actor, 'dingtalk', externalId, promptText))
+  const sessionId = forcedSessionId ?? (await resolveChannelThread(deps, actor, 'dingtalk', externalId, promptText)).sessionId
   // 入站 payload 的 conversationId 就是该员工与机器人单聊的 openConversationId；
   // 后续出站文件要靠它发回机器人会话，而不是应用「工作通知」。
   const openConversationId = String(payload.conversationId || payload.openConversationId || '').trim()
@@ -1205,6 +1266,10 @@ export async function handleDingTalkMessage(
   let reaction: DingTalkReaction | null = null
   let reactionOk = false
   let trackedTurnId: string | null = null
+  // 票据在 try 块里发，finally 只认这个外层变量。
+  let channelTicketId: string | undefined
+  // 「停止」要能摸到这一轮的 AbortController：注册在调用模型之前，收尾时一定要 finish。
+  let channelTurn: ReturnType<typeof registerChannelTurn> | null = null
   try {
     if (fileAttachments.length > 0) {
       return await handleInboundFiles(deps, actor, sessionId, cfg, externalId, payload, fileAttachments)
@@ -1490,7 +1555,8 @@ export async function handleDingTalkMessage(
     // 钉钉与网页共用同一套紧凑技能目录：只列摘要，完整步骤由 runAgentTurn 注入的 skill_load 按需加载，
     // 避免单轮把 20k 技能正文全部塞进系统提示。
     const skillPrompts = skillCatalogTexts(deps.db, actor)
-    const channelHistory = historyOf(deps.db, sessionId, 8, 'dingtalk', options.resume?.userMessageId)
+    // 多端同步：这是同一个会话线程，网页/桌面补的上下文也要回放，不再只看钉钉来源。
+    const channelHistory = historyOf(deps.db, sessionId, 8, undefined, options.resume?.userMessageId)
     const memoryCrossSession = shouldRecallPastConversations(promptText)
     const memoryHits = await searchChatMemoryForDeps(deps, {
       db: deps.db,
@@ -1799,6 +1865,18 @@ export async function handleDingTalkMessage(
       ? rankModelsBySpeed(fallbackCandidates, speedStats)
       : fallbackCandidates
     ).map((item) => item.id)
+    channelTurn = registerChannelTurn({
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      provider: 'dingtalk',
+    })
+    const desktopTurn = await channelDesktopTurn(deps, {
+      companyId: actor.subject.companyId,
+      provider: 'dingtalk',
+      userId: actor.person.id,
+    })
+    const desktopNotice = desktopTurn.notice ? desktopTurn.notice + "\n\n" : ''
+    channelTicketId = desktopTurn.desktopTicketId
     try {
       agentResult = await runAgentTurn({
         deps,
@@ -1833,6 +1911,10 @@ export async function handleDingTalkMessage(
         sessionId,
         modelSwitch: modelSwitchContext,
         space: toolSpace,
+        desktopDeviceId: desktopTurn.desktopDeviceId,
+        desktopAutoPick: false,
+        desktopTicketId: desktopTurn.desktopTicketId,
+        signal: channelTurn?.signal,
         // 钉钉没有网页审批气泡：高危工具在渠道里等 A2UI 审批卡回调，
         // 通过后同一轮继续执行；没有可送达审批人时由回调返回 false 立即失败。
         approvalMode: 'wait',
@@ -1969,7 +2051,7 @@ export async function handleDingTalkMessage(
       ? `你好，${actor.person.name}。我是「${actor.person.companyName}」的 EAB 企业智能助手（Enterprise Agent Base）。钉钉这里的对话和 EAB 网页工作台是同一份历史。\n\n`
       : ''
     const clarifyText = formatClarifyText(agentResult?.clarify)
-    const answerText = `${modelFallbackNote}${failoverNote}${greeting}${clarifyText || agentText}`
+    const answerText = `${desktopNotice}${modelFallbackNote}${failoverNote}${greeting}${clarifyText || agentText}`
     const clarify = agentResult?.clarify ?? null
     // 卡片上不重复编号文本：问题下面直接给可点击按钮，历史消息仍保留编号兜底。
     // “也可以直接回复你自己的方向”由卡片 /clarify/hint 统一显示，避免正文重复一遍。
@@ -2241,6 +2323,16 @@ export async function handleDingTalkMessage(
       voice: undefined,
     }
   } catch (error) {
+    if (isAbortErrorLike(error)) {
+      const stoppedText = '已停止这一轮，后面的步骤没有再执行。'
+      if (card) await card.fail(stoppedText).catch(() => undefined)
+      if (legacyCard) await legacyCard.fail(stoppedText).catch(() => undefined)
+      if (trackedTurnId) finishChannelTurn(deps.db, trackedTurnId, 'failed', '用户停止了这一轮')
+      deps.db
+        .prepare('UPDATE channel_events SET result_json = ? WHERE provider = ? AND event_key = ?')
+        .run(JSON.stringify({ sessionId, status: 'stopped' }), 'dingtalk', eventKey)
+      return { handled: false, text: stoppedText, sessionId, reason: 'turn-stopped' }
+    }
     if (card) await card.fail('处理失败，请稍后重试。').catch(() => undefined)
     if (legacyCard) await legacyCard.fail('处理失败，请稍后重试。').catch(() => undefined)
     const message = error instanceof Error ? error.message : 'unknown'
@@ -2263,8 +2355,17 @@ export async function handleDingTalkMessage(
     throw error
   } finally {
     void reaction?.finish(reactionOk)
+    channelTurn?.finish()
+    consumeChannelExecTicket(deps.db, channelTicketId ?? '')
     releaseTurn(sessionId, turnToken)
   }
+}
+
+/** 被「停止」打断的回合：runAgentTurn 抛 AbortError，这里按同一族判断。 */
+function isAbortErrorLike(error: unknown): boolean {
+  const name = (error as Error | undefined)?.name
+  const message = String((error as Error | undefined)?.message ?? '')
+  return name === 'AbortError' || message.includes('停止了')
 }
 
 // ---------- 服务重启后的中断回合恢复 ----------

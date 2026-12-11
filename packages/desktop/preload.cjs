@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
 contextBridge.exposeInMainWorld('eabDesktop', {
   isDesktop: true,
@@ -16,7 +16,22 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   },
   getServerInfo: () => ipcRenderer.invoke('eab:server-info'),
   getDesktopPreferences: () => ipcRenderer.invoke('eab:desktop-preferences-get'),
-  getComputerControl: (sessionId) => ipcRenderer.invoke('eab:computer-control-get', String(sessionId || '')),
+  getComputerControl: (sessionId, approvalMode = '') =>
+    ipcRenderer.invoke('eab:computer-control-get', {
+      sessionId: String(sessionId || ''),
+      approvalMode: ['allow', 'always', 'smart'].includes(approvalMode) ? approvalMode : '',
+    }),
+  setComputerApproval: (payload) =>
+    ipcRenderer.invoke('eab:computer-control-approval', {
+      sessionId: String(payload?.sessionId || ''),
+      allow: payload?.allow === true,
+    }),
+  setComputerOneShot: (payload) =>
+    ipcRenderer.invoke('eab:computer-control-one-shot', {
+      sessionId: String(payload?.sessionId || ''),
+      grantId: String(payload?.grantId || ''),
+      ttlMs: Number(payload?.ttlMs) || 60_000,
+    }),
   setComputerControl: (payload) =>
     ipcRenderer.invoke('eab:computer-control-set', {
       mode: ['off', 'session', 'always'].includes(payload?.mode) ? payload.mode : 'off',
@@ -28,6 +43,10 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       sessionId: String(payload?.sessionId || ''),
       paused: payload?.paused === true,
     }),
+  openVirtualDesktopPreview: (desktopName = '') =>
+    ipcRenderer.invoke('eab:virtual-desktop-preview-open', { desktopName: String(desktopName || '') }),
+  virtualDesktopProbe: (desktopName = '') =>
+    ipcRenderer.invoke('eab:virtual-desktop-probe', { desktopName: String(desktopName || '') }),
   onComputerControlChanged: (callback) => {
     if (typeof callback !== 'function') return () => undefined
     const handler = () => callback()
@@ -168,6 +187,32 @@ contextBridge.exposeInMainWorld('eabDesktop', {
     }),
   // 文件卡上的内容摘要：只读前面一小段，用来在卡片里显示预览片段/缩略图。
   filePeek: (absPath) => ipcRenderer.invoke('eab:file-peek', { absPath: String(absPath || '') }),
+  // 模式 B：拖入文件取原生绝对路径（File.path 已被移除，只能经 webUtils）。
+  pathForDroppedFile: (file) => {
+    try {
+      return String(webUtils.getPathForFile(file) || '')
+    } catch {
+      return ''
+    }
+  },
+  // 模式 B：把会话引用根登记到主进程，返回归属设备与根路径。
+  registerLocalRef: (payload) =>
+    ipcRenderer.invoke('eab:local-ref-register', {
+      conversationId: String(payload?.conversationId || ''),
+      absPath: String(payload?.absPath || ''),
+      localKind: ['file', 'folder'].includes(payload?.localKind) ? payload.localKind : 'folder',
+    }),
+  // 模式 B：会话结束/切走时主动注销该会话的临时引用根。
+  unregisterLocalRef: (payload) =>
+    ipcRenderer.invoke('eab:local-ref-unregister', {
+      conversationId: String(payload?.conversationId || ''),
+    }),
+  // 模式 B：草稿临时键登记的引用根，落库后重绑到真实会话 id。
+  rebindLocalRef: (payload) =>
+    ipcRenderer.invoke('eab:local-ref-rebind', {
+      oldConversationId: String(payload?.oldConversationId || ''),
+      newConversationId: String(payload?.newConversationId || ''),
+    }),
   // M5 文件浏览器：主窗口里开一条项目文件工作区标签（不再单开窗口）。
   openFileWorkspace: (projectId, sessionId) => ipcRenderer.invoke('eab:file-browser-open-tab', {
     projectId: String(projectId || ''),

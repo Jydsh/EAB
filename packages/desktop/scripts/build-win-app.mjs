@@ -58,8 +58,17 @@ async function main() {
   signFileIfConfigured(electronExe)
 
   // 2. 应用代码（只复制运行所需文件，不带 devDependencies）
-  for (const file of ['main.mjs', 'preload.cjs', 'local-files.mjs', 'archive-codec.mjs', 'lease-guard.mjs', 'file-bridge.mjs', 'computer-idempotency.mjs', 'setup.html', 'recovery.html', 'launcher.html', 'launcher-preload.cjs', 'launcher-context.ps1', 'local-preview.html', 'local-preview-preload.cjs', 'file-browser.html', 'file-browser-preload.cjs', 'terminal-host.mjs', 'computer-control.ps1', 'doctor.mjs', 'recorder.mjs', 'voice-input.html', 'voice-input.js', 'voice-input-preload.cjs', 'asr-model.mjs', 'asr-host.mjs', 'capability-sandbox.mjs', 'capability-run.mjs', 'local-tools.mjs']) {
+  for (const file of ['main.mjs', 'desktop-session-provider.mjs', 'preload.cjs', 'local-files.mjs', 'archive-codec.mjs', 'lease-guard.mjs', 'file-bridge.mjs', 'computer-idempotency.mjs', 'computer-approval.mjs', 'virtual-desktop-manager.mjs', 'virtual-desktop-host.ps1', 'virtual-desktop-frame-health.ps1', 'virtual-desktop-cleanup.ps1', 'virtual-desktop-preview.html', 'virtual-desktop-preview-preload.cjs', 'setup.html', 'recovery.html', 'launcher.html', 'launcher-preload.cjs', 'launcher-context.ps1', 'local-preview.html', 'local-preview-preload.cjs', 'file-browser.html', 'file-browser-preload.cjs', 'terminal-host.mjs', 'computer-control.ps1', 'doctor.mjs', 'recorder.mjs', 'voice-input.html', 'voice-input.js', 'voice-input-preload.cjs', 'asr-model.mjs', 'asr-host.mjs', 'capability-sandbox.mjs', 'capability-run.mjs', 'local-tools.mjs']) {
     await cp(path.join(packageRoot, file), path.join(appResources, file))
+  }
+
+  // 主进程新增本地模块时，复制清单很容易漏一项；打包后统一核对相对导入，
+  // 缺文件就在构建期失败，不要等用户安装后才看到 ERR_MODULE_NOT_FOUND。
+  const source = await readFile(path.join(appResources, 'main.mjs'), 'utf8')
+  const localImports = [...source.matchAll(/from '\.\/([^']+)'/g)].map((match) => match[1])
+  const missingImports = localImports.filter((file) => !existsSync(path.join(appResources, file)))
+  if (missingImports.length > 0) {
+    throw new Error(`桌面应用缺少 main.mjs 导入的本地文件：${missingImports.join(', ')}`)
   }
 
   // 2.1 随包自带的本机工具（ffmpeg 这类）：装完就能用，不需要用户再导入能力包。

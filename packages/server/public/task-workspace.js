@@ -64,6 +64,8 @@
     boardLoading: false,
     boardSearchTimer: 0,
     boardSearchSeq: 0,
+    boardDragId: null,
+    boardEditId: '',
     projectTaskName: '',
     projectTaskSearchOpen: false,
     projectTaskRestore: null,
@@ -425,6 +427,9 @@
 
   function fileMetaText(file) {
     const parts = []
+    // 来源先给：同一个清单里既有项目内相对路径也有本机绝对路径，不标来源分不清是哪台机器。
+    const scope = String(file.scope || 'project')
+    parts.push(scope === 'machine' ? '本机' : scope === 'cloud' ? '云空间' : '项目')
     if (file.kind === 'dir') {
       parts.push('看过目录')
     } else if (file.access === 'delete') {
@@ -451,7 +456,7 @@
     }
     const files = Array.isArray(state.files) ? state.files : []
     if (files.length === 0) {
-      return `${browser}<div class="task-empty">这个任务还没有碰过文件。读过、写过、删过的文件都会列在这里，点一下就能打开。</div>`
+      return `${browser}<div class="task-empty">这个任务还没有碰过文件。读过、写过、删过的文件都会列在这里，标着来源，点一下就能打开。</div>`
     }
     const body = files.map((file) => {
       const access = String(file.access || 'read')
@@ -465,7 +470,13 @@
       if (file.kind === 'dir') {
         return `<div class="task-file is-dir">${main}</div>`
       }
-      return `<button class="task-file" type="button" data-file-path="${esc(path)}" data-file-scope="${esc(scope)}">${main}<span class="task-file-open" aria-hidden="true">打开</span></button>`
+      // 能撤回的条目直接在行尾给按钮，不逼用户切到「改动」页再找同一条。
+      // undoOpId 指向最新一条仍 active 的记录：最新那条撤回后，前一版还能继续撤回。
+      const undoOp = String(file.undoOpId || '')
+      const tail = undoOp
+        ? `<button class="task-file-undo" type="button" data-file-undo="${esc(undoOp)}">撤回</button>`
+        : '<span class="task-file-open" aria-hidden="true">打开</span>'
+      return `<div class="task-file" role="button" tabindex="0" data-file-path="${esc(path)}" data-file-scope="${esc(scope)}">${main}${tail}</div>`
     }).join('')
     const note = state.filesTruncated
       ? `<div class="task-files-note">只显示最近 ${files.length} 个文件，共 ${Number(state.filesTotal) || files.length} 个。</div>`
@@ -555,22 +566,11 @@
     if (boardIndex >= 0) state.boardResults[boardIndex] = { ...state.boardResults[boardIndex], ...task }
   }
 
-  const BOARD_GROUPS = [
-    { key: 'active', title: '正在处理', statuses: ['running', 'waiting_user', 'waiting_approval'] },
-    { key: 'pending', title: '待处理', statuses: ['draft', 'planning', 'waiting_plan_confirm', 'paused'] },
-    { key: 'done', title: '已完成', statuses: ['completed'] },
-    { key: 'closed', title: '已结束', statuses: ['partial', 'failed', 'cancelled'] },
-  ]
-
   function dayLabel(ms) {
     const date = new Date(Number(ms) || Date.now())
     if (Number.isNaN(date.getTime())) return ''
     const pad = (value) => String(value).padStart(2, '0')
     return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
-  }
-
-  function groupCount(group) {
-    return group.statuses.reduce((sum, status) => sum + (Number(state.boardCounts?.[status]) || 0), 0)
   }
 
   async function loadBoardPage({ query = '', offset = 0, append = false } = {}) {
@@ -618,16 +618,18 @@
     return `来自 ${shortText(task.sessionTitle || '其他会话', 16)}`
   }
 
-  function openProjectTasks({ projectId, projectName } = {}) {
+  function openProjectTasks({ projectId, projectName, sessionId, sessionName } = {}) {
     const panel = q('#project-task-panel')
     if (!panel) return
+    const sid = String(sessionId || '').trim()
     const pid = String(projectId || state.context?.projectId || '').trim()
-    if (!pid) return
+    if (!pid && !sid) return
     const wasOpen = state.boardOpen && !panel.hidden
     state.boardOpen = true
-    state.boardScope = 'project'
+    state.boardScope = pid ? 'project' : 'session'
     state.boardProjectId = pid
-    state.projectTaskName = String(projectName || state.context?.projectName || '项目')
+    if (sid) state.activeSessionId = sid
+    state.projectTaskName = String(projectName || sessionName || state.context?.projectName || (pid ? '项目' : '会话'))
     state.boardQuery = ''
     state.boardResults = []
     state.boardTotal = 0
@@ -658,6 +660,8 @@
     state.boardOpen = false
     state.boardLoading = false
     state.boardQuery = ''
+    state.boardDragId = null
+    state.boardEditId = ''
     state.projectTaskSearchOpen = false
     state.boardSearchSeq += 1
     if (panel) {
@@ -704,10 +708,20 @@
     renderProjectTaskList()
   }
 
+  function sortedBoardTasks(tasks) {
+    return [...tasks].sort((a, b) => {
+      const so = (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0)
+      if (so) return so
+      const ts = (Number(a.taskSeq) || 0) - (Number(b.taskSeq) || 0)
+      if (ts) return ts
+      return (Number(a.updatedAt) || 0) - (Number(b.updatedAt) || 0)
+    })
+  }
+
   function renderProjectTaskList() {
     const list = q('#project-task-list')
     if (!list) return
-    const tasks = Array.isArray(state.boardResults) ? state.boardResults : []
+    const tasks = sortedBoardTasks(state.boardResults)
     const total = Math.max(Number(state.boardTotal) || 0, tasks.length)
     const query = String(state.boardQuery || '').trim()
     const count = q('#project-task-count')
@@ -720,39 +734,39 @@
         : `<div class="project-task-empty">${query ? '没有匹配的任务' : '这个项目还没有任务'}</div>`
       return
     }
-    const groups = BOARD_GROUPS.map((group) => {
-      const rows = tasks
-        .filter((task) => group.statuses.includes(task.status))
-        .sort((a, b) => {
-          const active = Number(b.id === state.activeId) - Number(a.id === state.activeId)
-          if (active) return active
-          return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)
-        })
-      const totalInGroup = groupCount(group)
-      if (rows.length === 0 && totalInGroup === 0) return ''
-      return `<section class="project-task-group">
-        <div class="project-task-group-head"><span>${esc(group.title)}</span><i>${Math.max(rows.length, totalInGroup)}</i></div>
-        ${rows.map((task) => {
-          const meta = statusMeta(task.status)
-          const active = task.id === state.activeId
-          const progress = projectTaskProgress(task)
-          const source = projectTaskSource(task)
-          return `<div class="project-task-row ${active ? 'is-active' : ''}">
-            <button class="project-task-item" type="button" data-project-task-open="${esc(task.id)}" aria-current="${active ? 'true' : 'false'}" title="${esc(shortText(task.title || '工作任务', 80))}">
-              <span class="project-task-dot is-${esc(meta.tone)}" aria-hidden="true"></span>
-              <span class="project-task-copy">
-                <strong>${esc(shortText(task.title || '工作任务', 80))}</strong>
-                <span>${esc(meta.label)} · ${esc(progress)}${source ? ` · ${esc(source)}` : ''}</span>
-              </span>
-            </button>
-            <button class="project-task-delete" type="button" data-project-task-delete="${esc(task.id)}" title="删除任务：${esc(shortText(task.title || '工作任务', 40))}" aria-label="删除任务：${esc(shortText(task.title || '工作任务', 40))}">
-              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 4.4h9.6M6.4 4.4V3.1c0-.4.3-.7.7-.7h1.8c.4 0 .7.3.7.7v1.3M4.7 4.4l.5 8.3c0 .5.4.9.9.9h3.8c.5 0 .9-.4.9-.9l.5-8.3" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            </button>
-          </div>`
-        }).join('')}
-      </section>`
-    }).join('')
-    list.innerHTML = `${groups}${state.boardHasMore
+    const canDrag = !query
+    list.innerHTML = `${tasks.map((task, index) => {
+      const meta = statusMeta(task.status)
+      const active = task.id === state.activeId
+      const progress = projectTaskProgress(task)
+      const source = projectTaskSource(task)
+      const editing = state.boardEditId === task.id
+      const dragCls = state.boardDragId === task.id ? ' is-dragging' : ''
+      const copyBody = editing
+        ? `<input class="project-task-rename-input" type="text" value="${esc(task.title || '')}" maxlength="120" autocomplete="off" aria-label="重命名任务" />`
+        : `<strong>${esc(shortText(task.title || '工作任务', 80))}</strong>
+          <span>${esc(meta.label)} · ${esc(progress)}${source ? ` · ${esc(source)}` : ''}</span>`
+      return `<div class="project-task-row${active ? ' is-active' : ''}${dragCls}" data-task-row="${esc(task.id)}">
+        <span class="project-task-grip" ${canDrag ? 'draggable="true"' : ''} title="拖拽排序" aria-hidden="true">
+          <svg viewBox="0 0 16 16"><circle cx="5.5" cy="3.2" r="1.1" fill="currentColor"/><circle cx="10.5" cy="3.2" r="1.1" fill="currentColor"/><circle cx="5.5" cy="8" r="1.1" fill="currentColor"/><circle cx="10.5" cy="8" r="1.1" fill="currentColor"/><circle cx="5.5" cy="12.8" r="1.1" fill="currentColor"/><circle cx="10.5" cy="12.8" r="1.1" fill="currentColor"/></svg>
+        </span>
+        <button class="project-task-item" type="button" data-project-task-open="${esc(task.id)}" aria-current="${active ? 'true' : 'false'}" title="${esc(shortText(task.title || '工作任务', 80))}">
+          <span class="project-task-dot is-${esc(meta.tone)}" aria-hidden="true"></span>
+          <span class="project-task-copy">${copyBody}</span>
+        </button>
+        <span class="project-task-actions">
+          <button class="project-task-icon project-task-move-up" type="button" data-project-task-move-up="${esc(task.id)}" title="上移" aria-label="上移" ${index === 0 ? 'disabled' : ''}>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12V4M4.5 7.5 8 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button class="project-task-icon project-task-delete" type="button" data-project-task-delete="${esc(task.id)}" title="删除任务：${esc(shortText(task.title || '工作任务', 40))}" aria-label="删除任务：${esc(shortText(task.title || '工作任务', 40))}">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 4.4h9.6M6.4 4.4V3.1c0-.4.3-.7.7-.7h1.8c.4 0 .7.3.7.7v1.3M4.7 4.4l.5 8.3c0 .5.4.9.9.9h3.8c.5 0 .9-.4.9-.9l.5-8.3" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button class="project-task-icon project-task-edit" type="button" data-project-task-edit="${esc(task.id)}" title="重命名" aria-label="重命名">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="3" r="1.1" fill="currentColor"/><circle cx="8" cy="8" r="1.1" fill="currentColor"/><circle cx="8" cy="13" r="1.1" fill="currentColor"/></svg>
+          </button>
+        </span>
+      </div>`
+    }).join('')}${state.boardHasMore
       ? `<button class="project-task-more" type="button" id="project-task-more" ${state.boardLoading ? 'disabled' : ''}>${state.boardLoading ? '加载中…' : `加载更多（${tasks.length} / ${total}）`}</button>`
       : ''}`
   }
@@ -791,6 +805,70 @@
         notify(error.message)
       }
     })()
+  }
+
+  /** 按目标顺序本地乐观重排并上报后端；失败回滚到原顺序。 */
+  async function applyReorder(orderedIds) {
+    const snapshot = state.boardResults.map((item) => item.id)
+    const byId = new Map(state.boardResults.map((item) => [item.id, item]))
+    state.boardResults = orderedIds.map((id) => byId.get(id)).filter(Boolean)
+    renderProjectTaskList()
+    try {
+      await api('/api/work-tasks/reorder', { method: 'POST', body: { orderedIds } })
+    } catch (error) {
+      const rollback = new Map(state.boardResults.map((item) => [item.id, item]))
+      state.boardResults = snapshot.map((id) => rollback.get(id)).filter(Boolean)
+      renderProjectTaskList()
+      notify(error.message)
+    }
+  }
+
+  function moveBoardTaskUp(taskId) {
+    const ids = sortedBoardTasks(state.boardResults).map((item) => item.id)
+    const index = ids.indexOf(taskId)
+    if (index <= 0) return
+    const prev = ids[index - 1]
+    ids[index - 1] = taskId
+    ids[index] = prev
+    void applyReorder(ids)
+  }
+
+  function startEditTask(taskId) {
+    state.boardEditId = taskId
+    renderProjectTaskList()
+    requestAnimationFrame(() => {
+      const input = q('.project-task-rename-input')
+      input?.focus()
+      input?.select()
+    })
+  }
+
+  function cancelEditTask() {
+    state.boardEditId = ''
+    renderProjectTaskList()
+  }
+
+  async function commitEditTask(taskId, rawValue) {
+    const title = String(rawValue ?? '').trim()
+    const task = state.boardResults.find((item) => item.id === taskId)
+    state.boardEditId = ''
+    if (!task) return
+    if (!title || title === task.title) {
+      renderProjectTaskList()
+      return
+    }
+    const index = state.boardResults.findIndex((item) => item.id === taskId)
+    const snapshot = index >= 0 ? { ...state.boardResults[index] } : null
+    if (index >= 0) state.boardResults[index] = { ...state.boardResults[index], title }
+    renderProjectTaskList()
+    try {
+      await api(`/api/work-tasks/${encodeURIComponent(taskId)}`, { method: 'PATCH', body: { title } })
+      toast('任务已重命名')
+    } catch (error) {
+      if (index >= 0 && snapshot) state.boardResults[index] = snapshot
+      renderProjectTaskList()
+      notify(error.message)
+    }
   }
 
   function renderPaneActions(task) {
@@ -1220,6 +1298,11 @@
     })
 
     q('#task-pane-body')?.addEventListener('click', (event) => {
+      const fileUndo = event.target.closest('[data-file-undo]')
+      if (fileUndo && !fileUndo.disabled) {
+        void rollbackChange(String(fileUndo.dataset.fileUndo || ''), fileUndo)
+        return
+      }
       const browserBtn = event.target.closest('[data-task-file-browser]')
       if (browserBtn && !browserBtn.disabled) {
         openProjectFileBrowser(String(browserBtn.dataset.taskFileBrowser || ''))
@@ -1275,6 +1358,13 @@
 
     q('#task-pane-body')?.addEventListener('keydown', (event) => {
       if (event.key !== 'Enter' && event.key !== ' ') return
+      if (event.target.closest('[data-file-undo]')) return
+      const fileRow = event.target.closest('[data-file-path]')
+      if (fileRow) {
+        event.preventDefault()
+        openTaskFile(String(fileRow.dataset.filePath || ''), String(fileRow.dataset.fileScope || 'project'))
+        return
+      }
       const toggle = event.target.closest('[data-change-toggle]')
       if (!toggle) return
       event.preventDefault()
@@ -1297,6 +1387,16 @@
         void loadBoardPage({ query: state.boardQuery, offset: state.boardResults.length, append: true })
         return
       }
+      const moveUpButton = event.target.closest('[data-project-task-move-up]')
+      if (moveUpButton) {
+        moveBoardTaskUp(String(moveUpButton.dataset.projectTaskMoveUp || ''))
+        return
+      }
+      const editButton = event.target.closest('[data-project-task-edit]')
+      if (editButton) {
+        startEditTask(String(editButton.dataset.projectTaskEdit || ''))
+        return
+      }
       const deleteButton = event.target.closest('[data-project-task-delete]')
       if (deleteButton) {
         void deleteBoardTask(String(deleteButton.dataset.projectTaskDelete || ''), deleteButton)
@@ -1304,6 +1404,7 @@
       }
       const openButton = event.target.closest('[data-project-task-open]')
       if (openButton) {
+        if (state.boardEditId) return
         openProjectTask(String(openButton.dataset.projectTaskOpen || ''))
       }
     })
@@ -1318,6 +1419,18 @@
       }, 220)
     })
     projectPanel?.addEventListener('keydown', (event) => {
+      const renameInput = event.target.closest('.project-task-rename-input')
+      if (renameInput) {
+        if (event.key === 'Enter') {
+          event.preventDefault()
+          const row = renameInput.closest('[data-task-row]')
+          void commitEditTask(row?.dataset.taskRow || '', renameInput.value)
+        } else if (event.key === 'Escape') {
+          event.preventDefault()
+          cancelEditTask()
+        }
+        return
+      }
       if (event.key !== 'Escape') return
       event.preventDefault()
       event.stopPropagation()
@@ -1330,6 +1443,60 @@
         return
       }
       closeProjectTasks({ focus: true })
+    })
+    projectPanel?.addEventListener('focusout', (event) => {
+      const renameInput = event.target.closest('.project-task-rename-input')
+      if (!renameInput) return
+      const row = renameInput.closest('[data-task-row]')
+      const taskId = row?.dataset.taskRow || ''
+      const value = renameInput.value
+      window.setTimeout(() => {
+        void commitEditTask(taskId, value)
+      }, 0)
+    })
+
+    projectPanel?.addEventListener('dragstart', (event) => {
+      const grip = event.target.closest('.project-task-grip')
+      const row = grip?.closest('[data-task-row]')
+      if (!row) return
+      state.boardDragId = row.dataset.taskRow || ''
+      if (event.dataTransfer) {
+        event.dataTransfer.setData('text/plain', state.boardDragId)
+        event.dataTransfer.effectAllowed = 'move'
+      }
+    })
+    projectPanel?.addEventListener('dragover', (event) => {
+      const row = event.target.closest('[data-task-row]')
+      if (!row || state.boardQuery) return
+      event.preventDefault()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+      const rect = row.getBoundingClientRect()
+      const before = event.clientY < rect.top + rect.height / 2
+      projectPanel?.querySelectorAll('.drop-before, .drop-after')
+        .forEach((el) => el.classList.remove('drop-before', 'drop-after'))
+      row.classList.add(before ? 'drop-before' : 'drop-after')
+    })
+    projectPanel?.addEventListener('drop', (event) => {
+      const row = event.target.closest('[data-task-row]')
+      if (!row || state.boardQuery) return
+      event.preventDefault()
+      const dragId = state.boardDragId || event.dataTransfer?.getData('text/plain')
+      const targetId = row.dataset.taskRow || ''
+      if (!dragId || !targetId || dragId === targetId) return
+      const after = row.classList.contains('drop-after')
+      const ids = sortedBoardTasks(state.boardResults).map((item) => item.id)
+      const from = ids.indexOf(dragId)
+      if (from < 0) return
+      ids.splice(from, 1)
+      const insertAt = ids.indexOf(targetId)
+      ids.splice(after ? insertAt + 1 : insertAt, 0, dragId)
+      void applyReorder(ids)
+    })
+    projectPanel?.addEventListener('dragend', () => {
+      state.boardDragId = null
+      projectPanel?.querySelectorAll('.drop-before, .drop-after')
+        .forEach((el) => el.classList.remove('drop-before', 'drop-after'))
+      renderProjectTaskList()
     })
 
     document.addEventListener('eab:task-context', (event) => {
@@ -1369,7 +1536,6 @@
   }
 
   async function boot() {
-    if (!q('#task-dock') || !q('#task-pane')) return
     bind()
   }
 

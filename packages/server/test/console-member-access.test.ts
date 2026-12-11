@@ -2,12 +2,18 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { pbkdf2Sync } from 'node:crypto'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import { SC } from '@eab/domain'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { hashPassword } from '../src/password.js'
+import { hashPassword, hashClientVerifier } from '../src/password.js'
+
+/** 与前端 EabKdf 同口径：PBKDF2-HMAC-SHA256，固定盐，5 万次，32 字节 hex。 */
+function derive(pw: string): string {
+  return pbkdf2Sync(pw, 'eab-client-v1:v1', 50000, 32, 'sha256').toString('hex')
+}
 import { createSession, sessionCookie } from '../src/console-auth.js'
 import { createEmployeeSession } from '../src/employee-session.js'
 import {
@@ -716,5 +722,42 @@ describe('console member access', () => {
       headers: { 'x-eab-console': '1', 'x-eab-console-token': 'test-console-token' },
     })
     expect(roles.statusCode).toBe(200)
+  })
+
+  it('logs in a cscrypt-derived member by verifier through member/login and unified-login', async () => {
+    const { app, db } = makeApp()
+    const derived = derive('derived-pass-456')
+    const now = Date.now()
+    db.prepare(
+      `INSERT INTO users (id, company_id, dept_id, dept_path, name, employee_no, password_hash, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('u2', 'c1', 'd1', '/c1/d1/', '派生成员', 'M002', hashClientVerifier(derived), 'active', now, now)
+    saveConsolePagePermissions(db, 'c1', 'u2', [{ page: 'overview', canView: true }], 'test')
+
+    const byMemberLogin = await app.inject({
+      method: 'POST',
+      url: '/api/console/member/login',
+      headers: { 'x-eab-console': '1' },
+      payload: { account: 'M002', verifier: derived },
+    })
+    expect(byMemberLogin.statusCode).toBe(200)
+    expect(JSON.parse(byMemberLogin.body).data.kind).toBe('member')
+
+    const byUnified = await app.inject({
+      method: 'POST',
+      url: '/api/console/unified-login',
+      headers: { 'x-eab-console': '1' },
+      payload: { account: 'M002', verifier: derived },
+    })
+    expect(byUnified.statusCode).toBe(200)
+    expect(JSON.parse(byUnified.body).data.kind).toBe('member')
+
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/api/console/member/login',
+      headers: { 'x-eab-console': '1' },
+      payload: { account: 'M002', verifier: derive('wrong-pass-999') },
+    })
+    expect(bad.statusCode).toBe(401)
   })
 })

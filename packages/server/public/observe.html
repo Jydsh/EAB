@@ -1,0 +1,627 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>EAB · 共享桌面</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f4f5f7;
+    --panel: #fff;
+    --line: #e7e9ec;
+    --stage: #eceef1;
+    --text: #1f2329;
+    --muted: #8a9099;
+    --live: #2f9e63;
+    --accent: #ff7a45;
+    --accent-weak: #fff3ee;
+    --danger: #d94a3d;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell { height: 100%; display: flex; flex-direction: column; }
+  header {
+    flex: 0 0 auto; height: 52px; display: flex; align-items: center; gap: 9px;
+    padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #c6cad0; flex: 0 0 auto; }
+  .dot.live { background: var(--live); box-shadow: 0 0 0 3px rgba(47,158,99,.12); }
+  .title { font-weight: 600; letter-spacing: .1px; white-space: nowrap; }
+  .badge {
+    color: var(--muted); font-size: 11px; line-height: 22px; padding: 0 8px;
+    border: 1px solid var(--line); border-radius: 999px; white-space: nowrap;
+    background: #fafbfc;
+  }
+  .grow { flex: 1; min-width: 0; }
+  #state { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .control-btn {
+    flex: 0 0 auto; height: 30px; padding: 0 13px; border-radius: 8px; cursor: pointer;
+    border: 1px solid var(--line); background: #fff; color: var(--text);
+    font: 500 12px/1 inherit;
+  }
+  .control-btn:hover { border-color: #cfd4da; background: #fafbfc; }
+  .control-btn.primary { border-color: #ffd7c7; background: var(--accent-weak); color: #b8501f; }
+  .control-btn.active { border-color: var(--accent); background: var(--accent); color: #fff; }
+  .control-btn:disabled { color: #a7adb5; cursor: default; background: #f6f7f8; border-color: var(--line); }
+  main {
+    flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+    padding: 14px; position: relative;
+    background:
+      radial-gradient(circle at 50% 35%, rgba(255,255,255,.9), transparent 58%),
+      var(--stage);
+  }
+  main::before {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background-image: radial-gradient(rgba(31,35,41,.055) 1px, transparent 1px);
+    background-size: 18px 18px;
+    mask-image: radial-gradient(ellipse at center, #000 0%, transparent 78%);
+  }
+  .stage-wrap { position: relative; max-width: 100%; max-height: 100%; display: flex; align-items: center; justify-content: center; }
+  #frame {
+    display: none; max-width: 100%; max-height: 100%; border-radius: 10px;
+    background: #d9dde2; box-shadow: 0 8px 30px rgba(31,35,41,.14), 0 0 0 1px rgba(31,35,41,.08);
+    object-fit: contain; user-select: none; -webkit-user-drag: none;
+  }
+  #frame.interactive { cursor: crosshair; touch-action: none; }
+  .empty {
+    position: relative; z-index: 1; max-width: 440px; padding: 26px 24px; text-align: center; color: var(--muted);
+    border: 1px solid var(--line); border-radius: 12px; background: rgba(255,255,255,.86);
+    box-shadow: 0 8px 24px rgba(31,35,41,.06);
+  }
+  .empty strong { display: block; color: var(--text); font-size: 14px; margin-bottom: 7px; }
+  .empty a { color: #c85a26; text-decoration: none; }
+  .empty a:hover { text-decoration: underline; }
+  .sessions { display: grid; gap: 8px; margin-top: 14px; text-align: left; }
+  .session {
+    display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 12px;
+    color: var(--text); text-align: left; cursor: pointer;
+    background: #fff; border: 1px solid var(--line); border-radius: 9px;
+  }
+  .session:hover { border-color: #cfd4da; background: #fafbfc; }
+  .session .name { flex: 1; min-width: 0; }
+  .session .name strong { display: block; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .session .name span { display: block; color: var(--muted); font-size: 11px; }
+  .session .go { color: #c85a26; font-size: 12px; flex: 0 0 auto; }
+  .toast {
+    position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
+    max-width: calc(100% - 32px); padding: 8px 12px; border-radius: 9px;
+    background: rgba(31,35,41,.86); color: #fff; font-size: 12px;
+    opacity: 0; pointer-events: none; transition: opacity .18s ease;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .toast.show { opacity: 1; }
+  footer {
+    flex: 0 0 auto; display: flex; gap: 12px; align-items: center;
+    padding: 8px 14px calc(8px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--line); background: var(--panel);
+    color: var(--muted); font-size: 11px;
+  }
+  footer .note { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .shot { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .composer {
+    flex: 0 0 auto; display: none; flex-direction: column; gap: 6px; align-items: stretch;
+    padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: #fbfbfc;
+  }
+  .composer.show { display: flex; }
+  .compose-row { display: flex; gap: 8px; align-items: center; }
+  .composer input {
+    flex: 1; min-width: 0; height: 34px; padding: 0 11px; border-radius: 7px;
+    border: 1px solid var(--line); background: #fff; color: var(--text);
+    font: inherit; font-size: 13px; outline: none;
+  }
+  .composer input:focus { border-color: var(--accent); }
+  .composer button {
+    height: 32px; padding: 0 11px; border-radius: 7px; cursor: pointer;
+    border: 1px solid var(--line); background: #fff; color: var(--text);
+    font: 500 12px/1 inherit;
+  }
+  .composer button.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+  .keys { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+  .keys::-webkit-scrollbar { display: none; }
+  .keys button {
+    flex: 0 0 auto; height: 27px; padding: 0 9px; border-radius: 6px;
+    color: #5c6169; font-size: 11px; background: #fff;
+  }
+  .keys button:active { background: #f3f4f6; }
+  @media (max-width: 520px) {
+    header { height: 46px; padding: 0 10px; gap: 6px; }
+    .badge { display: none; }
+    .control-btn { height: 28px; padding: 0 10px; font-size: 11.5px; }
+    main { padding: 6px; }
+    footer { padding-left: 10px; padding-right: 10px; }
+    footer .note { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <span id="dot" class="dot"></span>
+    <span class="title">EAB 共享桌面</span>
+    <span class="badge">同账号可操作 · 非隔离</span>
+    <span class="grow"></span>
+    <span id="state">正在连接…</span>
+    <button id="controlBtn" class="control-btn primary" type="button" hidden>接管操作</button>
+  </header>
+  <main>
+    <div class="stage-wrap">
+      <img id="frame" alt="共享的虚拟桌面画面" />
+      <div id="empty" class="empty">
+        <strong>正在等待桌面端画面</strong>
+        <span>请在 EAB 桌面端的虚拟桌面预览窗点击「共享」，再用同账号打开这个链接。</span>
+      </div>
+    </div>
+    <div id="toast" class="toast"></div>
+  </main>
+  <div id="composer" class="composer">
+    <div class="compose-row">
+      <input id="textInput" type="text" placeholder="输入文字，发送到共享桌面" autocomplete="off" enterkeyhint="send" />
+      <button id="sendText" type="button" class="primary">发送</button>
+      <button id="enterKey" type="button" title="回车">↵</button>
+    </div>
+    <div class="keys" id="keys">
+      <button type="button" data-key="Escape">Esc</button>
+      <button type="button" data-key="Tab">Tab</button>
+      <button type="button" data-key="Backspace">⌫</button>
+      <button type="button" data-key="ArrowUp">↑</button>
+      <button type="button" data-key="ArrowDown">↓</button>
+      <button type="button" data-key="ArrowLeft">←</button>
+      <button type="button" data-key="ArrowRight">→</button>
+    </div>
+  </div>
+  <footer>
+    <span class="note">本机隐藏桌面 · 非隔离 · 仅同账号可操作；不共享剪贴板。</span>
+    <span id="counter" class="shot">—</span>
+  </footer>
+</div>
+<script>
+  const params = new URLSearchParams(location.search)
+  const sessionId = String(params.get('session') || '').trim()
+  const dot = document.getElementById('dot')
+  const state = document.getElementById('state')
+  const frame = document.getElementById('frame')
+  const empty = document.getElementById('empty')
+  const counter = document.getElementById('counter')
+  const controlBtn = document.getElementById('controlBtn')
+  const composer = document.getElementById('composer')
+  const textInput = document.getElementById('textInput')
+  const sendTextBtn = document.getElementById('sendText')
+  const enterKeyBtn = document.getElementById('enterKey')
+  const toastEl = document.getElementById('toast')
+  let source = null
+  let frames = 0
+  let ended = false
+  let listTimer = null
+  let controlToken = ''
+  let myOperator = ''
+  let controlActive = false
+  let renewTimer = null
+  let inFlight = 0
+  let lastPointerMove = 0
+  let lastTapAt = 0
+  let lastTapX = 0
+  let lastTapY = 0
+  let toastTimer = null
+
+  function setState(text, live) {
+    state.textContent = text
+    dot.classList.toggle('live', Boolean(live))
+  }
+
+  function toast(text) {
+    toastEl.textContent = String(text || '')
+    toastEl.classList.add('show')
+    clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200)
+  }
+
+  function showEmpty(title, detail, login) {
+    empty.hidden = false
+    frame.style.display = 'none'
+    empty.querySelector('strong').textContent = title
+    const span = empty.querySelector('span')
+    span.replaceChildren()
+    if (login) {
+      const link = document.createElement('a')
+      const next = `${location.pathname}${location.search}`
+      link.href = `/chat?login=1&next=${encodeURIComponent(next)}`
+      link.textContent = '先登录 EAB'
+      span.append(link, ' 后再打开这个共享链接。')
+    } else {
+      span.textContent = detail
+    }
+  }
+
+  function renderFrame(payload) {
+    const f = payload && payload.frame
+    if (!f || !f.data || !f.mime) return
+    frames += 1
+    frame.src = `data:${f.mime};base64,${f.data}`
+    frame.style.display = 'block'
+    empty.hidden = true
+    counter.textContent = `${f.width}×${f.height} · 第 ${frames} 帧`
+    setState(controlActive ? (controlToken ? '操作中 · 已连接' : '他人操作中 · 只读') : '已连接 · 同账号可操作', true)
+  }
+
+  function renderControl(control) {
+    const c = control || {}
+    const active = Boolean(c.active)
+    const mine = active && Boolean(myOperator) && c.operator === myOperator
+    controlActive = active
+    frame.classList.toggle('interactive', mine)
+    composer.classList.toggle('show', mine)
+    if (!active) {
+      if (controlToken) {
+        controlToken = ''
+        myOperator = ''
+        clearInterval(renewTimer)
+      }
+      controlBtn.textContent = '接管操作'
+      controlBtn.classList.remove('active')
+      controlBtn.disabled = false
+      controlBtn.hidden = false
+    } else if (mine) {
+      controlBtn.textContent = '退出操作'
+      controlBtn.classList.add('active')
+      controlBtn.disabled = false
+      controlBtn.hidden = false
+    } else {
+      controlBtn.textContent = '他人操作中'
+      controlBtn.classList.remove('active')
+      controlBtn.disabled = true
+      controlBtn.hidden = false
+    }
+    if (frames) setState(active ? (mine ? '操作中 · 已连接' : '他人操作中 · 只读') : '已连接 · 同账号可操作', true)
+  }
+
+  async function api(path, body, token, options) {
+    const headers = { accept: 'application/json', 'content-type': 'application/json' }
+    if (token) headers['x-eab-observe-control'] = token
+    const response = await fetch(path, {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      headers,
+      body: JSON.stringify(body || {}),
+      keepalive: Boolean(options && options.keepalive),
+    })
+    const payload = await response.json().catch(() => null)
+    if (!response.ok) {
+      const error = new Error(String(payload && (payload.message || payload.error) || `HTTP ${response.status}`))
+      error.status = response.status
+      throw error
+    }
+    return (payload && payload.data) || payload
+  }
+
+  function startRenew() {
+    clearInterval(renewTimer)
+    renewTimer = setInterval(async () => {
+      if (!controlToken || ended) return
+      try {
+        const data = await api(`/api/desktop/observe/sessions/${encodeURIComponent(sessionId)}/control`, {
+          action: 'renew',
+          leaseMs: 60000,
+        }, controlToken)
+        renderControl(data && data.control)
+      } catch {
+        releaseLocal()
+        toast('操作租约已结束')
+        renderControl(null)
+      }
+    }, 20000)
+  }
+
+  function releaseLocal() {
+    clearInterval(renewTimer)
+    controlToken = ''
+    myOperator = ''
+    controlActive = false
+    frame.classList.remove('interactive')
+    composer.classList.remove('show')
+  }
+
+  async function acquireControl() {
+    controlBtn.disabled = true
+    try {
+      const data = await api(`/api/desktop/observe/sessions/${encodeURIComponent(sessionId)}/control`, {
+        action: 'acquire',
+        leaseMs: 60000,
+      })
+      if (!data || !data.token) throw new Error('没有拿到操作租约')
+      controlToken = String(data.token)
+      myOperator = String(data.control && data.control.operator || '')
+      try {
+        sessionStorage.setItem(`eab-observe-control:${sessionId}`, JSON.stringify({ token: controlToken, operator: myOperator }))
+      } catch {}
+      controlActive = true
+      renderControl(data.control)
+      startRenew()
+      toast('已接管操作，60 秒无动作会自动续期')
+    } catch (error) {
+      toast(error && error.message || '接管失败')
+      const status = Number(error && error.status)
+      if (status === 409) controlBtn.textContent = '他人操作中'
+      controlBtn.disabled = status === 409
+    }
+  }
+
+  async function releaseControl(keepalive) {
+    const token = controlToken
+    if (!token) return
+    releaseLocal()
+    try { sessionStorage.removeItem(`eab-observe-control:${sessionId}`) } catch {}
+    renderControl(null)
+    try {
+      await api(`/api/desktop/observe/sessions/${encodeURIComponent(sessionId)}/control`, { action: 'release' }, token, { keepalive: Boolean(keepalive) })
+    } catch {}
+  }
+
+  async function restoreControl() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(`eab-observe-control:${sessionId}`) || '{}')
+      if (!saved.token) return
+      const data = await api(`/api/desktop/observe/sessions/${encodeURIComponent(sessionId)}/control`, {
+        action: 'renew',
+        leaseMs: 60000,
+      }, saved.token)
+      if (!data || !data.control || !data.control.active) return
+      controlToken = String(saved.token)
+      myOperator = String(saved.operator || data.control.operator || '')
+      renderControl(data.control)
+      startRenew()
+    } catch {}
+  }
+
+  async function sendInput(payload) {
+    if (!controlToken || ended || inFlight >= 5) return
+    inFlight += 1
+    try {
+      await api(`/api/desktop/observe/sessions/${encodeURIComponent(sessionId)}/input`, payload, controlToken)
+    } catch (error) {
+      const status = Number(error && error.status)
+      if (status === 403 || status === 409) {
+        releaseLocal()
+        renderControl(null)
+        toast('操作租约已结束')
+      }
+    } finally {
+      inFlight -= 1
+    }
+  }
+
+  function pointerRatios(event) {
+    const rect = frame.getBoundingClientRect()
+    return {
+      xRatio: Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width))),
+      yRatio: Math.max(0, Math.min(1, (event.clientY - rect.top) / Math.max(1, rect.height))),
+    }
+  }
+
+  function stop(reason) {
+    if (ended) return
+    ended = true
+    if (source) {
+      source.close()
+      source = null
+    }
+    void releaseControl()
+    setState(reason || '共享已结束', false)
+    controlBtn.hidden = true
+    if (frame.style.display === 'block') {
+      empty.hidden = true
+    } else {
+      showEmpty('共享已结束', reason || '桌面端已停止共享。', false)
+    }
+  }
+
+  function showSessionList(sessions) {
+    empty.hidden = false
+    frame.style.display = 'none'
+    empty.querySelector('strong').textContent = sessions.length ? '选择正在共享的桌面' : '当前没有正在共享的桌面'
+    const span = empty.querySelector('span')
+    span.replaceChildren()
+    if (!sessions.length) {
+      span.textContent = '在 EAB 桌面端的虚拟桌面预览窗点击「共享」后，这里会出现可查看的会话。'
+      return
+    }
+    const list = document.createElement('div')
+    list.className = 'sessions'
+    for (const session of sessions) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'session'
+      const name = document.createElement('span')
+      name.className = 'name'
+      const strong = document.createElement('strong')
+      strong.textContent = session.desktopName || '本机隐藏桌面'
+      const meta = document.createElement('span')
+      const left = Math.max(0, Math.round((Number(session.expiresAt) - Date.now()) / 60000))
+      meta.textContent = `${session.viewerCount || 0} 人观看 · ${left} 分钟后到期`
+      name.append(strong, meta)
+      const go = document.createElement('span')
+      go.className = 'go'
+      go.textContent = '打开'
+      button.append(name, go)
+      button.addEventListener('click', () => {
+        location.href = `/observe.html?session=${encodeURIComponent(session.id)}`
+      })
+      list.append(button)
+    }
+    span.append(list)
+  }
+
+  async function loadSessionList() {
+    setState('正在查找共享…', false)
+    try {
+      const response = await fetch('/api/desktop/observe/sessions', {
+        credentials: 'include',
+        cache: 'no-store',
+        headers: { accept: 'application/json' },
+      })
+      if (response.status === 401 || response.status === 403) {
+        showEmpty('需要登录', '', true)
+        setState('未登录', false)
+        return
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const payload = await response.json()
+      const sessions = (payload && payload.data && payload.data.sessions) || []
+      showSessionList(sessions)
+      setState(sessions.length ? `${sessions.length} 个共享` : '没有活动共享', false)
+      if (!sessionId && !ended) {
+        clearTimeout(listTimer)
+        listTimer = setTimeout(() => { void loadSessionList() }, 8000)
+      }
+    } catch (error) {
+      showEmpty('共享列表不可用', String(error && error.message || error), false)
+      setState('读取失败', false)
+    }
+  }
+
+  controlBtn.addEventListener('click', () => {
+    if (ended) return
+    if (controlToken) void releaseControl()
+    else void acquireControl()
+  })
+
+  frame.addEventListener('pointerdown', (event) => {
+    if (!controlActive || !controlToken || event.button === 2) return
+    event.preventDefault()
+    const now = Date.now()
+    const ratios = pointerRatios(event)
+    const double = now - lastTapAt < 380 && Math.abs(event.clientX - lastTapX) < 14 && Math.abs(event.clientY - lastTapY) < 14
+    lastTapAt = now
+    lastTapX = event.clientX
+    lastTapY = event.clientY
+    void sendInput({ kind: 'pointer', action: 'down', buttons: event.buttons, detail: double ? 2 : 1, ...ratios })
+  })
+
+  frame.addEventListener('pointerup', (event) => {
+    if (!controlActive || !controlToken || event.button === 2) return
+    event.preventDefault()
+    const ratios = pointerRatios(event)
+    void sendInput({ kind: 'pointer', action: 'up', buttons: 0, detail: 1, ...ratios })
+  })
+
+  frame.addEventListener('contextmenu', (event) => {
+    if (!controlActive || !controlToken) return
+    event.preventDefault()
+    const ratios = pointerRatios(event)
+    void sendInput({ kind: 'pointer', action: 'down', buttons: 2, detail: 1, ...ratios })
+    setTimeout(() => { void sendInput({ kind: 'pointer', action: 'up', buttons: 0, detail: 1, ...ratios }) }, 70)
+  })
+
+  frame.addEventListener('pointermove', (event) => {
+    if (!controlActive || !controlToken || event.buttons !== 0) return
+    const now = Date.now()
+    if (now - lastPointerMove < 60) return
+    lastPointerMove = now
+    const ratios = pointerRatios(event)
+    void sendInput({ kind: 'pointer', action: 'move', buttons: 0, detail: 1, ...ratios })
+  })
+
+  frame.addEventListener('wheel', (event) => {
+    if (!controlActive || !controlToken) return
+    event.preventDefault()
+    const ratios = pointerRatios(event)
+    const horizontal = Math.abs(event.deltaX) > Math.abs(event.deltaY)
+    void sendInput({
+      kind: 'pointer',
+      action: 'wheel',
+      buttons: 0,
+      detail: 1,
+      delta: horizontal ? event.deltaX : event.deltaY,
+      axis: horizontal ? 'horizontal' : 'vertical',
+      ...ratios,
+    })
+  }, { passive: false })
+
+  function sendText() {
+    const text = String(textInput.value || '')
+    if (!text || !controlToken) return
+    const payload = { kind: 'key', key: '', text, modifiers: [] }
+    textInput.value = ''
+    void sendInput(payload)
+  }
+
+  sendTextBtn.addEventListener('click', sendText)
+  enterKeyBtn.addEventListener('click', () => {
+    if (controlToken) void sendInput({ kind: 'key', key: 'Enter', text: '', modifiers: [] })
+  })
+  textInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      sendText()
+    }
+  })
+  document.getElementById('keys').addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-key]')
+    if (!button || !controlToken) return
+    void sendInput({ kind: 'key', key: String(button.dataset.key || ''), text: '', modifiers: [] })
+  })
+
+  if (!sessionId) {
+    void loadSessionList()
+  } else {
+    fetch(`/api/desktop/observe/sessions/${encodeURIComponent(sessionId)}`, {
+      credentials: 'include',
+      cache: 'no-store',
+      headers: { accept: 'application/json' },
+    }).then(async (response) => {
+      if (response.status === 401 || response.status === 403) {
+        showEmpty('需要登录', '', true)
+        setState('未登录', false)
+        return
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const payload = await response.json()
+      const session = payload && payload.data && payload.data.session
+      if (!session) throw new Error('共享会话不可用')
+      setState('已连接 · 等待画面', true)
+      renderControl(session.control)
+      void restoreControl()
+      source = new EventSource(`/api/desktop/observe/sessions/${encodeURIComponent(sessionId)}/stream`)
+      source.addEventListener('ready', (event) => {
+        const data = JSON.parse(event.data || '{}')
+        if (data.session && data.session.control) renderControl(data.session.control)
+        if (data.frame) renderFrame(data)
+        else setState('已连接 · 等待画面', true)
+      })
+      source.addEventListener('frame', (event) => {
+        renderFrame(JSON.parse(event.data || '{}'))
+      })
+      source.addEventListener('control', (event) => {
+        const data = JSON.parse(event.data || '{}')
+        if (data.session && data.session.control) renderControl(data.session.control)
+      })
+      source.addEventListener('closed', (event) => {
+        const data = JSON.parse(event.data || '{}')
+        stop(data.reason === 'expired' ? '共享已过期' : '桌面端已停止共享')
+      })
+      source.onerror = () => {
+        if (!ended) setState('连接中断，正在重连…', false)
+      }
+    }).catch((error) => {
+      showEmpty('共享会话不可用', String(error && error.message || error), false)
+      setState('连接失败', false)
+    })
+  }
+
+  window.addEventListener('pagehide', () => {
+    if (source) source.close()
+    if (listTimer) clearTimeout(listTimer)
+    if (controlToken) void releaseControl(true)
+  })
+</script>
+</body>
+</html>
+

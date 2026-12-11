@@ -228,6 +228,26 @@ export function cancelChatRun(
   return true
 }
 
+/**
+ * 该员工在网页/桌面还在跑的所有回合一起停掉（IM 里说「停止」时用）。
+ * 与 cancelChatRun 一致：只把快照标成 stopped 并 abort，删除交给回合自己的收尾逻辑。
+ */
+export function cancelChatRunsForUser(
+  companyId: string,
+  userId: string,
+): { cancelled: number; sessionIds: string[] } {
+  const sessionIds: string[] = []
+  for (const run of activeRuns.values()) {
+    if (run.snapshot.companyId !== companyId || run.snapshot.userId !== userId) continue
+    if (run.snapshot.status !== 'running') continue
+    run.snapshot.status = 'stopped'
+    run.snapshot.error = '用户从 IM 停止了本轮回复'
+    run.controller.abort()
+    if (!sessionIds.includes(run.snapshot.sessionId)) sessionIds.push(run.snapshot.sessionId)
+  }
+  return { cancelled: sessionIds.length, sessionIds }
+}
+
 /** 页面刷新/重新登录时读取仍在运行的回合，避免半截输出丢失。 */
 export function activeChatRuns(companyId: string, userId: string): ChatRunSnapshot[] {
   return [...activeRuns.values()]

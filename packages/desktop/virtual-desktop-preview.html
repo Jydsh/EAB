@@ -1,0 +1,1692 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>EAB 虚拟桌面</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f3f4f6;
+    --stage: #eef0f3;
+    --panel: rgba(255, 255, 255, 0.94);
+    --panel-solid: #ffffff;
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.15);
+    --text: #191c21;
+    --muted: #818792;
+    --subtle: #a1a7b0;
+    --accent: #e8662e;
+    --accent-soft: rgba(232, 102, 46, 0.10);
+    --accent-line: rgba(232, 102, 46, 0.32);
+    --green: #2e9e5b;
+    --green-soft: rgba(46, 158, 91, 0.10);
+    --green-line: rgba(46, 158, 91, 0.30);
+    --shadow: 0 24px 64px rgba(15, 23, 42, 0.16);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    user-select: none;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell { height: 100%; display: flex; flex-direction: column; background: var(--bg); }
+  header {
+    height: 52px; flex: 0 0 auto;
+    display: flex; align-items: center; gap: 9px;
+    padding: 0 8px 0 16px;
+    border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, rgba(255,255,255,.97), rgba(248,249,251,.94));
+    backdrop-filter: blur(18px);
+    -webkit-app-region: drag;
+    position: relative; z-index: 40;
+  }
+  header button, header input, header .provider { -webkit-app-region: no-drag; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #b6bbc3; flex: 0 0 auto; }
+  .dot.live { background: var(--green); box-shadow: 0 0 0 3px rgba(46, 158, 91, .12); }
+  .title { font-size: 13.5px; font-weight: 650; letter-spacing: .1px; color: #15181d; white-space: nowrap; }
+  .sub { color: var(--muted); font-size: 11.5px; font-weight: 400; white-space: nowrap; }
+  .sub.remote { color: var(--accent); font-weight: 600; }
+  .provider {
+    color: #666d77; font-size: 11px; line-height: 22px; height: 22px;
+    padding: 0 9px; border: 1px solid var(--line); border-radius: 999px;
+    background: #f5f6f8; white-space: nowrap;
+  }
+  .grow { flex: 1; min-width: 8px; }
+  button {
+    height: 30px; padding: 0 11px; border-radius: 8px;
+    border: 1px solid transparent; background: transparent; color: #4f5560;
+    font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer;
+    transition: background .14s ease, border-color .14s ease, color .14s ease, opacity .14s ease;
+  }
+  button:hover { background: #f0f1f4; color: #16191e; }
+  button:active { background: #e8eaee; }
+  button:disabled { opacity: .42; cursor: default; }
+  button:focus-visible { outline: 2px solid rgba(232, 102, 46, .34); outline-offset: 1px; }
+  button.primary {
+    border-color: var(--accent-line); background: #fff3ec; color: #bf4717;
+  }
+  button.primary:hover { background: #ffe9dc; border-color: rgba(232, 102, 46, .48); }
+  button.share-on {
+    border-color: var(--green-line); background: var(--green-soft); color: #1f7a45;
+  }
+  button.share-on:hover { background: rgba(46, 158, 91, .16); }
+  .header-divider { width: 1px; height: 18px; background: var(--line); margin: 0 2px; flex: 0 0 auto; }
+  .window-controls {
+    display: flex; align-items: center; gap: 2px; margin-left: 2px;
+    padding-left: 8px; border-left: 1px solid var(--line);
+    -webkit-app-region: no-drag;
+  }
+  .win-btn {
+    width: 36px; height: 30px; padding: 0; border-radius: 7px;
+    display: grid; place-items: center; color: #6c727c; font-size: 15px; line-height: 1;
+  }
+  .win-btn:hover { background: #eceef2; color: #191c21; }
+  .win-btn.close:hover { background: #e5484d; color: #fff; }
+  main {
+    flex: 1; min-height: 0; position: relative;
+    display: flex; align-items: center; justify-content: center;
+    padding: 18px 18px 20px;
+    background-color: var(--stage);
+    background-image: radial-gradient(rgba(20, 24, 31, .055) .7px, transparent .8px);
+    background-size: 16px 16px;
+    -webkit-app-region: no-drag;
+  }
+  #frame {
+    max-width: 100%; max-height: 100%;
+    border-radius: 10px;
+    box-shadow: 0 22px 54px rgba(15, 23, 42, .22), 0 0 0 1px rgba(15, 23, 42, .16);
+    background: #0b0b0c;
+    display: none;
+    cursor: default;
+    touch-action: none;
+  }
+  #frame:focus { outline: none; }
+  .empty {
+    max-width: 440px; text-align: center; color: var(--muted);
+    padding: 30px 28px; border: 1px solid var(--line); border-radius: 14px;
+    background: rgba(255, 255, 255, .92);
+    box-shadow: 0 16px 44px rgba(15, 23, 42, .07);
+  }
+  .empty strong { display: block; color: var(--text); font-size: 14px; font-weight: 650; margin-bottom: 6px; }
+  .empty span { font-size: 12px; line-height: 1.6; }
+  .badge {
+    position: absolute; right: 18px; bottom: 16px;
+    padding: 5px 9px; border-radius: 7px;
+    background: rgba(255, 255, 255, .88); border: 1px solid var(--line);
+    color: #6f7681; font-size: 11px; font-weight: 500;
+    box-shadow: 0 6px 18px rgba(15, 23, 42, .08);
+    backdrop-filter: blur(10px);
+  }
+  .share-panel {
+    position: absolute; left: 18px; bottom: 16px; z-index: 6;
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px; border: 1px solid var(--green-line); border-radius: 13px;
+    background: rgba(255, 255, 255, .96);
+    box-shadow: 0 16px 42px rgba(15, 23, 42, .14);
+    backdrop-filter: blur(14px);
+  }
+  .share-panel[hidden] { display: none; }
+  .share-panel img {
+    width: 112px; height: 112px; flex: 0 0 auto;
+    border-radius: 8px; background: #fff;
+    image-rendering: pixelated;
+    box-shadow: 0 0 0 1px var(--line);
+  }
+  .share-meta { display: flex; flex-direction: column; justify-content: center; gap: 6px; max-width: 158px; }
+  .share-meta strong { font-size: 12.5px; font-weight: 650; color: #1d6f42; white-space: nowrap; }
+  .share-meta span { font-size: 11px; line-height: 1.45; color: var(--muted); }
+  .share-meta button { height: 26px; padding: 0 10px; font-size: 11.5px; background: #f5f6f8; }
+  @media (max-width: 720px) {
+    .share-panel img { width: 96px; height: 96px; }
+    .share-meta { max-width: 128px; }
+    .share-meta strong { font-size: 12px; }
+  }
+  .hint {
+    position: absolute; left: 50%; top: 12px; transform: translateX(-50%);
+    padding: 6px 11px; border-radius: 8px;
+    background: rgba(255, 255, 255, .9); border: 1px solid var(--line);
+    color: #555c66; font-size: 11.5px; font-weight: 500; pointer-events: none;
+    opacity: 0; transition: opacity .16s ease;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, .09);
+    backdrop-filter: blur(10px);
+  }
+  .hint.on { opacity: 1; }
+  footer {
+    height: 40px; flex: 0 0 auto;
+    display: flex; align-items: center; gap: 10px;
+    padding: 0 10px 0 16px;
+    border-top: 1px solid var(--line);
+    color: var(--muted); font-size: 11.5px;
+    background: rgba(255, 255, 255, .95);
+    backdrop-filter: blur(16px);
+    position: relative; z-index: 30;
+  }
+  footer .status-text { color: #5f6670; font-weight: 500; white-space: nowrap; }
+  footer #meta { max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  footer .note { margin-left: auto; color: var(--subtle); font-size: 11px; white-space: nowrap; }
+  footer button { height: 26px; padding: 0 9px; font-size: 11.5px; }
+  .footer-actions { display: flex; align-items: center; gap: 3px; margin-left: 6px; }
+  .stale #frame { opacity: .56; }
+  #keyboard {
+    position: fixed; left: 0; top: 0; width: 1px; height: 1px;
+    opacity: 0; border: 0; padding: 0; margin: 0; resize: none;
+    pointer-events: none;
+  }
+  .vd-menu {
+    position: fixed; z-index: 60; min-width: 208px; max-width: 340px;
+    padding: 5px; border-radius: 12px;
+    background: rgba(255, 255, 255, .98);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow);
+    backdrop-filter: blur(18px);
+  }
+  .vd-menu[hidden] { display: none; }
+  .vd-menu-title {
+    padding: 6px 10px 7px; color: var(--muted); font-size: 11px;
+    border-bottom: 1px solid var(--line); margin-bottom: 4px;
+  }
+  .vd-menu-items { display: flex; flex-direction: column; }
+  .vd-menu-item {
+    display: flex; align-items: center; gap: 12px;
+    width: 100%; height: 30px; padding: 0 10px;
+    border: 0; border-radius: 7px; background: transparent; color: var(--text);
+    text-align: left; white-space: nowrap; cursor: pointer; font-weight: 500;
+  }
+  .vd-menu-item:hover:not(:disabled) { background: #f3f4f6; color: #191c21; }
+  .vd-menu-item.is-active:not(:disabled) {
+    background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); color: #b34213;
+  }
+  .vd-menu-item:disabled { color: #b8bdc5; cursor: default; }
+  .vd-menu-item .label { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .vd-menu-item .shortcut { color: var(--subtle); font-size: 11px; }
+  .vd-menu-sep { height: 1px; margin: 4px 6px; background: var(--line); }
+  .vd-submenu { min-width: 168px; max-width: 300px; z-index: 62; }
+  .vd-start {
+    position: fixed; z-index: 61; left: 18px; bottom: 54px;
+    width: min(520px, calc(100vw - 36px));
+    height: auto;
+    min-height: min(420px, calc(100vh - 116px));
+    max-height: min(586px, calc(100vh - 116px));
+    display: flex; flex-direction: column;
+    border-radius: 14px; overflow: hidden;
+    background: rgba(255, 255, 255, .98);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow);
+    backdrop-filter: blur(20px);
+  }
+  .vd-start[hidden] { display: none; }
+  .vd-start-head {
+    display: flex; align-items: center; gap: 10px;
+    padding: 14px 15px 9px; font-weight: 650;
+  }
+  .vd-start-head .count { margin-left: auto; color: var(--muted); font-size: 11px; font-weight: 400; }
+  .vd-start-search { padding: 0 13px 11px; }
+  .vd-start-search input {
+    width: 100%; height: 34px; padding: 0 11px; border-radius: 9px;
+    border: 1px solid var(--line-strong); background: #f7f8fa;
+    color: var(--text); font: inherit; outline: none;
+    transition: border-color .14s ease, background .14s ease;
+  }
+  .vd-start-search input:focus { border-color: var(--accent); background: #fff; }
+  .vd-start-grid {
+    flex: 1; min-height: 0; overflow: auto; padding: 4px 10px 13px;
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px;
+  }
+  .vd-start-grid::-webkit-scrollbar { width: 8px; }
+  .vd-start-grid::-webkit-scrollbar-thumb { background: #d4d8de; border-radius: 4px; }
+  .vd-start-grid::-webkit-scrollbar-track { background: transparent; }
+  .vd-app {
+    height: 88px; padding: 8px 4px 6px; border: 0; border-radius: 10px;
+    background: transparent; color: var(--text); cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; gap: 6px;
+  }
+  .vd-app:hover { background: #f3f4f6; }
+  .vd-app.is-active { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); }
+  .vd-app-icon {
+    width: 34px; height: 34px; border-radius: 9px;
+    display: grid; place-items: center;
+    color: #fff; font-size: 14px; font-weight: 600;
+    background: linear-gradient(145deg, hsl(var(--h) 52% 48%), hsl(calc(var(--h) + 18) 58% 38%));
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.16);
+  }
+  .vd-app-icon.has-icon { background: transparent; box-shadow: none; }
+  .vd-app-icon img { width: 34px; height: 34px; object-fit: contain; display: block; }
+  .vd-app-name {
+    width: 100%; color: #4f5560; font-size: 11px; line-height: 1.25;
+    text-align: center; overflow: hidden; display: -webkit-box;
+    -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  }
+  .vd-start-empty { padding: 28px 0 36px; text-align: center; color: var(--muted); font-size: 12px; }
+  .vd-windows {
+    position: fixed; z-index: 61; top: 62px; right: 18px;
+    width: min(340px, calc(100vw - 36px));
+    max-height: min(480px, calc(100vh - 124px));
+    display: flex; flex-direction: column;
+    border-radius: 14px; overflow: hidden;
+    background: rgba(255, 255, 255, .98);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow);
+    backdrop-filter: blur(20px);
+  }
+  .vd-windows[hidden] { display: none; }
+  .vd-windows-head {
+    display: flex; align-items: center; gap: 10px;
+    padding: 14px 15px 9px; font-weight: 650;
+  }
+  .vd-windows-head .count { margin-left: auto; color: var(--muted); font-size: 11px; font-weight: 400; }
+  .vd-windows-items { flex: 1; min-height: 0; overflow: auto; padding: 2px 8px 11px; }
+  .vd-windows-items::-webkit-scrollbar { width: 8px; }
+  .vd-windows-items::-webkit-scrollbar-thumb { background: #d4d8de; border-radius: 4px; }
+  .vd-window-row {
+    display: flex; align-items: center; gap: 9px; width: 100%;
+    min-height: 36px; padding: 6px 8px; border: 0; border-radius: 8px;
+    background: transparent; color: var(--text); text-align: left; cursor: pointer; font-weight: 500;
+  }
+  .vd-window-row:hover { background: #f3f4f6; }
+  .vd-window-row.is-active { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); }
+  .vd-window-row .name {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; font-size: 12px;
+  }
+  .vd-window-row .proc { color: var(--muted); font-size: 11px; }
+  .vd-window-row.is-active .proc { color: #c14d1d; }
+  .vd-windows-empty { padding: 22px 12px 26px; text-align: center; color: var(--muted); font-size: 12px; }
+  .vd-recent {
+    left: 18px; right: auto; top: 62px;
+    width: min(360px, calc(100vw - 36px));
+    max-height: min(420px, calc(100vh - 124px));
+  }
+  .vd-recent .vd-window-row .proc {
+    flex: 0 1 auto; max-width: 54%; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap;
+  }
+  .vd-perf {
+    height: 26px; flex: 0 0 auto; padding: 0 8px; gap: 7px;
+    display: inline-flex; align-items: center;
+    border-radius: 7px; border: 1px solid var(--line);
+    background: #f6f7f9; color: var(--muted); font-size: 11px;
+  }
+  .vd-perf:hover { background: #eceef2; }
+  .vd-perf b { color: #5a616b; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .vd-perf .sep { width: 1px; height: 10px; background: var(--line); }
+  .vd-perf.is-off b { color: #b3b8c0; }
+  .vd-perf-panel {
+    position: fixed; z-index: 61; top: 62px; right: 18px;
+    width: min(400px, calc(100vw - 36px));
+    display: flex; flex-direction: column;
+    border-radius: 14px; overflow: hidden;
+    background: rgba(255, 255, 255, .98);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow);
+    backdrop-filter: blur(20px);
+  }
+  .vd-perf-panel[hidden] { display: none; }
+  .vd-perf-head {
+    display: flex; align-items: center; gap: 10px;
+    padding: 14px 15px 5px; font-weight: 650;
+  }
+  .vd-perf-head .span { margin-left: auto; color: var(--muted); font-size: 11px; font-weight: 400; }
+  .vd-perf-body { padding: 4px 13px 13px; display: grid; gap: 10px; }
+  .vd-perf-metric { color: var(--c); }
+  .vd-perf-metric-head {
+    display: flex; align-items: baseline; gap: 8px;
+    color: var(--muted); font-size: 11px;
+  }
+  .vd-perf-metric-head strong { color: var(--c); font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .vd-perf-metric-head em { margin-left: auto; font-style: normal; color: #a4aab3; font-size: 10px; }
+  .vd-perf-chart { display: block; width: 100%; height: 44px; margin-top: 3px; }
+  .vd-perf-chart .grid { stroke: rgba(17, 24, 39, .08); stroke-dasharray: 2 4; }
+  .vd-perf-chart .area { fill: currentColor; fill-opacity: .12; stroke: none; }
+  .vd-perf-chart .line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+  .vd-perf-foot { padding: 0 15px 13px; color: var(--muted); font-size: 10.5px; }
+  @media (max-width: 1080px) {
+    .sub { display: none; }
+    .provider { display: none; }
+  }
+  @media (max-width: 860px) {
+    footer .note { display: none; }
+    header button { padding: 0 8px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <span id="dot" class="dot"></span>
+    <span class="title">EAB 虚拟桌面</span>
+    <span id="subState" class="sub">Agent 自动操作 · 可点击</span>
+    <span id="provider" class="provider" title="当前执行环境"></span>
+    <span class="grow"></span>
+    <button id="windows" type="button" title="切换虚拟桌面里的窗口">窗口</button>
+    <button id="recent" type="button" title="最近打开过的文档">最近</button>
+    <button id="apps" type="button" title="启动虚拟桌面里的应用">应用</button>
+    <button id="openFile" type="button" title="在虚拟桌面里打开文件">文件</button>
+    <button id="share" type="button" title="同账号可操作共享">共享</button>
+    <button id="stop" class="primary" type="button" title="结束虚拟桌面并关闭预览">停止</button>
+    <span class="header-divider"></span>
+    <div class="window-controls">
+      <button id="minimize" class="win-btn" type="button" title="最小化" aria-label="最小化">–</button>
+      <button id="maximize" class="win-btn" type="button" title="最大化" aria-label="最大化">□</button>
+      <button id="closeWin" class="win-btn close" type="button" title="关闭预览" aria-label="关闭预览">×</button>
+    </div>
+  </header>
+  <main id="stage">
+    <img id="frame" alt="虚拟桌面画面" tabindex="0" />
+    <div id="empty" class="empty">
+      <strong>Agent 正在准备虚拟桌面</strong>
+      <span>它会在独立桌面里打开资源管理器和应用，这里显示整块桌面。</span>
+    </div>
+    <span id="hint" class="hint">点击桌面上的窗口或图标即可操作</span>
+    <span id="badge" class="badge" hidden></span>
+    <div id="sharePanel" class="share-panel" hidden>
+      <img id="shareQr" alt="手机扫码查看共享画面" width="116" height="116" />
+      <div class="share-meta">
+        <strong>手机扫码继续看</strong>
+        <span>同账号可在手机/网页操作</span>
+        <button id="shareCopy" type="button">复制链接</button>
+      </div>
+    </div>
+    <div id="menu" class="vd-menu" hidden>
+      <div id="menuTitle" class="vd-menu-title"></div>
+      <div id="menuItems" class="vd-menu-items"></div>
+    </div>
+    <div id="submenu" class="vd-menu vd-submenu" hidden></div>
+    <div id="start" class="vd-start" hidden>
+      <div class="vd-start-head"><span>所有应用</span><span id="startCount" class="count"></span></div>
+      <div class="vd-start-search"><input id="startSearch" type="text" placeholder="搜索应用" autocomplete="off" /></div>
+      <div id="startGrid" class="vd-start-grid"></div>
+      <div id="startEmpty" class="vd-start-empty" hidden>没有匹配的应用</div>
+    </div>
+    <div id="windowsPanel" class="vd-windows" hidden>
+      <div class="vd-windows-head"><span>已开窗口</span><span id="windowsCount" class="count"></span></div>
+      <div id="windowsItems" class="vd-windows-items"></div>
+      <div id="windowsEmpty" class="vd-windows-empty" hidden>虚拟桌面里还没有窗口</div>
+    </div>
+    <div id="recentPanel" class="vd-windows vd-recent" hidden>
+      <div class="vd-windows-head"><span>最近文档</span><span id="recentCount" class="count"></span></div>
+      <div id="recentItems" class="vd-windows-items"></div>
+      <div id="recentEmpty" class="vd-windows-empty" hidden>还没有在虚拟桌面打开过文件</div>
+    </div>
+    <div id="perfPanel" class="vd-perf-panel" hidden>
+      <div class="vd-perf-head"><span>资源曲线</span><span class="span">最近 10 分钟</span></div>
+      <div class="vd-perf-body">
+        <div class="vd-perf-metric" style="--c:#f07a3c">
+          <div class="vd-perf-metric-head"><span>CPU</span><strong id="cpuNow">—</strong><em>自动缩放</em></div>
+          <svg class="vd-perf-chart" viewBox="0 0 600 44" preserveAspectRatio="none" aria-hidden="true">
+            <path class="grid" d="M0 14.6H600M0 29.3H600" />
+            <path id="cpuArea" class="area" d="" />
+            <path id="cpuLine" class="line" d="" />
+          </svg>
+        </div>
+        <div class="vd-perf-metric" style="--c:#59b7e8">
+          <div class="vd-perf-metric-head"><span>内存</span><strong id="memNow">—</strong><em>工作集 · 自动缩放</em></div>
+          <svg class="vd-perf-chart" viewBox="0 0 600 44" preserveAspectRatio="none" aria-hidden="true">
+            <path class="grid" d="M0 14.6H600M0 29.3H600" />
+            <path id="memArea" class="area" d="" />
+            <path id="memLine" class="line" d="" />
+          </svg>
+        </div>
+        <div class="vd-perf-metric" style="--c:#56c98f">
+          <div class="vd-perf-metric-head"><span>预览帧率</span><strong id="fpsNow">—</strong><em>实际出帧</em></div>
+          <svg class="vd-perf-chart" viewBox="0 0 600 44" preserveAspectRatio="none" aria-hidden="true">
+            <path class="grid" d="M0 14.6H600M0 29.3H600" />
+            <path id="fpsArea" class="area" d="" />
+            <path id="fpsLine" class="line" d="" />
+          </svg>
+        </div>
+      </div>
+      <div id="perfFoot" class="vd-perf-foot">正在采样…</div>
+    </div>
+    <textarea id="keyboard" aria-hidden="true" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+  </main>
+  <footer>
+    <span id="status" class="status-text">正在连接虚拟桌面…</span>
+    <span id="meta"></span>
+    <span class="note">可直接点击 · 键盘输入发送到虚拟桌面</span>
+    <div class="footer-actions">
+      <button id="computer" type="button" title="在虚拟桌面里打开此电脑">此电脑</button>
+      <button id="pause" type="button" title="暂停或继续画面刷新">暂停</button>
+      <button id="refresh" type="button" title="立即刷新一帧">刷新</button>
+      <button id="perfBtn" class="vd-perf" type="button" title="查看最近 10 分钟资源曲线">
+        <span>性能</span><span class="sep"></span><b id="perfCpu">—</b><b id="perfMem">—</b><b id="perfFps">—</b>
+      </button>
+    </div>
+  </footer>
+</div>
+<script>
+  const desktopName = new URLSearchParams(location.search).get('desktop') || ''
+  const provider = new URLSearchParams(location.search).get('provider') || 'local-hidden'
+  const providerLabels = {
+    'local-hidden': '本机隐藏桌面 · 非隔离',
+    'windows-sandbox': 'Windows Sandbox',
+    'hyper-v-vm': 'Hyper-V 隔离桌面',
+    'rdp-gateway': '远程桌面',
+  }
+  const api = window.eabVirtualDesktop
+  const dot = document.getElementById('dot')
+  const frame = document.getElementById('frame')
+  const empty = document.getElementById('empty')
+  const badge = document.getElementById('badge')
+  const providerEl = document.getElementById('provider')
+  const subState = document.getElementById('subState')
+  providerEl.textContent = providerLabels[provider] || '未知执行环境'
+  providerEl.title = `执行环境：${provider}\n${provider === 'local-hidden' ? '与当前用户共享文件/网络，不是安全沙箱' : '尚未启用'}`
+  const status = document.getElementById('status')
+  const meta = document.getElementById('meta')
+  const stage = document.getElementById('stage')
+  const keyboard = document.getElementById('keyboard')
+  const hint = document.getElementById('hint')
+  const menuEl = document.getElementById('menu')
+  const menuTitle = document.getElementById('menuTitle')
+  const menuItems = document.getElementById('menuItems')
+  const submenuEl = document.getElementById('submenu')
+  let menuWindowId = 0
+  let menuActive = -1
+  let menuData = []
+  let submenuItems = []
+  let submenuWindowId = 0
+  let submenuActive = -1
+  const startEl = document.getElementById('start')
+  const startGrid = document.getElementById('startGrid')
+  const startCount = document.getElementById('startCount')
+  const startSearch = document.getElementById('startSearch')
+  const startEmpty = document.getElementById('startEmpty')
+  const windowsEl = document.getElementById('windowsPanel')
+  const windowsItems = document.getElementById('windowsItems')
+  const windowsCount = document.getElementById('windowsCount')
+  const windowsEmpty = document.getElementById('windowsEmpty')
+  const recentEl = document.getElementById('recentPanel')
+  const recentItems = document.getElementById('recentItems')
+  const recentCount = document.getElementById('recentCount')
+  const recentEmpty = document.getElementById('recentEmpty')
+  const RECENT_KEY = `eab.virtual-desktop.recent:${desktopName || 'default'}`
+  let recentDocs = loadRecentDocs()
+  const perfPanel = document.getElementById('perfPanel')
+  const perfBtn = document.getElementById('perfBtn')
+  const perfCpu = document.getElementById('perfCpu')
+  const perfMem = document.getElementById('perfMem')
+  const perfFps = document.getElementById('perfFps')
+  const cpuNow = document.getElementById('cpuNow')
+  const memNow = document.getElementById('memNow')
+  const fpsNow = document.getElementById('fpsNow')
+  const perfFoot = document.getElementById('perfFoot')
+  const perfCharts = {
+    cpu: { area: document.getElementById('cpuArea'), line: document.getElementById('cpuLine') },
+    mem: { area: document.getElementById('memArea'), line: document.getElementById('memLine') },
+    fps: { area: document.getElementById('fpsArea'), line: document.getElementById('fpsLine') },
+  }
+  let windowList = []
+  let activeWindowId = 0
+  const PERF_LIMIT = 600
+  const perfSeries = { cpu: [], mem: [], fps: [] }
+  let perfStatsTimer = 0
+  let perfStatsBusy = false
+  let perfOnline = false
+  let framesSinceStats = 0
+  let lastFpsAt = performance.now()
+  let perfSampleCount = 0
+  let perfLast = null
+  let timer = 0
+  let busy = false
+  let stopped = false
+  let paused = false
+  let drag = null
+  let composing = false
+  let skipInput = false
+  let hintTimer = 0
+  let startApps = null
+  let startAppsLoading = null
+  let startList = []
+  let startIndex = -1
+  const iconCache = new Map()
+  const iconLoading = new Set()
+
+  function setState(text, live) {
+    status.textContent = text
+    dot.classList.toggle('live', Boolean(live))
+  }
+
+  function showEmpty(title, detail) {
+    empty.querySelector('strong').textContent = title
+    empty.querySelector('span').textContent = detail
+    empty.hidden = false
+    frame.style.display = 'none'
+    badge.hidden = true
+    stage.classList.remove('stale')
+  }
+
+  function flashHint(text) {
+    if (text) hint.textContent = text
+    hint.classList.add('on')
+    clearTimeout(hintTimer)
+    hintTimer = setTimeout(() => hint.classList.remove('on'), 1300)
+  }
+
+  const shareBtn = document.getElementById('share')
+  const sharePanel = document.getElementById('sharePanel')
+  const shareQr = document.getElementById('shareQr')
+  const shareCopy = document.getElementById('shareCopy')
+  let sharing = false
+  let lastShareViewUrl = ''
+  function setShareUi(active, info = {}) {
+    sharing = Boolean(active)
+    lastShareViewUrl = sharing ? String(info.viewUrl || '') : ''
+    const remoteOperating = sharing && Boolean(info.controlActive)
+    subState.textContent = remoteOperating ? '手机/网页正在操作' : 'Agent 自动操作 · 可点击'
+    subState.classList.toggle('remote', remoteOperating)
+    shareBtn.textContent = sharing ? '停止共享' : '共享'
+    shareBtn.classList.toggle('share-on', sharing)
+    shareBtn.title = sharing
+      ? `共享已开启（同账号可操作）${info.viewUrl ? `：${info.viewUrl}` : ''}`
+      : '同账号可操作共享'
+    const qr = sharing ? String(info.qrDataUrl || '') : ''
+    sharePanel.hidden = !(qr && lastShareViewUrl)
+    shareCopy.disabled = !lastShareViewUrl
+    if (qr) shareQr.src = qr
+    if (sharing && info.viewUrl) {
+      providerEl.title = `执行环境：${provider}\n共享（同账号可操作）：${info.viewUrl}`
+    } else {
+      providerEl.title = `执行环境：${provider}\n${provider === 'local-hidden' ? '与当前用户共享文件/网络，不是安全沙箱' : '尚未启用'}`
+    }
+  }
+
+  shareCopy.addEventListener('click', async () => {
+    if (!lastShareViewUrl) return
+    try {
+      const copied = typeof api.shareCopy === 'function'
+        ? await api.shareCopy({})
+        : { ok: true, copiedByWeb: true }
+      if (copied && copied.ok === false) throw new Error(String(copied.error || '复制失败'))
+      if (copied?.copiedByWeb) await navigator.clipboard.writeText(lastShareViewUrl)
+      flashHint('共享链接已复制')
+    } catch {
+      flashHint('复制失败，可从共享按钮提示查看链接')
+    }
+  })
+
+  async function toggleShare() {
+    if (stopped || shareBtn.disabled) return
+    shareBtn.disabled = true
+    try {
+      if (sharing) {
+        const result = await api.shareStop({ desktopName })
+        if (!result || result.ok === false) throw new Error(String(result?.error || '停止共享失败'))
+        setShareUi(false)
+        flashHint('已停止共享')
+      } else {
+        const result = await api.shareStart({ desktopName })
+        if (!result || result.ok === false) throw new Error(String(result?.error || '共享失败'))
+        setShareUi(true, result)
+        flashHint('已开启共享，链接已复制；同账号网页/手机可查看并操作')
+      }
+    } catch (error) {
+      setState(String(error && error.message || error), false)
+    } finally {
+      shareBtn.disabled = false
+    }
+  }
+
+  function hideMenu() {
+    menuEl.hidden = true
+    submenuEl.hidden = true
+    menuItems.replaceChildren()
+    submenuEl.replaceChildren()
+    menuWindowId = 0
+    menuActive = -1
+    menuData = []
+    submenuItems = []
+    submenuWindowId = 0
+    submenuActive = -1
+  }
+
+  function appHue(name) {
+    let hash = 0
+    for (const ch of String(name)) hash = (hash * 31 + ch.charCodeAt(0)) % 360
+    return (hash % 250) + 12
+  }
+
+  function closeStart() {
+    startEl.hidden = true
+    startSearch.value = ''
+    startEmpty.hidden = true
+    startIndex = -1
+    startList = []
+    if (document.activeElement && startEl.contains(document.activeElement)) keyboard.focus({ preventScroll: true })
+  }
+
+  function loadRecentDocs() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]')
+      return Array.isArray(raw)
+        ? raw.filter((item) => item && item.path && item.name).slice(0, 8)
+        : []
+    } catch {
+      return []
+    }
+  }
+
+  function saveRecentDocs() {
+    try { localStorage.setItem(RECENT_KEY, JSON.stringify(recentDocs.slice(0, 8))) } catch { /* 存储不可用时只保留本次会话 */ }
+  }
+
+  function rememberRecentDoc(doc) {
+    if (!doc || !doc.path) return
+    const item = {
+      name: String(doc.name || doc.path.split(/[\\/]/).pop() || doc.path),
+      path: String(doc.path),
+      at: Number(doc.at) || Date.now(),
+    }
+    recentDocs = [item, ...recentDocs.filter((old) => old.path !== item.path)].slice(0, 8)
+    saveRecentDocs()
+    renderRecentDocs()
+  }
+
+  function recentDir(fullPath) {
+    const parts = String(fullPath || '').split(/[\\/]/).filter(Boolean)
+    parts.pop()
+    return parts.slice(-2).join('\\') || '本机文件'
+  }
+
+  function renderRecentDocs() {
+    recentCount.textContent = `${recentDocs.length} 个`
+    recentItems.replaceChildren()
+    recentEmpty.hidden = recentDocs.length > 0
+    for (const doc of recentDocs) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'vd-window-row'
+      button.title = doc.path
+      const name = document.createElement('span')
+      name.className = 'name'
+      name.textContent = doc.name
+      const dir = document.createElement('span')
+      dir.className = 'proc'
+      dir.textContent = recentDir(doc.path)
+      button.append(name, dir)
+      button.addEventListener('click', () => { void openRecentDoc(doc) })
+      recentItems.append(button)
+    }
+  }
+
+  function closeRecent() {
+    recentEl.hidden = true
+  }
+
+  function openRecent() {
+    if (stopped) return
+    hideMenu()
+    closeStart()
+    closeWindows()
+    closePerf()
+    recentEl.hidden = false
+    renderRecentDocs()
+  }
+
+  async function openRecentDoc(doc) {
+    if (stopped || !doc || !doc.path) return
+    try {
+      const result = await api.openRecent({ desktopName, path: doc.path })
+      if (result && result.ok === false) {
+        setState(String(result.error || '打开最近文档失败'), false)
+        if (result.missing) {
+          recentDocs = recentDocs.filter((item) => item.path !== doc.path)
+          saveRecentDocs()
+          renderRecentDocs()
+        }
+        return
+      }
+      if (result && result.opened) {
+        rememberRecentDoc({ ...doc, at: Date.now() })
+        closeRecent()
+        setState(`已打开：${result.name || doc.name}`, true)
+        clearTimeout(timer)
+        tick()
+      }
+    } catch (error) {
+      setState(String(error && error.message || error), false)
+    }
+  }
+
+  function previewWindows() {
+    const shellClasses = new Set(['Shell_TrayWnd', 'Shell_SecondaryTrayWnd', '#32768', 'NotifyIconOverflowWindow', 'Windows.UI.Core.CoreWindow', 'XamlExplorerHostIslandWindow'])
+    return windowList
+      .filter((item) => item && item.windowId && Number(item.width) >= 2 && Number(item.height) >= 2)
+      .filter((item) => String(item.title || '') !== 'Program Manager' && !shellClasses.has(String(item.className || '')))
+      .map((item) => ({
+        windowId: Number(item.windowId),
+        title: String(item.title || item.process || '未命名窗口'),
+        process: String(item.process || ''),
+        active: activeWindowId ? Number(item.windowId) === Number(activeWindowId) : Boolean(item.active),
+      }))
+      .sort((a, b) => (Number(b.active) - Number(a.active)) || a.title.localeCompare(b.title, 'zh-CN'))
+  }
+
+  function renderWindows() {
+    const rows = previewWindows()
+    windowsCount.textContent = `${rows.length} 个`
+    windowsItems.replaceChildren()
+    windowsEmpty.hidden = rows.length > 0
+    for (const row of rows) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = `vd-window-row${row.active ? ' is-active' : ''}`
+      button.title = row.process ? `${row.title} · ${row.process}` : row.title
+      const name = document.createElement('span')
+      name.className = 'name'
+      name.textContent = row.title
+      const proc = document.createElement('span')
+      proc.className = 'proc'
+      proc.textContent = row.active ? '当前' : row.process
+      button.append(name, proc)
+      button.addEventListener('click', () => { void focusPreviewWindow(row.windowId) })
+      windowsItems.append(button)
+    }
+  }
+
+  function closeWindows() {
+    windowsEl.hidden = true
+  }
+
+  function openWindows() {
+    if (stopped) return
+    hideMenu()
+    closeStart()
+    closePerf()
+    closeRecent()
+    windowsEl.hidden = false
+    renderWindows()
+  }
+
+  async function focusPreviewWindow(windowId) {
+    if (!windowId || stopped) return
+    try {
+      const result = await api.focusWindow({ desktopName, windowId })
+      if (result && result.ok === false) {
+        setState(String(result.error || '切换窗口失败'), false)
+        return
+      }
+      closeWindows()
+      setState(`已切换到：${String(result && result.title || '窗口')}`, true)
+      clearTimeout(timer)
+      tick()
+    } catch (error) {
+      setState(String(error && error.message || error), false)
+    }
+  }
+
+  async function loadStartApps() {
+    if (startApps) return startApps
+    if (startAppsLoading) return startAppsLoading
+    startAppsLoading = (async () => {
+      try {
+        const result = await api.startApps({ desktopName })
+        const list = Array.isArray(result && result.apps) ? result.apps : []
+        startApps = list
+          .filter((item) => item && item.name && item.appId)
+          .map((item) => ({ name: String(item.name), appId: String(item.appId) }))
+          .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+        return startApps
+      } catch (error) {
+        setState(String(error && error.message || error), false)
+        return []
+      } finally {
+        startAppsLoading = null
+      }
+    })()
+    return startAppsLoading
+  }
+
+  function applyIcon(appId, base64) {
+    if (!base64) return
+    for (const button of startGrid.querySelectorAll('.vd-app')) {
+      if (button.dataset.appId !== appId) continue
+      const icon = button.querySelector('.vd-app-icon')
+      if (!icon || icon.querySelector('img')) continue
+      const image = document.createElement('img')
+      image.alt = ''
+      image.src = `data:image/png;base64,${base64}`
+      icon.replaceChildren(image)
+      icon.classList.add('has-icon')
+    }
+  }
+
+  async function requestIcons(apps) {
+    if (!api || typeof api.appIcons !== 'function') return
+    const todo = []
+    for (const item of apps || []) {
+      const appId = String(item.appId || '')
+      if (!appId || iconCache.has(appId) || iconLoading.has(appId)) continue
+      iconLoading.add(appId)
+      todo.push(appId)
+    }
+    if (!todo.length) return
+    try {
+      // 20 个一批：第一屏先出图标，其余在后台补，避免一次算 99 个把宿主卡住。
+      for (let index = 0; index < todo.length; index += 20) {
+        const chunk = todo.slice(index, index + 20)
+        const result = await api.appIcons({ desktopName, appIds: chunk })
+        const icons = result && result.icons && typeof result.icons === 'object' ? result.icons : {}
+        for (const [appId, base64] of Object.entries(icons)) {
+          iconCache.set(appId, String(base64 || ''))
+          applyIcon(appId, String(base64 || ''))
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+    } catch {
+      // 图标是增强项，取不到就保留字母色块，不影响启动。
+    } finally {
+      for (const appId of todo) iconLoading.delete(appId)
+    }
+  }
+
+  function updateStartActive() {
+    const buttons = [...startGrid.querySelectorAll('.vd-app')]
+    if (startIndex >= buttons.length) startIndex = buttons.length - 1
+    buttons.forEach((button, index) => {
+      button.classList.toggle('is-active', index === startIndex)
+    })
+    const active = buttons[startIndex]
+    if (active) active.scrollIntoView({ block: 'nearest' })
+  }
+
+  function moveStartSelection(delta) {
+    if (!startList.length) return
+    if (startIndex < 0) startIndex = delta > 0 ? 0 : startList.length - 1
+    else startIndex = Math.min(startList.length - 1, Math.max(0, startIndex + delta))
+    updateStartActive()
+  }
+
+  function renderStart() {
+    const query = startSearch.value.trim().toLowerCase()
+    const list = (startApps || []).filter((item) => !query || item.name.toLowerCase().includes(query))
+    startList = list
+    startGrid.replaceChildren()
+    for (const item of list) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'vd-app'
+      button.title = item.name
+      button.dataset.appId = item.appId
+      button.tabIndex = -1
+      const icon = document.createElement('span')
+      icon.className = 'vd-app-icon'
+      icon.style.setProperty('--h', String(appHue(item.name)))
+      const cached = iconCache.get(item.appId)
+      if (cached) {
+        const image = document.createElement('img')
+        image.alt = ''
+        image.src = `data:image/png;base64,${cached}`
+        icon.append(image)
+        icon.classList.add('has-icon')
+      } else {
+        icon.textContent = item.name.slice(0, 1).toUpperCase()
+      }
+      const label = document.createElement('span')
+      label.className = 'vd-app-name'
+      label.textContent = item.name
+      button.append(icon, label)
+      button.addEventListener('click', () => {
+        startIndex = [...startGrid.children].indexOf(button)
+        void launchStartApp(item)
+      })
+      startGrid.append(button)
+    }
+    startCount.textContent = query ? `${list.length} / ${(startApps || []).length}` : `${list.length} 个应用`
+    startEmpty.hidden = list.length > 0
+    if (list.length === 0 && !startAppsLoading) {
+      startEmpty.textContent = startApps && startApps.length ? '没有匹配的应用' : '没有读到可启动的应用'
+    }
+    updateStartActive()
+    void requestIcons(list)
+  }
+
+  async function launchStartApp(item) {
+    if (stopped) return
+    setState(`正在启动 ${item.name}…`, false)
+    closeStart()
+    try {
+      const result = await api.openApp({ desktopName, appId: item.appId, name: item.name })
+      if (result && result.ok === false) {
+        setState(result.error || `启动 ${item.name} 失败`, false)
+        return
+      }
+      const opened = String(result && result.openedTitle || '')
+      setState(opened ? `已启动：${opened}` : `已请求启动：${item.name}`, true)
+      clearTimeout(timer)
+      tick()
+    } catch (error) {
+      setState(String(error && error.message || error), false)
+    }
+  }
+
+  function closePerf() {
+    perfPanel.hidden = true
+  }
+
+  function chartGeometry(values, max) {
+    const width = 600
+    const height = 44
+    if (!values.length || !(max > 0)) return { line: '', area: '' }
+    const points = values.map((value, index) => {
+      const x = values.length > 1 ? (index / (values.length - 1)) * width : 0
+      const ratio = Math.max(0, Math.min(1, (Number(value) || 0) / max))
+      return [x, height - ratio * height]
+    })
+    if (points.length === 1) {
+      const y = points[0][1].toFixed(1)
+      return {
+        line: `M0 ${y} L${width} ${y}`,
+        area: `M0 ${height} L0 ${y} L${width} ${y} L${width} ${height} Z`,
+      }
+    }
+    const line = points.map(([x, y], index) => `${index ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`).join(' ')
+    return {
+      line,
+      area: `M0 ${height} ${line.replace(/^M/, 'L')} L${width} ${height} Z`,
+    }
+  }
+
+  function memoryScale(bytes) {
+    const mb = Math.max(0, bytes) / (1024 * 1024)
+    const step = mb <= 512 ? 512 : Math.ceil(mb / 512) * 512
+    return step * 1024 * 1024
+  }
+
+  function renderPerf() {
+    const cpu = perfSeries.cpu.length ? perfSeries.cpu[perfSeries.cpu.length - 1] : null
+    const memory = perfSeries.mem.length ? perfSeries.mem[perfSeries.mem.length - 1] : null
+    const fps = perfSeries.fps.length ? perfSeries.fps[perfSeries.fps.length - 1] : null
+    perfBtn.classList.toggle('is-off', !perfOnline)
+    perfCpu.textContent = cpu === null ? '—' : `${Number(cpu).toFixed(1)}%`
+    perfMem.textContent = memory === null ? '—' : `${Math.round(memory / (1024 * 1024))} MB`
+    perfFps.textContent = fps === null ? '—' : `${Number(fps).toFixed(1)} fps`
+    if (perfPanel.hidden) return
+    cpuNow.textContent = cpu === null ? '—' : `${Number(cpu).toFixed(1)}%`
+    memNow.textContent = memory === null ? '—' : `${Math.round(memory / (1024 * 1024))} MB`
+    fpsNow.textContent = fps === null ? '—' : `${Number(fps).toFixed(1)} fps`
+    const cpuMax = Math.min(100, Math.max(20, Math.ceil((perfSeries.cpu.length ? Math.max(...perfSeries.cpu) : 0) / 20) * 20))
+    const memMax = memoryScale(perfSeries.mem.length ? Math.max(...perfSeries.mem) : 0)
+    const fpsMax = Math.max(5, Math.ceil((perfSeries.fps.length ? Math.max(...perfSeries.fps) : 0) / 5) * 5)
+    const charts = [
+      ['cpu', cpuMax],
+      ['mem', memMax],
+      ['fps', fpsMax],
+    ]
+    for (const [key, max] of charts) {
+      const geometry = chartGeometry(perfSeries[key], max)
+      perfCharts[key].line.setAttribute('d', geometry.line)
+      perfCharts[key].area.setAttribute('d', geometry.area)
+    }
+    if (!perfSampleCount) {
+      perfFoot.textContent = '正在采样…'
+      return
+    }
+    const seconds = Math.min(PERF_LIMIT, perfSampleCount)
+    const windowLabel = seconds >= 60 ? `${Math.round(seconds / 60)} 分钟` : `${seconds} 秒`
+    const processNote = perfLast && Number(perfLast.processCount) ? `${Number(perfLast.processCount)} 个进程 · ` : ''
+    perfFoot.textContent = `${perfSampleCount} 个采样点 · ${processNote}已采样 ${windowLabel} · 每秒刷新`
+  }
+
+  function openPerf() {
+    if (stopped) return
+    hideMenu()
+    closeStart()
+    closeWindows()
+    closeRecent()
+    perfPanel.hidden = false
+    renderPerf()
+  }
+
+  async function pollPerf() {
+    if (stopped) return
+    if (perfStatsBusy) return
+    perfStatsBusy = true
+    try {
+      const result = await api.stats({ desktopName })
+      if (stopped) return
+      if (result && result.ok) {
+        const now = performance.now()
+        const seconds = Math.max(0.5, (now - lastFpsAt) / 1000)
+        const fps = Math.min(120, framesSinceStats / seconds)
+        framesSinceStats = 0
+        lastFpsAt = now
+        perfSampleCount++
+        perfLast = result
+        perfOnline = true
+        const push = (array, value) => {
+          array.push(value)
+          if (array.length > PERF_LIMIT) array.shift()
+        }
+        push(perfSeries.cpu, Number(result.cpuPercent) || 0)
+        push(perfSeries.mem, Number(result.memoryBytes) || 0)
+        push(perfSeries.fps, fps)
+        renderPerf()
+      } else {
+        perfOnline = false
+        renderPerf()
+      }
+    } catch {
+      if (!stopped) {
+        perfOnline = false
+        renderPerf()
+      }
+    } finally {
+      perfStatsBusy = false
+      if (!stopped) perfStatsTimer = setTimeout(pollPerf, 1000)
+    }
+  }
+
+  async function openStart() {
+    if (stopped) return
+    hideMenu()
+    closeWindows()
+    closePerf()
+    closeRecent()
+    startEl.hidden = false
+    startGrid.replaceChildren()
+    startCount.textContent = '正在读取…'
+    startEmpty.hidden = true
+    startSearch.value = ''
+    startIndex = -1
+    startList = []
+    startSearch.focus({ preventScroll: true })
+    await loadStartApps()
+    if (!startEl.hidden) renderStart()
+  }
+
+  startSearch.addEventListener('input', () => {
+    startIndex = -1
+    renderStart()
+  })
+
+  // 键盘导航留在预览页，不转发给虚拟桌面：方向键 1/5 格移动，Tab 逐项，回车启动。
+  startSearch.addEventListener('keydown', (event) => {
+    if (event.isComposing) return
+    const key = event.key
+    if (key === 'Enter') {
+      event.preventDefault()
+      if (!startEl.hidden && startList.length) {
+        const item = startIndex >= 0 ? startList[startIndex] : (startSearch.value.trim() ? startList[0] : null)
+        if (item) void launchStartApp(item)
+      }
+      return
+    }
+    if (key === 'ArrowRight' || key === 'ArrowDown' || key === 'ArrowLeft' || key === 'ArrowUp') {
+      event.preventDefault()
+      const step = key === 'ArrowRight' ? 1 : key === 'ArrowLeft' ? -1 : key === 'ArrowDown' ? 5 : -5
+      moveStartSelection(step)
+      return
+    }
+    if (key === 'Tab') {
+      event.preventDefault()
+      moveStartSelection(event.shiftKey ? -1 : 1)
+      return
+    }
+    if (key === 'Home' || key === 'End') {
+      event.preventDefault()
+      if (!startList.length) return
+      startIndex = key === 'Home' ? 0 : startList.length - 1
+      updateStartActive()
+    }
+  })
+
+  async function runMenuCommand(windowId, item) {
+    hideMenu()
+    if (!item || !item.id) return
+    try {
+      const result = await api.menuCommand({ desktopName, windowId, commandId: item.id })
+      if (result && result.ok) flashHint(`菜单：${item.label}`)
+      else setState(String(result && result.error || '菜单命令没有执行'), false)
+    } catch (error) {
+      setState(String(error && error.message || error), false)
+    }
+  }
+
+  function paintActive(panel, index) {
+    for (const button of panel.querySelectorAll('.vd-menu-item')) {
+      button.classList.toggle('is-active', Number(button.dataset.index) === index)
+    }
+  }
+
+  function stepPanel(panel, items, current, delta) {
+    const usable = []
+    items.forEach((item, index) => {
+      if (!item.separator && item.enabled !== false && (item.id || (item.children && item.children.length))) usable.push(index)
+    })
+    if (!usable.length) return current
+    if (current < 0) return delta > 0 ? usable[0] : usable[usable.length - 1]
+    const at = usable.indexOf(current)
+    if (at < 0) return delta > 0 ? usable[0] : usable[usable.length - 1]
+    return usable[Math.max(0, Math.min(usable.length - 1, at + delta))]
+  }
+
+  function openSubmenu(anchor, item, windowId) {
+    if (!anchor || !item || !Array.isArray(item.children) || !item.children.length) {
+      submenuEl.hidden = true
+      submenuEl.replaceChildren()
+      submenuItems = []
+      submenuActive = -1
+      return
+    }
+    submenuItems = item.children
+    submenuWindowId = windowId
+    submenuActive = -1
+    fillMenuPanel(submenuEl, item.children, windowId)
+    if (!submenuEl.childElementCount) return
+    submenuEl.hidden = false
+    submenuEl.style.left = '0px'
+    submenuEl.style.top = '0px'
+    const rect = anchor.getBoundingClientRect()
+    const width = submenuEl.offsetWidth
+    const height = submenuEl.offsetHeight
+    let left = rect.right + 2
+    if (left + width > window.innerWidth - 8) left = Math.max(8, rect.left - width - 2)
+    const top = Math.max(8, Math.min(rect.top, window.innerHeight - height - 8))
+    submenuEl.style.left = `${left}px`
+    submenuEl.style.top = `${top}px`
+  }
+
+  function fillMenuPanel(container, items, windowId) {
+    container.replaceChildren()
+    items.forEach((item, index) => {
+      if (item.separator) {
+        const line = document.createElement('div')
+        line.className = 'vd-menu-sep'
+        container.append(line)
+        return
+      }
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'vd-menu-item'
+      button.dataset.index = String(index)
+      button.disabled = item.enabled === false || (!item.id && !(item.children && item.children.length))
+      const label = document.createElement('span')
+      label.className = 'label'
+      label.textContent = String(item.label || '')
+      const shortcut = document.createElement('span')
+      shortcut.className = 'shortcut'
+      shortcut.textContent = String(item.shortcut || (item.children && item.children.length ? '›' : ''))
+      button.append(label, shortcut)
+      if (item.children && item.children.length) {
+        button.addEventListener('mouseenter', () => openSubmenu(button, item, windowId))
+        button.addEventListener('click', (event) => {
+          event.stopPropagation()
+          openSubmenu(button, item, windowId)
+        })
+      } else if (!button.disabled) {
+        button.addEventListener('mouseenter', () => { submenuEl.hidden = true })
+        button.addEventListener('click', () => { void runMenuCommand(windowId, item) })
+      }
+      container.append(button)
+    })
+  }
+
+  // 隐藏桌面弹不出系统菜单，这里按宿主返回的真实菜单结构画一个本地浮层；
+  // 选中后只回传命令号，真正执行仍在应用自己线程里走 WM_COMMAND。
+  function showMenu(menu, windowId, x, y) {
+    if (!menu || !Array.isArray(menu.items)) return
+    closeWindows()
+    closePerf()
+    closeRecent()
+    menuTitle.textContent = String(menu.label || '菜单')
+    menuWindowId = windowId
+    menuData = menu.items
+    menuActive = -1
+    submenuItems = []
+    submenuActive = -1
+    submenuEl.hidden = true
+    submenuEl.replaceChildren()
+    fillMenuPanel(menuItems, menu.items, windowId)
+    if (!menuItems.childElementCount) {
+      hideMenu()
+      return
+    }
+    menuEl.hidden = false
+    menuEl.style.left = '0px'
+    menuEl.style.top = '0px'
+    const width = menuEl.offsetWidth
+    const height = menuEl.offsetHeight
+    const left = Math.max(8, Math.min(x, window.innerWidth - width - 8))
+    const top = Math.max(8, Math.min(y, window.innerHeight - height - 8))
+    menuEl.style.left = `${left}px`
+    menuEl.style.top = `${top}px`
+  }
+
+  function ratioFromEvent(event) {
+    const rect = frame.getBoundingClientRect()
+    if (!rect.width || !rect.height) return null
+    return {
+      xRatio: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
+      yRatio: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)),
+    }
+  }
+
+  async function sendInput(payload) {
+    if (stopped) return null
+    try {
+      const result = await api.input({ desktopName, ...payload })
+      if (result && result.ok === false) {
+        setState(result.error || '操作没有发送到虚拟桌面', false)
+      } else if (result && result.ok) {
+        const hitTitle = String(result.title || '').trim()
+        const areaNote = result.area === 'nonClient' ? ' · 标题栏/边框' : ''
+        if (hitTitle) flashHint(`命中：${hitTitle}${areaNote}`)
+      }
+      return result
+    } catch (error) {
+      setState(String(error && error.message || error), false)
+      return null
+    }
+  }
+
+  function sendPointer(event, action, extra = {}) {
+    const ratio = ratioFromEvent(event)
+    if (!ratio) return null
+    return sendInput({ kind: 'pointer', action, ...ratio, ...extra })
+  }
+
+  function sendAtRatio(ratio, action, extra = {}) {
+    if (!ratio) return
+    void sendInput({ kind: 'pointer', action, ...ratio, ...extra })
+  }
+
+  async function tick() {
+    if (stopped || paused || busy) return
+    busy = true
+    try {
+      const result = await api.frame({ desktopName, mode: 'desktop', maxDimension: 1400 })
+      if (stopped) return
+      const frameState = String(result && result.frameState || '')
+      if (result && result.ok && result.data) {
+        frame.src = `data:${result.mime || 'image/png'};base64,${result.data}`
+        framesSinceStats++
+        frame.style.display = 'block'
+        empty.hidden = true
+        stage.classList.remove('stale')
+        badge.hidden = false
+        badge.textContent = `${result.desktopWidth || result.width} × ${result.desktopHeight || result.height}`
+        const at = new Date(Number(result.capturedAt) || Date.now())
+        const clock = at.toLocaleTimeString('zh-CN', { hour12: false })
+        const windowCount = Number(result.windowCount) || 0
+        windowList = Array.isArray(result.windows) ? result.windows : []
+        activeWindowId = Number(result.activeWindowId) || 0
+        if (!windowsEl.hidden) renderWindows()
+        const unavailable = Array.isArray(result.unavailableWindows) ? result.unavailableWindows.length : 0
+        const note = windowCount > 1 ? ` · ${windowCount} 个窗口` : ''
+        const hidden = unavailable > 0 ? ` · ${unavailable} 个窗口暂不可见` : ''
+        meta.textContent = `${result.title || '虚拟桌面'} · ${clock}${note}${hidden}${frameState === 'degraded' ? ' · 画面降级' : ''}`
+        setState(windowCount > 1 ? `运行中 · ${windowCount} 个窗口 · 可点击操作` : '运行中 · 可点击操作', true)
+      } else {
+        const message = String(result && result.error || '虚拟桌面还没启动')
+        if (frameState === 'failed') {
+          stage.classList.add('stale')
+          setState(`画面抓取连续失败${result.frameFailureStreak ? ` · ${result.frameFailureStreak} 次` : ''}`, false)
+          meta.textContent = message
+          if (!frame.src) showEmpty('画面抓取失败', message)
+        } else if (frame.src) {
+          // 任务收尾可能已经 virtualClose；保留最后一帧，别把“已结束”误写成“还没启动”。
+          setState('桌面已关闭 · 保留最后一帧', false)
+        } else {
+          showEmpty('虚拟桌面里没有可预览的窗口', message)
+          meta.textContent = ''
+          setState('未连接', false)
+        }
+      }
+    } catch (error) {
+      showEmpty('预览暂时不可用', String(error && error.message || error))
+      setState('预览中断', false)
+    } finally {
+      busy = false
+      if (!stopped && !paused) timer = setTimeout(tick, 350)
+    }
+  }
+
+  frame.addEventListener('pointerdown', (event) => {
+    if (stopped || !frame.src) return
+    event.preventDefault()
+    frame.focus({ preventScroll: true })
+    keyboard.focus({ preventScroll: true })
+    const startRatio = ratioFromEvent(event)
+    if (event.button === 2) {
+      drag = { button: 2, startX: event.clientX, startY: event.clientY, startRatio, moved: false }
+      return
+    }
+    if (event.button !== 0) return
+    drag = { button: 0, startX: event.clientX, startY: event.clientY, startRatio, moved: false }
+  })
+
+  frame.addEventListener('pointermove', (event) => {
+    if (!drag || drag.button !== 0) return
+    if (!drag.moved) {
+      const dx = event.clientX - drag.startX
+      const dy = event.clientY - drag.startY
+      if (Math.abs(dx) + Math.abs(dy) < 4) return
+      drag.moved = true
+      sendAtRatio(drag.startRatio, 'down', { buttons: 1 })
+    }
+    sendPointer(event, 'move', { buttons: 1 })
+  })
+
+  frame.addEventListener('pointerup', async (event) => {
+    if (!drag) return
+    const current = drag
+    drag = null
+    if (current.button === 2) {
+      if (Math.abs(event.clientX - current.startX) + Math.abs(event.clientY - current.startY) < 6) {
+        sendPointer(event, 'right')
+      }
+      return
+    }
+    if (current.button !== 0) return
+    if (current.moved) {
+      sendPointer(event, 'up', { buttons: 0 })
+      return
+    }
+    const detail = Math.max(1, Math.min(2, Number(event.detail) || 1))
+    const result = await sendPointer(event, 'click', { detail })
+    if (result && result.shellAction === 'start') {
+      void openStart()
+      return
+    }
+    if (result && result.menuRequested && result.menu) {
+      showMenu(result.menu, result.windowId, event.clientX, event.clientY)
+    }
+  })
+
+  frame.addEventListener('wheel', (event) => {
+    if (stopped || !frame.src) return
+    event.preventDefault()
+    const horizontal = event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)
+    const rawDelta = horizontal && Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY
+    if (!rawDelta) return
+    sendPointer(event, 'wheel', {
+      delta: rawDelta > 0 ? 120 : -120,
+      axis: horizontal ? 'horizontal' : 'vertical',
+    })
+  }, { passive: false })
+
+  frame.addEventListener('contextmenu', (event) => event.preventDefault())
+
+  document.addEventListener('pointerdown', (event) => {
+    const target = event.target instanceof Element ? event.target : null
+    if (!menuEl.hidden && !menuEl.contains(event.target) && !submenuEl.contains(event.target)) hideMenu()
+    if (!startEl.hidden && !startEl.contains(event.target) && !(target && target.closest('#apps'))) closeStart()
+    if (!windowsEl.hidden && !windowsEl.contains(event.target) && !(target && target.closest('#windows'))) closeWindows()
+    if (!recentEl.hidden && !recentEl.contains(event.target) && !(target && target.closest('#recent'))) closeRecent()
+    if (!perfPanel.hidden && !perfPanel.contains(event.target) && !(target && target.closest('#perfBtn'))) closePerf()
+  }, true)
+
+  window.addEventListener('keydown', (event) => {
+    if (!menuEl.hidden) {
+      const key = event.key
+      const subOpen = !submenuEl.hidden
+      const panel = subOpen ? submenuEl : menuItems
+      const items = subOpen ? submenuItems : menuData
+      const current = subOpen ? submenuActive : menuActive
+      if (key === 'Escape') {
+        event.preventDefault()
+        if (subOpen) {
+          submenuEl.hidden = true
+          submenuEl.replaceChildren()
+          submenuItems = []
+          submenuActive = -1
+        } else {
+          hideMenu()
+        }
+        return
+      }
+      if (key === 'ArrowDown' || key === 'ArrowUp') {
+        event.preventDefault()
+        const next = stepPanel(panel, items, current, key === 'ArrowDown' ? 1 : -1)
+        if (subOpen) submenuActive = next
+        else menuActive = next
+        paintActive(panel, next)
+        return
+      }
+      if (key === 'Home' || key === 'End') {
+        event.preventDefault()
+        let next = -1
+        items.forEach((item, index) => {
+          if (!item.separator && item.enabled !== false && (item.id || (item.children && item.children.length))) {
+            if (key === 'Home' && next < 0) next = index
+            if (key === 'End') next = index
+          }
+        })
+        if (subOpen) submenuActive = next
+        else menuActive = next
+        paintActive(panel, next)
+        return
+      }
+      if (key === 'Enter') {
+        event.preventDefault()
+        const active = panel.querySelector('.vd-menu-item.is-active')
+        if (active) active.click()
+        return
+      }
+      if (key === 'ArrowRight' && !subOpen) {
+        event.preventDefault()
+        const active = panel.querySelector('.vd-menu-item.is-active')
+        if (active) active.click()
+        return
+      }
+      if (key === 'ArrowLeft' && subOpen) {
+        event.preventDefault()
+        submenuEl.hidden = true
+        submenuEl.replaceChildren()
+        submenuItems = []
+        submenuActive = -1
+        return
+      }
+    }
+    if (!startEl.hidden && event.key === 'Escape') {
+      event.preventDefault()
+      closeStart()
+    }
+    if (!windowsEl.hidden && event.key === 'Escape') {
+      event.preventDefault()
+      closeWindows()
+    }
+    if (!recentEl.hidden && event.key === 'Escape') {
+      event.preventDefault()
+      closeRecent()
+    }
+    if (!perfPanel.hidden && event.key === 'Escape') {
+      event.preventDefault()
+      closePerf()
+    }
+  }, true)
+
+  keyboard.addEventListener('keydown', (event) => {
+    if (stopped) return
+    if (composing || event.isComposing) return
+    const modifiers = []
+    if (event.ctrlKey) modifiers.push('ctrl')
+    if (event.altKey) modifiers.push('alt')
+    if (event.shiftKey) modifiers.push('shift')
+    if (event.metaKey) modifiers.push('meta')
+    if (modifiers.length > 0 && event.key.length > 1) {
+      event.preventDefault()
+      void sendInput({ kind: 'key', key: event.key, modifiers })
+      return
+    }
+    if (modifiers.length > 0 && event.key.length === 1) {
+      event.preventDefault()
+      void sendInput({ kind: 'key', key: event.key, modifiers })
+      return
+    }
+    const special = new Set(['Enter', 'Backspace', 'Tab', 'Escape', 'Delete', 'Insert', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
+    if (special.has(event.key) || /^F([1-9]|1[0-2])$/.test(event.key)) {
+      event.preventDefault()
+      void sendInput({ kind: 'key', key: event.key })
+    }
+  })
+
+  keyboard.addEventListener('input', () => {
+    if (stopped || composing || skipInput) {
+      keyboard.value = ''
+      skipInput = false
+      return
+    }
+    const text = keyboard.value
+    if (!text) return
+    keyboard.value = ''
+    void sendInput({ kind: 'key', text })
+  })
+
+  keyboard.addEventListener('compositionstart', () => {
+    composing = true
+  })
+
+  keyboard.addEventListener('compositionend', (event) => {
+    composing = false
+    const text = String(event.data || '')
+    keyboard.value = ''
+    if (text) {
+      skipInput = true
+      void sendInput({ kind: 'key', text })
+    }
+  })
+
+  stage.addEventListener('pointerdown', () => {
+    if (stopped) return
+    keyboard.focus({ preventScroll: true })
+    flashHint()
+  })
+
+  document.getElementById('pause').addEventListener('click', () => {
+    if (stopped) return
+    paused = !paused
+    document.getElementById('pause').textContent = paused ? '继续' : '暂停'
+    if (paused) {
+      clearTimeout(timer)
+      setState('已暂停自动刷新，可直接在画面上操作', true)
+    } else {
+      setState('继续同步画面…', false)
+      tick()
+    }
+  })
+
+  document.getElementById('refresh').addEventListener('click', () => {
+    clearTimeout(timer)
+    tick()
+  })
+
+  document.getElementById('computer').addEventListener('click', async () => {
+    if (stopped) return
+    setState('正在打开此电脑…', false)
+    try {
+      const result = await api.openComputer({ desktopName })
+      if (result && result.ok === false) setState(result.error || '打开此电脑失败', false)
+      else { setState('已打开此电脑', true); clearTimeout(timer); tick() }
+    } catch (error) {
+      setState(String(error && error.message || error), false)
+    }
+  })
+
+  document.getElementById('windows').addEventListener('click', () => {
+    if (stopped) return
+    if (windowsEl.hidden) openWindows()
+    else closeWindows()
+  })
+
+  perfBtn.addEventListener('click', () => {
+    if (stopped) return
+    if (perfPanel.hidden) openPerf()
+    else closePerf()
+  })
+
+  document.getElementById('recent').addEventListener('click', () => {
+    if (stopped) return
+    if (recentEl.hidden) openRecent()
+    else closeRecent()
+  })
+
+  document.getElementById('apps').addEventListener('click', () => {
+    if (stopped) return
+    if (startEl.hidden) void openStart()
+    else closeStart()
+  })
+
+  document.getElementById('openFile').addEventListener('click', async () => {
+    if (stopped) return
+    try {
+      const result = await api.openFile({ desktopName })
+      if (result && result.ok === false) setState(result.error || '打开文件失败', false)
+      else if (result && result.opened) {
+        rememberRecentDoc({ name: result.name, path: result.path })
+        setState(`已打开：${result.name || ''}`, true)
+        clearTimeout(timer)
+        tick()
+      }
+    } catch (error) {
+      setState(String(error && error.message || error), false)
+    }
+  })
+
+  shareBtn.addEventListener('click', () => { void toggleShare() })
+
+  void api.shareStatus({}).then((result) => {
+    if (result?.active && result.desktopName === desktopName) setShareUi(true, result)
+  }).catch(() => {})
+
+  setInterval(() => {
+    if (!sharing || stopped) return
+    void api.shareStatus({}).then((result) => {
+      if (result?.active && result.desktopName === desktopName) setShareUi(true, result)
+    }).catch(() => {})
+  }, 1800)
+
+  document.getElementById('stop').addEventListener('click', async () => {
+    if (stopped) return
+    stopped = true
+    clearTimeout(timer)
+    clearTimeout(perfStatsTimer)
+    setState('正在关闭虚拟桌面…', false)
+    if (sharing) {
+      try { await api.shareStop({ desktopName }) } catch { }
+      setShareUi(false)
+    }
+    try { await api.close({ desktopName }) } catch { }
+    setState('已关闭', false)
+    setTimeout(() => window.close(), 350)
+  })
+
+  window.addEventListener('beforeunload', () => {
+    stopped = true
+    clearTimeout(timer)
+    clearTimeout(perfStatsTimer)
+  })
+
+  stage.addEventListener('pointermove', () => {
+    if (!hint.classList.contains('on')) hint.classList.add('on')
+    clearTimeout(hintTimer)
+    hintTimer = setTimeout(() => hint.classList.remove('on'), 1300)
+  })
+
+  const runWindowAction = (action) => {
+    if (typeof api.windowAction !== 'function') return
+    void api.windowAction({ action }).then((result) => {
+      if (result?.maximized === true || result?.maximized === false) {
+        document.getElementById('maximize').textContent = result.maximized ? '❐' : '□'
+        document.getElementById('maximize').title = result.maximized ? '还原窗口' : '最大化'
+      }
+    }).catch(() => {})
+  }
+  document.getElementById('minimize').addEventListener('click', () => runWindowAction('minimize'))
+  document.getElementById('maximize').addEventListener('click', () => runWindowAction('toggle-maximize'))
+  document.getElementById('closeWin').addEventListener('click', () => runWindowAction('close'))
+
+  setState('正在连接虚拟桌面…', false)
+  tick()
+  perfStatsTimer = setTimeout(pollPerf, 1000)
+  setTimeout(() => flashHint('可直接点击桌面上的窗口和图标'), 600)
+</script>
+</body>
+</html>
+

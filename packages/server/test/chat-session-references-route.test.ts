@@ -158,7 +158,7 @@ describe('chat session references', () => {
     expect(JSON.parse(row.references_json)).toEqual([])
   })
 
-  it('新建会话时可以带常驻引用，超过 40 个才拒绝', async () => {
+  it('新建会话时可以带常驻引用，超过 50 个才拒绝', async () => {
     const { app } = makeApp()
     await app.ready()
     const create = await app.inject({
@@ -194,7 +194,7 @@ describe('chat session references', () => {
       method: 'PUT',
       url: `/api/chat/sessions/${session.id}/references?as=u1`,
       payload: {
-        references: Array.from({ length: 41 }, (_, index) => ({
+        references: Array.from({ length: 51 }, (_, index) => ({
           name: `folder${index}`,
           workspaceKind: 'folder',
           workspaceFolderPath: `folder${index}`,

@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<title>EAB · 服务环境</title>
+<style>
+  :root {
+    --fg: #1b1d21; --dim: #6b7280; --bg: #f7f8f9; --card: #ffffff; --line: #e8eaed;
+    --brand: #0e6b4f; --accent: #2f6bff; --ok: #0f7a5a; --bad: #b42318; --warn: #a4620a;
+    --shadow: 0 1px 2px rgba(16, 24, 40, .04), 0 8px 24px rgba(16, 24, 40, .05);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #e8eaed; --dim: #9aa0a6; --bg: #101215; --card: #1a1d22; --line: #2a2d33;
+      --brand: #2f9e78; --accent: #5b8dff; --ok: #4ade80; --bad: #f87171; --warn: #f0b45f;
+      --shadow: none;
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { min-height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg);
+    font: 15px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    padding: calc(18px + env(safe-area-inset-top)) 16px calc(28px + env(safe-area-inset-bottom));
+    display: flex; justify-content: center;
+  }
+  main { width: 100%; max-width: 460px; }
+
+  /* ---------- 品牌头 ---------- */
+  .brand { display: flex; align-items: center; gap: 10px; padding: 4px 2px 0; }
+  .brand-mark {
+    width: 34px; height: 34px; border-radius: 10px; background: var(--brand);
+    color: #fff; font-weight: 700; font-size: 12.5px; letter-spacing: .02em; display: grid; place-items: center;
+  }
+  .brand-copy strong { display: block; font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
+  .brand-copy span { display: block; font-size: 11.5px; color: var(--dim); }
+
+  /* ---------- 诊断卡 ---------- */
+  #diag { margin-top: 18px; }
+  h1 { margin: 0 0 6px; font-size: 19px; font-weight: 650; line-height: 1.35; letter-spacing: -.01em; }
+  h1 .mono { font-size: 15px; font-weight: 600; word-break: break-all; }
+  .lead { margin: 0; color: var(--dim); font-size: 13.5px; }
+  .verdict {
+    margin-top: 14px; padding: 13px 15px; border-radius: 16px; background: var(--card);
+    border: 1px solid var(--line); font-size: 13.5px; line-height: 1.6;
+  }
+  .verdict[data-kind="ok"] { color: var(--ok); }
+  .verdict[data-kind="bad"] { color: var(--bad); }
+  .steps { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; }
+  .step {
+    display: flex; align-items: center; gap: 10px; padding: 11px 13px;
+    border-radius: 14px; background: var(--card); border: 1px solid var(--line); font-size: 13.5px;
+  }
+  .step-dot {
+    width: 18px; height: 18px; border-radius: 50%; flex: 0 0 18px;
+    display: grid; place-items: center; font-size: 11px; font-weight: 700;
+  }
+  .step[data-ok="1"] .step-dot { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+  .step[data-ok="0"] .step-dot { background: color-mix(in srgb, var(--bad) 14%, transparent); color: var(--bad); }
+  .step[data-skip="1"] .step-dot { background: color-mix(in srgb, var(--fg) 8%, transparent); color: var(--dim); }
+  .step[data-skip="1"] .step-detail { opacity: .7; }
+  .step-name { flex: 0 0 auto; font-weight: 550; }
+  .step-detail {
+    flex: 1 1 auto; min-width: 0; color: var(--dim); font-size: 12.5px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
+  /* ---------- 按钮 ---------- */
+  button {
+    appearance: none; border: 1px solid var(--line); background: var(--card); color: var(--fg);
+    font: inherit; border-radius: 14px; min-height: 46px; padding: 0 15px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  }
+  button:active { opacity: .72; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.ghost { min-height: 34px; padding: 0 12px; border-radius: 11px; font-size: 13.5px; }
+  button.icon-btn { min-height: 38px; width: 38px; padding: 0; border-radius: 11px; color: var(--dim); }
+  button.icon-btn svg { width: 16px; height: 16px; }
+  button.danger { color: var(--bad); }
+  .actions { display: grid; gap: 10px; margin-top: 14px; }
+
+  /* ---------- 环境列表 ---------- */
+  #list { margin-top: 26px; }
+  .section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .section-head h2 { margin: 0; font-size: 15px; font-weight: 650; }
+  .hint { margin: 6px 0 12px; color: var(--dim); font-size: 12.5px; line-height: 1.55; }
+
+  .env-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  .env {
+    display: flex; align-items: stretch; gap: 4px; background: var(--card);
+    border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); overflow: hidden;
+  }
+  .env.is-active { border-color: color-mix(in srgb, var(--brand) 40%, var(--line)); }
+  .env-main {
+    flex: 1 1 auto; min-width: 0; border: 0; background: transparent; border-radius: 0;
+    min-height: 62px; padding: 11px 4px 11px 14px; display: grid; gap: 3px;
+    /* 基础 button 规则里有 justify-content:center，会把这一列整体居中，这里必须盖掉 */
+    justify-content: stretch; justify-items: stretch; align-content: center;
+    text-align: left;
+  }
+  .env-name {
+    display: flex; align-items: center; gap: 7px; max-width: 100%;
+    font-size: 14.5px; font-weight: 600; letter-spacing: -.01em;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .env-url {
+    display: block; max-width: 100%; font-size: 12px; color: var(--dim);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .pill {
+    flex: 0 0 auto; padding: 1px 6px; border-radius: 6px; font-size: 10.5px; font-weight: 600; line-height: 1.5;
+    background: color-mix(in srgb, var(--brand) 14%, transparent); color: var(--brand);
+  }
+  .pill.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+  .env-tools { display: flex; align-items: center; gap: 2px; padding-right: 8px; }
+  .env-empty {
+    padding: 22px 16px; border: 1px dashed var(--line); border-radius: 16px;
+    color: var(--dim); font-size: 13px; text-align: center;
+  }
+
+  /* ---------- 添加/编辑表单 ---------- */
+  form.env-form {
+    margin-top: 12px; padding: 14px; border-radius: 16px;
+    background: var(--card); border: 1px solid var(--line); display: grid; gap: 12px;
+  }
+  label.field { display: grid; gap: 6px; font-size: 12.5px; color: var(--dim); }
+  input[type="text"] {
+    width: 100%; min-height: 46px; padding: 0 13px; border-radius: 12px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--fg);
+    font: inherit; font-size: 15px; outline: none;
+  }
+  input[type="text"]:focus { border-color: var(--accent); }
+  .form-err { margin: 0; color: var(--bad); font-size: 12.5px; }
+  .form-row { display: grid; grid-template-columns: 1fr 1.3fr; gap: 10px; }
+  .foot { margin: 14px 0 0; color: var(--dim); font-size: 11.5px; line-height: 1.6; }
+  .hidden { display: none !important; }
+
+  /* ---------- 首屏连接中 ---------- */
+  #splash {
+    position: fixed; inset: 0; z-index: 20; display: grid; place-items: center;
+    background: var(--bg); padding: 24px;
+  }
+  #splash .splash-in { display: grid; justify-items: center; gap: 14px; text-align: center; }
+  .spinner {
+    width: 26px; height: 26px; border-radius: 50%;
+    border: 2.5px solid color-mix(in srgb, var(--brand) 25%, transparent);
+    border-top-color: var(--brand); animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #splash-name { font-size: 14.5px; font-weight: 600; }
+  #splash-url { font-size: 12px; color: var(--dim); word-break: break-all; max-width: 280px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">
+    <span class="brand-mark">EAB</span>
+    <span class="brand-copy">
+      <strong>企业 AI 智能体基座</strong>
+      <span>安卓端 · 服务环境</span>
+    </span>
+  </div>
+
+  <section id="diag" class="hidden">
+    <h1>连不上 <span class="mono" id="diag-host">—</span></h1>
+    <p class="lead" id="diag-lead">正在逐段检查网络…</p>
+    <div class="verdict hidden" id="verdict"></div>
+    <ol class="steps hidden" id="steps">
+      <li class="step" data-step="dns" data-ok="0"><span class="step-dot">1</span><span class="step-name">域名解析</span><span class="step-detail">等待</span></li>
+      <li class="step" data-step="tcp" data-ok="0"><span class="step-dot">2</span><span class="step-name">端口连通</span><span class="step-detail">等待</span></li>
+      <li class="step" data-step="tls" data-ok="0"><span class="step-dot">3</span><span class="step-name">安全连接</span><span class="step-detail">等待</span></li>
+      <li class="step" data-step="http" data-ok="0"><span class="step-dot">4</span><span class="step-name">服务响应</span><span class="step-detail">等待</span></li>
+    </ol>
+    <div class="actions">
+      <button class="primary" id="diag-retry" type="button">重试这个地址</button>
+      <button id="diag-copy" type="button">复制诊断信息</button>
+    </div>
+  </section>
+
+  <section id="list">
+    <div class="section-head">
+      <h2>服务环境</h2>
+      <button class="ghost" id="add-toggle" type="button">添加地址</button>
+    </div>
+    <p class="hint">和桌面端一样，地址可以随时改或新增；每个环境各自登录、各自保留会话。</p>
+    <ul class="env-list" id="env-list"></ul>
+    <form class="env-form hidden" id="env-form" autocomplete="off">
+      <label class="field">名称
+        <input id="f-name" type="text" maxlength="24" placeholder="如 公司正式环境" />
+      </label>
+      <label class="field">服务地址
+        <input id="f-url" type="text" inputmode="url" autocapitalize="off" spellcheck="false"
+               placeholder="eabchat.dynv6.net:8443 或 http://192.168.1.4:8787" />
+      </label>
+      <p class="form-err hidden" id="f-err"></p>
+      <div class="form-row">
+        <button type="button" id="f-cancel">取消</button>
+        <button type="submit" class="primary" id="f-save">保存并连接</button>
+      </div>
+    </form>
+    <p class="foot">只填域名或 IP 也行：会自动补 https 和 /chat，内网 IP 走 http。</p>
+  </section>
+</main>
+
+<div id="splash" class="hidden">
+  <div class="splash-in">
+    <span class="spinner"></span>
+    <span id="splash-name">正在连接…</span>
+    <span id="splash-url"></span>
+    <button class="ghost" id="splash-cancel" type="button">换一个地址</button>
+  </div>
+</div>
+
+<script>
+;(function () {
+  const STORE = 'eab.mobile.servers.v1'
+  const KEY_PENDING = 'eab.shell.pending'
+  const KEY_ATTEMPTED = 'eab.shell.attempted'
+  const SEED = { name: '公司正式环境', url: 'https://eabchat.dynv6.net:8443/chat' }
+
+  const $ = (id) => document.getElementById(id)
+  const listEl = $('env-list')
+  const form = $('env-form')
+  const splash = $('splash')
+
+  let editingId = ''
+  let diagUrl = ''
+  let lastResult = null
+
+  /* ---------------------------------------------------------------- 存储 */
+
+  function load() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORE) || 'null')
+      if (raw && Array.isArray(raw.items)) {
+        return { active: String(raw.active || ''), items: raw.items.filter((it) => it && it.url) }
+      }
+    } catch {}
+    return null
+  }
+
+  function save(state) {
+    try { localStorage.setItem(STORE, JSON.stringify(state)) } catch {}
+  }
+
+  function ensureState() {
+    let state = load()
+    if (!state) {
+      state = {
+        active: 'eab-default',
+        items: [{ id: 'eab-default', name: SEED.name, url: SEED.url, createdAt: new Date().toISOString(), lastUsedAt: '' }],
+      }
+      save(state)
+    }
+    return state
+  }
+
+  /** 手机端默认走 https（公网入口），只有内网 IP / localhost 才默认 http */
+  function normalizeUrl(raw) {
+    let text = String(raw || '').trim()
+    if (!text) throw new Error('请填写服务地址')
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text)) {
+      const hostish = text.split('/')[0].replace(/:\d+$/, '')
+      const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(hostish)
+      const isLocal = /^(localhost|127\.0\.0\.1)$/i.test(hostish) || /\.local$/i.test(hostish)
+      text = (isIp || isLocal ? 'http://' : 'https://') + text
+    }
+    let parsed
+    try { parsed = new URL(text) } catch { throw new Error('地址格式不对，例如 eabchat.dynv6.net:8443') }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('只支持 http / https')
+    if (parsed.username || parsed.password) throw new Error('地址里不要带账号密码')
+    if (!parsed.pathname || parsed.pathname === '/') parsed.pathname = '/chat'
+    parsed.hash = ''
+    return parsed.toString()
+  }
+
+  function hostOf(url) {
+    try { return new URL(url).host } catch { return String(url || '') }
+  }
+
+  function prettyUrl(url) {
+    try {
+      const u = new URL(url)
+      return u.protocol + '//' + u.host + (u.pathname === '/' ? '' : u.pathname)
+    } catch { return String(url || '') }
+  }
+
+  function isPlainHttp(url) {
+    return /^http:/i.test(String(url || ''))
+  }
+
+  /* ---------------------------------------------------------------- 列表 */
+
+  const ICON_EDIT = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.1 2.6l2.3 2.3-7.3 7.3-3 .7.7-3 7.3-7.3z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>'
+  const ICON_DEL = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.6 4.6h8.8M6.5 4.6V3.3h3v1.3M5 4.6l.5 8.1h5l.5-8.1" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+
+  function renderList() {
+    const state = ensureState()
+    const active = state.items.find((it) => it.id === state.active)
+    listEl.textContent = ''
+
+    if (!state.items.length) {
+      const empty = document.createElement('li')
+      empty.className = 'env-empty'
+      empty.textContent = '还没有服务地址，点右上角「添加地址」填一个。'
+      listEl.appendChild(empty)
+      return
+    }
+
+    state.items.forEach((item) => {
+      const li = document.createElement('li')
+      li.className = 'env' + (active && active.id === item.id ? ' is-active' : '')
+
+      const main = document.createElement('button')
+      main.type = 'button'
+      main.className = 'env-main'
+
+      const name = document.createElement('span')
+      name.className = 'env-name'
+      name.textContent = item.name || hostOf(item.url)
+      if (active && active.id === item.id) {
+        const pill = document.createElement('span')
+        pill.className = 'pill'
+        pill.textContent = '当前'
+        name.appendChild(pill)
+      }
+      if (isPlainHttp(item.url)) {
+        const pill = document.createElement('span')
+        pill.className = 'pill warn'
+        pill.textContent = '不加密'
+        name.appendChild(pill)
+      }
+
+      const url = document.createElement('span')
+      url.className = 'env-url'
+      url.textContent = prettyUrl(item.url)
+      main.append(name, url)
+      main.addEventListener('click', () => connectWithProbe(item.url, item.name))
+
+      const tools = document.createElement('div')
+      tools.className = 'env-tools'
+      const edit = document.createElement('button')
+      edit.type = 'button'
+      edit.className = 'icon-btn'
+      edit.setAttribute('aria-label', '编辑 ' + (item.name || item.url))
+      edit.innerHTML = ICON_EDIT
+      edit.addEventListener('click', (event) => { event.stopPropagation(); openForm(item) })
+      const del = document.createElement('button')
+      del.type = 'button'
+      del.className = 'icon-btn danger'
+      del.setAttribute('aria-label', '删除 ' + (item.name || item.url))
+      del.innerHTML = ICON_DEL
+      del.addEventListener('click', (event) => { event.stopPropagation(); removeItem(item.id) })
+      tools.append(edit, del)
+
+      li.append(main, tools)
+      listEl.appendChild(li)
+    })
+  }
+
+  function removeItem(id) {
+    const state = ensureState()
+    const item = state.items.find((it) => it.id === id)
+    if (!item) return
+    if (!window.confirm('删除「' + (item.name || hostOf(item.url)) + '」？只从这个列表移除，服务器上的数据不受影响。')) return
+    state.items = state.items.filter((it) => it.id !== id)
+    if (state.active === id) state.active = state.items[0] ? state.items[0].id : ''
+    save(state)
+    renderList()
+  }
+
+  /* ---------------------------------------------------------------- 表单 */
+
+  function openForm(item) {
+    editingId = item ? item.id : ''
+    form.classList.remove('hidden')
+    $('f-err').classList.add('hidden')
+    $('f-name').value = item ? item.name || '' : ''
+    $('f-url').value = item ? prettyUrl(item.url) : ''
+    $('f-save').textContent = item ? '保存' : '保存并连接'
+    form.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    $('f-name').focus({ preventScroll: true })
+  }
+
+  function closeForm() {
+    editingId = ''
+    form.classList.add('hidden')
+    $('f-err').classList.add('hidden')
+  }
+
+  function submitForm(event) {
+    event.preventDefault()
+    const errEl = $('f-err')
+    let url = ''
+    try {
+      url = normalizeUrl($('f-url').value)
+    } catch (err) {
+      errEl.textContent = err.message
+      errEl.classList.remove('hidden')
+      return
+    }
+    const state = ensureState()
+    const name = ($('f-name').value || '').trim().slice(0, 24) || hostOf(url)
+    const dup = state.items.find((it) => it.url === url && it.id !== editingId)
+    if (dup) {
+      errEl.textContent = '这个地址已经在列表里了（' + (dup.name || hostOf(url)) + '）'
+      errEl.classList.remove('hidden')
+      return
+    }
+    if (editingId) {
+      const item = state.items.find((it) => it.id === editingId)
+      if (item) { item.name = name; item.url = url }
+      save(state)
+      closeForm()
+      renderList()
+      return
+    }
+    const item = { id: 'e' + Date.now().toString(36), name, url, createdAt: new Date().toISOString(), lastUsedAt: '' }
+    state.items.push(item)
+    save(state)
+    closeForm()
+    connectWithProbe(url, name)
+  }
+
+  /* ---------------------------------------------------------------- 连接 */
+
+  function commitConnect(url) {
+    const state = ensureState()
+    const item = state.items.find((it) => it.url === url)
+    if (item) {
+      state.active = item.id
+      item.lastUsedAt = new Date().toISOString()
+      save(state)
+    }
+    try {
+      sessionStorage.setItem(KEY_PENDING, url)
+      sessionStorage.setItem(KEY_ATTEMPTED, '1')
+    } catch {}
+    const target = url + (url.indexOf('?') >= 0 ? '&' : '?') + 'eab_shell=1'
+    location.replace(target)
+  }
+
+  /** 连之前先探一下 /healthz：不通就立刻说，不让用户盯着白屏等半分钟 */
+  async function probe(url, timeoutMs) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const base = url.replace(/\/+$/, '').replace(/\/chat$/, '')
+      await fetch(base + '/healthz', { mode: 'no-cors', cache: 'no-store', signal: controller.signal })
+      return true
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async function connectWithProbe(url, name) {
+    splash.classList.remove('hidden')
+    $('splash-name').textContent = name ? '正在连接 ' + name : '正在连接…'
+    $('splash-url').textContent = prettyUrl(url)
+    $('splash-cancel').onclick = () => splash.classList.add('hidden')
+
+    // https 页面里发不出 http 请求，内网 http 地址跳过预检直接进
+    if (!isPlainHttp(url)) {
+      const ok = await probe(url, 6000)
+      if (!ok) {
+        splash.classList.add('hidden')
+        showDiag(url, '这个地址没连上')
+        return
+      }
+    }
+    commitConnect(url)
+  }
+
+  /* ---------------------------------------------------------------- 诊断 */
+
+  function setStep(key, state, detail) {
+    const row = document.querySelector('[data-step="' + key + '"]')
+    if (!row) return
+    const ok = state === 'ok'
+    row.dataset.ok = ok ? '1' : '0'
+    row.dataset.skip = state === 'skip' ? '1' : '0'
+    row.querySelector('.step-detail').textContent = detail || (ok ? '正常' : '失败')
+  }
+
+  function skipped(seg) {
+    return !seg.ok && (!seg.error || /skip/i.test(String(seg.error)))
+  }
+
+  function describe(r, port) {
+    const dns = r.dns || {}, tcp = r.tcp || {}, tls = r.tls || {}, http = r.http || {}
+    setStep('dns', dns.ok ? 'ok' : 'bad',
+      dns.ok ? (dns.ipv6 ? 'IPv6 已解析 · ' : '只有 IPv4 · ') + (dns.ms || 0) + 'ms' : '解析失败 ' + (dns.error || ''))
+    setStep('tcp', tcp.ok ? 'ok' : skipped(tcp) ? 'skip' : 'bad',
+      tcp.ok ? port + ' 端口连通 · ' + (tcp.ms || 0) + 'ms'
+        : skipped(tcp) ? '域名没解析，未尝试' : '连不上 ' + port + ' ' + (tcp.error || ''))
+    setStep('tls', tls.ok ? 'ok' : skipped(tls) ? 'skip' : 'bad',
+      tls.ok ? '证书校验通过 · ' + (tls.ms || 0) + 'ms'
+        : skipped(tls) ? '端口没通，未尝试' : '握手失败 ' + (tls.error || ''))
+    setStep('http', http.ok ? 'ok' : skipped(http) ? 'skip' : 'bad',
+      http.ok ? '/healthz ' + (http.status || 200) + (http.version ? ' · 版本 ' + http.version : '')
+        : skipped(http) ? '连接没建起来，未尝试' : '响应异常 ' + (http.status || http.error || ''))
+  }
+
+  function showDiag(url, reason) {
+    diagUrl = url
+    lastResult = null
+    $('diag').classList.remove('hidden')
+    $('diag-host').textContent = hostOf(url)
+    $('diag-lead').textContent = reason ? reason + '，下面逐段查一下。' : '正在逐段检查网络…'
+    $('verdict').classList.add('hidden')
+    $('steps').classList.remove('hidden')
+    runDiag()
+  }
+
+  async function runDiag() {
+    const plugin = window.Capacitor && window.Capacitor.Plugins ? window.Capacitor.Plugins.NetCheck : null
+    if (!plugin) {
+      $('diag-lead').textContent = '当前环境跑不了原生诊断（浏览器直接打开的），先确认地址，或换下面另一个环境。'
+      $('steps').classList.add('hidden')
+      return
+    }
+    let host = '', port = 443
+    try {
+      const u = new URL(diagUrl)
+      host = u.hostname
+      port = Number(u.port || (u.protocol === 'https:' ? 443 : 80))
+    } catch {}
+    $('diag-lead').textContent = '正在逐段检查网络…'
+    try {
+      const r = await plugin.run({ host, port })
+      lastResult = r
+      describe(r, port)
+      const verdict = $('verdict')
+      verdict.dataset.kind = r.verdict === 'ok' ? 'ok' : 'bad'
+      verdict.textContent = r.message || '诊断完成'
+      verdict.classList.remove('hidden')
+      $('diag-lead').textContent = r.verdict === 'ok'
+        ? '网络这一段是通的，可能服务刚重启；稍等再重试。'
+        : '按上面的结论处理，或换下面另一个地址试试。'
+    } catch (err) {
+      $('diag-lead').textContent = '诊断没跑完：' + ((err && err.message) || err)
+    }
+  }
+
+  /* ---------------------------------------------------------------- 启动 */
+
+  function bind() {
+    $('add-toggle').addEventListener('click', () => {
+      if (!form.classList.contains('hidden') && !editingId) { closeForm(); return }
+      openForm(null)
+    })
+    $('f-cancel').addEventListener('click', closeForm)
+    form.addEventListener('submit', submitForm)
+    $('diag-retry').addEventListener('click', () => {
+      if (!diagUrl) return
+      const state = ensureState()
+      const item = state.items.find((it) => it.url === diagUrl)
+      connectWithProbe(diagUrl, item ? item.name : '')
+    })
+    $('diag-copy').addEventListener('click', async () => {
+      const text = JSON.stringify({ at: new Date().toISOString(), ua: navigator.userAgent, url: diagUrl, result: lastResult }, null, 2)
+      try {
+        await navigator.clipboard.writeText(text)
+        $('diag-copy').textContent = '已复制'
+        setTimeout(() => { $('diag-copy').textContent = '复制诊断信息' }, 1600)
+      } catch {
+        $('diag-lead').textContent = '复制失败，直接截图这一页也行。'
+      }
+    })
+  }
+
+  function boot() {
+    const params = new URLSearchParams(location.search)
+    const manage = params.has('manage')
+    let pending = ''
+    let attempted = false
+    try {
+      pending = sessionStorage.getItem(KEY_PENDING) || ''
+      sessionStorage.removeItem(KEY_PENDING)
+      attempted = sessionStorage.getItem(KEY_ATTEMPTED) === '1'
+    } catch {}
+
+    ensureState()
+    bind()
+    renderList()
+
+    if (pending) {
+      // 上一次连接没成，回到这里：直接摊开诊断，别再来一次自动跳转
+      showDiag(pending, '刚才这个地址没打开')
+      return
+    }
+    if (manage || attempted) return
+
+    const state = load()
+    const active = state && state.items.find((it) => it.id === state.active)
+    if (!active) return
+    connectWithProbe(active.url, active.name)
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot)
+  else boot()
+})()
+</script>
+</body>
+</html>

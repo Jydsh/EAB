@@ -281,12 +281,177 @@ function parseFrontmatter(raw: string): { body: string; data: Record<string, str
   return { body: raw.slice(match[0].length), data }
 }
 
+/** OpenClaw / ClawHub 技能里 EAB 第一版不映射的字段（识别到就提示，不阻断安装）。 */
+const OPENCLAW_ONLY_FIELDS = [
+  'requires',
+  'requires.bins',
+  'requires.anyBins',
+  'requires.env',
+  'user-invocable',
+  'disable-model-invocation',
+  'command-dispatch',
+  'os',
+]
+
+interface ManifestReadResult {
+  readonly manifest: SkillManifest | null
+  readonly instructions: string
+  readonly error: string | null
+  /** 清单来源：`skill.json` 原生，OpenClaw 式 `SKILL.md` frontmatter 推导，或 Coze 提示词 JSON 推导。 */
+  readonly derived?: 'openclaw' | 'coze'
+  /** 识别到但未映射的 OpenClaw 字段。 */
+  readonly unmapped?: readonly string[]
+}
+
+/**
+ * 兼容 OpenClaw / ClawHub 技能：这类包只有 `SKILL.md` + YAML frontmatter，没有 `skill.json`。
+ * 这里按 frontmatter 推导一份 **纯提示词清单（L0，不声明工具与权限）**，
+ * 需要工具权限的包必须由作者补 `skill.json` 显式声明，避免靠推导骗权限。
+ */
+function readOpenClawManifest(dir: string, _requireDirName: boolean): ManifestReadResult {
+  const skillPath = join(dir, 'SKILL.md')
+  if (!existsSync(skillPath) || !statSync(skillPath).isFile()) {
+    return { manifest: null, instructions: '', error: '缺少 skill.json（也不存在可推导的 SKILL.md）' }
+  }
+  const raw = readFileSync(skillPath, 'utf8')
+  const front = parseFrontmatter(raw)
+  // id 决定落盘目录名与后续加载，必须稳定：frontmatter 的 name 优先，目录名兜底。
+  // 浏览器上传会先把包暂存到 `eab-skill-upload-xxxx` 这类临时目录，绝不能把临时目录名当成技能 id。
+  const dirName = basename(dir)
+  const dirNameUsable = /^[a-z][a-z0-9-]{1,40}$/.test(dirName) && !dirName.startsWith('eab-skill-upload-')
+  const slugCandidates = [front.data.name, dirNameUsable ? dirName : null].filter(
+    (value): value is string => Boolean(value),
+  )
+  const id = slugCandidates.find((value) => /^[a-z][a-z0-9-]{1,40}$/.test(value))
+  if (!id) {
+    return {
+      manifest: null,
+      instructions: '',
+      error: `OpenClaw 技能需要 a-z0-9- 组成的 slug 作为 id：name${front.data.name ? `“${front.data.name}”` : '（缺失）'}与目录“${dirName}”都不符合，请在 SKILL.md frontmatter 的 name 里写英文 slug`,
+    }
+  }
+  const instructions = front.body.trim()
+  if (!instructions) return { manifest: null, instructions: '', error: 'SKILL.md 正文为空' }
+  if (instructions.length > 20_000) {
+    return { manifest: null, instructions: '', error: `SKILL.md 正文过长（${instructions.length} 字符，上限 20000）` }
+  }
+  const unmapped = OPENCLAW_ONLY_FIELDS.filter((field) => {
+    const pattern = new RegExp(`^\\s*${field.replace('.', '\\.')}\\s*:`, 'im')
+    const bodyAt = raw.indexOf(front.body)
+    const head = bodyAt > 0 ? raw.slice(0, bodyAt) : raw
+    return pattern.test(head)
+  })
+  const manifest: SkillManifest = {
+    id,
+    name: front.data.name || front.data.title || id,
+    version: front.data.version || '0.0.0',
+    description: front.data.description || '',
+    author: front.data.author || 'OpenClaw 社区',
+    level: 'L0',
+    scopes: [],
+    triggers: [],
+    tools: [],
+  }
+  // id 由 frontmatter 推导，安装时会按 id 落盘，因此不再要求 id 与目录名一致。
+  return { manifest, instructions, error: null, derived: 'openclaw', unmapped }
+}
+
+/** 把名称里的拉丁字符转成 slug；纯中文/空名返回 null，交给调用方用哈希兜底。 */
+function slugFromName(name: string): string | null {
+  const latin = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  return /^[a-z][a-z0-9-]{1,40}$/.test(latin) ? latin : null
+}
+
+/**
+ * 兼容 Coze 智能体 / 提示词资源导出包：目录里没有 `skill.json`、`SKILL.md` 时，
+ * 识别根目录单个 Coze 配置 JSON（`name`/`description`/`prompt_info.prompt` 或顶层
+ * `prompt`/`system_prompt`/`template`/`content`），推导一份纯提示词清单（L0，不声明工具与权限）。
+ * 变量只附进说明，不映射成权限或工具。
+ */
+function readCozePromptManifest(dir: string): ManifestReadResult {
+  const jsonNames = readdirSync(dir)
+    .filter((name) => name.toLowerCase().endsWith('.json'))
+    .map((name) => join(dir, name))
+  const preferred = ['prompt.json', 'bot.json', 'agent.json', 'config.json']
+  const picked =
+    preferred.map((name) => join(dir, name)).find((path) => existsSync(path)) ??
+    (jsonNames.length === 1 ? jsonNames[0] : undefined)
+  if (!picked) {
+    return { manifest: null, instructions: '', error: '缺少 skill.json、SKILL.md 或可识别的 Coze 提示词 JSON' }
+  }
+
+  let raw: Record<string, unknown>
+  try {
+    raw = JSON.parse(readFileSync(picked, 'utf8')) as Record<string, unknown>
+  } catch {
+    return { manifest: null, instructions: '', error: `${basename(picked)} 不是合法 JSON` }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { manifest: null, instructions: '', error: 'Coze 包 JSON 必须是对象' }
+  }
+
+  const promptInfo =
+    raw.prompt_info && typeof raw.prompt_info === 'object' && !Array.isArray(raw.prompt_info)
+      ? (raw.prompt_info as Record<string, unknown>)
+      : null
+  const instructions = [
+    promptInfo ? textOf(promptInfo.prompt) : '',
+    textOf(raw.prompt),
+    textOf(raw.system_prompt),
+    textOf(raw.template),
+    textOf(raw.instruction),
+    textOf(raw.content),
+  ].find((value) => value)
+  if (!instructions) {
+    return { manifest: null, instructions: '', error: 'Coze 提示词包未提取到提示词正文（prompt / prompt_info.prompt）' }
+  }
+  if (instructions.length > 20_000) {
+    return { manifest: null, instructions: '', error: `提示词正文过长（${instructions.length} 字符，上限 20000）` }
+  }
+
+  const name = textOf(raw.name) || textOf(raw.title) || textOf(raw.bot_name)
+  const description = textOf(raw.description) || textOf(raw.intro)
+  const variables = Array.isArray(raw.variables)
+    ? raw.variables
+        .map((variable) =>
+          variable && typeof variable === 'object'
+            ? textOf((variable as Record<string, unknown>).keyword) || textOf((variable as Record<string, unknown>).name)
+            : '',
+        )
+        .filter(Boolean)
+    : []
+
+  const dirName = basename(dir)
+  const slug = [slugFromName(name), slugFromName(dirName)].find((value): value is string => Boolean(value))
+  const id = slug ?? `coze-${createHash('sha256').update(instructions).digest('hex').slice(0, 6)}`
+  const desc = variables.length ? `${description}（变量：${variables.join('、')}）`.trim() : description
+
+  const manifest: SkillManifest = {
+    id,
+    name: name || id,
+    version: '0.0.0',
+    description: desc,
+    author: 'Coze 导入',
+    level: 'L0',
+    scopes: [],
+    triggers: [],
+    tools: [],
+  }
+  return { manifest, instructions, error: null, derived: 'coze' }
+}
+
 function readManifest(
   dir: string,
   requireDirName = true,
-): { manifest: SkillManifest | null; instructions: string; error: string | null } {
+): ManifestReadResult {
   const manifestPath = join(dir, 'skill.json')
-  if (!existsSync(manifestPath)) return { manifest: null, instructions: '', error: '缺少 skill.json' }
+  if (!existsSync(manifestPath)) {
+    const openclaw = readOpenClawManifest(dir, requireDirName)
+    if (openclaw.manifest) return openclaw
+    const coze = readCozePromptManifest(dir)
+    if (coze.manifest) return coze
+    return openclaw.error ? openclaw : coze
+  }
   let raw: Record<string, unknown>
   try {
     raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
@@ -471,6 +636,39 @@ export function scanSkillPackage(dir: string, options: { allowDirNameMismatch?: 
   }
   findings.push(...scopeFindings(parsed.manifest))
   findings.push(...toolFindings(parsed.manifest))
+  if (parsed.derived === 'coze') {
+    findings.push({
+      code: 'coze-derived-manifest',
+      severity: 'low',
+      category: '清单',
+      file: 'Coze 提示词 JSON',
+      line: 1,
+      excerpt: parsed.manifest.id,
+      message: '按 Coze 智能体 / 提示词导出 JSON 推导清单：纯提示词技能（L0），不声明任何工具与权限',
+    })
+  }
+  if (parsed.derived === 'openclaw') {
+    findings.push({
+      code: 'openclaw-derived-manifest',
+      severity: 'low',
+      category: '清单',
+      file: 'SKILL.md',
+      line: 1,
+      excerpt: parsed.manifest.id,
+      message: '未提供 skill.json，已按 OpenClaw / ClawHub 的 SKILL.md frontmatter 推导清单：纯提示词技能（L0），不声明任何工具与权限',
+    })
+    if (parsed.unmapped?.length) {
+      findings.push({
+        code: 'openclaw-unmapped-fields',
+        severity: 'medium',
+        category: '清单',
+        file: 'SKILL.md',
+        line: 1,
+        excerpt: parsed.unmapped.join(', '),
+        message: `以下 OpenClaw 字段第一版不映射、安装后不生效：${parsed.unmapped.join('、')}`,
+      })
+    }
+  }
   const checksum = hashOf([
     JSON.stringify(parsed.manifest),
     parsed.instructions,
@@ -1051,6 +1249,7 @@ export function uninstallPersonalSkill(
   ).run(Date.now(), Date.now(), input.companyId, input.userId, input.skillId) as { changes?: number }
   if (!result.changes) throw new EabError(EC.NOT_FOUND, `你还没有安装技能：${input.skillId}`)
   eventOf(db, { skillId: input.skillId, companyId: input.companyId, userId: input.userId, event: 'uninstall', actorId: input.actorId })
+  maybeReclaimAfterUninstall(db, { skillId: input.skillId, actorId: input.actorId, companyId: input.companyId })
 }
 
 export function uninstallCompanySkill(
@@ -1062,6 +1261,8 @@ export function uninstallCompanySkill(
   ).run(Date.now(), Date.now(), input.companyId, input.skillId) as { changes?: number }
   if (!result.changes) throw new EabError(EC.NOT_FOUND, `公司还没有安装技能：${input.skillId}`)
   eventOf(db, { skillId: input.skillId, companyId: input.companyId, event: 'uninstall', actorId: input.actorId })
+  // 公司级卸载后个人可能还装着，reclaim 会按引用再判一次。
+  maybeReclaimAfterUninstall(db, { skillId: input.skillId, actorId: input.actorId, companyId: input.companyId })
 }
 
 /** 控制台列出服务器上的全部技能制品（不按公司安装过滤）。 */
@@ -1070,6 +1271,307 @@ export function listSkillArtifacts(db: Db): SkillRecord[] {
   // 控制台也要看到当前磁盘上的真实状态：重新扫描并比对 checksum，
   // 避免安装后被篡改的制品在后台仍显示为 valid。
   return rows.map((row) => enrich(db, row, row.dir))
+}
+
+/** 制品回收：卸载只标安装行的 removed_at，磁盘目录和 skill_installs 行还留着。 */
+export interface SkillArtifactReclaimEntry {
+  readonly skillId: string
+  readonly name: string
+  readonly dir: string
+  readonly bytes: number
+  readonly files: number
+  readonly updatedAt: number
+}
+
+export interface SkillArtifactReclaimSkip {
+  readonly skillId: string
+  readonly reason: 'referenced' | 'outside-root'
+}
+
+export interface SkillArtifactReclaimResult {
+  readonly dryRun: boolean
+  readonly removed: readonly (SkillArtifactReclaimEntry & { readonly missingDir?: boolean })[]
+  readonly skipped: readonly SkillArtifactReclaimSkip[]
+  readonly reclaimedBytes: number
+  readonly reclaimableCount: number
+}
+
+interface ArtifactRow {
+  id: string
+  name: string
+  dir: string
+  updated_at: number
+}
+
+/** 仍被有效安装引用的制品：任何一条未移除的公司/个人安装都算引用。 */
+function activeSkillIds(db: Db): Set<string> {
+  const rows = db.prepare(
+    `SELECT skill_id FROM skill_company_installs WHERE removed_at IS NULL
+     UNION
+     SELECT skill_id FROM skill_user_installs WHERE removed_at IS NULL`,
+  ).all() as Array<{ skill_id: string }>
+  return new Set(rows.map((row) => String(row.skill_id)))
+}
+
+function insideSkillRoot(dir: string): boolean {
+  const root = resolve(skillRoot())
+  const target = resolve(dir)
+  if (target === root) return false
+  const rel = relative(root, target)
+  return Boolean(rel) && !rel.startsWith('..') && !isAbsolutePath(rel)
+}
+
+function isAbsolutePath(value: string): boolean {
+  return value.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(value)
+}
+
+/** 目录体量只用于「回收多少」的读数；读不动就报 0，不阻断回收判断。 */
+function dirUsage(dir: string): { bytes: number; files: number } {
+  let bytes = 0
+  let files = 0
+  const walk = (path: string): void => {
+    let entries
+    try {
+      entries = readdirSync(path, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = join(path, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile()) {
+        files += 1
+        try {
+          bytes += statSync(full).size
+        } catch {
+          // 单个文件读不到就跳过，体量宁可少算
+        }
+      }
+    }
+  }
+  walk(dir)
+  return { bytes, files }
+}
+
+/**
+ * 列出可回收制品：在册（removed_at IS NULL）且没有任何未移除安装引用。
+ * 只读；磁盘目录是否合法由回收动作再判一次，避免预览和删除口径不一致。
+ */
+export function listReclaimableSkillArtifacts(db: Db): SkillArtifactReclaimEntry[] {
+  const active = activeSkillIds(db)
+  const rows = db.prepare(
+    'SELECT id, name, dir, updated_at FROM skill_installs WHERE removed_at IS NULL ORDER BY name ASC',
+  ).all() as unknown as ArtifactRow[]
+  return rows
+    .filter((row) => !active.has(String(row.id)))
+    .map((row) => {
+      const dir = String(row.dir || '')
+      const usage = dir && insideSkillRoot(dir) && existsSync(dir) ? dirUsage(dir) : { bytes: 0, files: 0 }
+      return {
+        skillId: String(row.id),
+        name: String(row.name || row.id),
+        dir,
+        bytes: usage.bytes,
+        files: usage.files,
+        updatedAt: Number(row.updated_at) || 0,
+      }
+    })
+}
+
+/**
+ * 回收未被任何安装引用的制品：删磁盘目录 + 删 skill_installs 行。
+ * dryRun 默认 true —— 这类动作一次删一个目录，调用方必须先看清单再落手。
+ */
+export function reclaimSkillArtifacts(
+  db: Db,
+  options: { skillIds?: readonly string[]; dryRun?: boolean; actorId?: string | null; companyId?: string | null } = {},
+): SkillArtifactReclaimResult {
+  const dryRun = options.dryRun !== false
+  const active = activeSkillIds(db)
+  const wanted = options.skillIds && options.skillIds.length > 0 ? new Set(options.skillIds.map(String)) : null
+  const rows = db.prepare(
+    'SELECT id, name, dir, updated_at FROM skill_installs WHERE removed_at IS NULL ORDER BY name ASC',
+  ).all() as unknown as ArtifactRow[]
+  const removed: Array<SkillArtifactReclaimEntry & { missingDir?: boolean }> = []
+  const skipped: SkillArtifactReclaimSkip[] = []
+  let reclaimedBytes = 0
+
+  for (const row of rows) {
+    const skillId = String(row.id)
+    if (wanted && !wanted.has(skillId)) continue
+    if (active.has(skillId)) {
+      skipped.push({ skillId, reason: 'referenced' })
+      continue
+    }
+    const dir = String(row.dir || '')
+    if (dir && !insideSkillRoot(dir)) {
+      // 目录不在技能根下：可能是旧版本或手工改过 dir，宁可不删也不越界。
+      skipped.push({ skillId, reason: 'outside-root' })
+      continue
+    }
+    if (!dir || !existsSync(dir)) {
+      if (!dryRun) {
+        db.prepare('DELETE FROM skill_installs WHERE id = ?').run(skillId)
+        eventOf(db, {
+          skillId,
+          companyId: options.companyId ?? null,
+          event: 'artifact_reclaim',
+          actorId: options.actorId ?? null,
+          detail: { dir, missingDir: true },
+        })
+      }
+      removed.push({
+        skillId,
+        name: String(row.name || skillId),
+        dir,
+        bytes: 0,
+        files: 0,
+        updatedAt: Number(row.updated_at) || 0,
+        missingDir: true,
+      })
+      continue
+    }
+    const usage = dirUsage(dir)
+    if (!dryRun) {
+      rmSync(dir, { recursive: true, force: true })
+      db.prepare('DELETE FROM skill_installs WHERE id = ?').run(skillId)
+      eventOf(db, {
+        skillId,
+        companyId: options.companyId ?? null,
+        event: 'artifact_reclaim',
+        actorId: options.actorId ?? null,
+        detail: { dir, bytes: usage.bytes, files: usage.files },
+      })
+    }
+    reclaimedBytes += usage.bytes
+    removed.push({
+      skillId,
+      name: String(row.name || skillId),
+      dir,
+      bytes: usage.bytes,
+      files: usage.files,
+      updatedAt: Number(row.updated_at) || 0,
+    })
+  }
+
+  return { dryRun, removed, skipped, reclaimedBytes, reclaimableCount: removed.length }
+}
+
+/** 卸载后自动回收：默认关，只有显式打开才删目录。 */
+function skillAutoReclaimEnabled(): boolean {
+  const flag = String(process.env.EAB_SKILL_AUTO_RECLAIM ?? '').trim().toLowerCase()
+  return flag === '1' || flag === 'true' || flag === 'yes'
+}
+
+function maybeReclaimAfterUninstall(
+  db: Db,
+  input: { skillId: string; actorId: string; companyId: string },
+): void {
+  if (!skillAutoReclaimEnabled()) return
+  try {
+    // 还有别处引用时 reclaim 自己会跳过，不会误删。
+    reclaimSkillArtifacts(db, {
+      skillIds: [input.skillId],
+      dryRun: false,
+      actorId: input.actorId,
+      companyId: input.companyId,
+    })
+  } catch {
+    // 卸载本身已经成功，回收失败不该把卸载结果翻成错误。
+  }
+}
+
+export interface SkillTempDirEntry {
+  readonly name: string
+  readonly dir: string
+  readonly kind: 'staging' | 'trash'
+  readonly bytes: number
+  readonly files: number
+  readonly ageMs: number
+}
+
+export interface SkillTempCleanupResult {
+  readonly dryRun: boolean
+  readonly removed: readonly SkillTempDirEntry[]
+  readonly skippedNew: readonly SkillTempDirEntry[]
+  readonly bytes: number
+}
+
+/**
+ * 技能根下的临时目录：安装时建的 `.staging-* / .trash-*`。
+ * 正常路径会自己删掉；进程崩掉时才会留下，所以按年龄（默认 1 小时）判断再清。
+ */
+export function listSkillTempDirs(options: { minAgeMs?: number } = {}): SkillTempDirEntry[] {
+  const minAgeMs = Math.max(0, Number(options.minAgeMs ?? 3600_000))
+  const now = Date.now()
+  const entries: SkillTempDirEntry[] = []
+  let names: string[]
+  try {
+    names = readdirSync(skillRoot())
+  } catch {
+    return entries
+  }
+  for (const name of names) {
+    const kind: SkillTempDirEntry['kind'] | null =
+      name.startsWith('.staging-') ? 'staging' : name.startsWith('.trash-') ? 'trash' : null
+    // `.quarantine` 是隔离证据，永久保留；普通技能目录更不在这里动。
+    if (!kind) continue
+    const dir = join(skillRoot(), name)
+    let stat
+    try {
+      stat = lstatSync(dir)
+    } catch {
+      continue
+    }
+    if (!stat.isDirectory()) continue
+    const ageMs = Math.max(0, now - stat.mtimeMs)
+    if (ageMs < minAgeMs) continue
+    const usage = dirUsage(dir)
+    entries.push({ name, dir, kind, bytes: usage.bytes, files: usage.files, ageMs })
+  }
+  return entries
+}
+
+/** 清掉过期的临时目录。dryRun 默认 true，返回里带「太新暂不动」的部分。 */
+export function cleanupSkillTempDirs(
+  options: { minAgeMs?: number; dryRun?: boolean } = {},
+): SkillTempCleanupResult {
+  const dryRun = options.dryRun !== false
+  const minAgeMs = Math.max(0, Number(options.minAgeMs ?? 3600_000))
+  const removed: SkillTempDirEntry[] = []
+  const skippedNew: SkillTempDirEntry[] = []
+  const now = Date.now()
+  let names: string[]
+  try {
+    names = readdirSync(skillRoot())
+  } catch {
+    return { dryRun, removed, skippedNew, bytes: 0 }
+  }
+  let bytes = 0
+  for (const name of names) {
+    const kind: SkillTempDirEntry['kind'] | null =
+      name.startsWith('.staging-') ? 'staging' : name.startsWith('.trash-') ? 'trash' : null
+    if (!kind) continue
+    const dir = join(skillRoot(), name)
+    let stat
+    try {
+      stat = lstatSync(dir)
+    } catch {
+      continue
+    }
+    if (!stat.isDirectory()) continue
+    const usage = dirUsage(dir)
+    const ageMs = Math.max(0, now - stat.mtimeMs)
+    const entry: SkillTempDirEntry = { name, dir, kind, bytes: usage.bytes, files: usage.files, ageMs }
+    if (ageMs < minAgeMs) {
+      skippedNew.push(entry)
+      continue
+    }
+    if (!dryRun) rmSync(dir, { recursive: true, force: true })
+    bytes += usage.bytes
+    removed.push(entry)
+  }
+  return { dryRun, removed, skippedNew, bytes }
 }
 
 /** S6.4 公司级总开关 + S7.2 个人安装审批策略。 */
@@ -1426,6 +1928,31 @@ export function findSkillForActor(
   skillId: string,
 ): SkillRecord | undefined {
   return loadSkillsForActor(db, actor.subject.companyId, actor.subject.userId).find((skill) => skill.id === skillId)
+}
+
+/**
+ * 解析对话框显式选用的技能：先规整入参（去重、去空白、滤空、截前 10），
+ * 再只保留本人可用范围内、扫描通过且启用的技能；越权 / 失效 / 停用项降级忽略。
+ */
+export function resolvePinnedSkills(
+  db: Db,
+  actor: { subject: { companyId: string; userId: string } },
+  rawSkillIds: unknown,
+): {
+  requestedSkillIds: string[]
+  pinnedSkills: SkillRecord[]
+  pinnedSkillIds: string[]
+  pinnedSkillTools: string[]
+} {
+  const requestedSkillIds = Array.isArray(rawSkillIds)
+    ? Array.from(new Set(rawSkillIds.map((id) => String(id ?? '').trim()).filter(Boolean))).slice(0, 10)
+    : []
+  const pinnedSkills = requestedSkillIds
+    .map((id) => findSkillForActor(db, actor, id))
+    .filter((skill): skill is SkillRecord => Boolean(skill && skill.valid && skill.enabled))
+  const pinnedSkillIds = pinnedSkills.map((skill) => skill.id)
+  const pinnedSkillTools = pinnedSkills.flatMap((skill) => skill.tools)
+  return { requestedSkillIds, pinnedSkills, pinnedSkillIds, pinnedSkillTools }
 }
 
 const SKILL_HIGH_RISK_TOOL_IDS = new Set([

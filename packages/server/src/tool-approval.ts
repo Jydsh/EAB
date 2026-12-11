@@ -110,10 +110,46 @@ export interface ToolApprovalOutcome {
   readonly request: ToolApprovalRequest
 }
 
+/**
+ * IM 渠道回合的确认档位：
+ * - auto：只读与可逆写入，直接执行并记录审计；
+ * - confirm：执行命令、不可逆动作、覆盖类写入，以及无法分类的插件工具，必须逐次确认。
+ */
+export type ChannelConfirmLevel = 'auto' | 'confirm'
+
+const CHANNEL_CONFIRM_WRITE_TOOLS = new Set([
+  'office.rewrite',
+  'office.format',
+  'office.versions',
+  'office.gui',
+  'workspace.delete',
+  'workspace.rename',
+  'task.rollback',
+  'plan.write',
+  'plan.step',
+  'memory.propose',
+  'review.verdict',
+  'admin.password.reset',
+])
+
+export function channelConfirmLevelOf(
+  tool: ToolRiskInput,
+  toolClass: 'read' | 'write' | 'exec' | null,
+): ChannelConfirmLevel {
+  if (toolClass === 'read') return 'auto'
+  if (toolClass === 'exec') return 'confirm'
+  if (toolClass === null) return 'confirm'
+  if (CHANNEL_CONFIRM_WRITE_TOOLS.has(tool.id)) return 'confirm'
+  if (requiresToolApproval(tool)) return 'confirm'
+  return 'auto'
+}
+
 export interface ToolApprovalOptions {
   readonly mode: ToolApprovalMode
   /** 当前对话自己的终端审批方式；只作用于 terminal 工具。 */
   readonly terminalApprovalMode?: TerminalApprovalMode
+  /** 渠道回合强制要一次确认：跳过「策略上本来不需要审批」的提前返回。 */
+  readonly forceApproval?: boolean
   readonly approvalId?: string
   readonly toolName?: string
   readonly messageId?: string
@@ -572,12 +608,13 @@ export async function ensureToolApproval(
   const operationMode = normalizeTerminalApprovalMode(options.terminalApprovalMode)
   const risk = toolRisk(tool)
   const policyNeedsApproval = requiresToolApprovalForArgs(tool, args)
+  const forced = options.forceApproval === true
 
-  if (operationMode === 'allow') {
+  if (!forced && operationMode === 'allow') {
     // “全部允许”放开日常读写、联网与终端，但不可逆动作仍走人工确认，
     // 与豆包“高风险安全确认不随授权档位关闭”的口径一致。
     if (risk !== 'irreversible') return
-  } else if (operationMode === 'always') {
+  } else if (!forced && operationMode === 'always') {
     if (tool.id === 'terminal') {
       if (!terminalActionNeedsApproval(String(args.action ?? 'run'), args, operationMode)) return
     } else if (risk === 'read') {
@@ -585,7 +622,7 @@ export async function ensureToolApproval(
     } else if (tool.id === 'browser' || tool.id === 'browser.use') {
       if (!policyNeedsApproval) return
     }
-  } else {
+  } else if (!forced) {
     if (!policyNeedsApproval) return
     if (tool.id === 'terminal' && !terminalActionNeedsApproval(String(args.action ?? 'run'), args, operationMode)) return
   }
@@ -765,5 +802,218 @@ export function listPendingToolApprovalsForSession(
     } catch {
       return []
     }
+  })
+}
+
+/**
+ * 电脑接管授权卡（computer-control）：本人对自己会话电脑动作的授权，
+ * 区别于需要 approval:decide 权限的管理员工具审批。授权放行的是「电脑动作」本身，
+ * 联网、改文件、跑命令等高风险仍走既有工具审批策略。
+ */
+export const COMPUTER_CONTROL_TOOL_ID = 'computer-control'
+const CONTROL_APPROVAL_TTL_MS = 5 * 60_000
+const CONTROL_APPROVAL_WAIT_MS = 120_000
+const CONTROL_APPROVAL_POLL_MS = 300
+/** once（仅本次）一次性放行凭证的短 TTL：覆盖挂起动作的下发与执行窗口，过期自动作废。 */
+export const CONTROL_ONESHOT_TTL_MS = 60_000
+
+/** wait 唤醒后回传给动作派发处的授权结果。 */
+export interface ControlDecisionResult {
+  readonly scope: 'once' | 'session'
+  readonly grantId: string | null
+}
+
+export interface ControlApprovalRequest {
+  readonly approvalId: string
+  readonly action: string
+  readonly argsSummary: string
+  readonly sessionId?: string
+  readonly messageId?: string
+  readonly runId?: string
+  readonly turnId?: string
+  readonly channel?: string
+  readonly expiresAt: number
+}
+
+/** 生成一条电脑接管授权待决记录，供对话内授权卡挂起等待。 */
+export function createPendingControlApproval(
+  db: Db,
+  subject: ToolApprovalSubject,
+  opts: {
+    action: string
+    argsSummary: string
+    sessionId?: string
+    messageId?: string
+    runId?: string
+    turnId?: string
+    channel?: string
+  },
+  now = Date.now(),
+): ControlApprovalRequest {
+  const id = ulid()
+  const expiresAt = now + CONTROL_APPROVAL_TTL_MS
+  const payload = {
+    toolId: COMPUTER_CONTROL_TOOL_ID,
+    toolName: '电脑接管授权',
+    risk: 'exec' as ToolRisk,
+    action: opts.action,
+    argsSummary: opts.argsSummary,
+    messageId: opts.messageId ?? null,
+    sessionId: opts.sessionId ?? null,
+    runId: opts.runId ?? null,
+    turnId: opts.turnId ?? null,
+    channel: opts.channel ?? null,
+    expiresAt,
+  }
+  db.prepare(
+    `INSERT INTO approvals
+       (id, company_id, requester_user_id, action, resource_type, resource_id, payload_json, status, created_at, expires_at)
+     VALUES (?, ?, ?, ?, 'computer-control', ?, ?, 'pending', ?, ?)`,
+  ).run(
+    id,
+    subject.companyId,
+    subject.userId,
+    COMPUTER_CONTROL_TOOL_ID,
+    String(opts.sessionId || opts.runId || ''),
+    JSON.stringify(payload),
+    now,
+    expiresAt,
+  )
+  return {
+    approvalId: id,
+    action: opts.action,
+    argsSummary: opts.argsSummary,
+    sessionId: opts.sessionId,
+    messageId: opts.messageId,
+    runId: opts.runId,
+    turnId: opts.turnId,
+    channel: opts.channel,
+    expiresAt,
+  }
+}
+
+/** 生成一次性放行凭证 id（URL-safe，与既有 ulid 体系一致）。 */
+export function createControlGrantId(): string {
+  return ulid()
+}
+
+/**
+ * 把 decide 的决策口径（once/session）与 once 凭证回写进待决记录 payload，
+ * 供 wait 唤醒后回传动作派发处、以及审计 / 前端登记使用。
+ */
+export function attachControlDecisionMeta(
+  db: Db,
+  subject: ToolApprovalSubject,
+  approvalId: string,
+  meta: { scope: 'once' | 'session'; grantId: string | null; grantExpiresAt: number | null },
+): void {
+  const row = db
+    .prepare(`SELECT payload_json FROM approvals WHERE id = ? AND company_id = ?`)
+    .get(approvalId, subject.companyId) as { payload_json: string | null } | undefined
+  let payload: Record<string, unknown> = {}
+  try {
+    const parsed = row?.payload_json ? JSON.parse(row.payload_json) : null
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) payload = parsed as Record<string, unknown>
+  } catch {
+    payload = {}
+  }
+  payload.approvalScope = meta.scope
+  payload.grantId = meta.grantId
+  payload.grantExpiresAt = meta.grantExpiresAt
+  db.prepare(`UPDATE approvals SET payload_json = ? WHERE id = ? AND company_id = ?`)
+    .run(JSON.stringify(payload), approvalId, subject.companyId)
+}
+
+/** 轮询等待本人对电脑接管授权卡的决定：通过 resolve，拒绝 / 过期 / 中断则 reject。不核销批文。 */
+export function waitForControlDecision(
+  db: Db,
+  subject: ToolApprovalSubject,
+  approvalId: string,
+  signal?: AbortSignal,
+): Promise<ControlDecisionResult> {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + CONTROL_APPROVAL_WAIT_MS
+    let settled = false
+    let timer: NodeJS.Timeout | null = null
+
+    const finish = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      fn()
+    }
+
+    const onAbort = (): void => {
+      db.prepare(
+        `UPDATE approvals SET status = 'expired', decided_by = 'system:aborted', decided_at = ?
+          WHERE id = ? AND company_id = ? AND status = 'pending'`,
+      ).run(Date.now(), approvalId, subject.companyId)
+      finish(() => reject(new EabError(EC.CONFLICT, '操作已取消，授权待办已失效')))
+    }
+
+    const poll = (): void => {
+      if (settled) return
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
+      const row = db.prepare(
+        `SELECT id, status, reason, payload_json, expires_at FROM approvals WHERE id = ? AND company_id = ?`,
+      ).get(approvalId, subject.companyId) as {
+        id: string
+        status: string
+        reason: string | null
+        payload_json: string | null
+        expires_at: number | null
+      } | undefined
+      if (!row) {
+        finish(() => reject(new EabError(EC.NOT_FOUND, '授权记录不存在或已被撤销')))
+        return
+      }
+      if (row.status === 'rejected') {
+        finish(() => reject(new EabError(EC.FORBIDDEN, row.reason || '电脑接管授权已被拒绝', {
+          details: { approvalId, toolId: COMPUTER_CONTROL_TOOL_ID },
+        })))
+        return
+      }
+      if (row.status === 'expired' || (row.expires_at !== null && row.expires_at <= Date.now())) {
+        finish(() => reject(new EabError(EC.APPROVAL_REQUIRED, '电脑接管授权已超时，请重新发起', {
+          details: { approvalId, toolId: COMPUTER_CONTROL_TOOL_ID },
+        })))
+        return
+      }
+      if (row.status === 'approved') {
+        let scope: 'once' | 'session' = 'session'
+        let grantId: string | null = null
+        try {
+          const parsed = row.payload_json ? JSON.parse(row.payload_json) : null
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const record = parsed as Record<string, unknown>
+            scope = record.approvalScope === 'once' ? 'once' : 'session'
+            grantId = typeof record.grantId === 'string' && record.grantId ? record.grantId : null
+          }
+        } catch {
+          // payload 解析失败按 session 兜底，不带凭证。
+        }
+        finish(() => resolve({ scope, grantId }))
+        return
+      }
+      if (Date.now() >= deadline) {
+        finish(() => reject(new EabError(EC.APPROVAL_REQUIRED, '等待电脑接管授权超时', {
+          details: { approvalId, toolId: COMPUTER_CONTROL_TOOL_ID },
+        })))
+        return
+      }
+      timer = setTimeout(poll, CONTROL_APPROVAL_POLL_MS)
+      timer.unref?.()
+    }
+
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    poll()
   })
 }

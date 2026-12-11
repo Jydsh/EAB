@@ -14,7 +14,7 @@ import { EC, EabError } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { verifyPassword } from '../password.js'
+import { verifyAny } from '../password.js'
 import {
   clearMemberSessionCookie,
   clearSessionCookie,
@@ -162,15 +162,17 @@ async function loginMemberByPassword(
   reply: FastifyReply,
   account: string,
   password: string,
+  verifier: string,
   source: 'web' | 'unified' = 'web',
 ) {
-  if (!account || !password) throw new EabError(EC.VALIDATION, '请输入账号和密码')
+  if (!account || (!password && !verifier)) throw new EabError(EC.VALIDATION, '请输入账号和密码')
   const key = failKey(req, account)
   checkLock(deps.db, key)
 
   const row = findUserByLoginAccount(deps.db, account, deps.config.dbPath) as LoginUserRow | undefined
 
-  if (!row || !row.password_hash || !verifyPassword(row.password_hash, password)) {
+  const secret = String(verifier || password || '')
+  if (!row || !row.password_hash || !verifyAny(row.password_hash, secret)) {
     recordFail(deps.db, key)
     throw new EabError(EC.AUTH_REQUIRED, '账号或密码不正确', {
       hint: '账号是工号、邮箱、手机号或身份证号；连续错 5 次会锁定 10 分钟。',
@@ -265,13 +267,14 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
    * 统一登录入口：先按平台管理员账号校验，不匹配再按公司成员账号校验。
    * 平台管理员仍保留本机/显式放行网络的限制，成员不受影响。
    */
-  app.post<{ Body: { account?: string; username?: string; password?: string } }>(
+  app.post<{ Body: { account?: string; username?: string; password?: string; verifier?: string } }>(
     '/api/console/unified-login',
     async (req, reply) => {
-      const payload = await readSecurePayload<{ account?: unknown; username?: unknown; password?: unknown }>(req)
+      const payload = await readSecurePayload<{ account?: unknown; username?: unknown; password?: unknown; verifier?: unknown }>(req, { allowPlaintext: true })
       const account = String(payload.account ?? payload.username ?? '').trim()
       const password = String(payload.password ?? '')
-      if (!account || !password) throw new EabError(EC.VALIDATION, '请输入账号和密码')
+      const verifier = String(payload.verifier ?? '')
+      if (!account || (!password && !verifier)) throw new EabError(EC.VALIDATION, '请输入账号和密码')
 
       if (verifyAdminCredentials(deps.config, account, password)) {
         if (!effectiveNetwork(deps.config).allowRemoteConsole && !isDirectLoopback(req)) {
@@ -287,7 +290,7 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
         return ok({ kind: 'platform', user: session.user, redirect: '/admin' })
       }
 
-      return loginMemberByPassword(deps, req, reply, account, password, 'unified')
+      return loginMemberByPassword(deps, req, reply, account, password, verifier, 'unified')
     },
   )
 
@@ -295,13 +298,14 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
    * 成员登录后台：和对话页账号密码同一套账号（工号/邮箱/手机号）。
    * 登录成功后签发成员后台 Cookie；没有页面权限的成员即使密码正确也拒绝。
    */
-  app.post<{ Body: { account?: string; password?: string; company?: string } }>(
+  app.post<{ Body: { account?: string; password?: string; verifier?: string; company?: string } }>(
     '/api/console/member/login',
     async (req, reply) => {
-      const payload = await readSecurePayload<{ account?: unknown; password?: unknown }>(req)
+      const payload = await readSecurePayload<{ account?: unknown; password?: unknown; verifier?: unknown }>(req, { allowPlaintext: true })
       const account = String(payload.account ?? '').trim()
       const password = String(payload.password ?? '')
-      return loginMemberByPassword(deps, req, reply, account, password, 'web')
+      const verifier = String(payload.verifier ?? '')
+      return loginMemberByPassword(deps, req, reply, account, password, verifier, 'web')
     },
   )
 

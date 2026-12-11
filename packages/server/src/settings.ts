@@ -162,6 +162,19 @@ export interface OnlyOfficeSettings {
   jwtSecretRef: string | null
 }
 
+/** 邮件服务（验证码发送）配置；口令只存 secretRef，真实密码在 secrets.json / 环境变量。 */
+export interface MailSettings {
+  enabled: boolean
+  host: string | null
+  port: number | null
+  /** 465 隐式 TLS；587/25 使用 STARTTLS */
+  secure: boolean
+  username: string | null
+  fromName: string | null
+  fromAddress: string | null
+  secretRef: string | null
+}
+
 export type BootAnimationMode = 'off' | 'code' | 'film'
 export type BootPlayOn = 'login' | 'new-session' | 'always'
 
@@ -345,6 +358,8 @@ export interface ConsoleSettings extends NetworkSettings {
   kbTestRetentionDays: number
   /** OnlyOffice 在线文档绑定 */
   onlyOffice: OnlyOfficeSettings
+  /** 邮件服务（验证码）配置 */
+  mail: MailSettings
   /** 管理控制台 / 员工对话的品牌图标与标签文字 */
   branding: BrandingSettings
   /** 登录后启动动画：全局默认 + 公司覆盖 */
@@ -374,6 +389,7 @@ const DEFAULTS: ConsoleSettings = {
   workspaceRecycleDays: 30,
   kbTestRetentionDays: 30,
   onlyOffice: { url: null, internalUrl: null, jwtSecretRef: null },
+  mail: { enabled: false, host: null, port: null, secure: false, username: null, fromName: null, fromAddress: null, secretRef: null },
   branding: BRANDING_DEFAULTS,
   bootAnimation: DEFAULT_BOOT_ANIMATION,
   agentTeam: { maxWorkers: null },
@@ -567,6 +583,21 @@ function readOnlyOffice(raw: unknown): OnlyOfficeSettings {
   }
 }
 
+function readMail(raw: unknown): MailSettings {
+  const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  const port = Number(source.port)
+  return {
+    enabled: source.enabled === true,
+    host: readText(source.host),
+    port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : null,
+    secure: source.secure === true,
+    username: readText(source.username),
+    fromName: readText(source.fromName),
+    fromAddress: readText(source.fromAddress),
+    secretRef: readText(source.secretRef),
+  }
+}
+
 export function readConsoleSettings(): ConsoleSettings {
   const file = settingsPath()
   if (!existsSync(file)) return defaultSettings()
@@ -598,6 +629,7 @@ export function readConsoleSettings(): ConsoleSettings {
           ? Math.min(365, Math.trunc(kbTestRetentionDays))
           : DEFAULTS.kbTestRetentionDays,
       onlyOffice: readOnlyOffice(raw.onlyOffice),
+      mail: readMail(raw.mail),
       branding: readBranding(raw.branding),
       bootAnimation: readBootAnimation(raw.bootAnimation),
       agentTeam: readAgentTeam(raw.agentTeam),
@@ -621,6 +653,7 @@ export function writeConsoleSettings(patch: Partial<ConsoleSettings>): ConsoleSe
   const next: ConsoleSettings = { ...current, ...patch }
   if (patch.paths) next.paths = { ...current.paths, ...patch.paths }
   if (patch.onlyOffice) next.onlyOffice = { ...current.onlyOffice, ...patch.onlyOffice }
+  if (patch.mail) next.mail = { ...current.mail, ...patch.mail }
   if (patch.branding) next.branding = cloneBranding(patch.branding)
   if (patch.bootAnimation) {
     next.bootAnimation = cloneBootAnimation({

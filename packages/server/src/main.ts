@@ -40,6 +40,9 @@ import { resumeInterruptedChatRuns, startRestartTaskWakeRecovery } from './route
 import { startScheduleWorker } from './schedule.js'
 import { startOrgSyncScheduler } from './org-sync-scheduler.js'
 import { startMemoryMaintenance } from './memory-maintenance.js'
+import { cleanupSkillTempDirs } from './skills.js'
+import { purgeExpiredChannelTickets } from './channel-exec-ticket.js'
+import { purgeExpiredChannelConfirmIntents } from './channel-confirm.js'
 import { startModelHealthMonitor, isModelHealthy, probeUnverifiedPluginModels, forgetModelHealth, probePluginChannelModels } from './model-health.js'
 import { JOB_KINDS, recoverStaleJobs, startJobWorker } from './job-queue.js'
 import { relationalStoreFor } from './backends/relational-store.js'
@@ -121,6 +124,32 @@ const db = liveDb.db
 const migration = migrate(db)
 if (migration.applied.length > 0) {
   console.log(`迁移已执行: ${migration.applied.join(', ')}`)
+}
+
+/** 技能临时目录：安装中断留下的 .staging-* / .trash-*，只清超过 1 小时的。 */
+try {
+  const swept = cleanupSkillTempDirs({ dryRun: false })
+  if (swept.removed.length > 0) {
+    console.log(`[eab:boot] 清理技能临时目录 ${swept.removed.length} 个，释放 ${swept.bytes} 字节`)
+  }
+} catch (error) {
+  console.warn(`[eab] 技能临时目录清理失败：${(error as Error).message}`)
+}
+
+/** 渠道执行票据：过期 1 小时以上的顺手清掉，保留一段可查账。 */
+try {
+  const purged = purgeExpiredChannelTickets(db)
+  if (purged > 0) console.log(`[eab:boot] 清理过期渠道票据 ${purged} 张`)
+} catch (error) {
+  console.warn(`[eab] 渠道票据清理失败：${(error as Error).message}`)
+}
+
+/** 渠道确认意图：只清过期未处理的，已确认/已取消的保留留痕。 */
+try {
+  const purgedIntents = purgeExpiredChannelConfirmIntents(db)
+  if (purgedIntents > 0) console.log(`[eab:boot] 清理过期渠道确认意图 ${purgedIntents} 条`)
+} catch (error) {
+  console.warn(`[eab] 渠道确认意图清理失败：${(error as Error).message}`)
 }
 
 /**

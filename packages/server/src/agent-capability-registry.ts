@@ -298,6 +298,37 @@ export function agentCardBrief(cards: AgentCard[] = builtinAgentCards()): string
   ].join('\n')
 }
 
+export interface PreferredRoles {
+  /** 校验通过、本轮可作为偏好的内部岗位 agentKey。 */
+  readonly roleKeys: string[]
+  /** 对应岗位中文名，用于主 Agent 提示词软偏好。 */
+  readonly roleNames: string[]
+}
+
+/**
+ * 解析对话框显式勾选的「本轮优先编队岗位」。
+ * 只认存在、已启用、非离线的内部岗位卡；越权 / 停用 / 离线 / 未知项降级忽略，不阻断消息。
+ */
+export function resolvePreferredRoles(db: Db, companyId: string, rawKeys: unknown): PreferredRoles {
+  const requested = Array.isArray(rawKeys)
+    ? Array.from(new Set(rawKeys.map((key) => String(key ?? '').trim()).filter(Boolean))).slice(0, 6)
+    : []
+  const byKey = new Map(
+    listAgentCards(db, companyId)
+      .filter((card) => card.kind !== 'a2a')
+      .map((card) => [card.agentKey, card] as const),
+  )
+  const kept: AgentCard[] = []
+  for (const key of requested) {
+    const card = byKey.get(key)
+    if (card && card.enabled && card.health !== 'offline') kept.push(card)
+  }
+  return {
+    roleKeys: kept.map((card) => card.agentKey),
+    roleNames: kept.map((card) => card.name),
+  }
+}
+
 export interface RuntimeAgentCardInput {
   teamId: string
   workerKey: string

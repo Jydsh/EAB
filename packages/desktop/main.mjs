@@ -21,6 +21,14 @@ import {
   isTransientComputerError,
 } from './computer-idempotency.mjs'
 import { runDoctor, formatDoctorReport } from './doctor.mjs'
+import { createVirtualDesktopManager, reapStaleVirtualDesktopHosts, DEFAULT_VIRTUAL_DESKTOP_NAME } from './virtual-desktop-manager.mjs'
+import { createLocalHiddenProvider, normalizeDesktopSessionKind } from './desktop-session-provider.mjs'
+import {
+  cleanApprovalExpiries,
+  resolveComputerApprovalOverride,
+  resolveOneShotGrant,
+  cleanOneShotGrants,
+} from './computer-approval.mjs'
 import {
   ASR_MODEL_BYTES,
   ASR_MODEL_LABEL,
@@ -61,6 +69,11 @@ import {
 } from './recorder.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
+const virtualDesktops = createVirtualDesktopManager({ reapStaleHosts: reapStaleVirtualDesktopHosts })
+// R2：空闲虚拟桌面定时回收。默认 30 分钟内没有任何请求即回收宿主，每 60 秒扫描一次，可用环境变量覆盖。
+const VD_IDLE_LIMIT_MS = Number(process.env.EAB_VD_IDLE_MS) || 30 * 60_000
+const VD_SWEEP_INTERVAL_MS = Number(process.env.EAB_VD_SWEEP_MS) || 60_000
+let virtualDesktopSweepTimer = null
 const DEFAULT_COMPANY = 'c1'
 const PROBE = process.argv.includes('--probe')
 const TERMINAL_PROBE = process.argv.includes('--terminal-probe')
@@ -238,6 +251,11 @@ const LAUNCHER_SHORTCUTS = [
 ]
 let launcherShortcut = null
 let launcherWindow = null
+let virtualPreviewWindow = null
+let virtualPreviewDesktopName = ''
+let virtualPreviewProvider = 'local-hidden'
+// R3-B0：桌面主动发起的只读共享。帧只回传服务端内存，不落盘、不接受输入。
+let virtualShare = null
 /** 最近一次唤起时间与"是否真正拿到过焦点"，用于区分"用户点走"和"系统没给焦点" */
 let launcherShownAt = 0
 let launcherFocused = false
@@ -1727,6 +1745,296 @@ function trayStatusItems() {
   return items
 }
 
+function currentPreviewProvider(name = '') {
+  if (virtualPreviewProvider !== 'local-hidden') {
+    throw new Error(`${virtualPreviewProvider} 执行环境尚未启用，当前只有本机隐藏桌面可用`)
+  }
+  return createLocalHiddenProvider(virtualDesktops, { name })
+}
+
+function virtualShareState() {
+  if (!virtualShare) return { ok: true, active: false }
+  return {
+    ok: true,
+    active: !virtualShare.stopped,
+    sessionId: virtualShare.sessionId,
+    viewUrl: virtualShare.viewUrl,
+    qrDataUrl: virtualShare.qrDataUrl,
+    desktopName: virtualShare.desktopName,
+    expiresAt: virtualShare.expiresAt,
+    frames: virtualShare.frames,
+    errors: virtualShare.errors,
+    inputs: virtualShare.inputs,
+    lastInputError: virtualShare.lastInputError,
+    lastError: virtualShare.lastError,
+    controlActive: Boolean(virtualShare.controlActive),
+  }
+}
+
+async function stopVirtualShare(reason = 'user') {
+  const share = virtualShare
+  if (!share) return { ok: true, active: false }
+  virtualShare = null
+  share.stopped = true
+  if (share.timer) clearTimeout(share.timer)
+  if (share.inputTimer) clearTimeout(share.inputTimer)
+  try {
+    await bridgeRequest(`api/desktop/observe/sessions/${encodeURIComponent(share.sessionId)}/close`, {
+      method: 'POST',
+      timeoutMs: 10_000,
+      body: { reason: String(reason || 'user').slice(0, 80) },
+    })
+  } catch (error) {
+    writeDesktopLog('warn', ['[virtual-share] close failed', String(error?.message || error)])
+  }
+  return { ok: true, active: false, sessionId: share.sessionId }
+}
+
+async function pumpVirtualShare() {
+  const share = virtualShare
+  if (!share || share.stopped || share.busy) return
+  share.busy = true
+  try {
+    const frame = await currentPreviewProvider(share.desktopName).frame({
+      mode: 'desktop',
+      maxDimension: 1280,
+    })
+    if (!virtualShare || virtualShare !== share || share.stopped) return
+    if (!frame?.ok || !frame?.data) throw new Error(String(frame?.error || '抓帧失败'))
+    const pushed = await bridgeRequest(`api/desktop/observe/sessions/${encodeURIComponent(share.sessionId)}/frame`, {
+      method: 'POST',
+      timeoutMs: 12_000,
+      body: {
+        data: frame.data,
+        mime: String(frame.mime || 'image/jpeg'),
+        width: Number(frame.width) || 0,
+        height: Number(frame.height) || 0,
+      },
+    })
+    const pushedInfo = pushed?.session || pushed
+    if (pushedInfo?.control) share.controlActive = Boolean(pushedInfo.control.active)
+    if (virtualShare !== share || share.stopped) return
+    share.frames += 1
+    share.errors = 0
+    share.lastError = ''
+  } catch (error) {
+    if (virtualShare !== share || share.stopped) return
+    share.errors += 1
+    share.lastError = String(error?.message || error).slice(0, 200)
+    if (error?.code === 'UNAUTHORIZED' || error?.httpStatus === 401 || error?.httpStatus === 403) {
+      writeDesktopLog('warn', ['[virtual-share] unauthorized, stop sharing'])
+      void stopVirtualShare('unauthorized')
+      return
+    }
+    if (error?.httpStatus === 404 || error?.httpStatus === 409) {
+      writeDesktopLog('warn', ['[virtual-share] session expired/closed, stop sharing'])
+      share.stopped = true
+      share.lastError = '共享会话已结束'
+      if (virtualShare === share) virtualShare = null
+      return
+    }
+    if (share.errors >= 12) {
+      writeDesktopLog('warn', ['[virtual-share] too many frame errors, stop sharing'])
+      share.stopped = true
+      share.lastError = '连续抓帧失败，已停止共享'
+      if (virtualShare === share) virtualShare = null
+    }
+  } finally {
+    share.busy = false
+    if (virtualShare === share && !share.stopped) {
+      const delay = 450 + Math.min(share.errors, 6) * 300
+      share.timer = setTimeout(() => { void pumpVirtualShare() }, delay)
+    }
+  }
+}
+
+async function applyVirtualShareInput(share, input) {
+  if (!input || typeof input !== 'object') return
+  const name = share.desktopName
+  if (input.kind === 'key') {
+    await currentPreviewProvider(name).input({
+      kind: 'key',
+      key: String(input.key || '').slice(0, 20),
+      text: String(input.text || ''),
+      modifiers: Array.isArray(input.modifiers) ? input.modifiers.slice(0, 4).map(String) : [],
+    })
+    return
+  }
+  await currentPreviewProvider(name).input({
+    kind: 'pointer',
+    action: String(input.action || '').slice(0, 10),
+    xRatio: Math.max(0, Math.min(1, Number(input.xRatio) || 0)),
+    yRatio: Math.max(0, Math.min(1, Number(input.yRatio) || 0)),
+    buttons: Math.max(0, Math.min(3, Number(input.buttons) || 0)),
+    detail: Number(input.detail) === 2 ? 2 : 1,
+    delta: Math.max(-2400, Math.min(2400, Number(input.delta) || 0)),
+    axis: input.axis === 'horizontal' ? 'horizontal' : 'vertical',
+  })
+}
+
+async function pullVirtualShareInputs() {
+  const share = virtualShare
+  if (!share || share.stopped || share.inputBusy) return
+  if (!share.controlActive) {
+    // 没有操作租约时不打服务端；下一帧回包会带回 control.active。
+    share.inputTimer = setTimeout(() => { void pullVirtualShareInputs() }, 700)
+    return
+  }
+  share.inputBusy = true
+  try {
+    const payload = await bridgeRequest(`api/desktop/observe/sessions/${encodeURIComponent(share.sessionId)}/input/pull`, {
+      method: 'POST',
+      timeoutMs: 8_000,
+      body: {},
+    })
+    const inputs = Array.isArray(payload?.inputs) ? payload.inputs : []
+    for (const input of inputs) {
+      if (!virtualShare || virtualShare !== share || share.stopped) return
+      try {
+        await applyVirtualShareInput(share, input)
+        share.inputs += 1
+        share.lastInputError = ''
+      } catch (error) {
+        share.lastInputError = String(error?.message || error).slice(0, 200)
+        writeDesktopLog('warn', ['[virtual-share] input failed', share.lastInputError])
+      }
+    }
+  } catch (error) {
+    if (virtualShare === share && !share.stopped) {
+      share.lastInputError = String(error?.message || error).slice(0, 200)
+    }
+  } finally {
+    share.inputBusy = false
+    if (virtualShare === share && !share.stopped) {
+      share.inputTimer = setTimeout(() => { void pullVirtualShareInputs() }, share.controlActive ? 120 : 700)
+    }
+  }
+}
+
+async function startVirtualShare(desktopName = '') {
+  const name = String(desktopName || '').trim() || DEFAULT_VIRTUAL_DESKTOP_NAME
+  if (virtualPreviewProvider !== 'local-hidden') {
+    throw new Error(`${virtualPreviewProvider} 执行环境尚未启用，不能共享画面`)
+  }
+  if (!virtualDesktops.has(name)) throw new Error('虚拟桌面还没启动')
+  if (virtualShare) await stopVirtualShare('restart')
+  const created = await bridgeRequest('api/desktop/observe/sessions', {
+    method: 'POST',
+    timeoutMs: 15_000,
+    body: { desktopName: name, ttlSec: 600 },
+  })
+  const session = created?.session || created
+  if (!session?.id) throw new Error('服务端没有返回共享会话')
+  const base = String(process.env.EAB_VIRTUAL_SHARE_PUBLIC_BASE || '').trim() || serverBaseUrl()
+  const viewerPath = String(session.viewerPath || `/observe.html?session=${encodeURIComponent(session.id)}`)
+  const viewUrl = new URL(viewerPath, base).href
+  const share = {
+    sessionId: String(session.id),
+    desktopName: name,
+    viewUrl,
+    qrDataUrl: String(session.qrDataUrl || ''),
+    expiresAt: Number(session.expiresAt) || 0,
+    frames: 0,
+    inputs: 0,
+    errors: 0,
+    lastInputError: '',
+    lastError: '',
+    busy: false,
+    inputBusy: false,
+    controlActive: false,
+    stopped: false,
+    timer: null,
+    inputTimer: null,
+  }
+  virtualShare = share
+  try { clipboard.writeText(viewUrl) } catch { /* 剪贴板不可用不影响共享 */ }
+  void pumpVirtualShare()
+  void pullVirtualShareInputs()
+  return virtualShareState()
+}
+
+function openVirtualDesktopPreview(desktopName = '', options = {}) {
+  const focus = options.focus !== false
+  const name = String(desktopName || '').trim() || DEFAULT_VIRTUAL_DESKTOP_NAME
+  const provider = normalizeDesktopSessionKind(options.provider)
+  const query = `?desktop=${encodeURIComponent(name)}&provider=${encodeURIComponent(provider)}`
+  if (virtualPreviewWindow && !virtualPreviewWindow.isDestroyed()) {
+    if (virtualPreviewDesktopName !== name || virtualPreviewProvider !== provider) {
+      if (virtualShare) void stopVirtualShare('preview-switched')
+      virtualPreviewDesktopName = name
+      virtualPreviewProvider = provider
+      void virtualPreviewWindow.loadURL(`${pathToFileURL(path.join(here, 'virtual-desktop-preview.html')).href}${query}`)
+    }
+    if (!virtualPreviewWindow.isVisible()) {
+      if (focus) virtualPreviewWindow.show()
+      else virtualPreviewWindow.showInactive()
+    }
+    if (focus) virtualPreviewWindow.focus()
+    return virtualPreviewWindow
+  }
+  const win = new BrowserWindow({
+    width: 1180,
+    height: 780,
+    minWidth: 820,
+    minHeight: 560,
+    backgroundColor: '#f3f4f6',
+    title: 'EAB 虚拟桌面',
+    icon: trayIconPath() || undefined,
+    show: false,
+    frame: false,
+    roundedCorners: true,
+    hasShadow: true,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(here, 'virtual-desktop-preview-preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+  virtualPreviewWindow = win
+  virtualPreviewDesktopName = name
+  virtualPreviewProvider = provider
+  let revealed = false
+  const reveal = () => {
+    if (revealed || win.isDestroyed()) return
+    revealed = true
+    if (focus) win.show()
+    else win.showInactive()
+  }
+  win.once('ready-to-show', reveal)
+  win.on('closed', () => {
+    if (virtualPreviewWindow === win) {
+      virtualPreviewWindow = null
+      virtualPreviewDesktopName = ''
+      virtualPreviewProvider = 'local-hidden'
+      if (virtualShare) void stopVirtualShare('preview-closed')
+    }
+  })
+  void win.loadURL(`${pathToFileURL(path.join(here, 'virtual-desktop-preview.html')).href}${query}`).then(reveal)
+  return win
+}
+
+/** Agent 首次进入虚拟桌面时自动把画面摆出来，但不抢用户当前焦点。 */
+function revealVirtualDesktopPreview(desktopName) {
+  try {
+    // Agent 调 virtualCreate 时常不带 desktopName，服务端/宿主会落到默认桌面；
+    // 预览 URL 必须也用同一个默认名，否则页面的 input/status 全都会报“还没启动”。
+    const name = String(desktopName || '').trim() || DEFAULT_VIRTUAL_DESKTOP_NAME
+    const win = openVirtualDesktopPreview(name, { focus: false })
+    // showInactive 在刚创建/未聚焦的窗口上偶尔不把窗口抬出来；补两次兜底，仍不抢焦点。
+    const show = () => {
+      try {
+        if (!win || win.isDestroyed()) return
+        if (!win.isVisible()) win.showInactive()
+      } catch { }
+    }
+    setTimeout(show, 900)
+    setTimeout(show, 2200)
+  } catch (error) {
+    writeDesktopLog('warn', ['[virtual-desktop] preview auto open failed', String(error?.message || error)])
+  }
+}
+
 function refreshTrayStatus() {
   if (!tray || tray.isDestroyed?.()) return
   const items = trayStatusItems()
@@ -1744,6 +2052,10 @@ function refreshTrayStatus() {
         writeDesktopLog('warn', ['[launcher] show failed', String(error?.message || error)])
       })
     },
+  })
+  template.push({
+    label: '虚拟桌面预览',
+    click: () => openVirtualDesktopPreview(),
   })
   template.push({ type: 'separator' })
   template.push({
@@ -1915,6 +2227,17 @@ function shutdownDesktop() {
     // 已销毁时忽略。
   }
   stopDesktopBridge()
+  if (virtualShare) void stopVirtualShare('app-shutdown')
+  if (virtualDesktopSweepTimer) {
+    clearInterval(virtualDesktopSweepTimer)
+    virtualDesktopSweepTimer = null
+  }
+  // P2.5：宿主随主进程收掉；宿主退出会关 Job，隐藏桌面里的应用一起被内核杀掉。
+  try {
+    virtualDesktops.shutdown()
+  } catch {
+    // 退出路径不抛错
+  }
   try {
     stopTerminalHost()
   } catch {
@@ -2211,30 +2534,65 @@ function computerControlConfig() {
     const expires = Number(expiresAt)
     if (Number.isFinite(expires) && expires > Date.now()) clean[sessionId] = expires
   }
+  // 「操作授权：全部允许」是用户在本机会话里点出来的授权，和「电脑接管」分开存：
+  // 它只在对应会话有效，且必须由本机 UI 的 IPC 写入，服务端单独把会话改成 allow 不会自动生效。
+  const approvals = cleanApprovalExpiries(value.approvals)
   // 暂停位跟着会话授权走：会话过期后暂停也一并作废，免得下次开新对话还停着。
   const pausedRaw = value.paused && typeof value.paused === 'object' ? value.paused : {}
   const paused = {}
   for (const sessionId of Object.keys(pausedRaw)) {
     if (pausedRaw[sessionId] !== true) continue
-    // always 档没有 sessions 条目，它的暂停位单独认；session 档只认还没过期的会话。
-    if (mode === 'always' || clean[sessionId]) paused[sessionId] = true
+    // always 档没有 sessions 条目，它的暂停位单独认；session/allow 档只认还没过期的会话。
+    if (mode === 'always' || clean[sessionId] || approvals[sessionId]) paused[sessionId] = true
   }
-  return { mode, sessions: clean, paused, confirmSensitive: value.confirmSensitive !== false }
+  return { mode, sessions: clean, paused, confirmSensitive: value.confirmSensitive !== false, approvals }
 }
 
-function computerControlState(sessionId = '') {
+// once（仅本次）一次性放行凭证：只存内存，不落本地配置；动作收口即核销，进程重启自动清空。
+let oneShotGrants = {}
+
+function computerControlState(sessionId = '', approvalMode = '', oneShotGrantId = '') {
   const config = computerControlConfig()
   const target = String(sessionId || '').trim()
   const expiresAt = target ? Number(config.sessions[target] || 0) : 0
+  const normalizedApproval = String(approvalMode || '').trim().toLowerCase()
+  // 「全部允许」必须两头对齐：本轮请求确实来自 allow，且用户在这台机器上为同一会话点过 allow。
+  const { override: approvalOverride, expiresAt: approvalExpiresAt } = resolveComputerApprovalOverride({
+    approvalMode: normalizedApproval,
+    approvals: config.approvals,
+    sessionId: target,
+  })
+  // once 一次性凭证：grantId 命中内存表、会话一致、未过期且未核销才放行。
+  const { override: oneShotOverride, grantId: activeOneShotGrantId, expiresAt: oneShotExpiresAt } = resolveOneShotGrant({
+    grantId: oneShotGrantId,
+    oneShotGrants,
+    sessionId: target,
+  })
+  const enabled = config.mode === 'always' || (config.mode === 'session' && expiresAt > Date.now()) || approvalOverride || oneShotOverride
   return {
     mode: config.mode,
-    enabled: config.mode === 'always' || (config.mode === 'session' && expiresAt > Date.now()),
+    enabled,
     sessionEnabled: expiresAt > Date.now(),
+    approvalOverride,
+    oneShotOverride,
+    oneShotGrantId: oneShotOverride ? activeOneShotGrantId : null,
+    approvalMode: normalizedApproval || 'smart',
+    approvalExpiresAt: approvalOverride ? approvalExpiresAt : 0,
+    oneShotExpiresAt: oneShotOverride ? oneShotExpiresAt : 0,
     paused: Boolean(target && config.paused[target]),
     expiresAt: expiresAt || 0,
     sessionId: target,
     ttlHours: COMPUTER_SESSION_TTL_MS / 3_600_000,
     confirmSensitive: config.confirmSensitive !== false,
+    authorization: oneShotOverride
+      ? '仅本次（一次性授权）'
+      : approvalOverride
+        ? '全部允许（操作授权）'
+        : config.mode === 'always'
+          ? '长期授权（始终允许）'
+          : expiresAt > Date.now()
+            ? '本次对话授权'
+            : '未授权',
   }
 }
 
@@ -2245,8 +2603,9 @@ function setComputerControl(payload = {}) {
   const next = {
     mode,
     sessions: mode === 'session' ? { ...previous.sessions } : {},
-    // 关掉接管时连暂停位一起清空；always 档也保留自己的暂停位。
+    // 关掉接管时连暂停位、操作授权一起清空；always 档也保留自己的暂停位。
     paused: mode === 'off' ? {} : { ...previous.paused },
+    approvals: mode === 'off' ? {} : { ...previous.approvals },
     confirmSensitive: typeof payload.confirmSensitive === 'boolean' ? payload.confirmSensitive : previous.confirmSensitive !== false,
   }
   if (mode === 'session') {
@@ -2258,6 +2617,7 @@ function setComputerControl(payload = {}) {
     if (previous.mode === 'off') delete next.paused[sessionId]
   }
   writeLocalConfig({ computerControl: next })
+  if (mode === 'off') oneShotGrants = {}
   syncComputerAwake(computerControlState(sessionId).enabled)
   try {
     mainWindow?.webContents?.send('eab:computer-control-changed')
@@ -2265,6 +2625,62 @@ function setComputerControl(payload = {}) {
     // 窗口关闭时不广播
   }
   return computerControlState(sessionId)
+}
+
+/**
+ * 「操作授权：全部允许」在本机会话里点选后，把它登记成电脑动作的显式授权。
+ * 服务端会把会话的 approvalMode=allow 随 computer 请求带下来；只有这里登记过、
+ * 且会话 id 一致时才放行，避免网页端远程把会话改成 allow 就绕过本机接管开关。
+ */
+function setComputerApproval(payload = {}) {
+  const sessionId = String(payload.sessionId || '').trim()
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(sessionId)) {
+    throw new Error('当前对话还没有会话标识，无法登记操作授权')
+  }
+  const allow = payload.allow === true
+  const previous = computerControlConfig()
+  const next = {
+    mode: previous.mode,
+    sessions: { ...previous.sessions },
+    paused: { ...previous.paused },
+    approvals: { ...previous.approvals },
+    confirmSensitive: previous.confirmSensitive !== false,
+  }
+  if (allow) next.approvals[sessionId] = Date.now() + COMPUTER_SESSION_TTL_MS
+  else delete next.approvals[sessionId]
+  writeLocalConfig({ computerControl: next })
+  if (allow) syncComputerAwake(true)
+  try {
+    mainWindow?.webContents?.send('eab:computer-control-changed')
+  } catch {
+    // 窗口关闭时不广播
+  }
+  return computerControlState(sessionId, allow ? 'allow' : '')
+}
+
+/**
+ * 登记 once（仅本次）一次性放行凭证：只存内存，不落本地配置。
+ * 由前端 decide 回调经 preload 桥下发；凭证绑定会话，短 TTL，动作收口即核销。
+ */
+function setComputerOneShot(payload = {}) {
+  const sessionId = String(payload.sessionId || '').trim()
+  const grantId = String(payload.grantId || '').trim()
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(sessionId) || !grantId) {
+    throw new Error('会话标识或一次性凭证缺失，无法登记仅本次授权')
+  }
+  const ttlMs = Number(payload.ttlMs)
+  const expiresAt = Date.now() + (Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : 60_000)
+  oneShotGrants = cleanOneShotGrants(oneShotGrants)
+  oneShotGrants[grantId] = { sessionId, expiresAt, consumed: false }
+  syncComputerAwake(true)
+  return computerControlState(sessionId, 'once', grantId)
+}
+
+/** 核销一次性凭证：本次动作收口后调用，核销后同一张凭证不能再放行下一条动作。 */
+function consumeOneShotGrant(grantId) {
+  const id = String(grantId || '').trim()
+  if (!id || !oneShotGrants[id]) return
+  oneShotGrants[id].consumed = true
 }
 
 /**
@@ -2282,10 +2698,11 @@ function setComputerPause(payload = {}) {
     mode: previous.mode,
     sessions: { ...previous.sessions },
     paused: { ...previous.paused },
+    approvals: { ...previous.approvals },
     confirmSensitive: previous.confirmSensitive !== false,
   }
   if (paused) {
-    if (!previous.sessions[sessionId] && previous.mode !== 'always') {
+    if (!previous.sessions[sessionId] && previous.mode !== 'always' && !previous.approvals[sessionId]) {
       throw new Error('这个对话还没有接管授权，先开启再暂停')
     }
     next.paused[sessionId] = true
@@ -2347,7 +2764,12 @@ function runComputerHelper(payload, timeoutMs = 20_000) {
       reject(new Error('电脑接管组件缺失，请重新安装 EAB'))
       return
     }
-    const shell = process.env.EAB_POWERSHELL || 'pwsh.exe'
+    const powerShell = terminalPowerShellSpec()
+    if (!powerShell.ok) {
+      reject(new Error(powerShell.error || '没有找到可用的 PowerShell'))
+      return
+    }
+    const shell = powerShell.file || process.env.EAB_POWERSHELL || 'powershell.exe'
     const child = spawn(shell, [
       '-NoProfile',
       '-NonInteractive',
@@ -2389,6 +2811,113 @@ function runComputerHelper(payload, timeoutMs = 20_000) {
     })
     child.stdin.end(JSON.stringify(payload))
   })
+}
+
+// P2.5：独立桌面从「每次动作现起 helper」提升为「一个桌面一个常驻宿主」。
+// virtualCreate / virtualLaunch / virtualStatus / virtualClose 走宿主；
+// 其余 isolated 动作仍由 computer-control.ps1 执行，但先确保宿主已建好 Job，
+// 这样后起的应用都会被 KILL_ON_JOB_CLOSE 收口。宿主不可用时退回原 helper，
+// 不让旧路径因为新组件缺失直接失效。
+const VIRTUAL_DESKTOP_ACTIONS = new Set([
+  'virtualCreate',
+  'virtualLaunch',
+  'virtualStatus',
+  'virtualProbe',
+  'virtualClose',
+])
+
+// 本地静态自检：宿主未启动时不新起进程，只核对打包资源是否齐全，运行时能力矩阵等宿主起来后再 probe。
+function probeLocalVirtualDesktop() {
+  const resourceFiles = [
+    'virtual-desktop-host.ps1',
+    'virtual-desktop-manager.mjs',
+    'virtual-desktop-preview.html',
+    'virtual-desktop-preview-preload.cjs',
+    'computer-control.ps1',
+  ]
+  const resources = Object.fromEntries(resourceFiles.map((file) => [file, existsSync(path.join(here, file))]))
+  return {
+    ok: Object.values(resources).every(Boolean),
+    desktop: 'isolated',
+    desktopOpen: false,
+    explorerAvailable: null,
+    uiaAvailable: null,
+    resources,
+    platform: process.platform,
+    limits: [
+      '宿主未启动；桌面/Explorer/UIA 运行时能力需建立虚拟桌面后读取',
+      '隐藏桌面不是安全沙箱，无文件/网络隔离',
+      'Store/UWP 应用进不了隐藏桌面',
+      '无任务栏/开始菜单',
+    ],
+  }
+}
+
+function isIsolatedDesktop(args) {
+  return String(args?.desktop || '').trim().toLowerCase() === 'isolated'
+}
+
+async function runComputerAction(action, args, sessionId, timeoutMs = 20_000) {
+  const name = args?.desktopName
+  if (VIRTUAL_DESKTOP_ACTIONS.has(action)) {
+    // status/close 在宿主没开时仍走原 helper：它们要能读到/清掉旧路径留下的桌面。
+    if (action === 'virtualStatus' && !virtualDesktops.has(name)) {
+      return runComputerHelper({ ...args, action, sessionId }, timeoutMs)
+    }
+    if (action === 'virtualClose' && !virtualDesktops.has(name)) {
+      return runComputerHelper({ ...args, action, sessionId }, timeoutMs)
+    }
+    if (action === 'virtualCreate') {
+      try {
+        const result = await virtualDesktops.create(name, args)
+        revealVirtualDesktopPreview(name)
+        return result
+      } catch {
+        // 打包漏文件 / PowerShell 起不来时仍按旧 helper 建桌面；这时没有 Job 收口，属于降级。
+        const result = await runComputerHelper({ ...args, action, sessionId }, timeoutMs)
+        revealVirtualDesktopPreview(name)
+        return result
+      }
+    }
+    if (action === 'virtualLaunch') {
+      try {
+        const result = await virtualDesktops.launch(name, args)
+        revealVirtualDesktopPreview(name)
+        return result
+      } catch {
+        const result = await runComputerHelper({ ...args, action, sessionId }, timeoutMs)
+        revealVirtualDesktopPreview(name)
+        return result
+      }
+    }
+    if (action === 'virtualStatus') {
+      const result = await virtualDesktops.status(name)
+      // 叠加本地管理器的空闲派生状态：idle/idleForMs 用于预览与设置页提示，不依赖宿主回包。
+      const meta = virtualDesktops.list().find((s) => s.name === virtualDesktops.normalizeName(name))
+      if (meta) {
+        result.idle = meta.idle
+        result.idleForMs = meta.idleForMs
+        if (!result.hostPid) result.hostPid = meta.pid
+      }
+      if (Number(result?.windowCount) > 0) revealVirtualDesktopPreview(name)
+      return result
+    }
+    if (action === 'virtualProbe') {
+      // 只读自检：宿主已存在就读运行时矩阵，未启动则回本地静态资源核对，不新起宿主。
+      if (virtualDesktops.has(name)) return virtualDesktops.probe(name)
+      return probeLocalVirtualDesktop()
+    }
+    if (action === 'virtualClose') return virtualDesktops.close(name)
+  }
+  if (isIsolatedDesktop(args)) {
+    try {
+      await virtualDesktops.ensure(name)
+      revealVirtualDesktopPreview(name)
+    } catch {
+      // 宿主起不来时保持旧路径可用；没有 Job 收口是降级，不是把动作直接判死。
+    }
+  }
+  return runComputerHelper({ ...args, action, sessionId }, timeoutMs)
 }
 
 // 截屏默认主显示器，也允许按 displayId 指定副屏；maxDimension 控制最长边，
@@ -2585,7 +3114,11 @@ async function executeComputerBridgeJob(job) {
   const args = job?.args && typeof job.args === 'object' ? job.args : {}
   const action = String(args.action || 'status').trim()
   const sessionId = String(args.sessionId || '')
-  const state = computerControlState(sessionId)
+  const approvalMode = String(args.approvalMode || '').trim().toLowerCase()
+  const oneShotGrantId = String(args.oneShotGrantId || '')
+  const state = computerControlState(sessionId, approvalMode, oneShotGrantId)
+  // once 一次性凭证：本次 job 收口（成功 / 失败 / 暂停 / 拒绝 / 无效）后核销；status 只读不消耗。
+  const grantIdToConsume = state.oneShotOverride ? state.oneShotGrantId : null
   if (action === 'status') {
     let runtime = {}
     try {
@@ -2608,13 +3141,9 @@ async function executeComputerBridgeJob(job) {
       result: {
         ...state,
         // enabled 才是实际授权结果：mode=always 时长期有效，sessionEnabled 只是“本次对话单次授权”的标记，
-        // 直接展示两者会让模型误以为没有权限，从而反复向用户确认。
+        // approvalOverride 是「操作授权：全部允许」在本机登记后的会话级放行。
         authorized: state.enabled === true,
-        authorization: state.mode === 'always'
-          ? '长期授权（始终允许）'
-          : state.enabled
-            ? '本次对话授权'
-            : '未授权',
+        authorization: state.authorization,
         platform: process.platform,
         deviceName: os.hostname(),
         cursor: runtime.cursor || null,
@@ -2629,7 +3158,7 @@ async function executeComputerBridgeJob(job) {
       error: {
         status: 'forbidden',
         message: '电脑接管未开启',
-        hint: '请在 EAB 设置 → 客户端中开启“本次对话”或“始终允许”，再让 Agent 操作电脑。',
+        hint: '请在 EAB 输入区把「操作授权」设为「全部允许」，或在设置 → 客户端开启“本次对话”/“始终允许”；前者对本机当前会话直接生效。',
       },
     }
     logComputerAction(sessionId, args, outcome)
@@ -2646,6 +3175,7 @@ async function executeComputerBridgeJob(job) {
       },
     }
     logComputerAction(sessionId, args, outcome)
+    consumeOneShotGrant(grantIdToConsume)
     return outcome
   }
   let outcome
@@ -2655,7 +3185,7 @@ async function executeComputerBridgeJob(job) {
       outcome = await captureComputerShot(args, sessionId)
       rememberComputerCapture(sessionId, outcome)
     } else {
-      if (state.confirmSensitive && computerActionNeedsConfirmation(action, args)) {
+      if (state.confirmSensitive && !state.approvalOverride && !state.oneShotOverride && computerActionNeedsConfirmation(action, args)) {
         const allowed = await confirmComputerAction(action, args)
         if (!allowed) {
           outcome = {
@@ -2667,6 +3197,7 @@ async function executeComputerBridgeJob(job) {
             },
           }
           logComputerAction(sessionId, args, outcome)
+          consumeOneShotGrant(grantIdToConsume)
           return outcome
         }
       }
@@ -2684,6 +3215,7 @@ async function executeComputerBridgeJob(job) {
           },
         }
         logComputerAction(sessionId, args, outcome)
+        consumeOneShotGrant(grantIdToConsume)
         return outcome
       }
       if (action === 'click' || action === 'move') {
@@ -2712,13 +3244,13 @@ async function executeComputerBridgeJob(job) {
         }
       }
       if (!outcome) {
-        // D11：UIA 快照要遍历整棵控件树，比普通动作慢，单独放宽到 30s。
-        const timeoutMs = action === 'axSnapshot' ? 30_000 : 20_000
-        outcome = await runComputerHelper({ ...args, sessionId }, timeoutMs)
+        // D11：UIA 快照/查找要遍历整棵控件树，比普通动作慢，单独放宽到 30s。
+        const timeoutMs = (action === 'axSnapshot' || action === 'axFind') ? 30_000 : 20_000
+        outcome = await runComputerAction(action, args, sessionId, timeoutMs)
         // 读动作没有副作用：目标应用忙、RPC 忙、超时这类瞬时错误重试一次，避免整轮白跑。
         if (outcome?.ok === false && isReadonlyComputerAction(action) && isTransientComputerError(outcome.error)) {
           await new Promise((resolve) => setTimeout(resolve, 400))
-          const retried = await runComputerHelper({ ...args, sessionId }, timeoutMs)
+          const retried = await runComputerAction(action, args, sessionId, timeoutMs)
           if (retried?.ok === true) retried.retriedOnce = true
           outcome = retried
         }
@@ -2744,6 +3276,7 @@ async function executeComputerBridgeJob(job) {
   }
   computerActionTrace.note(sessionId, fingerprint, outcome)
   logComputerAction(sessionId, { ...args, duplicate: outcome?.duplicate === true }, outcome)
+  consumeOneShotGrant(grantIdToConsume)
   if (outcome?.ok === false) {
     const error = outcome.error
     if (error && typeof error === 'object') return { ok: false, error }
@@ -2876,7 +3409,14 @@ function isRealPowerShellPath(candidate) {
   if (!value) return false
   // 豆包/沙箱运行时也会往 PATH 注入 pwsh 包装器，它不是用户终端里的 PowerShell。
   if (/\\sandbox_runtime\\/i.test(value) || /\\Doubao\\User Data\\/i.test(value)) return false
-  return existsSync(value)
+  // WindowsApps 下的 pwsh.exe 只是 0 字节的 AppExecutionAlias；从 EAB 主进程直接
+  // spawn 会返回 0xC0EA0001（许可证/包身份错误），必须退回真正的 Windows PowerShell。
+  if (/\\WindowsApps\\/i.test(value)) return false
+  try {
+    return statSync(value).size > 0
+  } catch {
+    return false
+  }
 }
 
 function normalizeTerminalShellId(value) {
@@ -3747,6 +4287,7 @@ async function bridgeRequest(pathname, options = {}) {
     if (!response.ok) {
       const error = new Error(String(payload?.message || payload?.error || `HTTP ${response.status}`))
       error.payload = payload
+      error.httpStatus = response.status
       throw error
     }
     return payload?.data && typeof payload.data === 'object' ? payload.data : payload
@@ -6826,7 +7367,23 @@ ipcMain.handle('eab:server-info', () => ({
 
 ipcMain.handle('eab:desktop-preferences-get', () => desktopPreferences())
 ipcMain.handle('eab:desktop-preferences-set', (_event, patch) => setDesktopPreferences(patch))
-ipcMain.handle('eab:computer-control-get', (_event, sessionId) => computerControlState(String(sessionId || '')))
+ipcMain.handle('eab:computer-control-get', (_event, payload) => {
+  const sessionId = typeof payload === 'string' ? payload : String(payload?.sessionId || '')
+  const approvalMode = typeof payload === 'object' && payload ? String(payload.approvalMode || '') : ''
+  return computerControlState(sessionId, approvalMode)
+})
+ipcMain.handle('eab:computer-control-approval', (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以登记操作授权')
+  }
+  return setComputerApproval(payload)
+})
+ipcMain.handle('eab:computer-control-one-shot', (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以登记仅本次授权')
+  }
+  return setComputerOneShot(payload)
+})
 ipcMain.handle('eab:computer-control-set', (event, payload) => {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
     throw new Error('只有 EAB 工作台可以修改电脑接管权限')
@@ -6838,6 +7395,335 @@ ipcMain.handle('eab:computer-control-pause', (event, payload) => {
     throw new Error('只有 EAB 工作台可以暂停电脑接管')
   }
   return setComputerPause(payload)
+})
+
+ipcMain.handle('eab:virtual-desktop-preview-open', (_event, payload = {}) => {
+  const name = String(payload?.desktopName || '').trim()
+  const provider = normalizeDesktopSessionKind(payload?.provider)
+  if (provider !== 'local-hidden') {
+    return { ok: false, error: `${provider} 执行环境尚未启用，当前只有本机隐藏桌面可用` }
+  }
+  openVirtualDesktopPreview(name, { provider })
+  return { ok: true, provider }
+})
+
+ipcMain.handle('eab:virtual-desktop-share-start', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以发起共享' }
+  }
+  try {
+    return await startVirtualShare(String(payload?.desktopName || ''))
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-share-stop', async (event) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以停止共享' }
+  }
+  try {
+    return await stopVirtualShare('user')
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-share-status', (event) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以读取共享状态' }
+  }
+  return virtualShareState()
+})
+
+ipcMain.handle('eab:virtual-desktop-share-copy', (event) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以复制共享链接' }
+  }
+  const viewUrl = String(virtualShare?.viewUrl || '')
+  if (!viewUrl || virtualShare?.stopped) return { ok: false, error: '当前没有可复制的共享链接' }
+  try {
+    clipboard.writeText(viewUrl)
+    return { ok: true, viewUrl }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+// 只读自检：宿主已存在读运行时矩阵，未启动回本地资源齐全性核对，不新起宿主。
+ipcMain.handle('eab:virtual-desktop-probe', async (_event, payload = {}) => {
+  const name = String(payload?.desktopName || '').trim() || DEFAULT_VIRTUAL_DESKTOP_NAME
+  if (!virtualDesktops.has(name)) return probeLocalVirtualDesktop()
+  try {
+    return await virtualDesktops.probe(name)
+  } catch (error) {
+    return { ...probeLocalVirtualDesktop(), ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-frame', async (_event, payload = {}) => {
+  const name = String(payload?.desktopName || '').trim()
+  if (!virtualDesktops.has(name)) {
+    return { ok: false, unavailable: true, desktopName: name || 'EAB-Agent-VD', error: '虚拟桌面还没启动' }
+  }
+  try {
+    return await currentPreviewProvider(name).frame({
+      mode: String(payload?.mode || 'desktop'),
+      windowId: Number(payload?.windowId) || 0,
+      maxDimension: Number(payload?.maxDimension) || 1400,
+    })
+  } catch (error) {
+    return { ok: false, unavailable: true, desktopName: name, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-input', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以发送输入' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) {
+    return { ok: false, error: '虚拟桌面还没启动' }
+  }
+  if (virtualShare && !virtualShare.stopped && virtualShare.controlActive) {
+    return { ok: false, error: '远程操作端正在控制，请先停止共享或等待租约结束' }
+  }
+  const kind = String(payload?.kind || 'pointer')
+  try {
+    if (kind === 'key') {
+      const key = String(payload?.key || '')
+      const text = String(payload?.text || '')
+      if (!key && !text) return { ok: false, error: '键盘动作缺少 key 或 text' }
+      if (text.length > 4000) return { ok: false, error: '粘贴文本过长' }
+      return await currentPreviewProvider(name).input({
+        kind: 'key',
+        key: key.slice(0, 20),
+        text,
+        modifiers: Array.isArray(payload?.modifiers) ? payload.modifiers.slice(0, 4).map(String) : [],
+      })
+    }
+    return await currentPreviewProvider(name).input({
+      kind: 'pointer',
+      action: String(payload?.action || '').slice(0, 10),
+      xRatio: Math.max(0, Math.min(1, Number(payload?.xRatio) || 0)),
+      yRatio: Math.max(0, Math.min(1, Number(payload?.yRatio) || 0)),
+      buttons: Number(payload?.buttons) || 0,
+      detail: Math.max(1, Math.min(2, Number(payload?.detail) || 1)),
+      delta: Math.max(-2400, Math.min(2400, Number(payload?.delta) || 0)),
+      axis: ['vertical', 'horizontal'].includes(String(payload?.axis)) ? String(payload.axis) : 'vertical',
+    })
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-menu-command', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以执行菜单命令' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) {
+    return { ok: false, error: '虚拟桌面还没启动' }
+  }
+  const windowId = Number(payload?.windowId) || 0
+  const commandId = Number(payload?.commandId) || 0
+  if (!windowId || !commandId) return { ok: false, error: '菜单命令缺少窗口或命令号' }
+  try {
+    return await virtualDesktops.menuCommand(name, { windowId, commandId })
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+// 预览窗的「已开窗口」切换：只允许预览窗调用，目标窗口必须仍在当前虚拟桌面里。
+ipcMain.handle('eab:virtual-desktop-focus-window', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以切换窗口' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) {
+    return { ok: false, error: '虚拟桌面还没启动' }
+  }
+  const windowId = Number(payload?.windowId) || 0
+  if (!windowId) return { ok: false, error: '切换窗口缺少 windowId' }
+  try {
+    return await virtualDesktops.focusWindow(name, { windowId })
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-stats', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以读取资源曲线' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) return { ok: false, error: '虚拟桌面还没启动' }
+  try {
+    return await virtualDesktops.stats(name)
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-open-computer', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以打开此电脑' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) return { ok: false, error: '虚拟桌面还没启动' }
+  try {
+    const result = await virtualDesktops.launch(name, { target: 'explorer.exe', arguments: 'shell:MyComputerFolder' })
+    return { ok: true, launch: result }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-start-apps', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以读取应用清单' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) return { ok: false, error: '虚拟桌面还没启动' }
+  try {
+    return await virtualDesktops.startApps(name)
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-open-app', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以启动应用' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) return { ok: false, error: '虚拟桌面还没启动' }
+  const appId = String(payload?.appId || '').trim().slice(0, 260)
+  const appName = String(payload?.name || '').trim().slice(0, 120)
+  if (!appId) return { ok: false, error: '缺少应用 AppID' }
+  try {
+    return await virtualDesktops.openApp(name, { appId, name: appName })
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-app-icons', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以读取应用图标' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) return { ok: false, error: '虚拟桌面还没启动' }
+  const appIds = Array.isArray(payload?.appIds) ? payload.appIds.slice(0, 30).map((item) => String(item || '').slice(0, 260)) : []
+  if (!appIds.length) return { ok: false, error: '缺少应用 AppID' }
+  try {
+    return await virtualDesktops.appIcons(name, { appIds })
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-open-apps', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以打开所有应用' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) return { ok: false, error: '虚拟桌面还没启动' }
+  try {
+    const result = await virtualDesktops.launch(name, { target: 'explorer.exe', arguments: 'shell:AppsFolder' })
+    return { ok: true, launch: result }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-open-file', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以打开文件' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) return { ok: false, error: '虚拟桌面还没启动' }
+  try {
+    const picked = await dialog.showOpenDialog(virtualPreviewWindow, {
+      title: '在虚拟桌面中打开',
+      properties: ['openFile'],
+    })
+    if (picked.canceled || !picked.filePaths?.length) return { ok: true, opened: false }
+    const filePath = picked.filePaths[0]
+    await virtualDesktops.launch(name, { target: filePath })
+    return { ok: true, opened: true, name: path.basename(filePath), path: filePath }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-open-recent', async (event, payload = {}) => {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+    return { ok: false, error: '只有虚拟桌面预览窗口可以打开最近文档' }
+  }
+  const name = String(payload?.desktopName || '').trim()
+  if (!name || !virtualDesktops.has(name)) return { ok: false, error: '虚拟桌面还没启动' }
+  const rawPath = String(payload?.path || '').trim()
+  if (!rawPath || !path.isAbsolute(rawPath)) return { ok: false, error: '最近文档路径无效', missing: true }
+  const filePath = path.resolve(rawPath)
+  try {
+    if (!statSync(filePath).isFile()) return { ok: false, error: '最近文档不是文件', missing: true }
+    await virtualDesktops.launch(name, { target: filePath })
+    return { ok: true, opened: true, name: path.basename(filePath), path: filePath }
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { ok: false, error: '最近文档已不存在', missing: true }
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-window-action', async (event, payload = {}) => {
+  const win = BrowserWindow.fromWebContents(event.sender)
+  if (!win || win.isDestroyed()) return { ok: false, error: '预览窗口已关闭' }
+  const action = String(payload?.action || '')
+  try {
+    if (action === 'minimize') {
+      win.minimize()
+      return { ok: true, minimized: true, maximized: win.isMaximized() }
+    }
+    if (action === 'toggle-maximize') {
+      if (win.isMaximized()) win.unmaximize()
+      else win.maximize()
+      return { ok: true, maximized: win.isMaximized() }
+    }
+    if (action === 'close') {
+      win.close()
+      return { ok: true, closed: true }
+    }
+    return { ok: false, error: `未知窗口操作：${action}` }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-close', async (_event, payload = {}) => {
+  const name = String(payload?.desktopName || '').trim()
+  if (!virtualDesktops.has(name)) {
+    return { ok: true, closed: false, desktopName: name || 'EAB-Agent-VD' }
+  }
+  try {
+    return await currentPreviewProvider(name).close()
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:virtual-desktop-status', async (_event, payload = {}) => {
+  const name = String(payload?.desktopName || '').trim()
+  if (!virtualDesktops.has(name)) {
+    return { ok: true, exists: false, windowCount: 0, windows: [], desktopName: name || 'EAB-Agent-VD', provider: virtualPreviewProvider }
+  }
+  try {
+    const result = await currentPreviewProvider(name).status()
+    return { ...result, provider: virtualPreviewProvider }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
 })
 ipcMain.handle('eab:desktop-notify', (_event, payload) => showTaskNotification(payload))
 ipcMain.on('eab:desktop-target-ready', (event) => {
@@ -7942,6 +8828,59 @@ ipcMain.handle('eab:file-peek', async (event, payload) => {
     ext: info.ext,
     text: buffer.toString('utf8').replace(/^\uFEFF/, ''),
   }
+})
+
+/** 模式 B：登记会话临时引用根（内存态），回传归属设备与归一化根路径。 */
+ipcMain.handle('eab:local-ref-register', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以登记本地引用')
+  }
+  const conversationId = String(payload?.conversationId || '').trim()
+  const absPath = String(payload?.absPath || '').trim()
+  const localKind = ['file', 'folder'].includes(payload?.localKind) ? payload.localKind : 'folder'
+  if (!conversationId || !absPath) return { ok: false, error: '缺少会话或路径' }
+  try {
+    const fs = ensureLocalProjectFs()
+    const info = desktopInfo()
+    // 文件条目以其父目录作为引用根；文件夹条目直接以自身为根。
+    const rootInput = localKind === 'file' ? path.dirname(absPath) : absPath
+    const descriptor = fs.registerLocalRef(conversationId, rootInput, info.deviceId)
+    return {
+      ok: true,
+      deviceId: info.deviceId,
+      deviceName: info.deviceName,
+      localKind,
+      rootPath: descriptor.rootRealPath,
+      rootName: localKind === 'file' ? path.basename(absPath) : descriptor.name,
+      conversationId,
+    }
+  } catch (err) {
+    return { ok: false, error: String(err?.message || '无法登记本地引用') }
+  }
+})
+
+/** 模式 B：会话结束/切走时主动注销该会话的临时引用根；TTL 兜底回收之外的主动清理入口。 */
+ipcMain.handle('eab:local-ref-unregister', async (event, payload = {}) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以注销本地引用')
+  }
+  const conversationId = String(payload?.conversationId || '').trim()
+  if (!conversationId) return { ok: false, error: '缺少会话标识' }
+  const fs = ensureLocalProjectFs()
+  return { ok: true, ...fs.unregisterLocalRef(conversationId) }
+})
+
+/** 模式 B：草稿态临时键登记的引用根，在首条消息落库后重绑到真实会话 id。 */
+ipcMain.handle('eab:local-ref-rebind', async (event, payload = {}) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以重绑本地引用')
+  }
+  const oldConversationId = String(payload?.oldConversationId || '').trim()
+  const newConversationId = String(payload?.newConversationId || '').trim()
+  if (!oldConversationId || !newConversationId) return { ok: false, error: '缺少会话标识' }
+  const fs = ensureLocalProjectFs()
+  const result = fs.rebindLocalRef(oldConversationId, newConversationId)
+  return { ok: Boolean(result.rebound), ...result }
 })
 
 /** 预览页取内容：ticket 换路径，只认本进程登记过的标签页，过期即拒。 */
@@ -10271,6 +11210,15 @@ app.whenReady().then(async () => {
   // 内置工具先进 PATH：终端宿主与各类子进程都继承 process.env，之后一律可直接调 ffmpeg。
   const bundledDirs = installBundledToolsPath()
   if (bundledDirs.length > 0) console.log(`[eab-desktop] bundled tools on PATH: ${bundledDirs.join(';')}`)
+  // R2：周期回收长时间空闲的虚拟桌面宿主，避免隐藏桌面与子进程常驻占用。
+  virtualDesktopSweepTimer = setInterval(() => {
+    try {
+      const closed = virtualDesktops.sweepExpired(VD_IDLE_LIMIT_MS)
+      if (closed.length > 0) console.log(`[eab-desktop] 回收空闲虚拟桌面：${closed.join(', ')}`)
+    } catch (error) {
+      console.warn('[eab-desktop] 空闲虚拟桌面扫描失败', error)
+    }
+  }, VD_SWEEP_INTERVAL_MS)
   registerLocalPreviewProtocol()
   // 挂「用 EAB 打开」右键项，注册项始终指向当前这份 exe。
   void registerOpenWith()
@@ -10773,6 +11721,272 @@ app.whenReady().then(async () => {
       }, Number(process.env.EAB_LAUNCHER_SHOT_DELAY || 6000))
     }
     setTimeout(() => app.quit(), Number(process.env.EAB_LAUNCHER_HOLD_MS))
+    return
+  }
+  if (process.env.EAB_VIRTUAL_PREVIEW_PROBE === '1') {
+    // P2 自检：真实走一遍 runComputerAction -> 宿主 -> PrintWindow -> 预览窗口截图。
+    // 安装版在 Program Files 下没有写权限；自检产物允许用环境变量落到工作区。
+    const probeDir = String(process.env.EAB_VIRTUAL_PREVIEW_DIR || '').trim()
+      ? path.resolve(String(process.env.EAB_VIRTUAL_PREVIEW_DIR).trim())
+      : path.join(here, '../../.eab-dev')
+    const resultFile = path.join(probeDir, 'virtual-preview-probe-result.json')
+    const shotFile = process.env.EAB_VIRTUAL_PREVIEW_SHOT || path.join(probeDir, 'virtual-preview-shot.png')
+    if (!chatUrl) chatUrl = readConfiguredChatUrl()
+    const result = { ok: false, stage: 'start' }
+    try {
+      const created = await runComputerAction('virtualCreate', {
+        desktop: 'isolated',
+        desktopName: 'EAB-Agent-VD',
+        target: 'C:\\Windows\\System32\\notepad.exe',
+      }, 'probe_virtual_preview', 45_000)
+      result.created = {
+        ok: created?.ok,
+        pid: created?.pid,
+        windowCount: created?.windowCount,
+        jobAssigned: created?.jobAssigned,
+      }
+      const secondTarget = String(process.env.EAB_VIRTUAL_PREVIEW_SECOND || '').trim()
+      if (secondTarget) {
+        const second = await runComputerAction('virtualCreate', {
+          desktop: 'isolated',
+          desktopName: 'EAB-Agent-VD',
+          target: secondTarget,
+        }, 'probe_virtual_preview_second', 45_000)
+        result.second = {
+          ok: second?.ok,
+          pid: second?.pid,
+          windowCount: second?.windowCount,
+        }
+      }
+      const frame = await virtualDesktops.frame('EAB-Agent-VD', { maxDimension: 1400 })
+      result.frame = {
+        ok: frame?.ok,
+        windowId: frame?.windowId,
+        title: frame?.title,
+        width: frame?.width,
+        height: frame?.height,
+        bytes: frame?.data ? String(frame.data).length : 0,
+      }
+      openVirtualDesktopPreview('EAB-Agent-VD')
+      virtualPreviewWindow.show()
+      await new Promise((resolve) => setTimeout(resolve, 2600))
+      try {
+        result.page = await virtualPreviewWindow.webContents.executeJavaScript(`(() => ({
+          readyState: document.readyState,
+          api: typeof window.eabVirtualDesktop,
+          status: String(document.querySelector('#status')?.textContent || ''),
+          meta: String(document.querySelector('#meta')?.textContent || ''),
+          frameDisplay: getComputedStyle(document.querySelector('#frame')).display,
+          naturalWidth: document.querySelector('#frame')?.naturalWidth || 0,
+          emptyHidden: document.querySelector('#empty')?.hidden,
+          footerHeight: Math.round(document.querySelector('footer')?.getBoundingClientRect().height || 0),
+        }))()`)
+      } catch (error) {
+        result.page = { error: String(error?.message || error) }
+      }
+      if (process.env.EAB_VIRTUAL_PREVIEW_SWITCH === '1') {
+        try {
+          result.windowList = await virtualPreviewWindow.webContents.executeJavaScript(`(() => {
+            document.querySelector('#windows').click()
+            const rows = Array.from(document.querySelectorAll('.vd-window-row'))
+            return {
+              panelHidden: document.querySelector('#windowsPanel').hidden,
+              count: rows.length,
+              labels: rows.map((row) => ({
+                title: String(row.querySelector('.name')?.textContent || ''),
+                active: row.classList.contains('is-active'),
+              })),
+              status: String(document.querySelector('#status')?.textContent || ''),
+            }
+          })()`)
+          const windowShot = path.join(probeDir, 'virtual-preview-windows.png')
+          const windowImage = await virtualPreviewWindow.webContents.capturePage()
+          mkdirSync(probeDir, { recursive: true })
+          writeFileSync(windowShot, windowImage.toPNG())
+          result.windowListShot = windowShot
+        } catch (error) {
+          result.windowList = { error: String(error?.message || error) }
+        }
+        try {
+          result.windowSwitch = await virtualPreviewWindow.webContents.executeJavaScript(`(async () => {
+            const rows = Array.from(document.querySelectorAll('.vd-window-row'))
+            const target = rows.find((row) => !row.classList.contains('is-active'))
+            if (!target) return { ok: false, error: '没有可切换的非活动窗口' }
+            const wanted = String(target.querySelector('.name')?.textContent || '')
+            target.click()
+            await new Promise((resolve) => setTimeout(resolve, 1800))
+            const closed = document.querySelector('#windowsPanel').hidden
+            if (closed) document.querySelector('#windows').click()
+            await new Promise((resolve) => setTimeout(resolve, 120))
+            const after = Array.from(document.querySelectorAll('.vd-window-row'))
+            return {
+              ok: closed,
+              wanted,
+              panelHidden: document.querySelector('#windowsPanel').hidden,
+              status: String(document.querySelector('#status')?.textContent || ''),
+              active: after.filter((row) => row.classList.contains('is-active')).map((row) => String(row.querySelector('.name')?.textContent || '')),
+            }
+          })()`)
+          const switchShot = path.join(probeDir, 'virtual-preview-windows-switched.png')
+          const switchImage = await virtualPreviewWindow.webContents.capturePage()
+          writeFileSync(switchShot, switchImage.toPNG())
+          result.windowSwitchShot = switchShot
+        } catch (error) {
+          result.windowSwitch = { error: String(error?.message || error) }
+        }
+      }
+      if (process.env.EAB_VIRTUAL_PREVIEW_STATS === '1') {
+        try {
+          result.perf = await virtualPreviewWindow.webContents.executeJavaScript(`(async () => {
+            document.querySelector('#perfBtn').click()
+            await new Promise((resolve) => setTimeout(resolve, 1200))
+            const pathOf = (id) => String(document.querySelector(id)?.getAttribute('d') || '')
+            return {
+              panelHidden: document.querySelector('#perfPanel').hidden,
+              cpu: String(document.querySelector('#cpuNow')?.textContent || ''),
+              memory: String(document.querySelector('#memNow')?.textContent || ''),
+              fps: String(document.querySelector('#fpsNow')?.textContent || ''),
+              foot: String(document.querySelector('#perfFoot')?.textContent || ''),
+              cpuPath: pathOf('#cpuLine').length,
+              memPath: pathOf('#memLine').length,
+              fpsPath: pathOf('#fpsLine').length,
+              chartHeight: Math.round(document.querySelector('#cpuLine')?.ownerSVGElement?.getBoundingClientRect().height || 0),
+              chartWidth: Math.round(document.querySelector('#cpuLine')?.ownerSVGElement?.getBoundingClientRect().width || 0),
+            }
+          })()`)
+          const perfShot = path.join(probeDir, 'virtual-preview-perf.png')
+          const perfImage = await virtualPreviewWindow.webContents.capturePage()
+          writeFileSync(perfShot, perfImage.toPNG())
+          result.perfShot = perfShot
+        } catch (error) {
+          result.perf = { error: String(error?.message || error) }
+        }
+      }
+      if (process.env.EAB_VIRTUAL_PREVIEW_RECENT === '1') {
+        try {
+          const recentFile = String(process.env.EAB_VIRTUAL_PREVIEW_RECENT_FILE || '').trim()
+            || path.join(probeDir, 'virtual-matrix-fixtures', 'recent-note.txt')
+          mkdirSync(path.dirname(recentFile), { recursive: true })
+          if (!existsSync(recentFile)) writeFileSync(recentFile, 'EAB 最近文档验收\n', 'utf8')
+          result.recent = await virtualPreviewWindow.webContents.executeJavaScript(`(() => {
+            const file = ${JSON.stringify(recentFile)}
+            if (typeof rememberRecentDoc !== 'function') return { ok: false, error: 'rememberRecentDoc 未定义' }
+            rememberRecentDoc({ name: 'recent-note.txt', path: file })
+            const stored = localStorage.getItem('eab.virtual-desktop.recent:' + desktopName)
+            document.querySelector('#recent').click()
+            const rows = Array.from(document.querySelectorAll('#recentItems .vd-window-row'))
+            return {
+              panelHidden: document.querySelector('#recentPanel').hidden,
+              count: rows.length,
+              names: rows.map((row) => String(row.querySelector('.name')?.textContent || '')),
+              dirs: rows.map((row) => String(row.querySelector('.proc')?.textContent || '')),
+              stored: Boolean(stored),
+            }
+          })()`)
+          const recentPanelShot = path.join(probeDir, 'virtual-preview-recent-panel.png')
+          const recentPanelImage = await virtualPreviewWindow.webContents.capturePage()
+          writeFileSync(recentPanelShot, recentPanelImage.toPNG())
+          result.recentPanelShot = recentPanelShot
+          result.recentOpen = await virtualPreviewWindow.webContents.executeJavaScript(`(async () => {
+            const rows = Array.from(document.querySelectorAll('#recentItems .vd-window-row'))
+            rows[0]?.click()
+            await new Promise((resolve) => setTimeout(resolve, 1800))
+            return {
+              clicked: Boolean(rows[0]),
+              panelAfter: document.querySelector('#recentPanel').hidden,
+              status: String(document.querySelector('#status')?.textContent || ''),
+              windows: windowList.length,
+              titles: windowList.map((item) => String(item.title || '')),
+            }
+          })()`)
+          const recentShot = path.join(probeDir, 'virtual-preview-recent.png')
+          const recentImage = await virtualPreviewWindow.webContents.capturePage()
+          writeFileSync(recentShot, recentImage.toPNG())
+          result.recentShot = recentShot
+        } catch (error) {
+          result.recent = { error: String(error?.message || error) }
+        }
+      }
+      const image = await virtualPreviewWindow.webContents.capturePage()
+      mkdirSync(probeDir, { recursive: true })
+      writeFileSync(shotFile, image.toPNG())
+      result.shot = shotFile
+      const shareProbe = process.env.EAB_VIRTUAL_PREVIEW_SHARE === '1'
+      if (shareProbe) {
+        // 真机验收专用：先把共享开起来并落二维码，再保持预览窗和宿主不退出。
+        const share = await startVirtualShare('EAB-Agent-VD')
+        const qrDataUrl = String(share?.qrDataUrl || '')
+        const qrFile = path.join(probeDir, 'virtual-preview-qr.png')
+        if (qrDataUrl.startsWith('data:image/png;base64,')) {
+          writeFileSync(qrFile, Buffer.from(qrDataUrl.slice('data:image/png;base64,'.length), 'base64'))
+        }
+        await virtualPreviewWindow.webContents.executeJavaScript(`setShareUi(true, ${JSON.stringify({
+          viewUrl: String(share?.viewUrl || ''),
+          qrDataUrl,
+          controlActive: false,
+        })})`)
+        result.share = {
+          active: Boolean(share?.active),
+          viewUrl: String(share?.viewUrl || ''),
+          expiresAt: String(share?.expiresAt || ''),
+          qrFile,
+        }
+        result.stop = { skipped: true }
+      } else {
+        // 再点一次真实「停止并关闭」，确认预览页 IPC -> 宿主 close -> Job 收口是通的。
+        await virtualPreviewWindow.webContents.executeJavaScript("document.querySelector('#stop').click(); 'clicked'")
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        result.stop = { hostAlive: virtualDesktops.has('EAB-Agent-VD') }
+      }
+      const switchOk = process.env.EAB_VIRTUAL_PREVIEW_SWITCH !== '1' || Boolean(
+        result.windowList
+        && !result.windowList.error
+        && Number(result.windowList.count) >= 2
+        && result.windowSwitch
+        && !result.windowSwitch.error
+        && result.windowSwitch.ok
+        && Array.isArray(result.windowSwitch.active)
+        && result.windowSwitch.active.includes(result.windowSwitch.wanted)
+      )
+      const statsOk = process.env.EAB_VIRTUAL_PREVIEW_STATS !== '1' || Boolean(
+        result.perf
+        && !result.perf.error
+        && !result.perf.panelHidden
+        && result.perf.cpu !== '—'
+        && Number.parseFloat(result.perf.memory) > 0
+        && Number.parseFloat(result.perf.fps) > 0
+        && result.perf.cpuPath > 2
+        && result.perf.memPath > 2
+        && result.perf.fpsPath > 2
+      )
+      const recentOk = process.env.EAB_VIRTUAL_PREVIEW_RECENT !== '1' || Boolean(
+        result.recent
+        && !result.recent.error
+        && !result.recent.panelHidden
+        && result.recent.count > 0
+        && result.recent.stored
+        && result.recentOpen
+        && !result.recentOpen.error
+        && result.recentOpen.clicked
+        && result.recentOpen.panelAfter
+        && Array.isArray(result.recentOpen.titles)
+        && result.recentOpen.titles.some((title) => String(title).includes('recent-note.txt'))
+      )
+      result.ok = Boolean(result.created.ok && result.frame.ok && result.frame.bytes > 0 && (shareProbe ? result.share?.active : !result.stop.hostAlive) && switchOk && statsOk && recentOk)
+      result.stage = 'done'
+    } catch (error) {
+      result.stage = 'error'
+      result.error = String(error?.stack || error)
+    }
+    try {
+      mkdirSync(probeDir, { recursive: true })
+      writeFileSync(resultFile, `${JSON.stringify(result, null, 2)}\n`, 'utf8')
+    } catch { }
+    console.log(JSON.stringify(result))
+    if (process.env.EAB_VIRTUAL_PREVIEW_KEEP === '1') return
+    const holdMs = Number(process.env.EAB_VIRTUAL_PREVIEW_HOLD_MS || 0)
+    if (holdMs > 0) await new Promise((resolve) => setTimeout(resolve, holdMs))
+    setTimeout(() => app.quit(), 300)
     return
   }
   registerDesktopProtocol()

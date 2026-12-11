@@ -15,6 +15,25 @@ import { createHash, randomUUID } from 'node:crypto'
 import { ulid } from '@eab/domain'
 import { appendAudit, type Db } from '@eab/storage'
 import { actorFor, findActivePerson, type RequestActor } from './session.js'
+import { channelDesktopTurn } from './channel-desktop-turn.js'
+import {
+  CHANNEL_STOP_IDLE_TEXT,
+  channelStopDoneText,
+  isChannelStopCommand,
+  registerChannelTurn,
+  requestStopChannelTurn,
+} from './channel-turn-stop.js'
+import { isChannelUndoCommand, undoLatestChannelChange } from './channel-undo.js'
+import { getActiveChatThread } from './channel-thread.js'
+import { cancelChatRunsForUser } from './chat-runs.js'
+import { consumeChannelExecTicket } from './channel-exec-ticket.js'
+import {
+  channelConfirmMissText,
+  decideChannelConfirmIntent,
+  parseChannelConfirmCommand,
+  recordIntentForApprovalError,
+  takeChannelConfirmIntent,
+} from './channel-confirm.js'
 import type { ServerDeps } from './deps.js'
 import { resolveSecret } from './secrets.js'
 import type { ChatMessage as LlmMessage } from './llm.js'
@@ -24,6 +43,7 @@ import {
   buildSystemPrompt,
   bumpUsage,
   ensureChannelSession,
+  resolveChannelThread,
   historyOf,
   loadModelCatalogCached,
   modelFailoverNotice,
@@ -581,7 +601,7 @@ export async function handleFeishuEvent(
     })
   }
 
-  const rawText = parseFeishuText(message)
+  let rawText = parseFeishuText(message)
   if (!rawText) {
     const text = '飞书这边暂时只处理文字消息。请把要问的内容直接发成文字；图片、文件、语音的支持需要额外开通飞书消息资源权限。'
     await sendFeishuReply(deps, message, text)
@@ -596,6 +616,86 @@ export async function handleFeishuEvent(
         '这个飞书账号还没有对应到 EAB 成员。当前公司已经同步过飞书通讯录，但没找到你的身份；请联系管理员在 EAB 控制台「渠道 → 外部账号绑定」完成绑定。若公司还没有飞书组织架构，请让管理员确认 EAB 中存在公司根部门后重试。'
       await sendFeishuReply(deps, message, text)
       return finish(deps, eventKey, { handled: true, text, sessionId: null, reason: 'identity-unbound' })
+    }
+
+    // 「停止」先于确认码与会话锁处理：在跑的那一轮占着同一会话，排到后面就永远轮不到。
+    if (isChannelStopCommand(rawText)) {
+      const stopped = requestStopChannelTurn({
+        db: deps.db,
+        companyId: actor.subject.companyId,
+        userId: actor.person.id,
+        provider: 'feishu',
+      })
+      const webStopped = cancelChatRunsForUser(actor.subject.companyId, actor.person.id)
+      const text = stopped.stopped
+        ? channelStopDoneText(stopped.elapsedMs)
+        : webStopped.cancelled > 0
+          ? '已停止：网页/桌面上的这一轮也一起停了。'
+          : CHANNEL_STOP_IDLE_TEXT
+      await sendFeishuReply(deps, message, text)
+      return finish(deps, eventKey, {
+        handled: false,
+        text,
+        sessionId: null,
+        reason: stopped.stopped || webStopped.cancelled > 0 ? 'turn-stopped' : 'turn-stop-idle',
+      })
+    }
+
+    // 撤回：退掉这条对话最近一次还能撤的改动（旧内容只在那台电脑的本地备份里）。
+    if (isChannelUndoCommand(rawText)) {
+      const activeSession = getActiveChatThread(deps.db, {
+        companyId: actor.subject.companyId,
+        userId: actor.person.id,
+      })?.sessionId ?? null
+      const undone = await undoLatestChannelChange(deps, {
+        companyId: actor.subject.companyId,
+        userId: actor.person.id,
+        sessionId: activeSession,
+        provider: 'feishu',
+      })
+      await sendFeishuReply(deps, message, undone.text)
+      return finish(deps, eventKey, {
+        handled: false,
+        text: undone.text,
+        sessionId: undone.change?.sessionId ?? activeSession,
+        reason: undone.ok ? 'change-undone' : 'change-undo-miss',
+      })
+    }
+
+    // 确认码：用户回复「确认 <码>」时凭原审批单重放这一轮，不当作新问题处理。
+    let replayApprovalId: string | undefined
+    const confirmCommand = parseChannelConfirmCommand(rawText)
+    if (confirmCommand) {
+      const taken = takeChannelConfirmIntent(deps.db, {
+        companyId: actor.subject.companyId,
+        userId: actor.person.id,
+        provider: 'feishu',
+        code: confirmCommand.code,
+      })
+      if (!taken.intent || taken.reason !== 'ok') {
+        const text = confirmCommand.decision === 'reject'
+          ? '没有待取消的动作，这边什么都没改。'
+          : channelConfirmMissText(taken.reason === 'expired' ? 'expired' : taken.reason === 'missing' ? 'missing' : 'not-found')
+        await sendFeishuReply(deps, message, text)
+        return finish(deps, eventKey, { handled: true, text, sessionId: null, reason: 'confirm-miss' })
+      }
+      const decided = decideChannelConfirmIntent(deps.db, {
+        intent: taken.intent,
+        actorUserId: actor.person.id,
+        decision: confirmCommand.decision,
+      })
+      if (!decided.ok) {
+        const text = channelConfirmMissText(decided.reason ?? 'already-decided')
+        await sendFeishuReply(deps, message, text)
+        return finish(deps, eventKey, { handled: true, text, sessionId: null, reason: 'confirm-rejected' })
+      }
+      if (confirmCommand.decision === 'reject') {
+        const text = `已取消，「${taken.intent.toolName}」这次没有执行。`
+        await sendFeishuReply(deps, message, text)
+        return finish(deps, eventKey, { handled: true, text, sessionId: null, reason: 'confirm-cancelled' })
+      }
+      replayApprovalId = taken.intent.approvalId
+      rawText = taken.intent.question
     }
 
     const catalog = await loadModelCatalogCached(
@@ -650,7 +750,7 @@ export async function handleFeishuEvent(
       return finish(deps, eventKey, { handled: true, text, sessionId: null, reason: 'quota-exceeded' })
     }
 
-    const sessionId = await ensureChannelSession(deps, actor, 'feishu', senderId, rawText)
+    const sessionId = (await resolveChannelThread(deps, actor, 'feishu', senderId, rawText)).sessionId
     let sessionModelId =
       (deps.db
         .prepare('SELECT model_id FROM chat_sessions WHERE id = ? AND deleted_at IS NULL')
@@ -698,7 +798,8 @@ export async function handleFeishuEvent(
     }>
     const chatTools = toolSpecsForAgent(deps.db, actor, { kind: 'none' }, rawText)
     const channelChatTools = [...chatTools, SWITCH_CHAT_MODEL_TOOL_SPEC]
-    const channelHistory = historyOf(deps.db, sessionId, 8, 'feishu')
+    // 多端同步：同一线程里的网页/桌面消息一起回放。
+    const channelHistory = historyOf(deps.db, sessionId, 8)
     const memoryCrossSession = shouldRecallPastConversations(rawText)
     const memoryHits = await searchChatMemoryForDeps(deps, {
       db: deps.db,
@@ -766,6 +867,17 @@ export async function handleFeishuEvent(
     let agentResult: AgentTurnResult | null = null
     let effectiveModel = model
     let failoverNote = ''
+    const desktopTurn = await channelDesktopTurn(deps, {
+      companyId: actor.subject.companyId,
+      provider: 'feishu',
+      userId: actor.person.id,
+    })
+    const desktopNotice = desktopTurn.notice ? desktopTurn.notice + "\n\n" : ''
+    const channelTurn = registerChannelTurn({
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      provider: 'feishu',
+    })
     try {
       agentResult = await runAgentTurn({
         deps,
@@ -785,6 +897,11 @@ export async function handleFeishuEvent(
         sessionId,
         modelSwitch: modelSwitchContext,
         space: { kind: 'none' },
+        desktopDeviceId: desktopTurn.desktopDeviceId,
+        desktopAutoPick: false,
+        desktopTicketId: desktopTurn.desktopTicketId,
+        approvalId: replayApprovalId,
+        signal: channelTurn.signal,
         emit: () => undefined,
       })
       if (agentResult) {
@@ -794,8 +911,21 @@ export async function handleFeishuEvent(
         agentText = agentResult.text.trim()
       }
     } catch (error) {
-      agentText = `这次回答没有成功：${error instanceof Error ? error.message : '模型调用失败'}。可以换个问法再试。`
+      if (isAbortErrorLike(error)) {
+        agentText = '已停止这一轮，后面的步骤没有再执行。'
+      } else {
+        agentText = recordIntentForApprovalError(deps.db, {
+          companyId: actor.subject.companyId,
+          userId: actor.person.id,
+          provider: 'feishu',
+          sessionId,
+          question: rawText,
+          error,
+        }) ?? `这次回答没有成功：${error instanceof Error ? error.message : '模型调用失败'}。可以换个问法再试。`
+      }
     } finally {
+      channelTurn.finish()
+      consumeChannelExecTicket(deps.db, desktopTurn.desktopTicketId ?? '')
       releaseTurn(sessionId, turnToken)
     }
     if (!agentText) agentText = '模型没有返回内容，请换个说法再试。'
@@ -805,7 +935,7 @@ export async function handleFeishuEvent(
       firstMessage && !alreadyBranded
         ? `你好，${actor.person.name}。我是「${actor.person.companyName}」的 EAB 企业智能助手。飞书这里的对话和 EAB 网页工作台是同一份历史。\n\n`
         : ''
-    const answerText = `${failoverNote}${greeting}${agentText}`
+    const answerText = `${desktopNotice}${failoverNote}${greeting}${agentText}`
     const assistantCreatedAt = Date.now()
     const assistantMessageId = `msg_${randomUUID()}`
     const assistantMeta = {
@@ -911,6 +1041,13 @@ export async function handleFeishuEvent(
     }
     return finish(deps, eventKey, { handled: false, text: null, sessionId: null, reason: 'error' })
   }
+}
+
+/** 被「停止」打断的回合：runAgentTurn 抛 AbortError，这里按同一族判断。 */
+function isAbortErrorLike(error: unknown): boolean {
+  const name = (error as Error | undefined)?.name
+  const message = String((error as Error | undefined)?.message ?? '')
+  return name === 'AbortError' || message.includes('停止了')
 }
 
 function finish(

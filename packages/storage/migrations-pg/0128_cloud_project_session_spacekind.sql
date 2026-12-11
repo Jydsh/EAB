@@ -1,6 +1,6 @@
 -- 0128：云项目也算「会话归某个项目」，space_kind 必须是 local。
 -- 0127 早期版本把云项目会话的 space_kind 改成了 cloud，这里改回来（space_id 仍指向云项目）。
-UPDATE chat_sessions
+UPDATE eab_chat_sessions
    SET space_kind = 'local'
  WHERE space_kind = 'cloud'
    AND space_id IS NOT NULL

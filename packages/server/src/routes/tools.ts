@@ -20,17 +20,24 @@ import { buildDocxFromMarkdown, tablesFromMarkdown } from '../docx-create.js'
 import type { ServerDeps } from '../deps.js'
 import { observeDesktopScreenshot, renderUiSnapshotText, type UiSnapshotPayload } from '../desktop-observe.js'
 import { ok, requireScope } from '../http.js'
+import { resolveDesktopDeviceForContext } from '../desktop-device-resolve.js'
 import { resolveActor, type RequestActor } from '../session.js'
-import { hashPassword } from '../password.js'
+import { deriveClientVerifier, hashClientVerifier } from '../password.js'
 import { KeyedMutex, KeyedSemaphore, LockAbortedError, LockTimeoutError, SemaphoreQueueFullError, SemaphoreTimeoutError } from '../concurrency.js'
 import { acquireCoordinationSlot, coordinationStatus, readCapacityCount } from '../backends/coordination.js'
 import { beginToolInflight } from '../tool-inflight.js'
 import {
+  channelConfirmLevelOf,
+  COMPUTER_CONTROL_TOOL_ID,
+  createPendingControlApproval,
   ensureToolApproval,
   normalizeTerminalApprovalMode,
   requiresToolApprovalForArgs,
+  summarizeToolArgs,
   toolApprovalPolicy,
   toolRisk,
+  waitForControlDecision,
+  type ControlDecisionResult,
   type TerminalApprovalMode,
   type ToolApprovalMode,
   type ToolApprovalPolicy,
@@ -49,9 +56,11 @@ import { getDocAsset } from '../kb-assets.js'
 import { classifyRuntimeError } from '../error-classifier.js'
 import { breakerKey, runtimeBreaker } from '../breaker-registry.js'
 import { endSpan, startSpan } from '../runtime-trace.js'
+import { CHAT_MODE_LABEL, toolAllowedInMode, toolClassOf, type ChatMode } from '../chat-mode.js'
 import { executePluginTool, pluginToolCatalogFor, pluginToolSpecsFor, pluginToolSpecsForQuery, prefersPersonalPluginTools, resolvePluginToolByCatalogId, invalidatePluginToolSpecsEverywhere, resolvePluginToolForActor } from '../plugin-tools.js'
 import { prewarmPluginToolSandbox } from '../plugin-sandbox.js'
 import { mcpToolSpecsFor, resolveMcpToolForActor } from '../mcp-registry.js'
+import { remoteBotToolSpecsFor, resolveRemoteBotForActor } from '../remote-bots.js'
 import { hasUsableA2APeers, delegateA2ATask, cancelA2ADelegation } from '../a2a-registry.js'
 import { refreshPluginHosts } from '../plugin-host.js'
 import { createPluginDevScaffold, installPluginDevBundle, normalizePluginDevId, pluginDevIdFromDir, pluginPreviewLink, PLUGIN_DEV_DIR } from '../plugin-dev.js'
@@ -282,6 +291,13 @@ export interface ToolExecutionContext {
    * 只有桌面页面会带 x-eab-desktop-device；浏览器工具据此把动作路由到右侧原生标签页。
    */
   desktopDeviceId?: string
+  /**
+   * 是否允许在没带设备 id 时自动挑第一台在线设备。
+   * 网页端缺省 true（保持现状）；IM 渠道回合显式传 false，避免消息悄悄跑到员工电脑上。
+   */
+  desktopAutoPick?: boolean
+  /** 渠道回合的短时执行票据；没有有效票就不能把工具路由到桌面。 */
+  desktopTicketId?: string
   /** 本轮是否来自 EAB 桌面端；只有桌面端才下发本机终端工具。 */
   desktopOrigin?: boolean
   /** 当前子 Agent 的任务行；只有子 Agent 轮次才有，用于产物登记 */
@@ -304,6 +320,11 @@ export interface ToolExecutionContext {
   messageId?: string
   /** 审批待办产生时回调，聊天入口用它发布 SSE。 */
   onApprovalPending?: (request: ToolApprovalRequest) => void
+  /**
+   * 会话模式：执行 / 计划 / 问答。
+   * 目录按模式裁剪之外，这里再拦一次的兜底：模型硬调也执行不了写类与执行类工具。
+   */
+  chatMode?: ChatMode
 }
 
 /**
@@ -812,7 +833,7 @@ export const TOOLS: readonly ToolDef[] = [
     id: 'computer',
     name: '电脑接管',
     description:
-      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用，且用户必须在设置 → 客户端开启“电脑接管”。优先走控件路径（AX-first）：action=axSnapshot 先取目标窗口的控件快照（每个元素带 ref（e1、e2…）、控件类型、名称、automationId、可用 patterns、当前状态和屏幕坐标），再用 axInvoke（按钮/菜单项）、axSetValue（输入框写值）、axToggle（勾选）、axSelect（下拉选项）、axFocus（聚焦）按 ref 操作；控件没有任何可用模式时这几个动作会自动退回点击它的中心（返回 via=coords、fallback=true）。ref 跨调用有效，失效时重新 axSnapshot。只有 UIA 覆盖不到（自绘、游戏、网页画布）才用 action=screenshot 看画面 + click 坐标兜底。action=status 检查授权并返回显示器、光标、前台窗口和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置），模态对话框也在里面（dialog=true，主窗口被置灰时先处理对话框）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击（传 ref 或坐标都行：坐标会先按 UIA 命中控件原地触发，不移动鼠标不激活窗口，返回 via=ax；控件没有可调用模式才用真实鼠标，返回 via=input）；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文，默认按字符直发、不占用剪贴板：给了 ref 就直接写控件 value，不给 ref 就写前台焦点控件，写不进去才聚焦目标窗口用键盘输入并返回 focused=true）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter，快捷键必须落在前台，目标窗口不在前台时会被提上来并返回 focused=true）；action=clipboardRead / clipboardWrite 读写剪贴板（desktop=isolated 下禁用：隐藏桌面与用户桌面共用同一份系统剪贴板）；action=move 移动鼠标。action=observe 看一眼当前屏幕，返回一段你看得懂的文字：有视觉模型时给「界面 / 前台窗口 / 可交互元素带坐标 / 建议」，没有视觉模型时自动退回 UIA 元素树给「可交互元素 ref + 名称 + 中心坐标」，两种情况都一定有结果，不要在失败后反复重试。拿不准界面上有什么、或者刚打开一个陌生窗口时，先用 observe 再动手。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。用户在输入框上方状态条点了「暂停」时，任何动作都会失败并返回错误信息里的「用户暂停了电脑接管」；这时不要重试，停下来问用户要不要继续（用户点「继续」后同一件事可以接着做）。需要「悄悄干、不抢用户鼠标键盘、不切屏」时传 desktop=isolated 走独立隐藏桌面：先 virtualCreate（可带 target 直接起应用），再照常用 axSnapshot / type / screenshot（都在这个桌面上生效），收尾用 virtualClose。独立桌面里 launch 只认确定的 exe，协议地址（ms-settings: 等）开不了；key 只支持单键。记事本这类经典 Win32 应用的菜单栏不在 UIA 里（axSnapshot 只看得到编辑区和状态栏），要用 action=menuList 先读菜单树（返回每个菜单栏项的 label 和下拉项 text/command/id/是否可用），再用 action=menuClick 传 menu=“格式/自动换行”直接触发，返回 via=wmcommand：菜单不展开、不点坐标、不抢焦点，前台和独立桌面都有效。menuClick 会带回 newWindows（dialog=true 就是弹出了模态对话框，主窗口这时是灰的，必须先在对话框上操作）和 mainWindowDisabled；勾选类命令（状态栏、自动换行、缩放）没有弹窗是正常的，用 screenshot 确认状态。Office、新版资源管理器、自绘界面的菜单 GetMenu 拿不到（menuList 返回 menuCount=0），改走 axSnapshot 或 key。',
+      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用；授权来自设置 → 客户端的“电脑接管”，或输入区「操作授权：全部允许」（本机会话级，8 小时，可直接执行）。优先走控件路径（AX-first）：知道控件名时先用 axFind（query 传名称/文字片段，或 automationId / controlType；返回少量带 ref 的匹配，不必读整窗），不知道就先 axSnapshot 取目标窗口的控件快照（每个元素带 ref（e1、e2…）、控件类型、名称、automationId、可用 patterns、当前状态和屏幕坐标），再用 axInvoke（按钮/菜单项）、axSetValue（输入框写值）、axToggle（勾选）、axSelect（下拉选项）、axFocus（聚焦）按 ref 操作；控件没有任何可用模式时这几个动作会自动退回点击它的中心（返回 via=coords、fallback=true）。ref 跨调用有效，失效时重新 axFind 或 axSnapshot。只有 UIA 覆盖不到（自绘、游戏、网页画布）才用 action=screenshot 看画面 + click 坐标兜底。action=status 检查授权并返回显示器、光标、前台窗口和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置），模态对话框也在里面（dialog=true，主窗口被置灰时先处理对话框）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击（传 ref 或坐标都行：坐标会先按 UIA 命中控件原地触发，不移动鼠标不激活窗口，返回 via=ax；控件没有可调用模式才用真实鼠标，返回 via=input）；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文，默认按字符直发、不占用剪贴板：给了 ref 就直接写控件 value，不给 ref 就写前台焦点控件，写不进去才聚焦目标窗口用键盘输入并返回 focused=true）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter，快捷键必须落在前台，目标窗口不在前台时会被提上来并返回 focused=true）；action=clipboardRead / clipboardWrite 读写剪贴板（desktop=isolated 下禁用：隐藏桌面与用户桌面共用同一份系统剪贴板）；action=move 移动鼠标。action=observe 看一眼当前屏幕，返回一段你看得懂的文字：有视觉模型时给「界面 / 前台窗口 / 可交互元素带坐标 / 建议」，没有视觉模型时自动退回 UIA 元素树给「可交互元素 ref + 名称 + 中心坐标」，两种情况都一定有结果，不要在失败后反复重试。拿不准界面上有什么、或者刚打开一个陌生窗口时，先用 observe 再动手。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。用户在输入框上方状态条点了「暂停」时，任何动作都会失败并返回错误信息里的「用户暂停了电脑接管」；这时不要重试，停下来问用户要不要继续（用户点「继续」后同一件事可以接着做）。需要「悄悄干、不抢用户鼠标键盘、不切屏」时不需要用户选：EAB 桌面端默认就走 desktop=isolated 的独立虚拟桌面。先 virtualCreate（可带 target 直接起应用或打开文件），再照常用 axSnapshot / type / screenshot（都在这个桌面上生效），收尾用 virtualClose。独立桌面自动起 Explorer shell，预览窗显示整块桌面，用户可以直接点击、输入、拖动；target 可以传完整 exe 路径或任意文件路径，文件走系统默认应用。只有用户明确要求操作自己当前屏幕时才传 desktop=current，并在回复里说明。独立桌面里 launch 支持确定的 exe 和文件路径，协议地址（ms-settings: 等）开不了；key 只支持单键。记事本这类经典 Win32 应用的菜单栏不在 UIA 里（axSnapshot 只看得到编辑区和状态栏），要用 action=menuList 先读菜单树（返回每个菜单栏项的 label 和下拉项 text/command/id/是否可用），再用 action=menuClick 传 menu=“格式/自动换行”直接触发，返回 via=wmcommand：菜单不展开、不点坐标、不抢焦点，前台和独立桌面都有效。menuClick 会带回 newWindows（dialog=true 就是弹出了模态对话框，主窗口这时是灰的，必须先在对话框上操作）和 mainWindowDisabled；勾选类命令（状态栏、自动换行、缩放）没有弹窗是正常的，用 screenshot 确认状态。Office、新版资源管理器、自绘界面的菜单 GetMenu 拿不到（menuList 返回 menuCount=0），改走 axSnapshot 或 key。',
     scope: SC.AGENT_TOOL_INVOKE,
     dangerous: false,
     concurrency: 'write',
@@ -824,23 +845,43 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       action: {
         type: 'string',
-        description: '推荐先 axSnapshot 再按 ref 操作：axSnapshot / axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick；经典菜单栏：menuList / menuClick；看一眼屏幕：observe（截图转文字）；坐标兜底：status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move；独立桌面：virtualCreate / virtualLaunch / virtualStatus / virtualClose',
+        description: '推荐先定位控件再按 ref 操作：知道名字用 axFind（query / automationId / controlType），不知道用 axSnapshot 读整窗；再用 axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick；经典菜单栏：menuList / menuClick；看一眼屏幕：observe（截图转文字）；坐标兜底：status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move；虚拟桌面（默认自动）：virtualCreate / virtualLaunch / virtualStatus / virtualClose',
         required: true,
       },
       desktop: {
         type: 'string',
-        description: '在哪个桌面干活：current（默认，用户正看着的桌面）/ isolated（独立隐藏桌面，不抢前台、不切屏、不动用户的鼠标键盘）。isolated 下：输入走消息投递（type 默认可用，key 只支持单键），点击只有 UIA 控件或窗口内坐标两条路，截图是目标窗口的画面，剪贴板读写不可用（与用户桌面共用一份）',
+        description: '在哪个桌面干活：不传默认 isolated（EAB 内置独立虚拟桌面，不抢前台、不切屏、不动用户的鼠标键盘）；只有用户明确要求看/操作当前屏幕时才传 current。isolated 下会自动起 Explorer shell，得到整块桌面（壁纸、图标、文件资源管理器）；输入走消息投递（type 默认可用，key 只支持单键），点击可以命中应用子控件或桌面，截图默认是整块桌面，剪贴板读写不可用（与用户桌面共用一份）',
       },
       desktopName: {
         type: 'string',
         description: '独立桌面名，默认 EAB-Agent-VD；同一会话里沿用同一个名字就能回到同一个桌面',
       },
-      ref: { type: 'string', description: 'axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick 要操作的元素编号（axSnapshot 返回的 ref，如 e3）；ref 失效时重新 axSnapshot' },
+      query: {
+        type: 'string',
+        description: 'action=axFind 的控件名/文字片段；支持「确定按钮」「放大按钮」「编辑框」这类带角色后缀的说法，大小写不敏感',
+      },
+      automationId: {
+        type: 'string',
+        description: 'action=axFind 按 automationId 精确查找（可与 query 同时用，二者取交集）',
+      },
+      controlType: {
+        type: 'string',
+        description: 'action=axFind 限定控件类型，如 Button / Edit / ComboBox / MenuItem；也接受「按钮」「输入框」「下拉框」等中文别名',
+      },
+      exact: {
+        type: 'boolean',
+        description: 'action=axFind 是否精确匹配文字（默认 false，按包含匹配）',
+      },
+      maxResults: {
+        type: 'number',
+        description: 'action=axFind 最多返回几个匹配，默认 8，上限 30',
+      },
+      ref: { type: 'string', description: 'axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick 要操作的元素编号（axFind 或 axSnapshot 返回的 ref，如 e3）；ref 失效时重新定位' },
       option: { type: 'string', description: 'action=axSelect 要选中的选项名（下拉/列表里的项目文字）' },
       menu: { type: 'string', description: 'action=menuClick 的菜单路径，形如「格式/自动换行」「查看/状态栏」（菜单栏文字/下拉项文字，可省略 & 快捷键标记）' },
       menuId: { type: 'number', description: 'action=menuClick 直接指定菜单命令 id（menuList 返回的 items[].id），一般用 menu 路径即可' },
-      maxElements: { type: 'number', description: 'action=axSnapshot 最多返回多少个控件元素，默认 120，上限 400' },
-      depth: { type: 'number', description: 'action=axSnapshot 遍历深度，默认 12，上限 30' },
+      maxElements: { type: 'number', description: 'action=axSnapshot / axFind 的控件遍历预算，默认 axSnapshot 120、axFind 400，上限 400' },
+      depth: { type: 'number', description: 'action=axSnapshot / axFind 的遍历深度，默认 axSnapshot 12、axFind 20，上限 30' },
       x: { type: 'number', description: '鼠标横坐标（截图像素），click/scroll/move 使用' },
       y: { type: 'number', description: '鼠标纵坐标（截图像素），click/scroll/move 使用' },
       fromX: { type: 'number', description: 'action=drag 起点横坐标' },
@@ -2678,7 +2719,7 @@ export interface ToolSearchHit {
   functionName: string
   name: string
   description: string
-  source: 'builtin' | 'plugin' | 'mcp'
+  source: 'builtin' | 'plugin' | 'mcp' | 'bot'
   serverName?: string
   parameters: Array<{ name: string; type: string; description: string; required: boolean }>
   score: number
@@ -2787,11 +2828,14 @@ export function searchToolCatalog(
     const mcpEntry = !def && spec.function.name.startsWith('mcp_')
       ? resolveMcpToolForActor(db, actor, spec.function.name)
       : null
+    const botEntry = !def && !mcpEntry && spec.function.name.startsWith('bot_')
+      ? resolveRemoteBotForActor(db, actor, spec.function.name)
+      : null
     const name = def?.name
-      ?? (mcpEntry ? `${mcpEntry.tool.name}（${mcpEntry.server.name}）` : spec.function.name)
+      ?? (mcpEntry ? `${mcpEntry.tool.name}（${mcpEntry.server.name}）` : botEntry ? `${botEntry.bot.name}（远程专家）` : spec.function.name)
     const description = def?.description ?? spec.function.description
-    const id = def?.id ?? mcpEntry?.toolId ?? spec.function.name
-    const alias = TOOL_SEARCH_ALIASES[id] ?? (mcpEntry ? `mcp 外部工具 服务器 ${mcpEntry.server.name} ${mcpEntry.tool.name}` : '')
+    const id = def?.id ?? mcpEntry?.toolId ?? botEntry?.toolId ?? spec.function.name
+    const alias = TOOL_SEARCH_ALIASES[id] ?? (mcpEntry ? `mcp 外部工具 服务器 ${mcpEntry.server.name} ${mcpEntry.tool.name}` : botEntry ? `远程专家 ${botEntry.bot.name}` : '')
     const haystack = `${spec.function.name} ${id} ${name} ${description} ${alias} ${mcpEntry?.server.name ?? ''}`.toLowerCase()
     let score = 0
     if (haystack.includes(clean.toLowerCase())) score += 50
@@ -2811,7 +2855,7 @@ export function searchToolCatalog(
       functionName: spec.function.name,
       name,
       description: description.length > 220 ? `${description.slice(0, 220)}…` : description,
-      source: def ? 'builtin' : mcpEntry ? 'mcp' : 'plugin',
+      source: def ? 'builtin' : mcpEntry ? 'mcp' : botEntry ? 'bot' : 'plugin',
       ...(mcpEntry ? { serverName: mcpEntry.server.name } : {}),
       parameters: Object.entries(spec.function.parameters.properties ?? {}).map(([key, value]) => ({
         name: key,
@@ -2849,6 +2893,8 @@ export function toolSpecsForAgent(
     toolIdAllowlist?: readonly string[]
     /** 本轮是否来自 EAB 桌面端；网页端不下发本机终端。 */
     desktopOrigin?: boolean
+    /** 会话模式：计划/问答模式下写类与执行类工具不进工具表。 */
+    mode?: ChatMode
     /**
      * 同一会话上一轮用过 computer：桌面任务是一条动作链，后续「把状态栏关掉」
      * 这类续指令不会再命中启动类动词，靠关键词路由会把 computer 丢掉。
@@ -2961,7 +3007,7 @@ export function toolSpecsForAgent(
       // 预热失败只是慢一点，绝不能影响工具下发
     }
   }
-  const specs = toolSpecsForActor(db, actor, space, query, { desktopOrigin: options.desktopOrigin })
+  const specs = toolSpecsForActor(db, actor, space, query, { desktopOrigin: options.desktopOrigin, mode: options.mode })
   return specs.filter((spec) => allowedCore.has(spec.function.name) || pluginNames.has(spec.function.name))
 }
 
@@ -3393,12 +3439,15 @@ export function toolSpecsForActor(
   actor: Actor,
   space: ActiveSpace = { kind: 'cloud' },
   query = '',
-  options: { desktopOrigin?: boolean } = {},
+  options: { desktopOrigin?: boolean; mode?: ChatMode } = {},
 ): ChatToolSpec[] {
   const roleAccess = readToolRoleAccessMap(db, actor.subject.companyId)
+  const chatMode = options.mode ?? 'craft'
   const builtin: ChatToolSpec[] = TOOLS.filter(
     (tool) =>
       !tool.dangerous &&
+      // 模式硬约束：计划/问答模式下不下发写类与执行类工具，模型看不见就不会调。
+      toolAllowedInMode(tool.id, chatMode) &&
       // 本机终端只存在于 EAB 桌面客户端；网页端连“可见工具”都不应该有。
       (tool.id !== 'terminal' || options.desktopOrigin === true) &&
       // 能力包装在桌面端那台机器上，网页端给这个工具只会让模型空转。
@@ -3441,7 +3490,12 @@ export function toolSpecsForActor(
     .map((spec) => spec as ChatToolSpec)
     // MCP 是外部工具源，不能覆盖内置或已安装插件的同名 function
     .filter((spec) => !builtinNames.has(spec.function.name) && !pluginNames.has(spec.function.name))
-  return [...builtin, ...pluginSpecs, ...mcpSpecs]
+  const mcpNames = new Set(mcpSpecs.map((spec) => spec.function.name))
+  const botSpecs = remoteBotToolSpecsFor(db, actor)
+    .map((spec) => spec as ChatToolSpec)
+    // 远程 Bot 是外部工具源，不能覆盖内置、插件或 MCP 的同名 function
+    .filter((spec) => !builtinNames.has(spec.function.name) && !pluginNames.has(spec.function.name) && !mcpNames.has(spec.function.name))
+  return [...builtin, ...pluginSpecs, ...mcpSpecs, ...botSpecs]
 }
 
 /** 执行一个工具。鉴权在本函数内再做一次，调用方仍需自己处理高危审批。 */
@@ -3517,6 +3571,19 @@ export async function executeTool(
     })
   }
   requireScope(actor.subject, tool.scope)
+  const chatMode = context.chatMode ?? 'craft'
+  if (!toolAllowedInMode(tool.id, chatMode)) {
+    throw new EabError(EC.FORBIDDEN, `当前是「${CHAT_MODE_LABEL[chatMode]}」模式，不能使用工具「${tool.name}」`, {
+      details: { toolId: tool.id, mode: chatMode },
+      hint: '需要动手改文件或执行命令时，先把会话切到「执行」模式再试',
+    })
+  }
+  // 渠道回合（desktopAutoPick === false）按三级确认执行：
+  // 只读直接跑；可逆写入直接跑并留审计；执行命令、不可逆动作、覆盖类写入与
+  // 无法分类的插件工具必须逐次确认（审批单把参数哈希一起冻结，只能核销一次）。
+  const channelTurn = context.desktopAutoPick === false
+  const channelConfirm = channelTurn
+    && channelConfirmLevelOf(tool, toolClassOf(tool.id)) === 'confirm'
   if (!toolAllowedInSpace(tool.id, space)) {
     throw new EabError(EC.FORBIDDEN, `工具 ${tool.id} 不属于当前文件空间`)
   }
@@ -3547,9 +3614,10 @@ export async function executeTool(
   const approvalMode: ToolApprovalMode =
     context.approval ?? (process.env.NODE_ENV === 'test' ? 'bypass' : 'defer')
   const operationApprovalMode = resolveTerminalApprovalMode(deps.db, context.sessionId, context.terminalApprovalMode)
-  if (requiresToolApprovalForArgs(tool, args) || operationApprovalMode === 'always') {
+  if (requiresToolApprovalForArgs(tool, args) || operationApprovalMode === 'always' || channelConfirm) {
     await ensureToolApproval(deps.db, actor.subject, tool, args, {
       mode: approvalMode,
+      forceApproval: channelConfirm,
       terminalApprovalMode: operationApprovalMode,
       approvalId: context.approvalId,
       toolName: tool.name,
@@ -3561,6 +3629,17 @@ export async function executeTool(
       traceId: context.traceId,
       signal: context.signal,
       onPending: context.onApprovalPending,
+    })
+  } else if (channelTurn && !channelConfirm) {
+    appendAudit(deps.db, {
+      companyId: actor.subject.companyId,
+      actorUserId: actor.subject.userId,
+      action: 'tool.channel.auto_write',
+      resourceType: 'tool',
+      resourceId: tool.id,
+      result: 'allow',
+      detail: { toolId: tool.id, toolClass: toolClassOf(tool.id), channel: context.channel ?? null, turnId: context.turnId ?? null },
+      channel: context.channel ?? 'im',
     })
   }
 
@@ -3953,11 +4032,7 @@ export async function executeTool(
         }
         args.url = translated
       }
-      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const desktopDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       const desktopAction = String(args.action ?? '').trim()
       const desktopBrowserActions = new Set([
         'open', 'snapshot', 'list', 'activate', 'click', 'type', 'press', 'scroll',
@@ -4099,11 +4174,7 @@ export async function executeTool(
       break
     }
     case 'computer': {
-      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const desktopDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!desktopDeviceId) {
         throw new EabError(EC.CONFLICT, '桌面端电脑接管未连接', {
           hint: '电脑接管运行在 EAB 桌面客户端里；请打开桌面端并保持登录后重试。',
@@ -4113,12 +4184,12 @@ export async function executeTool(
       const allowed = new Set([
         'status', 'screenshot', 'windows', 'focus', 'window', 'launch',
         'click', 'drag', 'scroll', 'type', 'key', 'clipboardRead', 'clipboardWrite', 'move',
-        // D11 AX-first：先 axSnapshot 拿元素编号，再按 ref 走控件动作，坐标只兜底
-        'axSnapshot', 'axInvoke', 'axClick', 'axSetValue', 'axFocus', 'axToggle', 'axSelect',
+        // D11 AX-first：axFind 按名称/AutomationId 找控件，axSnapshot 读整窗，再按 ref 走控件动作
+        'axFind', 'axSnapshot', 'axInvoke', 'axClick', 'axSetValue', 'axFocus', 'axToggle', 'axSelect',
         // observe = 截一张图交给视觉模型转成文字，主模型不看图也知道界面上有什么
         'observe',
         // P2 独立桌面：在用户看不见的隐藏桌面上开工，不抢前台、不切屏
-        'virtualCreate', 'virtualLaunch', 'virtualStatus', 'virtualClose',
+        'virtualCreate', 'virtualLaunch', 'virtualStatus', 'virtualProbe', 'virtualClose',
         // 经典菜单栏（记事本这类 Win32 菜单不在 UIA 里）：读菜单树 + WM_COMMAND 直接触发
         'menuList', 'menuClick',
       ])
@@ -4127,7 +4198,7 @@ export async function executeTool(
         throw new EabError(EC.VALIDATION, 'action=launch 需要 target')
       }
       if (action === 'virtualLaunch' && !String(args.target ?? '').trim()) {
-        throw new EabError(EC.VALIDATION, 'action=virtualLaunch 需要 target（exe 路径或系统应用名）')
+        throw new EabError(EC.VALIDATION, 'action=virtualLaunch 需要 target（exe 或文件路径）')
       }
       if (action === 'type' && args.text === undefined) {
         throw new EabError(EC.VALIDATION, 'action=type 需要 text')
@@ -4138,6 +4209,12 @@ export async function executeTool(
       if (['axInvoke', 'axClick', 'axSetValue', 'axFocus', 'axToggle', 'axSelect'].includes(action)
         && !String(args.ref ?? '').trim()) {
         throw new EabError(EC.VALIDATION, `action=${action} 需要 ref（axSnapshot 返回的元素编号，如 e3）`)
+      }
+      if (action === 'axFind'
+        && !String(args.query ?? '').trim()
+        && !String(args.automationId ?? '').trim()
+        && !String(args.controlType ?? '').trim()) {
+        throw new EabError(EC.VALIDATION, 'action=axFind 需要 query（控件名）或 automationId / controlType')
       }
       if (action === 'axSelect' && !String(args.option ?? '').trim()) {
         throw new EabError(EC.VALIDATION, 'action=axSelect 需要 option（要选中的项目名）')
@@ -4157,16 +4234,68 @@ export async function executeTool(
         return Number.isFinite(parsed) ? parsed : undefined
       }
       // observe 在桌面端没有同名动作：翻译成「截图」并强制补一张图，回来再交给视觉模型。
-      const bridgeAction = action === 'observe' ? 'screenshot' : action
-      // 独立桌面（P2）：同一套动作换个桌面干活。desktop 不传就是用户当前桌面，行为不变。
-      const desktopMode = String(args.desktop ?? '').trim().toLowerCase()
-      const useIsolated = desktopMode === 'isolated'
-      if (desktopMode && desktopMode !== 'isolated' && desktopMode !== 'current') {
+      let bridgeAction = action === 'observe' ? 'screenshot' : action
+      // EAB 桌面端内置虚拟桌面：不需要用户在“执行位置”里选。GUI 动作默认落 isolated，
+      // 只有用户明确要求看/操作当前屏幕时，模型才显式传 current。
+      const requestedDesktopMode = String(args.desktop ?? '').trim().toLowerCase()
+      if (requestedDesktopMode && requestedDesktopMode !== 'isolated' && requestedDesktopMode !== 'current') {
         throw new EabError(EC.VALIDATION, 'desktop 只能是 current 或 isolated')
       }
+      const useIsolated = requestedDesktopMode !== 'current'
+      // 默认在虚拟桌面时，模型常按老习惯调 launch/windows；这里直接改写成宿主动作，
+      // 免得 launch 在用户当前桌面起进程、windows 又看不到隐藏桌面，白烧工具轮次。
+      if (useIsolated) {
+        if (bridgeAction === 'launch') bridgeAction = 'virtualLaunch'
+        if (bridgeAction === 'windows') bridgeAction = 'virtualStatus'
+      }
+      // 会话「操作授权」随请求下发：桌面端只有在本地也登记过同一会话的 allow 时才把它当授权，
+      // 这样“全部允许”能免去再开电脑接管，但网页端远程改会话不能绕过本机授权。
+      const approvalMode = resolveTerminalApprovalMode(deps.db, context.sessionId, context.terminalApprovalMode)
+      // 电脑动作授权预检：已连接但未获会话授权时，先在对话内弹授权卡并挂起当前调用，
+      // 不再把 authorized=false 的受限结果丢给模型自己写话术。仅网页 wait 回合挂起；
+      // defer（IM / 直接 API）与 bypass（内部 / 测试）保持既有路径。
+      let controlDecision: ControlDecisionResult | null = null
+      if (
+        action !== 'status' &&
+        context.approval !== 'bypass' &&
+        approvalMode !== 'allow' &&
+        context.approval === 'wait'
+      ) {
+        const controlRequest = createPendingControlApproval(deps.db, actor.subject, {
+          action,
+          argsSummary: summarizeToolArgs(args),
+          sessionId: context.sessionId,
+          messageId: context.messageId,
+          runId: context.traceId,
+          turnId: context.turnId,
+          channel: context.channel,
+        })
+        await context.onApprovalPending?.({
+          approvalId: controlRequest.approvalId,
+          toolId: COMPUTER_CONTROL_TOOL_ID,
+          toolName: '电脑接管授权',
+          risk: 'exec',
+          argsSummary: controlRequest.argsSummary,
+          expiresAt: controlRequest.expiresAt,
+          messageId: controlRequest.messageId,
+          sessionId: controlRequest.sessionId,
+          runId: controlRequest.runId,
+          turnId: controlRequest.turnId,
+          channel: controlRequest.channel,
+        })
+        controlDecision = await waitForControlDecision(deps.db, actor.subject, controlRequest.approvalId, context.signal)
+      }
+      // 授权通过后重读会话档位：session 档 decide 已把会话落 allow，本次动作按最新档位下发，
+      // 不能继续沿用挂起前解析的旧 smart，否则桌面端双保险第一关仍会把本次动作挡下。
+      const approvalModeResolved = resolveTerminalApprovalMode(deps.db, context.sessionId, context.terminalApprovalMode)
+      // once（仅本次）：带一次性凭证透传，桌面端命中内存 grant 后收口核销；session 档维持会话档位。
+      const oneShotGrantId = controlDecision?.scope === 'once' ? controlDecision.grantId : null
+      const approvalModeForBridge = controlDecision?.scope === 'once' ? 'once' : approvalModeResolved
       const payloadArgs: Record<string, unknown> = {
         action: bridgeAction,
         sessionId: context.sessionId ? String(context.sessionId) : '',
+        approvalMode: approvalModeForBridge,
+        oneShotGrantId: oneShotGrantId ?? undefined,
         desktop: useIsolated ? 'isolated' : 'current',
         desktopName: args.desktopName === undefined ? undefined : String(args.desktopName).slice(0, 60),
         x: numeric(args.x),
@@ -4290,11 +4419,7 @@ export async function executeTool(
       break
     }
     case 'fs.search': {
-      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const desktopDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!desktopDeviceId) {
         throw new EabError(EC.CONFLICT, '本机文件服务未连接', {
           hint: '搜索本机文件要通过 EAB 桌面客户端执行；请打开桌面端并保持登录后重试。',
@@ -4325,11 +4450,7 @@ export async function executeTool(
       break
     }
     case 'fs.mkdir': {
-      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const desktopDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!desktopDeviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
       result = await deps.desktopBridge!.call(
         actor.subject.companyId,
@@ -4344,11 +4465,7 @@ export async function executeTool(
     }
     case 'fs.copy':
     case 'fs.move': {
-      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const desktopDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!desktopDeviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
       const from = String(args.from ?? '').slice(0, 500)
       const to = String(args.to ?? '').slice(0, 500)
@@ -4365,11 +4482,7 @@ export async function executeTool(
       break
     }
     case 'fs.trash': {
-      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const desktopDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!desktopDeviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
       const target = String(args.path ?? '').trim()
       if (!target) throw new EabError(EC.VALIDATION, 'fs.trash 需要 path')
@@ -4403,11 +4516,7 @@ export async function executeTool(
         )
         break
       }
-      const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const deviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
       result = describe(
         await statMachineEntry(deps, actor.subject.companyId, actor.person.id, deviceId, target),
@@ -4458,11 +4567,7 @@ export async function executeTool(
         )
         break
       }
-      const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const deviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
       result = asListing(
         await listMachineDirEntries(deps, actor.subject.companyId, actor.person.id, deviceId, target, { limit }),
@@ -4491,11 +4596,7 @@ export async function executeTool(
         result = { ...range, encoding: 'utf-8', offsetBytes: 0, wrote: false }
         break
       }
-      const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const deviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
       result = {
         ...(await readMachineTextFile(
@@ -4524,11 +4625,7 @@ export async function executeTool(
           hint: '需要 7z、rar 请先用 7-Zip 转换；EAB 不假装支持这些格式。',
         })
       }
-      const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const deviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
       const sourcePath = looksLikeAbsolutePath(from)
         ? from
@@ -4565,11 +4662,7 @@ export async function executeTool(
           hint: '不传 to 时默认解到压缩包同名的文件夹。',
         })
       }
-      const deviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const deviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!deviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
       result = await unpackMachineArchive(
         deps,
@@ -4617,11 +4710,7 @@ export async function executeTool(
         }
         break
       }
-      const onlineDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const onlineDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       const items: Array<Record<string, unknown>> = []
       let undone = 0
       let failed = 0
@@ -4675,11 +4764,7 @@ export async function executeTool(
       break
     }
     case 'fs.undo': {
-      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const desktopDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!desktopDeviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
       const opId = String(args.opId ?? '').trim()
       if (!opId) throw new EabError(EC.VALIDATION, 'fs.undo 需要 opId（写入结果里的 undoId）')
@@ -4700,11 +4785,7 @@ export async function executeTool(
       break
     }
     case 'fs.batch': {
-      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const desktopDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!desktopDeviceId) throw new EabError(EC.CONFLICT, '本机文件服务未连接：请打开 EAB 桌面客户端后重试')
       const action = (String(args.action ?? 'plan').trim().toLowerCase() || 'plan')
       const overwrite = args.overwrite === true
@@ -4785,11 +4866,7 @@ export async function executeTool(
       throw new EabError(EC.VALIDATION, 'action 只能是 plan、apply 或 rollback')
     }
     case 'terminal': {
-      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const desktopDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!desktopDeviceId) {
         throw new EabError(EC.CONFLICT, '桌面端终端未连接', {
           hint: '本机终端运行在 EAB 桌面客户端里；请打开桌面端并保持登录后重试。',
@@ -4835,11 +4912,7 @@ export async function executeTool(
       break
     }
     case 'capability.run': {
-      const desktopDeviceId = await deps.desktopBridge?.resolveOnlineDeviceAsync(
-        actor.subject.companyId,
-        actor.person.id,
-        context.desktopDeviceId,
-      )
+      const desktopDeviceId = await resolveDesktopDeviceForContext(deps, { companyId: actor.subject.companyId, userId: actor.person.id }, context)
       if (!desktopDeviceId) {
         throw new EabError(EC.CONFLICT, '桌面端能力包服务未连接', {
           hint: '能力包只能在装它的那台电脑上跑；请打开 EAB 桌面端并保持登录后重试。',
@@ -8088,7 +8161,7 @@ export async function executeTool(
       const now = Date.now()
       deps.db
         .prepare('UPDATE users SET password_hash = ?, password_set_at = ?, updated_at = ? WHERE id = ?')
-        .run(hashPassword(password), now, now, user.id)
+        .run(hashClientVerifier(deriveClientVerifier(password)), now, now, user.id)
       result = { userId: user.id, name: user.name, reset: true }
       break
     }

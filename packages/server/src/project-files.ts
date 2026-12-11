@@ -18,6 +18,7 @@ import {
 } from './local-project.js'
 import { readTextFileRange, searchWorkspaceText, type TextRangeResult, type TextSearchResult } from './workspace-text.js'
 import { applyWorkspaceTextEdits, buildWorkspaceEditDiff, type WorkspaceEditDiff, type WorkspaceTextEdit } from './routes/workspace.js'
+import type { DesktopFileOp } from './desktop-bridge.js'
 
 /**
  * 台账要的「改前 / 改后」指纹：sha256 十六进制。
@@ -1134,4 +1135,25 @@ export function assertWritableTextFile(rawPath: string, text: string): void {
       hint: '改已有文档用 office.read_outline / office.replace 传项目相对路径；新建文档请用文本格式，或用 office.insert 在模板副本上补内容。',
     })
   }
+}
+
+/**
+ * 模式 B 路径引用派发：把会话临时引用根上的文件操作桥接到对应桌面端。
+ * projectId 槽位复用为 conversationId；桌面端先查正式项目绑定，再查会话临时引用根。
+ * 服务端不读原文，只校验归属会话/设备后透传，真正的路径边界在桌面端收口。
+ */
+export async function callLocalRefOp<T = unknown>(
+  deps: ServerDeps,
+  companyId: string,
+  userId: string,
+  deviceId: string,
+  conversationId: string,
+  op: DesktopFileOp,
+  args: Record<string, unknown>,
+  timeoutMs = 30_000,
+): Promise<T> {
+  if (!companyId || !userId) bridgeFailure('当前账号状态无效')
+  if (!String(deviceId || '').trim()) bridgeFailure('本地引用缺少归属设备')
+  if (!String(conversationId || '').trim()) bridgeFailure('本地引用缺少会话标识')
+  return bridge(deps).call<T>(companyId, userId, deviceId, op, conversationId, args, timeoutMs, 'file')
 }

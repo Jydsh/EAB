@@ -2043,6 +2043,46 @@ function isAuthProbePath(path) {
 }
 
 /**
+ * 登录后允许回到的站内页面。共享查看页必须保留，否则手机扫码后
+ * 登录完成会落到工作台，共享链接被丢掉。
+ */
+const LOGIN_NEXT_PATHS = new Set(['/chat', '/observe.html'])
+
+/** 读取 `next` 并只接受同源允许页面，避免开放重定向。 */
+function loginNextTarget() {
+  try {
+    const raw = new URLSearchParams(location.search).get('next') || ''
+    if (!raw) return ''
+    const target = new URL(raw, location.origin)
+    if (target.origin !== location.origin) return ''
+    if (!LOGIN_NEXT_PATHS.has(target.pathname)) return ''
+    // 登录页参数和开发预览身份不带到登录后的页面，避免重复进登录页或冒充他人。
+    target.searchParams.delete('as')
+    target.searchParams.delete('login')
+    return `${target.pathname}${target.search}${target.hash}`
+  } catch {
+    return ''
+  }
+}
+
+function loginNextTargetFrom(raw) {
+  try {
+    const target = new URL(String(raw || ''), location.origin)
+    if (target.origin !== location.origin) return ''
+    if (!LOGIN_NEXT_PATHS.has(target.pathname)) return ''
+    target.searchParams.delete('as')
+    target.searchParams.delete('login')
+    return `${target.pathname}${target.search}${target.hash}`
+  } catch {
+    return ''
+  }
+}
+
+function currentLoginNextTarget() {
+  return loginNextTargetFrom(`${location.pathname}${location.search}${location.hash}`)
+}
+
+/**
  * 员工会话缺失或过期：不再把 401 交给页面提示，直接回到登录页。
  * 保留 company，去掉可能失效的 as，避免重新进入预览身份。
  */
@@ -2053,6 +2093,8 @@ function redirectToLogin() {
   const company = new URLSearchParams(location.search).get('company')
   if (company) params.set('company', company)
   params.set('login', '1')
+  const next = currentLoginNextTarget()
+  if (next) params.set('next', next)
   location.replace(`/chat?${params.toString()}`)
 }
 
@@ -2081,72 +2123,27 @@ function withTimeout(promise, ms, message) {
   })
 }
 
-/** 这些请求体含密码或个人身份信息，必须先过信封加密，不能明文出浏览器。 */
-const SECURE_API_PATHS = new Set([
-  '/api/auth/login',
-  '/api/auth/password',
-  '/api/me/contact',
-])
-
-function bytesToBase64(bytes) {
-  let binary = ''
-  const view = new Uint8Array(bytes)
-  for (let i = 0; i < view.length; i += 1) binary += String.fromCharCode(view[i])
-  return btoa(binary)
-}
-
-function base64ToBytes(base64) {
-  const binary = atob(base64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
-  return bytes
+/**
+ * 把原始密码在浏览器/桌面本地派生为客户端材料 C（PBKDF2-HMAC-SHA256，5 万次）。
+ * 报文与数据库都不出现原始密码；桌面端若 preload 提供 Node 派生可优先走其实现。
+ * @param {string} password 原始密码（仅留在内存）
+ * @returns {string} 64 位 hex 派生材料
+ */
+function deriveVerifier(password) {
+  const kdf = window.eabDesktop?.pbkdf2 || window.EabKdf
+  if (!kdf || typeof kdf.deriveClientVerifier !== 'function') {
+    throw new Error('口令派生组件加载失败，请刷新页面后重试')
+  }
+  return kdf.deriveClientVerifier(password)
 }
 
 /**
- * RSA-OAEP-256 包裹一次性 AES-256-GCM 密钥。
- * 公钥每次现取（服务端重启会换 keyId），请求体里只出现密文。
+ * 认证类表单的友好错误提示：后端业务错误（带 code）原样透出其中文消息；
+ * 前端原生异常、网络异常等没有 code 的，统一走兜底中文文案，避免英文栈信息上屏。
  */
-async function encryptSecureBody(payload) {
-  const subtle = window.crypto?.subtle
-  if (!subtle) {
-    throw new Error('当前地址不是安全上下文，浏览器已禁用加密能力；请使用 HTTPS 或本机 127.0.0.1 访问')
-  }
-  const response = await fetch('/api/security/public-key', { cache: 'no-store' })
-  const envelope = await response.json().catch(() => null)
-  if (!response.ok || !envelope?.ok || !envelope.data?.publicKey) {
-    throw new Error('无法获取登录加密公钥，请刷新页面后重试')
-  }
-  const info = envelope.data
-  const rsaKey = await subtle.importKey(
-    'spki',
-    base64ToBytes(info.publicKey.replace(/-----(BEGIN|END) PUBLIC KEY-----|\s/g, '')),
-    { name: 'RSA-OAEP', hash: 'SHA-256' },
-    false,
-    ['encrypt'],
-  )
-  const aesKey = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt'])
-  const iv = window.crypto.getRandomValues(new Uint8Array(12))
-  const body = {
-    ...payload,
-    __ts: Date.now(),
-    __nonce: Array.from(window.crypto.getRandomValues(new Uint8Array(24)))
-      .map((n) => n.toString(16).padStart(2, '0'))
-      .join(''),
-  }
-  const encrypted = await subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    aesKey,
-    new TextEncoder().encode(JSON.stringify(body)),
-  )
-  const rawKey = await subtle.exportKey('raw', aesKey)
-  const wrappedKey = await subtle.encrypt({ name: 'RSA-OAEP' }, rsaKey, rawKey)
-  return {
-    __enc: 'v1',
-    keyId: info.keyId,
-    key: bytesToBase64(wrappedKey),
-    iv: bytesToBase64(iv),
-    data: bytesToBase64(encrypted),
-  }
+function friendlyAuthMessage(err, fallback) {
+  if (err && typeof err.message === 'string' && err.message.trim() && err.code) return err.message
+  return fallback || '操作失败，请稍后重试'
 }
 
 async function api(path, options) {
@@ -2158,16 +2155,7 @@ async function api(path, options) {
     headers.set('x-eab-desktop', '1')
     if (state.desktopInfo?.deviceId) headers.set('x-eab-desktop-device', state.desktopInfo.deviceId)
   }
-  let requestOptions = options
-  if (SECURE_API_PATHS.has(path) && typeof options?.body === 'string' && options.body) {
-    try {
-      const encrypted = await encryptSecureBody(JSON.parse(options.body))
-      requestOptions = { ...options, body: JSON.stringify(encrypted), headers: { ...(options.headers || {}), 'content-type': 'application/json' } }
-    } catch (error) {
-      throw error
-    }
-  }
-  const response = await fetch(path, { ...(requestOptions || {}), headers })
+  const response = await fetch(path, { ...options, headers })
   const payload = await response.json().catch(() => null)
   if (!response.ok || !payload || payload.ok === false) {
     const err = new Error((payload && (payload.error?.message || payload.message)) || `HTTP ${response.status}`)
@@ -2226,6 +2214,8 @@ const state = {
   chatSendMode: 'queue',
   /** 当前对话的终端审批方式：always / smart / allow；新对话默认 smart。 */
   terminalApprovalMode: 'smart',
+  /** 当前对话的能力模式：craft 执行 / plan 计划 / ask 问答；新对话默认 craft。 */
+  chatMode: 'craft',
   /** 语音链路：模型是否可用 + 当前员工自己的语音配置。 */
   transcribeAvailable: false,
   speechAvailable: false,
@@ -2260,11 +2250,14 @@ const state = {
     quietHours: { enabled: false, start: '22:00', end: '08:00' },
     closeToTray: true,
   },
-  /** 电脑接管授权：默认关闭，用户在客户端设置里显式打开。 */
+  /** 电脑接管授权：默认关闭；输入区「操作授权：全部允许」会在本机当前会话里单独放行。 */
   computerControl: {
     mode: 'off',
     enabled: false,
     sessionEnabled: false,
+    approvalOverride: false,
+    approvalMode: 'smart',
+    approvalExpiresAt: 0,
     paused: false,
     expiresAt: 0,
     ttlHours: 8,
@@ -2308,6 +2301,19 @@ const state = {
     lastError: '',
   },
   attachments: [],
+  /** 本轮对话框显式选用的技能（多选）：{ id, name }；发送时取 id 数组带给后端。 */
+  selectedSkills: [],
+  /** /api/skills 可用技能目录缓存，懒加载。 */
+  skillCatalog: [],
+  skillCatalogLoaded: false,
+  /** /api/connectors 已接入外部连接器目录缓存，懒加载（只读展示，不勾选注入）。 */
+  connectors: [],
+  connectorsLoaded: false,
+  /** 本轮对话框显式勾选的优先编队岗位（多选）：{ agentKey, name }；发送时取 agentKey 数组带给后端。 */
+  selectedRoles: [],
+  /** /api/experts 专家目录缓存（内部岗位 + A2A 远端只读），懒加载。 */
+  expertCatalog: { internal: [], remote: [] },
+  expertCatalogLoaded: false,
   personas: [],
   sessionId: null,
   sessionNavBack: [],
@@ -2595,6 +2601,7 @@ let threadHasNewBelow = false
 const CLARIFY_AUTO_SELECT_MS = 90000
 const DEFAULT_INPUT_PLACEHOLDER = '输入消息，Enter 发送，Shift + Enter 换行；/model 切换模型'
 const CHAT_LOCATION_STORAGE_KEY = 'eab.chat.location.v1'
+const QUEUE_STORAGE_KEY = 'eab.chat.queue.v1'
 
 /**
  * 发送状态归属到会话，而不是页面全局：
@@ -2646,7 +2653,12 @@ function migrateRuntime(runtime, sessionId) {
 
 function markSessionReadLocally(sessionId) {
   const session = state.sessions.find((item) => item.id === sessionId)
-  if (session) session.unread = false
+  if (session) {
+    session.unread = false
+    // 侧栏的失败/暂停点只提示“新出现的问题”；打开会话就算已看过，
+    // 用同一个已读时间截断，刷新后也不会再亮旧问题。
+    session.lastReadAt = Date.now()
+  }
 }
 
 function notifySessionRead(sessionId) {
@@ -3020,15 +3032,108 @@ async function doLogin(event) {
     await api('/api/auth/login', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ account, password }),
+      body: JSON.stringify({ account, verifier: deriveVerifier(password) }),
     })
     markLoginBoot('chat')
-    location.href = '/chat'
+    location.href = loginNextTarget() || '/chat'
   } catch (err) {
-    errorBox.textContent = `${err.message}${err.code ? `（${err.code}）` : ''}`
+    errorBox.textContent = `${friendlyAuthMessage(err, '登录失败，请稍后重试')}${err.code ? `（${err.code}）` : ''}`
     errorBox.hidden = false
     button.disabled = false
     button.textContent = '登录'
+  }
+}
+
+/* ---------------- 忘记密码：验证码重置 ---------------- */
+
+function showLoginPaneReset(show) {
+  const gate = $('#login-gate')
+  if (show) {
+    $('#reset-card').hidden = false
+    $('#reset-form').hidden = false
+  }
+  // 同步切换状态类，保证终态立即正确；横向滑动由 CSS transition 播放
+  gate.classList.toggle('is-reset', show)
+  const title = $('#login-pane-title')
+  if (title) title.textContent = show ? '修改密码' : '账号密码登录'
+}
+
+let resetCodeTimer = null
+function resetCodeCountdown(button) {
+  let left = 60
+  button.disabled = true
+  button.textContent = `重发(${left}s)`
+  resetCodeTimer = window.setInterval(() => {
+    left -= 1
+    if (left <= 0) {
+      window.clearInterval(resetCodeTimer)
+      button.disabled = false
+      button.textContent = '发送验证码'
+    } else {
+      button.textContent = `重发(${left}s)`
+    }
+  }, 1000)
+}
+
+/** 邮件未配置时，重置验证码降级为钉钉渠道验证码提示。 */
+function paintResetCodeLabel() {
+  const label = $('#reset-code-label-text')
+  if (!label) return
+  label.textContent = ssoMethods?.mail?.configured ? '邮箱验证码' : '钉钉渠道验证码'
+}
+
+async function sendResetCode() {
+  const account = $('#reset-account').value.trim()
+  const box = $('#reset-error')
+  const button = $('#reset-code-send')
+  if (!account) {
+    box.textContent = '请先输入要重置的账号'
+    box.hidden = false
+    return
+  }
+  box.hidden = true
+  button.disabled = true
+  try {
+    await api('/api/auth/password/reset/request', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ account }),
+    })
+    resetCodeCountdown(button)
+  } catch (err) {
+    button.disabled = false
+    box.textContent = friendlyAuthMessage(err, '发送失败，请重试')
+    box.hidden = false
+  }
+}
+
+async function doResetPassword(event) {
+  event.preventDefault()
+  const account = $('#reset-account').value.trim()
+  const code = $('#reset-code').value.trim()
+  const password = $('#reset-password').value
+  const confirmPassword = $('#reset-password-confirm').value
+  const box = $('#reset-error')
+  const button = $('#reset-submit')
+  box.hidden = true
+  if (!account) { box.textContent = '请先输入账号'; box.hidden = false; return }
+  if (!code) { box.textContent = '请输入验证码'; box.hidden = false; return }
+  if (password.length < 8) { box.textContent = '新密码至少 8 位'; box.hidden = false; return }
+  if (password !== confirmPassword) { box.textContent = '两次输入的新密码不一致'; box.hidden = false; return }
+  button.disabled = true
+  button.textContent = '重置中…'
+  try {
+    await api('/api/auth/password/reset/confirm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ account, code, newVerifier: deriveVerifier(password) }),
+    })
+    location.href = '/chat'
+  } catch (err) {
+    button.disabled = false
+    button.textContent = '重置密码'
+    box.textContent = friendlyAuthMessage(err, '重置失败，请重试')
+    box.hidden = false
   }
 }
 
@@ -3041,6 +3146,8 @@ function resetThread() {
   clearFileActivity()
   state.parentTeamTurn = null
   state.pendingTeamProgress = null
+  // 切走会话时收起上一会话遗留的队列操作菜单。
+  hideQueueMenu()
   // 空态没有“最新消息”可回；同时清掉上一会话遗留的“下方有新内容”状态。
   threadScrollPinned = true
   threadHasNewBelow = false
@@ -3132,6 +3239,22 @@ function sessionTitleMarkup(title, variant) {
   return `<span class="${wrapClass}" data-session-title-wrap><span class="session-title-track" data-session-title-track><span class="${titleClass} session-title-copy">${esc(title)}</span><span class="${titleClass} session-title-copy session-title-copy-dup" aria-hidden="true">${esc(title)}</span></span></span>`
 }
 
+/**
+ * 标题在「右侧操作按钮浮出后」还能用的宽度。
+ * 图钉/更多是绝对定位浮在标题尾部之上的（宽 48px + 右缘 3px 间隙），
+ * 判断是否超长时要把这块预留出来；否则中等长度标题会被判成不溢出，
+ * 悬停时尾段直接压到按钮下面。这里只影响溢出阈值，滚动边界与渐隐仍按原视口。
+ */
+function titleAvailableWidth(wrap) {
+  const row = wrap.closest('.side-session, .project-child-row')
+  const actions = row?.querySelector('.side-session-actions, .project-child-actions')
+  if (!actions) return wrap.clientWidth
+  const actionsRect = actions.getBoundingClientRect()
+  const rowRect = row.getBoundingClientRect()
+  const reserved = actionsRect.width + Math.max(0, rowRect.right - actionsRect.right)
+  return Math.max(0, wrap.clientWidth - reserved)
+}
+
 /** DOM 渲染后按真实宽度决定是否启用渐隐与跑马灯；短标题保持完全静止。 */
 function syncSessionTitleMarquees(root = document) {
   ensureSessionTitleViewObserver()
@@ -3140,16 +3263,45 @@ function syncSessionTitleMarquees(root = document) {
     const copy = track?.querySelector('.session-title-copy:not(.session-title-copy-dup)')
     if (!track || !copy) continue
     wrap.classList.remove('is-overflowing')
-    const available = wrap.clientWidth
+    const available = titleAvailableWidth(wrap)
     if (!available) continue
     const textWidth = copy.getBoundingClientRect().width
     if (textWidth <= available + 1) {
       track.style.removeProperty('--title-marquee-duration')
+      stopSessionTitleMarquee(wrap.closest('.side-session, .project-child-row'))
       continue
     }
     wrap.classList.add('is-overflowing')
     const duration = Math.max(7, Math.min(24, (textWidth + 36) / 32))
     track.style.setProperty('--title-marquee-duration', `${duration.toFixed(1)}s`)
+  }
+}
+
+/**
+ * 悬停时用 WAAPI 驱动标题循环滚动。
+ * CSS 动画在系统「减少动态效果」或内嵌壳压制 CSS 动画时不会播放；WAAPI 由脚本直接
+ * 合成，不受这两类闸门影响，作为跑马灯的兜底驱动。
+ */
+const sessionTitleMarqueeAnims = new WeakMap()
+
+function startSessionTitleMarquee(row) {
+  const wrap = row?.querySelector('[data-session-title-wrap]')
+  const track = wrap?.querySelector('[data-session-title-track]')
+  if (!wrap || !track || !wrap.classList.contains('is-overflowing')) return
+  stopSessionTitleMarquee(row)
+  const dur = parseFloat(track.style.getPropertyValue('--title-marquee-duration')) || 12
+  const anim = track.animate(
+    [{ transform: 'translateX(0)' }, { transform: 'translateX(calc(-50% - 18px))' }],
+    { duration: dur * 1000, delay: 160, iterations: Infinity, easing: 'linear' },
+  )
+  sessionTitleMarqueeAnims.set(row, anim)
+}
+
+function stopSessionTitleMarquee(row) {
+  const anim = row && sessionTitleMarqueeAnims.get(row)
+  if (anim) {
+    anim.cancel()
+    sessionTitleMarqueeAnims.delete(row)
   }
 }
 
@@ -3245,12 +3397,21 @@ function sessionTaskLabel(workTask) {
 function sessionTaskDot(session) {
   if (session.projectMode !== 'task') return ''
   const workTask = session.workTask
-  if (!workTask) return '<span class="side-task-dot is-idle" aria-hidden="true"></span>'
-  const tone = sessionTaskTone(workTask.status)
+  if (!workTask) return ''
+  // 侧栏只标“还需要你关注”的会话：本会话所有任务都完成（或全部取消）时不再画点。
+  const status = workTask.aggregateStatus || workTask.status
+  const tone = sessionTaskTone(status)
+  if (tone === 'done' || tone === 'idle') return ''
+  // 失败/暂停不是永久红点：用户已经打开过这条会话，就不再提示同一批旧问题；
+  // 任务再次失败/暂停会刷新 latestUpdatedAt，红点重新出现。
+  const lastReadAt = Number(session.lastReadAt) || 0
+  const latestUpdatedAt = Number(workTask.latestUpdatedAt || workTask.updatedAt) || 0
+  if ((tone === 'bad' || tone === 'pause') && latestUpdatedAt > 0 && latestUpdatedAt <= lastReadAt) return ''
   const taskCount = Math.max(1, Number(workTask.taskCount) || 1)
-  // 多任务会话的状态点跟随当前任务，但无障碍名称不能把某个任务的结论
+  // 多任务会话的状态点跟随本会话的合并结论，但无障碍名称不能把某个任务的结论
   // 直接安到整个会话标题上。
-  const label = taskCount > 1 ? `本会话 ${taskCount} 个任务` : sessionTaskLabel(workTask)
+  const label =
+    taskCount > 1 ? `本会话 ${taskCount} 个任务 · ${sessionTaskLabel({ status })}` : sessionTaskLabel(workTask)
   return `<span class="side-task-dot is-${esc(tone)}" role="status" aria-label="${esc(label)}" title="${esc(label)}"></span>`
 }
 
@@ -3331,6 +3492,8 @@ function renderSessions() {
       event.preventDefault()
       showSessionMenu(row.dataset.session, row.getBoundingClientRect())
     })
+    row.addEventListener('mouseenter', () => startSessionTitleMarquee(row))
+    row.addEventListener('mouseleave', () => stopSessionTitleMarquee(row))
   }
   syncSessionTitleMarquees(box)
   syncSideSectionSplit()
@@ -3375,6 +3538,40 @@ function pruneSessionTombstones() {
   }
 }
 
+/**
+ * 侧栏状态点的数据来自会话列表快照，回合刚结束时后端可能还没落任务最终状态，
+ * 于是会留下一个“已完成还挂着绿点/还在转”的假状态。这里只对还没落定的会话
+ * 做几次对账，全部稳定后自动停；任务真在跑时降到 30 秒一次，不做常驻轮询。
+ */
+let sessionSettleTimer = null
+let sessionSettleDelay = 4000
+const SESSION_SETTLE_MAX_DELAY = 30000
+
+function sessionHasTransientTask() {
+  return state.sessions.some((session) => {
+    const task = session.workTask
+    if (!task) return false
+    const status = task.aggregateStatus || task.status
+    return status === 'running' || status === 'planning' || status === 'draft' || status === 'waiting_plan_confirm'
+  })
+}
+
+function scheduleSessionSettleRefresh() {
+  if (sessionSettleTimer) return
+  if (!sessionHasTransientTask()) {
+    sessionSettleDelay = 4000
+    return
+  }
+  // 页面在后台时不排对账，回前台由 visibilitychange 补一次。
+  if (document.hidden) return
+  const delay = sessionSettleDelay
+  sessionSettleTimer = setTimeout(() => {
+    sessionSettleTimer = null
+    sessionSettleDelay = Math.min(SESSION_SETTLE_MAX_DELAY, Math.round(delay * 1.6))
+    void loadSessions()
+  }, delay)
+}
+
 async function loadSessions() {
   const seq = ++state.sessionLoadSeq
   try {
@@ -3396,6 +3593,7 @@ async function loadSessions() {
     const title = $('#chat-title')
     if (current && title) title.textContent = current.title || '新对话'
   }
+  scheduleSessionSettleRefresh()
 }
 
 /** 同一 messageId 的后续结果：更新原气泡，而不是再追加一条。 */
@@ -4649,6 +4847,15 @@ function setupChatEvents() {
                   : '审批已过期，命令未执行。'
           }
         }
+        // 兜底：决定事件带一次性凭证时，幂等登记到本机内存（覆盖 decide 回调登记失败或重连后收到事件的边界）。
+        if (payload.approval.status === 'approved'
+          && payload.approval.scope === 'once'
+          && payload.approval.grantId) {
+          void syncComputerOneShot({
+            sessionId: payload.sessionId || state.sessionId,
+            grantId: payload.approval.grantId,
+          })
+        }
         return
       }
       if (payload.approval.status && payload.approval.status !== 'pending') {
@@ -5206,23 +5413,33 @@ function startAgentTeamPolling(sessionId) {
  * 网页、桌面端、钉钉三处都按这个语义呈现，任一端确认后其他端同步收口。
  */
 function approvalCardMarkup(request) {
+  const isControl = String(request?.toolId || '') === 'computer-control'
   const toolName = request?.toolName || request?.toolId || '这个操作'
   const deadline = request?.expiresAt
     ? `${new Date(Number(request.expiresAt)).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 前有效`
     : ''
-  const note = [
-    String(request?.argsSummary || ''),
-    String(request?.toolId || '') === 'workspace.delete'
-      ? '本轮内同类删除会沿用这次批准'
-      : deadline,
-    '网页、桌面端、钉钉任一确认都会同步',
-  ].filter(Boolean).join(' · ')
+  const note = isControl
+    ? [
+        String(request?.argsSummary || ''),
+        '仅放行电脑动作；联网、改文件、命令等高风险仍会单独确认',
+        deadline,
+      ].filter(Boolean).join(' · ')
+    : [
+        String(request?.argsSummary || ''),
+        String(request?.toolId || '') === 'workspace.delete'
+          ? '本轮内同类删除会沿用这次批准'
+          : deadline,
+        '网页、桌面端、钉钉任一确认都会同步',
+      ].filter(Boolean).join(' · ')
+  const options = isControl
+    ? `<button class="clarify-chat-chip approval-allow" type="button" data-approval-decision="approved" data-approval-scope="once" aria-label="仅本次允许">仅本次</button>
+        <button class="clarify-chat-chip" type="button" data-approval-decision="approved" data-approval-scope="session" aria-label="本次会话允许">本次会话</button>
+        <button class="clarify-chat-chip" type="button" data-approval-decision="rejected" data-approval-reject aria-label="拒绝执行">拒绝</button>`
+    : `<button class="clarify-chat-chip approval-allow" type="button" data-approval-decision="approved" aria-label="允许执行一次">允许一次</button>
+        <button class="clarify-chat-chip" type="button" data-approval-decision="rejected" data-approval-reject aria-label="拒绝执行">拒绝</button>`
   return `<div class="clarify-chat">
-      <div class="clarify-chat-q">是否允许执行「${esc(toolName)}」？</div>
-      <div class="clarify-chat-options approval-actions">
-        <button class="clarify-chat-chip approval-allow" type="button" data-approval-decision="approved" aria-label="允许执行一次">允许一次</button>
-        <button class="clarify-chat-chip" type="button" data-approval-decision="rejected" data-approval-reject aria-label="拒绝执行">拒绝</button>
-      </div>
+      <div class="clarify-chat-q">${isControl ? 'Agent 需要操作你的电脑（截图、点击、输入、启动应用），是否授权？' : `是否允许执行「${esc(toolName)}」？`}</div>
+      <div class="clarify-chat-options approval-actions">${options}</div>
       <div class="clarify-chat-note approval-state">${esc(note)}</div>
     </div>`
 }
@@ -5245,24 +5462,35 @@ function renderApprovalCard(slot, request) {
     card.className = 'approval-card'
     card.dataset.approvalId = id
     card.innerHTML = approvalCardMarkup(request)
-    const allow = card.querySelector('.approval-allow')
     const reject = card.querySelector('[data-approval-reject]')
     const stateLine = card.querySelector('.approval-state')
-    const buttons = [allow, reject]
-    const decide = async (decision) => {
-      for (const button of buttons) button.disabled = true
+    const isControl = String(request?.toolId || '') === 'computer-control'
+    const actionButtons = [...card.querySelectorAll('[data-approval-decision]')]
+    const decide = async (decision, scope) => {
+      for (const button of actionButtons) button.disabled = true
       stateLine.hidden = false
       stateLine.textContent = decision === 'approved' ? '正在确认…' : '正在拒绝…'
       try {
-        const data = await api(`/api/chat/tool-approvals/${encodeURIComponent(id)}/decide`, {
+        const endpoint = isControl
+          ? `/api/chat/computer-control-approvals/${encodeURIComponent(id)}/decide`
+          : `/api/chat/tool-approvals/${encodeURIComponent(id)}/decide`
+        const body = isControl
+          ? { decision, scope: scope === 'session' ? 'session' : 'once' }
+          : { decision, reason: decision === 'approved' ? '聊天内逐条确认' : '聊天内拒绝' }
+        const data = await api(endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            decision,
-            reason: decision === 'approved' ? '聊天内逐条确认' : '聊天内拒绝',
-          }),
+          body: JSON.stringify(body),
         })
         card.classList.add('is-decided')
+        if (isControl && decision === 'approved' && scope === 'session') {
+          // 会话级授权：服务端已落 allow，本机 IPC 同步登记电脑动作授权。
+          void syncComputerApproval('allow', state.sessionId)
+        }
+        if (isControl && decision === 'approved' && scope === 'once') {
+          // 仅本次：登记一次性凭证到本机内存，不切会话级胶囊；动作收口即核销。
+          void syncComputerOneShot({ sessionId: state.sessionId, grantId: data?.grantId, ttlMs: data?.ttlMs })
+        }
         if (decision === 'approved' && data?.orphaned) {
           card.querySelector('.approval-actions')?.setAttribute('hidden', '')
           stateLine.textContent = '审批已记录，但原回合已经中断，这次操作没有执行。请重新发送这条操作。'
@@ -5270,16 +5498,17 @@ function renderApprovalCard(slot, request) {
         }
         if (decision === 'rejected') card.querySelector('.approval-actions')?.setAttribute('hidden', '')
         stateLine.textContent = decision === 'approved'
-          ? approvalAllowedText(request.toolId)
+          ? (isControl ? (scope === 'once' ? '已授权（仅本次），电脑动作继续执行。' : '已授权，电脑动作继续执行。') : approvalAllowedText(request.toolId))
           : '已拒绝，这条命令不会执行。'
       } catch (error) {
         stateLine.textContent = error?.message || '审批处理失败'
-        for (const button of buttons) button.disabled = false
+        for (const button of actionButtons) button.disabled = false
         banner(stateLine.textContent, 'warn')
       }
     }
-    allow.addEventListener('click', () => void decide('approved'))
-    reject.addEventListener('click', () => void decide('rejected'))
+    actionButtons.forEach((button) => {
+      button.addEventListener('click', () => decide(button.dataset.approvalDecision, button.dataset.approvalScope))
+    })
     slot.appendChild(card)
   }
   slot.hidden = false
@@ -5328,6 +5557,9 @@ async function openSession(sessionId) {
     // 标签页跟着对话走：切走前先保存旧会话的标签，切回时再按该会话自己的快照恢复。
     switchBrowserTabScope(data.session.id)
     const previousSessionId = state.sessionId
+    // 切走旧会话前释放它在桌面端登记的临时引用根；未发送的草稿临时键一并注销。
+    releaseLocalRef(previousSessionId)
+    releaseDraftLocalRefs()
     state.sessionId = data.session.id
     if (previousSessionId && previousSessionId !== state.sessionId) {
       if (state.sessionNavTraversing) state.sessionNavTraversing = false
@@ -5348,6 +5580,12 @@ async function openSession(sessionId) {
     state.terminalApprovalMode = normalizeTerminalApprovalMode(data.session.terminalApprovalMode)
     renderTerminalApprovalChip()
     hideTerminalApprovalMenu()
+    /* 能力调度交回模型（对齐豆包）：不再让用户事前选「执行/计划/问答」。
+       会话里的旧值一律按执行处理，功能裁剪仍由服务端按工具类别把关，
+       高危工具照旧走确认，用户不需要为「这条消息能不能动文件」做选择题。 */
+    state.chatMode = 'craft'
+    renderChatModeChip()
+    hideChatModeMenu()
     // 每个会话有自己的常驻引用；切过来时按服务端快照恢复，不继承上一个会话的输入区。
     applySessionReferences(data.session.references)
     const sessionModelId = data.session.modelId || data.session.model_id || ''
@@ -5602,6 +5840,7 @@ function enterBlankDraft({ mode = 'chat', spaceKind = 'cloud', spaceId = null, l
   if (state.messageEdit) cancelMessageEdit({ clearInput: true, silent: true })
   state.openSeq += 1
   switchBrowserTabScope('')
+  releaseLocalRef(state.sessionId)
   state.sessionId = null
   state.projectMode = task ? 'task' : 'chat'
   state.environment = resolvedEnvironment
@@ -5630,6 +5869,10 @@ function enterBlankDraft({ mode = 'chat', spaceKind = 'cloud', spaceId = null, l
   state.terminalApprovalMode = 'smart'
   renderTerminalApprovalChip()
   hideTerminalApprovalMenu()
+  // 新对话默认执行模式，切了会随首条消息落库。
+  state.chatMode = 'craft'
+  renderChatModeChip()
+  hideChatModeMenu()
   resetAgentRuns()
   resetHistoryState()
   $('#chat-title').textContent = genericSessionTitle(mode)
@@ -7986,6 +8229,11 @@ function bindSideNav() {
     hideSideMoreMenu()
     showSettings()
   })
+  // 「共享画面」：只读查看当前账号正在共享的桌面；不打开输入通道。
+  $('#side-more-share')?.addEventListener('click', () => {
+    hideSideMoreMenu()
+    window.open('/observe.html', '_blank', 'noopener')
+  })
 
   $('#global-drawer-scrim')?.addEventListener('click', () => closeGlobalDrawer())
 
@@ -8053,6 +8301,7 @@ function placeSessionMenu(anchor) {
 const SESSION_MENU_ICONS = {
   share: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 12.1c.3-3.5 2.6-5.5 6.1-5.7V3.8l4.1 3.3-4.1 3.3v-2.2c-3 0-5.1 1.2-6.1 3.7Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   task: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.8" y="3.4" width="10.4" height="10.8" rx="2" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M5.2 3.4V2.6h5.6v.8M5.2 7.4h5.6M5.2 10.2h3.8" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+  board: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3 6.4h10M6.3 6.4V13" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>',
   rename: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13h3.1L12.8 6.3a1.8 1.8 0 0 0-2.5-2.5L3.6 10.5V13Z" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="m9.6 4.6 2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
   delete: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 5.1h9.6M6.2 5.1V3.5h3.6v1.6M5.5 5.1l.7 8.4h4.6l.7-8.4M6.9 7.4v4.2M9.1 7.4v4.2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
   more: '<svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><circle cx="3.4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12.6" cy="8" r="1"/></svg>',
@@ -8104,6 +8353,7 @@ function showSessionMenu(sessionId, anchor, options = {}) {
       ${sessionMenuHeaderRow('share', '分享链接', 'share')}
       ${sessionMenuHeaderRow('relay', '手机接力', 'phone')}
       ${hasTask ? sessionMenuHeaderRow('task', '任务详情', 'task') : ''}
+      ${hasTask ? sessionMenuHeaderRow('board', '任务看板', 'board') : ''}
       ${sessionMenuHeaderRow('rename', '重命名', 'rename')}
       ${sessionMenuHeaderRow('delete', '删除', 'delete', { danger: true })}
       ${sessionMenuHeaderRow('export-sub', '导出对话', 'export', { submenu: true })}
@@ -8124,6 +8374,7 @@ function showSessionMenu(sessionId, anchor, options = {}) {
       ${sessionMenuHeaderRow('share', '分享链接', 'share', { hint: '复制链接' })}
       ${sessionMenuHeaderRow('relay', '手机接力', 'phone', { hint: '扫码到手机' })}
       ${hasTask ? sessionMenuHeaderRow('task', '任务详情', 'task', { hint: '查看任务' }) : ''}
+      ${hasTask ? sessionMenuHeaderRow('board', '任务看板', 'board', { hint: '会话任务列表' }) : ''}
       <div class="session-menu-sep" aria-hidden="true"></div>
       ${sessionMenuHeaderRow('delete', '删除', 'delete', { danger: true, hint: '不可恢复' })}
       ${sessionMenuHeaderRow('export-sub', '导出对话', 'export', { submenu: true })}
@@ -8489,6 +8740,7 @@ function showMessageMenu(node, x, y) {
       ${item('followup', '追问', 'quote')}
       ${item('document', '转为文档编辑', 'document', { disabled: busy })}
       ${item('branch', '在新对话中继续', 'branch')}
+      ${item('save-skill', '存为技能', 'skill', { disabled: busy })}
       ${item('report', reported ? '已举报' : '反馈与举报', 'report', { disabled: reported })}
       ${item('delete', '删除', 'delete', { danger: true, disabled: busy })}
       ${busy ? '<div class="session-menu-hint">回复结束后可编辑或删除</div>' : ''}`
@@ -8785,6 +9037,20 @@ function handleMessageAction(action, message, node = null) {
   else if (act === 'branch') void continueInNewChat(node)
   else if (act === 'report') openMessageReportDialog(node)
   else if (act === 'document') void exportAnswerToDocument(node, node?.querySelector('[data-message-act="document"]'))
+  else if (act === 'save-skill') saveMessageAsSkill(message, node)
+}
+
+// 把这条回答对应的已跑通流程沉淀为个人技能：引导 Agent 走 skill_dev 闭环，正文锚点取自该条回答。
+function saveMessageAsSkill(message, node) {
+  if (sessionReplyBusy()) {
+    banner('回复结束后再沉淀技能', 'warn')
+    return
+  }
+  const excerpt = String(message?.text || '').trim().slice(0, 120)
+  const prompt = excerpt
+    ? `${SAVE_SKILL_PROMPT}\n\n参考依据：我刚收到的这条回答——\n${excerpt}`
+    : SAVE_SKILL_PROMPT
+  void send({ text: prompt })
 }
 
 function openConfirmCard({ eyebrow = '危险操作', title, targetLabel = '目标', target, message, confirmText = '删除', cancelText = '取消' }) {
@@ -9192,6 +9458,7 @@ function forgetSessionRuntime(sessionId) {
     // 已结束的请求无法取消，忽略即可。
   }
   state.runtimes.delete(runtimeKey(id))
+  clearPersistedQueueForSession(id)
   for (const [messageId, snapshot] of [...state.activeRunSnapshots]) {
     if (String(snapshot?.sessionId || '') !== id) continue
     state.activeRunSnapshots.delete(messageId)
@@ -9217,6 +9484,7 @@ function closeDeletedSession(sessionId) {
   }
   switchBrowserTabScope('')
   state.openSeq += 1
+  releaseLocalRef(state.sessionId)
   state.sessionId = null
   state.draftSession = null
   $('#chat-title').textContent = '新对话'
@@ -9470,8 +9738,9 @@ function spaceLabelFor(kind) {
 }
 
 // 对用户呈现为“操作授权”：Agent 执行风险操作前是否先征得确认。
-// 底层字段仍沿用 terminalApprovalMode，目前可调范围是终端与进程操作；
-// 文件、联网、安装等其他高风险工具始终受服务端审批策略约束，不会因这里放开。
+// 底层字段仍沿用 terminalApprovalMode。选择「全部允许」时，桌面端会把当前会话登记成
+// 电脑动作授权，Agent 可直接截屏、点击、输入、启动应用，不需要用户再去设置里开「电脑接管」；
+// 文件、联网、安装等其他高风险工具仍受服务端审批策略约束。
 const TERMINAL_APPROVAL_META = {
   always: {
     label: '始终询问',
@@ -9485,7 +9754,7 @@ const TERMINAL_APPROVAL_META = {
   },
   allow: {
     label: '全部允许',
-    desc: '不受限制的访问互联网和编辑你电脑上的任何文件',
+    desc: '可直接截屏、点击、输入、启动应用，并访问互联网、编辑文件；不用再开「电脑接管」',
     icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 7.4v5.4M12 16.4v.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
   },
 }
@@ -9563,7 +9832,8 @@ async function setTerminalApprovalMode(mode, { persist = true } = {}) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ mode: next }),
     })
-    banner(`操作授权已保存：${TERMINAL_APPROVAL_META[next].label}`, 'ok')
+    banner(`操作授权已保存：${TERMINAL_APPROVAL_META[next].label}`, next === 'allow' ? 'warn' : 'ok')
+    await syncComputerApproval(next)
   } catch (err) {
     state.terminalApprovalMode = previous
     renderTerminalApprovalChip()
@@ -9599,8 +9869,123 @@ function bindTerminalApprovalPicker() {
   })
 }
 
-/** 输入区所有向上浮层共用一套定位：底边停在输入框上方 8px，水平贴触发按钮并夹在视口内。 */
-function positionComposerPopover(menu, trigger) {
+// 能力模式：执行 / 计划 / 问答。与“会话模式（对话/任务）”是两件事，这里管的是
+// 这一轮模型能拿到哪些工具；服务端还有一层拦截，前端只负责选择与展示。
+const CHAT_MODE_META = {
+  craft: {
+    label: '执行',
+    desc: '读写文件、跑命令、调全部工具',
+    icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.6 4.6 18.2 11a1.1 1.1 0 0 1 0 1.9L6.6 19.4a1.1 1.1 0 0 1-1.6-1V5.6a1.1 1.1 0 0 1 1.6-1Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+  },
+  plan: {
+    label: '计划',
+    desc: '只读分析并产出计划，不动文件',
+    icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5.2h12M6 9.4h12M6 13.6h7.2M6 17.8h5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="17.4" cy="17.6" r="2.4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  },
+  ask: {
+    label: '问答',
+    desc: '只解释与查资料，不产生改动',
+    icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.4 6.6a1.8 1.8 0 0 1 1.8-1.8h11.6a1.8 1.8 0 0 1 1.8 1.8v7.2a1.8 1.8 0 0 1-1.8 1.8h-6.2L7 19v-3.4H6.2a1.8 1.8 0 0 1-1.8-1.8V6.6Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+  },
+}
+
+function normalizeChatMode(value) {
+  return value === 'plan' || value === 'ask' ? value : 'craft'
+}
+
+function renderChatModeChip() {
+  const chip = $('#chat-mode-chip')
+  const label = $('#chat-mode-chip-label')
+  const icon = $('#chat-mode-chip-icon')
+  if (!chip || !label) return
+  const mode = normalizeChatMode(state.chatMode)
+  state.chatMode = mode
+  const meta = CHAT_MODE_META[mode]
+  label.textContent = meta.label
+  if (icon) icon.innerHTML = meta.icon
+  chip.classList.toggle('is-plan', mode === 'plan')
+  chip.classList.toggle('is-ask', mode === 'ask')
+  chip.title = `对话能力：${meta.label}（${meta.desc}）`
+  chip.setAttribute('aria-label', `对话能力：${meta.label}`)
+}
+
+function renderChatModeMenu() {
+  const menu = $('#chat-mode-menu')
+  if (!menu) return
+  const mode = normalizeChatMode(state.chatMode)
+  menu.innerHTML = `${Object.entries(CHAT_MODE_META)
+    .map(([key, item]) => `<button class="chat-mode-option ${key === mode ? 'is-active' : ''}" type="button" role="menuitemradio" aria-checked="${key === mode ? 'true' : 'false'}" data-chat-mode="${key}">
+      <span class="chat-mode-option-icon">${item.icon}</span>
+      <span class="chat-mode-option-copy">
+        <span class="chat-mode-option-title">${item.label}</span>
+        <span class="chat-mode-option-desc">${item.desc}</span>
+      </span>
+      <span class="chat-mode-option-check">${key === mode ? '✓' : ''}</span>
+    </button>`)
+    .join('')}`
+  menu.hidden = false
+  positionComposerPopover(menu, $('#chat-mode-chip'))
+  $('#chat-mode-chip')?.setAttribute('aria-expanded', 'true')
+}
+
+function hideChatModeMenu() {
+  const menu = $('#chat-mode-menu')
+  if (menu) menu.hidden = true
+  $('#chat-mode-chip')?.setAttribute('aria-expanded', 'false')
+}
+
+async function setChatAbilityMode(mode, { persist = true } = {}) {
+  const next = normalizeChatMode(mode)
+  hideChatModeMenu()
+  if (state.chatMode === next) return
+  const previous = state.chatMode
+  state.chatMode = next
+  renderChatModeChip()
+  // 新对话还没有会话记录：只改本地状态，随首条消息一起落库。
+  if (!persist || !state.sessionId) return
+  try {
+    await api(`/api/chat/sessions/${encodeURIComponent(state.sessionId)}/mode${qs()}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: next }),
+    })
+    banner(`已切到${CHAT_MODE_META[next].label}模式，下一轮生效`, 'ok')
+  } catch (err) {
+    state.chatMode = previous
+    renderChatModeChip()
+    banner(`切换模式失败：${err.message}`, 'bad')
+  }
+}
+
+function bindChatModePicker() {
+  renderChatModeChip()
+  const chip = $('#chat-mode-chip')
+  const menu = $('#chat-mode-menu')
+  if (!chip || !menu) return
+  chip.addEventListener('click', (event) => {
+    event.stopPropagation()
+    if (menu.hidden) {
+      closeComposerPopovers('chat-mode')
+      renderChatModeMenu()
+    } else {
+      hideChatModeMenu()
+    }
+  })
+  menu.addEventListener('click', (event) => {
+    const option = event.target.closest('[data-chat-mode]')
+    if (!option) return
+    event.preventDefault()
+    event.stopPropagation()
+    void setChatAbilityMode(option.dataset.chatMode)
+  })
+  document.addEventListener('click', (event) => {
+    if (!event.target.closest('#chat-mode-chip') && !event.target.closest('#chat-mode-menu')) {
+      hideChatModeMenu()
+    }
+  })
+}
+
+/** 输入区所有向上浮层共用一套定位：底边停在输入框上方 8px，水平贴触发按钮并夹在视口内。 */function positionComposerPopover(menu, trigger) {
   if (!menu || !trigger || menu.hidden) return
   const composer = document.querySelector('.composer-box')
   if (!composer) return
@@ -9761,6 +10146,7 @@ function closeComposerPopovers(except = '') {
     ['#model-menu', '#model-chip', 'model'],
     ['#add-menu', '#pick-add', 'add'],
     ['#terminal-approval-menu', '#terminal-approval-chip', 'terminal-approval'],
+    ['#chat-mode-menu', '#chat-mode-chip', 'chat-mode'],
     ['#space-menu', '#space-chip', 'space'],
     ['#runtime-menu', '#runtime-chip', 'runtime'],
   ]) {
@@ -10237,8 +10623,14 @@ function renderRuntimeMenu() {
   if (!menu) return
   const current = currentRuntimeTarget()
   const currentDeviceId = currentRuntimeDeviceId()
+  const ownId = String(state.desktopInfo?.deviceId || '').trim()
   const devices = runtimeDeviceChoices()
-  const deviceRows = devices.map((device) => runtimeDeviceOption(device, currentDeviceId)).join('')
+  const ownDevice = devices.find((device) => device.deviceId === ownId) || null
+  const ownRow = ownDevice ? runtimeDeviceOption(ownDevice, currentDeviceId) : ''
+  const otherDeviceRows = devices
+    .filter((device) => device.deviceId !== ownId)
+    .map((device) => runtimeDeviceOption(device, currentDeviceId))
+    .join('')
   const emptyRow = devices.length
     ? ''
     : `<div class="runtime-menu-empty">
@@ -10262,7 +10654,7 @@ function renderRuntimeMenu() {
     </span>
     <span class="runtime-option-check" aria-hidden="true">${current === 'cloud' ? '✓' : ''}</span>
   </button>`
-  menu.innerHTML = `${chatOption}${deviceRows}${emptyRow}${cloudOption}`
+  menu.innerHTML = `${chatOption}${ownRow}${otherDeviceRows}${emptyRow}${cloudOption}`
   for (const option of menu.querySelectorAll('[data-runtime-target]')) {
     option.addEventListener('click', () => void switchRuntimeTarget(option.dataset.runtimeTarget))
   }
@@ -11074,6 +11466,8 @@ function renderLocalProjects() {
       event.preventDefault()
       showSessionMenu(row.dataset.projectSessionRow, row.getBoundingClientRect())
     })
+    row.addEventListener('mouseenter', () => startSessionTitleMarquee(row))
+    row.addEventListener('mouseleave', () => stopSessionTitleMarquee(row))
   }
   for (const button of box.querySelectorAll('[data-project-home]')) {
     button.addEventListener('click', (event) => {
@@ -11373,6 +11767,7 @@ function showProjectMenu(projectId, anchor) {
   menu.innerHTML = `<div class="session-menu-title">${esc(project.name)}</div>
     <button type="button" data-project-act="new-chat">新建对话</button>
     <button type="button" data-project-act="home">项目主页</button>
+    <button type="button" data-project-act="board">任务看板</button>
     <button type="button" data-project-act="open-folder">打开文件夹</button>
     <button type="button" data-project-act="rename">重命名</button>
     <button type="button" data-project-act="delete" class="is-danger">移除项目</button>`
@@ -11397,6 +11792,10 @@ async function handleProjectMenuAction(action) {
   }
   if (action === 'home') {
     openProjectHome(project)
+    return
+  }
+  if (action === 'board') {
+    window.EABTaskWorkspace?.openProjectTasks?.({ projectId: project.id, projectName: project.name })
     return
   }
   if (action === 'open-folder') {
@@ -12284,6 +12683,8 @@ function closeLocalFilePreview() {
   }
   const download = $('#local-file-download')
   if (download) download.hidden = true
+  const copy = $('#local-file-copy')
+  if (copy) copy.hidden = false
   const body = $('#local-file-body')
   if (body) body.innerHTML = ''
 }
@@ -15903,6 +16304,12 @@ async function showTaskDetailForSession(sessionId) {
   if (state.sessionId !== id) await openSession(id)
   if (state.sessionId !== id) return
   openTaskPane({ focus: true })
+}
+
+function openSessionTaskBoard(sessionId, session) {
+  const id = String(sessionId || '')
+  if (!id) return
+  window.EABTaskWorkspace?.openProjectTasks?.({ sessionId: id, sessionName: session?.title })
 }
 
 let chatHeadObserver = null
@@ -21890,7 +22297,12 @@ function setCapabilityLogState(text) {
 /* 随客户端自带的本机工具（ffmpeg / 7-Zip / Poppler 这类）：只读，来自桌面端 localTools()。 */
 let bundledTools = []
 
-/* 一个工具一行：名称+版本、摘要、右侧「内置」胶囊。数量变了也跟着长，不用改结构。 */
+/* 一个工具一行：名称、版本+摘要、右侧「内置」胶囊。数量变了也跟着长，不用改结构。 */
+function bundledToolVersion(value) {
+  const match = String(value || '').match(/\d+(?:\.\d+){0,3}/)
+  return match ? match[0] : ''
+}
+
 function renderBundledTools() {
   const list = $('#cap-bundled-list')
   if (!list) return
@@ -21907,9 +22319,9 @@ function renderBundledTools() {
     const text = document.createElement('span')
     text.className = 'settings-row-text'
     const strong = document.createElement('strong')
-    strong.textContent = `${tool.name || tool.id}${tool.version ? ` ${tool.version}` : ''}`
+    strong.textContent = tool.name || tool.id
     const em = document.createElement('em')
-    em.textContent = tool.summary || ''
+    em.textContent = [bundledToolVersion(tool.version), tool.summary || ''].filter(Boolean).join(' · ')
     text.append(strong, em)
     const pill = document.createElement('span')
     pill.className = 'cap-pill'
@@ -21931,6 +22343,55 @@ async function refreshBundledTools() {
   renderBundledTools()
 }
 
+let vdProbeBusy = false
+
+function renderVirtualDesktopProbe(payload) {
+  const state = $('#settings-vd-probe-state')
+  const hint = $('#settings-vd-probe-hint')
+  if (!state) return
+  if (!payload) { state.dataset.state = 'pending'; state.textContent = '未检测'; return }
+  const limits = Array.isArray(payload.limits) ? payload.limits : []
+  const parts = []
+  if (payload.desktopOpen === true) parts.push('隐藏桌面已就绪')
+  else if (payload.desktopOpen === false && payload.resources) {
+    parts.push(Object.values(payload.resources).every(Boolean) ? '宿主未启动 · 资源齐全' : '打包资源缺失')
+  }
+  if (payload.explorerAvailable === true) parts.push('Explorer 可用')
+  else if (payload.explorerAvailable === false) parts.push('Explorer 不可用')
+  if (payload.uiaAvailable === true) parts.push('UIA 可用')
+  else if (payload.uiaAvailable === false) parts.push('UIA 不可用')
+  if (typeof payload.windowCount === 'number') parts.push(`当前 ${payload.windowCount} 个窗口`)
+  if (payload.error) parts.push(payload.error)
+  if (limits.length) parts.push(limits[0])
+  if (hint) hint.textContent = parts.join(' · ') || '未取到状态'
+  if (payload.ok === false) { state.dataset.state = 'bad'; state.textContent = '不可用' }
+  else if (payload.desktopOpen === true && payload.explorerAvailable !== false && payload.uiaAvailable !== false) {
+    state.dataset.state = 'ready'; state.textContent = '可用'
+  } else {
+    state.dataset.state = 'busy'; state.textContent = '受限'
+  }
+}
+
+async function refreshVirtualDesktopProbe() {
+  const state = $('#settings-vd-probe-state')
+  if (!desktopBrowserHost || typeof desktopBrowserHost.virtualDesktopProbe !== 'function' || !state) return
+  if (vdProbeBusy) return
+  vdProbeBusy = true
+  state.dataset.state = 'busy'
+  state.textContent = '检测中…'
+  try {
+    const payload = await desktopBrowserHost.virtualDesktopProbe()
+    renderVirtualDesktopProbe(payload)
+  } catch (error) {
+    state.dataset.state = 'bad'
+    state.textContent = '检测失败'
+    const hint = $('#settings-vd-probe-hint')
+    if (hint) hint.textContent = String(error?.message || error)
+  } finally {
+    vdProbeBusy = false
+  }
+}
+
 function renderCapabilityPanel() {
   const list = $('#cap-list')
   if (!list) return
@@ -21944,16 +22405,6 @@ function renderCapabilityPanel() {
   if (!capabilityLoaded) setCapabilityPill('empty', '读取中')
   else if (items.length === 0) setCapabilityPill('empty', '未装')
   else setCapabilityPill('ready', `已装 ${items.length}`)
-  const headline = $('#cap-headline')
-  if (headline) headline.textContent = items.length ? `本机装了 ${items.length} 个能力包` : '本机还没装能力包'
-  const hint = $('#cap-hint')
-  if (hint) {
-    hint.textContent = capabilityBusy
-      ? '正在处理，跑完再动别的'
-      : '装上签名过的本地工具，EAB 就能在这台机器上多干一类活；装之前逐文件比 SHA256，签名对不上就不装'
-  }
-  const empty = $('#cap-empty')
-  if (empty) empty.hidden = items.length > 0 || !capabilityLoaded
   list.textContent = ''
   for (const item of items) {
     const row = document.createElement('div')
@@ -21986,17 +22437,6 @@ function renderCapabilityPanel() {
     row.append(copy, acts)
     list.append(row)
   }
-  const runtime = $('#cap-runtime')
-  if (runtime) {
-    const label = !capabilityRuntime
-      ? '-'
-      : capabilityRuntime.containment === 'job+taskkill'
-        ? 'Job Object + 树杀'
-        : '树杀（Job Object 不可用）'
-    runtime.textContent = `收口方式：${label}`
-  }
-  const root = $('#cap-root')
-  if (root) root.textContent = `目录：${capabilityRoot || '-'}`
   renderCapabilityTrustList()
 }
 
@@ -22004,16 +22444,8 @@ function renderCapabilityTrustList() {
   const list = $('#cap-trust-list')
   if (!list) return
   const local = capabilityTrustKeys.filter((key) => !key.builtin)
-  const headline = $('#cap-trust-headline')
-  if (headline) headline.textContent = local.length ? `本机信任 ${local.length} 个发布者` : '本机还没信任外部发布者'
   list.textContent = ''
-  if (local.length === 0) {
-    const empty = document.createElement('div')
-    empty.className = 'cap-empty'
-    empty.textContent = '还没有导入企业公钥，也没有信任过个人开发者；首次装个人包时会在这里留下指纹。'
-    list.append(empty)
-    return
-  }
+  if (local.length === 0) return
   for (const key of local) {
     const row = document.createElement('div')
     row.className = 'cap-row'
@@ -22294,6 +22726,7 @@ function deviceHeartbeatText(at) {
 }
 
 function deviceControlText(cc) {
+  if (cc && cc.approvalOverride) return '全部允许'
   if (!cc || !cc.mode || cc.mode === 'off') return '未开启'
   if (cc.mode === 'always') return '始终允许'
   if (cc.enabled) return '本次对话'
@@ -22536,7 +22969,9 @@ function renderComputerControl() {
     button.disabled = confirmSegment?.dataset.busy === 'true'
   }
   if (hint) {
-    if (cc.mode === 'always') {
+    if (cc.approvalOverride) {
+      hint.textContent = '当前对话已选择「操作授权：全部允许」，Agent 可直接截屏、点击、输入和启动应用，不用再开这里的电脑接管'
+    } else if (cc.mode === 'always') {
       hint.textContent = `已开启：Agent 可随时截屏、点击、输入和启动应用${cc.confirmSensitive !== false ? '；高危操作会先确认' : '；高危操作不再确认'}`
     } else if (cc.mode === 'session' && cc.enabled) {
       const until = formatComputerExpiry(cc.expiresAt)
@@ -22555,19 +22990,57 @@ function renderComputerControl() {
 async function refreshComputerControl() {
   if (!desktopBrowserHost || typeof desktopBrowserHost.getComputerControl !== 'function') return
   try {
-    const next = await desktopBrowserHost.getComputerControl(state.sessionId || '')
+    const next = await desktopBrowserHost.getComputerControl(
+      state.sessionId || '',
+      normalizeTerminalApprovalMode(state.terminalApprovalMode),
+    )
     if (next && typeof next === 'object') {
       // 老客户端不返回 paused 字段：按“未暂停”处理，别把上一轮的暂停态粘住。
       state.computerControl = {
         ...state.computerControl,
         ...next,
         paused: typeof next.paused === 'boolean' ? next.paused : false,
+        approvalOverride: next.approvalOverride === true,
       }
     }
   } catch {
     // 读取失败保留默认关闭
   }
   renderComputerControl()
+}
+
+/**
+ * 「操作授权：全部允许」不仅放开工具审批，也把当前会话登记成电脑动作授权。
+ * 必须由桌面端本机 IPC 登记，服务端自己把会话改成 allow 不会自动放行。
+ */
+async function syncComputerApproval(mode, sessionId = state.sessionId) {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.setComputerApproval !== 'function') return false
+  const target = String(sessionId || '').trim()
+  if (!target) return false
+  try {
+    await desktopBrowserHost.setComputerApproval({ sessionId: target, allow: mode === 'allow' })
+    await refreshComputerControl()
+    return true
+  } catch (err) {
+    banner(`登记电脑操作授权失败：${err.message || '桌面端未响应'}`, 'warn')
+    return false
+  }
+}
+
+/** once（仅本次）：把后端生成的一次性凭证登记到本机内存，动作收口即核销；不落会话持久档位。 */
+async function syncComputerOneShot({ sessionId, grantId, ttlMs } = {}) {
+  if (!desktopBrowserHost || typeof desktopBrowserHost.setComputerOneShot !== 'function') return false
+  const target = String(sessionId || '').trim()
+  const token = String(grantId || '').trim()
+  if (!target || !token) return false
+  try {
+    await desktopBrowserHost.setComputerOneShot({ sessionId: target, grantId: token, ttlMs: Number(ttlMs) || 60_000 })
+    await refreshComputerControl()
+    return true
+  } catch (err) {
+    banner(`登记仅本次授权失败：${err.message || '桌面端未响应'}`, 'warn')
+    return false
+  }
 }
 
 async function updateComputerControl(mode) {
@@ -22610,6 +23083,7 @@ function takeoverActionWord(action) {
     scroll: '滚动',
     screenshot: '看屏幕',
     axSnapshot: '读取界面',
+    axFind: '查找控件',
     window: '窗口操作',
     focus: '切换窗口',
     observe: '看屏幕',
@@ -22623,6 +23097,7 @@ function takeoverCallLabel(call) {
   if (!word) return String((call && call.name) || '执行中')
   let target = ''
   if (typeof args.target === 'string') target = args.target
+  else if (typeof args.query === 'string') target = args.query
   else if (typeof args.name === 'string') target = args.name
   else if (typeof args.text === 'string') target = args.text.slice(0, 16)
   else if (typeof args.key === 'string') target = args.key
@@ -28392,17 +28867,21 @@ function showPasswordModal() {
     <div class="form-grid">
       ${
         configured
-          ? '<label class="password-old"><span>当前密码</span><input id="password-old" type="password" autocomplete="current-password" spellcheck="false" placeholder="输入当前登录密码" /></label>'
+          ? '<label class="pwd-field"><span class="pwd-label">当前密码</span><span class="pwd-control"><input id="password-old" type="password" autocomplete="current-password" spellcheck="false" placeholder="输入当前登录密码" /></span></label>'
           : ''
       }
-      <label><span>新密码</span><input id="password-new" type="password" autocomplete="new-password" spellcheck="false" maxlength="128" placeholder="至少 8 位" /></label>
-      <label><span>确认新密码</span><input id="password-confirm" type="password" autocomplete="new-password" spellcheck="false" maxlength="128" placeholder="再输入一次新密码" /></label>
+      <label class="pwd-field"><span class="pwd-label">新密码</span><span class="pwd-control"><input id="password-new" type="password" autocomplete="new-password" spellcheck="false" maxlength="128" placeholder="至少 8 位" /><button type="button" class="pwd-eye" aria-label="显示或隐藏新密码"></button></span></label>
+      <label class="pwd-field"><span class="pwd-label">确认新密码</span><span class="pwd-control"><input id="password-confirm" type="password" autocomplete="new-password" spellcheck="false" maxlength="128" placeholder="再输入一次新密码" /><button type="button" class="pwd-eye" aria-label="显示或隐藏确认密码"></button></span></label>
     </div>
     <div class="modal-state" id="password-state"></div>
     <div class="modal-actions"><button class="btn ghost" type="button" id="password-cancel">取消</button><button class="btn primary" type="button" id="password-save">${configured ? '保存新密码' : '设置密码'}</button></div>
   </div>`
   document.body.appendChild(overlay)
-  const close = () => overlay.remove()
+  const close = () => {
+    if (verifyTimer) clearTimeout(verifyTimer)
+    verifySeq += 1
+    overlay.remove()
+  }
   const oldInput = overlay.querySelector('#password-old')
   const newInput = overlay.querySelector('#password-new')
   const confirmInput = overlay.querySelector('#password-confirm')
@@ -28417,6 +28896,102 @@ function showPasswordModal() {
       focus.focus()
       focus.select?.()
     }
+  }
+
+  /** 读取当前主题色变量（内联样式里 var() 不解析，取计算值兜底）。 */
+  const themeColor = (name, fallback) => {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+    return v || fallback
+  }
+
+  /** 徽标基础布局：圆形徽章，配色由内联兜底；图标为白色矢量 SVG。 */
+  const badgeBase =
+    'flex:none;width:16px;height:16px;display:inline-flex;align-items:center;' +
+    'justify-content:center;border-radius:50%;'
+  const badgeOkIcon =
+    '<svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 8.6l2.1 2.1L11.5 5.4"/></svg>'
+  const badgeBadIcon =
+    '<svg viewBox="0 0 16 16" width="10" height="10" fill="#fff" aria-hidden="true"><path d="M8 2.8a1.15 1.15 0 0 1 1.15 1.15v3.7l.62 2.7a.92.92 0 0 1-.9.95H7.13a.92.92 0 0 1-.9-.95l.62-2.7V3.95A1.15 1.15 0 0 1 8 2.8Zm0 9.4a1.15 1.15 0 1 1 0 2.3 1.15 1.15 0 0 1 0-2.3Z"/></svg>'
+
+  /** 徽章悬停提示文案：按输入框 id + 状态取。 */
+  const badgeTips = {
+    'password-old': { ok: '当前密码正确', bad: '当前密码不正确' },
+    'password-new': { ok: '符合密码要求', bad: '密码至少 8 位' },
+    'password-confirm': { ok: '两次输入一致', bad: '两次输入的新密码不一致' },
+  }
+
+  /** 标题文字后的校验徽章：idle 中性 / ok 通过（绿）/ bad 不通过（红）。
+   *  徽章挂载到字段标题末尾，悬停显示对应提示。 */
+  const setStatus = (input, kind) => {
+    if (!input) return
+    const field = input.closest('.pwd-field')
+    const labelWrap = field?.querySelector('.pwd-label')
+    if (!field || !labelWrap) return
+    field.classList.remove('is-ok', 'is-bad')
+    labelWrap.querySelector('.pwd-status')?.remove()
+    if (kind === 'idle') return
+    const status = document.createElement('span')
+    status.className = 'pwd-status'
+    const tip = (badgeTips[input.id] || {})[kind] || ''
+    if (tip) status.dataset.tip = tip
+    if (kind === 'ok') {
+      field.classList.add('is-ok')
+      status.innerHTML = badgeOkIcon
+      status.style.cssText = `${badgeBase}background:${themeColor('--ok', '#17795e')};`
+    } else {
+      field.classList.add('is-bad')
+      status.innerHTML = badgeBadIcon
+      status.style.cssText = `${badgeBase}background:${themeColor('--deny', '#a33a2b')};`
+    }
+    labelWrap.appendChild(status)
+  }
+
+  /** 当前密码预检：防抖后请求后端比对本人旧密码，错则标红，对则保持中性（不打勾）。 */
+  let verifyTimer = null
+  let verifySeq = 0
+  const verifyOldPassword = async () => {
+    if (!configured) return
+    const secret = oldInput.value
+    if (!secret) {
+      setStatus(oldInput, 'idle')
+      return
+    }
+    let verifier
+    try {
+      verifier = deriveVerifier(secret)
+    } catch (e) {
+      return
+    }
+    const seq = ++verifySeq
+    try {
+      const res = await api('/api/auth/password/verify', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ oldVerifier: verifier }),
+      })
+      if (seq !== verifySeq) return // 已有更新的输入，丢弃过期结果
+      if (res && res.ok) {
+        setStatus(oldInput, 'ok')
+      } else {
+        setStatus(oldInput, 'bad')
+      }
+    } catch (e) {
+      // 网络等异常不打断填写，保持中性
+    }
+  }
+  const scheduleVerifyOld = () => {
+    if (verifyTimer) clearTimeout(verifyTimer)
+    verifyTimer = setTimeout(verifyOldPassword, 400)
+  }
+
+  /** 本地实时规则：当前密码防抖预检；新密码 ≥8 位；确认密码与新密码一致。 */
+  const refreshLocal = () => {
+    if (configured) scheduleVerifyOld()
+    setStatus(newInput, newInput.value.length >= 8 ? 'ok' : newInput.value ? 'bad' : 'idle')
+    setStatus(
+      confirmInput,
+      confirmInput.value && confirmInput.value === newInput.value ? 'ok' : confirmInput.value ? 'bad' : 'idle',
+    )
   }
 
   const submit = async () => {
@@ -28437,7 +29012,10 @@ function showPasswordModal() {
       await api('/api/auth/password', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ oldPassword, newPassword }),
+        body: JSON.stringify({
+          oldVerifier: configured ? deriveVerifier(oldPassword) : undefined,
+          newVerifier: deriveVerifier(newPassword),
+        }),
       })
       if (state.me) state.me.passwordConfigured = true
       renderPasswordSettingRow()
@@ -28447,7 +29025,9 @@ function showPasswordModal() {
       busy = false
       saveButton.disabled = false
       saveButton.textContent = configured ? '保存新密码' : '设置密码'
-      fail(err.message || '密码设置失败', /当前密码|旧密码/.test(err.message || '') ? oldInput : null)
+      const badOld = /当前密码|旧密码/.test(err.message || '')
+      if (badOld) setStatus(oldInput, 'bad')
+      fail(friendlyAuthMessage(err, '密码设置失败，请稍后重试'), badOld ? oldInput : null)
     }
   }
 
@@ -28458,6 +29038,11 @@ function showPasswordModal() {
   overlay.querySelector('#password-cancel').addEventListener('click', close)
   saveButton.addEventListener('click', submit)
   for (const input of [oldInput, newInput, confirmInput].filter(Boolean)) {
+    input.addEventListener('input', refreshLocal)
+    input.addEventListener('blur', () => {
+      refreshLocal()
+      if (input === oldInput) verifyOldPassword()
+    })
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') {
         event.preventDefault()
@@ -28465,6 +29050,24 @@ function showPasswordModal() {
       }
     })
   }
+
+  // 新密码 / 确认密码：小眼睛切换明文密文。
+  const eyeOpen = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1.5 8S3.5 3.5 8 3.5 14.5 8 14.5 8 12.5 12.5 8 12.5 1.5 8 1.5 8Z"/><circle cx="8" cy="8" r="2.2" fill="currentColor" stroke="none"/></svg>'
+  const eyeOff = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1.5 8S3.5 3.5 8 3.5 14.5 8 14.5 8 12.5 12.5 8 12.5 1.5 8 1.5 8Z"/><path d="M3 3l10 10" stroke-linecap="round"/></svg>'
+  const bindEye = (input) => {
+    const eye = input.closest('.pwd-control')?.querySelector('.pwd-eye')
+    if (!eye) return
+    eye.innerHTML = eyeOpen
+    eye.addEventListener('click', () => {
+      const show = input.type === 'password'
+      input.type = show ? 'text' : 'password'
+      eye.innerHTML = show ? eyeOff : eyeOpen
+      eye.setAttribute('aria-pressed', show ? 'true' : 'false')
+    })
+  }
+  bindEye(newInput)
+  bindEye(confirmInput)
+
   ;(oldInput ?? newInput).focus()
 }
 
@@ -29357,7 +29960,7 @@ function mySkillWelcomeHtml(data) {
   return `<div class="plugin-welcome">
     <div class="plugin-welcome-mark">S</div>
     <h2>${empty ? '还没有个人技能' : '从左侧选择一个技能'}</h2>
-    <p>${empty ? '技能包由 skill.json 和 SKILL.md 组成；安装前会先扫描破坏命令、越权指令、凭证读取和外发行为，高风险包直接拦截。' : '左侧列出的是你本人安装的技能，点一个可以查看风险结论、引用文件、启停和卸载。'}</p>
+    <p>${empty ? '技能包优先读 skill.json 与 SKILL.md；只有 SKILL.md 的 OpenClaw / ClawHub 技能也能直接装，按 frontmatter 推导成纯提示词技能。安装前会扫描破坏命令、越权指令、凭证读取和外发行为，高风险包直接拦截。' : '左侧列出的是你本人安装的技能，点一个可以查看风险结论、引用文件、启停和卸载。'}</p>
     <div class="plugin-welcome-stats">
       <div><strong>${stats.installed}</strong><span>已安装</span></div>
       <div><strong>${stats.enabled}</strong><span>已启用</span></div>
@@ -29490,8 +30093,10 @@ function showSkillInstall() {
     </div>
     <div class="install-panel" data-si-panel="browser-dir">
       <input id="si-folder-input" type="file" webkitdirectory directory multiple hidden />
+      <input id="si-json-input" type="file" accept=".json,application/json" hidden />
       <div class="plugin-install-actions">
         <button class="btn ghost" type="button" id="si-pick-folder">选择技能文件夹…</button>
+        <button class="btn ghost" type="button" id="si-pick-json">选择提示词文件…</button>
         <span class="muted" id="si-folder-name">未选择</span>
       </div>
     </div>
@@ -29556,11 +30161,11 @@ function showSkillInstall() {
   const sourceNotes = {
     'browser-dir': {
       label: '本机副本',
-      tip: '本机文件夹：浏览器只上传文件副本，服务端落到临时目录扫描；安装后立即删除临时目录。',
+      tip: '本机文件夹 / 提示词文件：浏览器只上传文件副本，服务端落到临时目录扫描；安装后立即删除临时目录。兼容 skill.json 原生清单、OpenClaw SKILL.md frontmatter、Coze 智能体 / 提示词导出 JSON。',
     },
     git: {
       label: '只取内容',
-      tip: 'GitHub：下载仓库 tarball 后解包；仓库里必须有 skill.json 和 SKILL.md。只取内容，不执行仓库脚本。',
+      tip: 'GitHub：下载仓库 tarball 后解包；仓库里有 skill.json + SKILL.md 走原生清单，只有 SKILL.md 按 OpenClaw frontmatter 推导，单个 JSON 按 Coze 提示词包推导。只取内容，不执行仓库脚本。',
     },
     http: {
       label: '仅 HTTPS',
@@ -29643,6 +30248,15 @@ function showSkillInstall() {
   input.addEventListener('change', () => {
     const files = Array.from(input.files || [])
     apply(files.map((file) => ({ rel: String(file.webkitRelativePath || file.name), file })), files[0]?.webkitRelativePath?.split('/')[0] || '技能文件夹')
+  })
+  const jsonInput = overlay.querySelector('#si-json-input')
+  overlay.querySelector('#si-pick-json').addEventListener('click', () => {
+    jsonInput.value = ''
+    jsonInput.click()
+  })
+  jsonInput.addEventListener('change', () => {
+    const files = Array.from(jsonInput.files || [])
+    apply(files.map((file) => ({ rel: file.name, file })), files[0]?.name || '提示词文件')
   })
   syncSource(source)
   bindHintTips(overlay)
@@ -30842,9 +31456,12 @@ function attachmentCardHtml(file) {
   }
   const parseLabel = attachmentParseLabel(file)
   const extLabel = (name.split('.').pop() || '').toLowerCase()
+  const localRel = file.source === 'local-ref' ? String(file.relPath || '') : ''
+  const localDir = localRel && localRel.includes('/') ? localRel.slice(0, localRel.lastIndexOf('/')) : ''
+  const dirPrefix = localDir ? `${localDir} · ` : ''
   const metaText = file.persistent
     ? `${size}${parseLabel ? ` · ${parseLabel}` : ''} · 云空间文件`
-    : `${extLabel && extLabel !== name.toLowerCase() ? `${extLabel} · ` : ''}${size}${parseLabel ? ` · ${parseLabel}` : ''}`
+    : `${dirPrefix}${extLabel && extLabel !== name.toLowerCase() ? `${extLabel} · ` : ''}${size}${parseLabel ? ` · ${parseLabel}` : ''}`
   return `<button class="bubble-attach is-file" type="button" data-attachment-open="${esc(id)}" data-attachment-file-id="${esc(id)}" data-attachment-name="${esc(name)}" data-attachment-size="${esc(size)}" aria-label="预览文件 ${esc(name)}">
     <span class="bubble-attach-icon" data-kind="${esc(attachmentKindLabel(file))}" aria-hidden="true">${esc(attachmentKindLabel(file))}</span>
     <span class="bubble-attach-body"><span class="bubble-attach-name">${esc(name)}</span><span class="bubble-attach-meta">${esc(metaText)}</span></span>
@@ -31124,7 +31741,6 @@ function updateAttachmentCards(node, list) {
   if (!files) return
   files.innerHTML = attachmentChips(node.chatAttachments)
   bindAttachmentCards(node)
-  if (lazyBubble) observeLazyBubble(node, { text, meta, rich, options })
 }
 
 /** 云空间删除事件：消息卡片就地变成“已被删除”，不重新加载整段历史。 */
@@ -38419,8 +39035,13 @@ function setMessageTime(node, value) {
   time.textContent = stamp.short
 }
 
+// 沉淀技能引导语：交给 Agent 走现有 skill_dev 创建—改说明—热安装闭环，前端不做表单编辑器。
+const SAVE_SKILL_PROMPT = '请把本轮对话里已经跑通的这套流程沉淀成我的个人技能：先用 skill_dev action=create 生成骨架（skillId 小写字母开头、仅 a-z 0-9 -；标题和描述按本轮任务归纳，触发词覆盖常见说法）；再用 workspace_read 读生成的 SKILL.md，用 workspace_edit 把适用场景、操作步骤和注意事项改写清楚；最后 skill_dev action=install 热安装。完成后把技能预览链接和启用状态回给我；若公司策略要求个人安装审批，明确提示我审批通过后再安装。骨架是纯提示词技能，不要塞脚本或可执行文件。'
+
 const MESSAGE_ACTION_ICONS = {
   edit: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 19.5h4L19 9a2.2 2.2 0 0 0-3.1-3.1L5.5 16.4v3.1Z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m13.5 6.5 3.1 3.1" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
+  skill:
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5.5 6.2v5.3c0 4 2.7 7.1 6.5 8.5 3.8-1.4 6.5-4.5 6.5-8.5V6.2L12 3Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m9.2 12 1.9 1.9 3.7-3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   recall:
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7 5 11l4 4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M5 11h8.2A5.8 5.8 0 0 1 19 16.8" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>',
   copy:
@@ -40200,36 +40821,45 @@ function createAiTurn(options = {}) {
         card.className = 'approval-card'
         card.dataset.approvalId = id
         card.innerHTML = approvalCardMarkup(request)
-        const allow = card.querySelector('.approval-allow')
-        const reject = card.querySelector('[data-approval-reject]')
         const stateLine = card.querySelector('.approval-state')
-        const buttons = [allow, reject]
-        const decide = async (decision) => {
-          for (const button of buttons) button.disabled = true
+        const isControl = String(request?.toolId || '') === 'computer-control'
+        const actionButtons = [...card.querySelectorAll('[data-approval-decision]')]
+        const decide = async (decision, scope) => {
+          for (const button of actionButtons) button.disabled = true
           stateLine.hidden = false
           stateLine.textContent = decision === 'approved' ? '正在确认…' : '正在拒绝…'
           try {
-            await api(`/api/chat/tool-approvals/${encodeURIComponent(id)}/decide`, {
+            const endpoint = isControl
+              ? `/api/chat/computer-control-approvals/${encodeURIComponent(id)}/decide`
+              : `/api/chat/tool-approvals/${encodeURIComponent(id)}/decide`
+            const body = isControl
+              ? { decision, scope: scope === 'session' ? 'session' : 'once' }
+              : { decision, reason: decision === 'approved' ? '聊天内逐条确认' : '聊天内拒绝' }
+            const data = await api(endpoint, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({
-                decision,
-                reason: decision === 'approved' ? '聊天内逐条确认' : '聊天内拒绝',
-              }),
+              body: JSON.stringify(body),
             })
             card.classList.add('is-decided')
+            if (isControl && decision === 'approved' && scope === 'session') {
+              void syncComputerApproval('allow', state.sessionId)
+            }
+            if (isControl && decision === 'approved' && scope === 'once') {
+              void syncComputerOneShot({ sessionId: state.sessionId, grantId: data?.grantId, ttlMs: data?.ttlMs })
+            }
             card.querySelector('.approval-actions')?.setAttribute('hidden', '')
             stateLine.textContent = decision === 'approved'
-              ? approvalAllowedText(request.toolId)
+              ? (isControl ? (scope === 'once' ? '已授权（仅本次），电脑动作继续执行。' : '已授权，电脑动作继续执行。') : approvalAllowedText(request.toolId))
               : '已拒绝，这条命令不会执行。'
           } catch (error) {
             stateLine.textContent = error?.message || '审批处理失败'
-            for (const button of buttons) button.disabled = false
+            for (const button of actionButtons) button.disabled = false
             banner(stateLine.textContent, 'warn')
           }
         }
-        allow.addEventListener('click', () => void decide('approved'))
-        reject.addEventListener('click', () => void decide('rejected'))
+        actionButtons.forEach((button) => {
+          button.addEventListener('click', () => decide(button.dataset.approvalDecision, button.dataset.approvalScope))
+        })
         approvalSlot.appendChild(card)
         approvalSlot.hidden = false
       }
@@ -40500,6 +41130,14 @@ function renderDenied(err) {
 /* ---------------- 附件 ---------------- */
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024
+// 本地文件 / 文件夹拖入：对齐 WorkBuddy 单条最多 50 个；目录遍历保护阈值。
+const LOCAL_REF_MAX_ITEMS = 50
+const FOLDER_TRAVERSE_MAX_FILES = 200
+const FOLDER_TRAVERSE_MAX_BYTES = 20 * 1024 * 1024
+const FOLDER_SKIP_DIRS = new Set([
+  '.git', '.svn', '.hg', 'node_modules', '.venv', 'venv', '__pycache__',
+  '.idea', '.vs', 'dist', 'build', 'target', '.next', '.nuxt', 'logs', '.eab', '.cache',
+])
 const WORKSPACE_DRAG_MIME = 'application/x-eab-workspace-ref'
 const CONVERSATION_DRAG_MIME = 'application/x-eab-conversation-ref'
 const WORKSPACE_FOLDER_ICON =
@@ -40543,6 +41181,25 @@ function workspaceAttachmentKey(file) {
   }
   const id = String(file.workspaceFileId || '').trim()
   return id ? `file:${id}` : ''
+}
+
+/** 本地文件 / 引用去重键：桌面壳回填了原生路径时按设备+原生路径判重，否则退回文件名+相对路径。 */
+function localAttachmentKey(file) {
+  if (!file) return ''
+  if (file.source !== 'local-ref') return ''
+  const absPath = String(file.absPath || '').trim()
+  if (absPath) return `abs:${String(file.deviceId || '')}:${absPath}`
+  const rel = String(file.relPath || '')
+  return `file:${String(file.name || '')}:${rel}`
+}
+
+/** 本地引用分组键：同一引用根（桌面壳回填 rootPath）优先；否则退回顶层目录名。空串表示不参与分组。 */
+function localGroupKey(file) {
+  if (!file || file.source !== 'local-ref') return ''
+  const root = String(file.rootPath || '').trim()
+  if (root) return `root:${root}`
+  const folder = String(file.folderName || '').trim()
+  return folder ? `folder:${folder}` : ''
 }
 
 /** 拖进输入区后按会话保存的引用；本机临时文件不在此列。 */
@@ -40621,6 +41278,7 @@ async function waitSessionReferenceSync(sessionId) {
 }
 
 function clearComposerAttachments() {
+  releaseDraftLocalRefs()
   for (const file of state.attachments) {
     if (String(file?.previewUrl || '').startsWith('blob:')) URL.revokeObjectURL(file.previewUrl)
   }
@@ -40762,22 +41420,50 @@ function addConversationReference(ref) {
   void syncSessionReferences()
 }
 
+/**
+ * 添加菜单各面板的重渲染钩子。
+ * 这些菜单函数定义在 boot() 闭包内，顶层的 renderAttachments 无法直接引用，
+ * 由 boot 初始化时把函数引用回填到这里，供附件条移除 chip 后同步面板选中态。
+ */
+let refreshSkillMenu = null
+let refreshExpertMenu = null
+
 function renderAttachments() {
   const strip = $('#attach-strip')
-  if (state.attachments.length === 0) {
+  if (state.attachments.length === 0 && state.selectedSkills.length === 0 && state.selectedRoles.length === 0) {
     strip.hidden = true
     strip.innerHTML = ''
     updateSendState()
     return
   }
   strip.hidden = false
+  const skillChips = state.selectedSkills
+    .map((skill, index) => `<div class="attach-chip is-skill" title="${esc(skill.name)} · 本轮指定技能">
+        <span class="skill-chip-ico" aria-hidden="true">✦</span>
+        <span class="attach-name" title="${esc(skill.name)}">${esc(skill.name)}</span>
+        <button class="attach-remove" type="button" data-skill-remove="${index}" aria-label="移除技能 ${esc(skill.name)}" title="移除技能">×</button>
+      </div>`)
+    .join('')
+  const roleChips = state.selectedRoles
+    .map((role, index) => `<div class="attach-chip is-role" title="${esc(role.name)} · 本轮优先岗位">
+        <span class="role-chip-ico" aria-hidden="true">◆</span>
+        <span class="attach-name" title="${esc(role.name)}">${esc(role.name)}</span>
+        <button class="attach-remove" type="button" data-role-remove="${index}" aria-label="移除岗位 ${esc(role.name)}" title="移除岗位">×</button>
+      </div>`)
+    .join('')
   const activeModel = state.models.find((m) => m.id === (state.selected || state.autoModelId))
   const visionReady = !activeModel || activeModel.supportsVision !== false
-  strip.innerHTML = state.attachments
+  const localGroupSizes = new Map()
+  for (const file of state.attachments) {
+    const key = localGroupKey(file)
+    if (key) localGroupSizes.set(key, (localGroupSizes.get(key) || 0) + 1)
+  }
+  strip.innerHTML = roleChips + skillChips + state.attachments
     .map((file, index) => {
       const isConversation = file.source === 'conversation' || Boolean(file.conversationId)
       const isFolder = !isConversation && file.workspaceKind === 'folder'
       const isWorkspace = !isConversation && file.source === 'workspace'
+      const isLocalRef = !isConversation && !isWorkspace && file.source === 'local-ref'
       const type = String(file.type || '')
       const isImage = !isConversation && !isFolder && type.startsWith('image/')
       const previewUrl = file.previewUrl || (isImage && file.workspaceFileId ? attachmentPreviewUrl(file) : '')
@@ -40794,13 +41480,20 @@ function renderAttachments() {
           ? '文件夹引用'
           : isWorkspace
             ? '云空间引用'
-            : file.readable === 'text'
-              ? '文本可读'
-              : file.readable === 'image'
-                ? visionReady
-                  ? '图片可读'
-                  : '当前模型不支持图片'
-                : '仅附件'
+            : isLocalRef
+              ? '本地文件'
+              : file.snippet
+                ? '粘贴片段'
+                : file.readable === 'text'
+                  ? '文本可读'
+                  : file.readable === 'image'
+                    ? visionReady
+                      ? '图片可读'
+                      : '当前模型不支持图片'
+                    : '仅附件'
+      const relDir = String(file.relPath || '').includes('/')
+        ? String(file.relPath).slice(0, String(file.relPath).lastIndexOf('/'))
+        : ''
       // 对话 chip 的副标题已经说明历史范围，徽标只保留「常驻引用」，避免「对话历史 + 对话引用」重复。
       const kindText = isConversation ? '常驻引用' : isPersistentAttachment(file) ? `${kind} · 常驻` : kind
       const kindMuted = !isConversation && !isWorkspace && (file.readable === 'none' || (file.readable === 'image' && !visionReady))
@@ -40808,7 +41501,13 @@ function renderAttachments() {
         ? (Number(file.conversationMessageCount) > 0
             ? `最近 ${Number(file.conversationMessageCount)} 条消息`
             : file.conversationIsCurrent ? '本对话历史' : '对话历史')
-        : isFolder ? workspaceFolderSummaryText(file) : (file.sizeLabel || fmtSize(file.size))
+        : isFolder
+          ? workspaceFolderSummaryText(file)
+          : file.snippet
+            ? `${String(file.text || '').length} 字`
+            : isLocalRef && relDir
+              ? `${relDir} · ${fmtSize(file.size)}`
+              : (file.sizeLabel || fmtSize(file.size))
       const removeLabel = isPersistentAttachment(file) ? '移除引用，下一轮不再使用' : '移除'
       // 图片不再铺文件名和标签，做成豆包那种纯缩略图：点图开大图，× 悬浮在右上角。
       if (isImage && previewUrl) {
@@ -40819,12 +41518,32 @@ function renderAttachments() {
         <button class="attach-remove" type="button" data-remove="${index}" aria-label="${esc(removeLabel)}" title="${esc(removeLabel)}">×</button>
       </div>`
       }
-      return `<div class="attach-chip">
+      if (file.snippet) {
+        return `<div class="attach-chip" draggable="true" data-attach-index="${index}">
+          ${thumb}
+          <div class="attach-meta" data-snippet-preview="${index}" role="button" title="查看片段全文">
+            <span class="attach-name" title="${esc(file.name)}">${esc(file.name)}</span>
+            <span class="attach-size">${esc(sizeText)}<span class="attach-kind ${kindMuted ? 'is-muted' : ''}">${esc(kindText)}</span></span>
+          </div>
+          <button class="attach-to-body" type="button" data-to-body="${index}" aria-label="转回正文" title="转回正文">↩</button>
+          <button class="attach-remove" type="button" data-remove="${index}" aria-label="${esc(removeLabel)}" title="${esc(removeLabel)}">×</button>
+        </div>`
+      }
+      const nameNode = isFolder
+        ? `<span class="attach-name" data-folder-preview="${index}" role="button" title="查看文件夹内容">${esc(file.name)}</span>`
+        : isWorkspace
+          ? `<span class="attach-name" data-workspace-preview="${index}" role="button" title="预览文件">${esc(file.name)}</span>`
+          : `<span class="attach-name" title="${esc(file.name)}">${esc(file.name)}</span>`
+      const groupKey = localGroupKey(file)
+      const groupSize = groupKey ? (localGroupSizes.get(groupKey) || 0) : 0
+      const groupButton = isLocalRef && groupSize >= 2
+        ? `<button class="attach-group" type="button" data-folder-group="${index}" aria-label="查看所属文件夹" title="查看所属文件夹（${groupSize} 个文件）">${WORKSPACE_FOLDER_ICON}</button>`
+        : ''
+      return `<div class="attach-chip is-pill" draggable="true" data-attach-index="${index}" title="${esc(file.name)} · ${esc(sizeText)} · ${esc(kindText)}">
         ${thumb}
-        <div class="attach-meta">
-          <span class="attach-name" title="${esc(file.name)}">${esc(file.name)}</span>
-          <span class="attach-size">${esc(sizeText)}<span class="attach-kind ${kindMuted ? 'is-muted' : ''}">${esc(kindText)}</span></span>
-        </div>
+        ${nameNode}
+        ${groupButton}
+        <button class="attach-to-body" type="button" data-to-body="${index}" aria-label="转回正文" title="转回正文">↩</button>
         <button class="attach-remove" type="button" data-remove="${index}" aria-label="${esc(removeLabel)}" title="${esc(removeLabel)}">×</button>
       </div>`
     })
@@ -40851,7 +41570,100 @@ function renderAttachments() {
       if (isPersistentAttachment(removed)) void syncSessionReferences()
     })
   }
+  for (const button of strip.querySelectorAll('[data-skill-remove]')) {
+    button.addEventListener('click', () => {
+      const index = Number(button.dataset.skillRemove)
+      state.selectedSkills.splice(index, 1)
+      renderAttachments()
+      refreshSkillMenu?.()
+    })
+  }
+  for (const button of strip.querySelectorAll('[data-role-remove]')) {
+    button.addEventListener('click', () => {
+      const index = Number(button.dataset.roleRemove)
+      state.selectedRoles.splice(index, 1)
+      renderAttachments()
+      refreshExpertMenu?.()
+    })
+  }
+  for (const button of strip.querySelectorAll('[data-snippet-preview]')) {
+    meta.addEventListener('click', () => {
+      const entry = state.attachments[Number(meta.dataset.snippetPreview)]
+      if (entry) openSnippetPreview(entry)
+    })
+  }
+  for (const button of strip.querySelectorAll('[data-to-body]')) {
+    button.addEventListener('click', () => {
+      const entry = state.attachments[Number(button.dataset.toBody)]
+      const text = attachmentToBodyText(entry)
+      if (text) insertTextAtCursor(text)
+    })
+  }
+  for (const node of strip.querySelectorAll('[data-folder-preview]')) {
+    node.addEventListener('click', () => {
+      const entry = state.attachments[Number(node.dataset.folderPreview)]
+      if (entry) openFolderPreview(entry)
+    })
+  }
+  for (const node of strip.querySelectorAll('[data-folder-group]')) {
+    node.addEventListener('click', () => {
+      const entry = state.attachments[Number(node.dataset.folderGroup)]
+      if (entry) openLocalFolderGroup(entry)
+    })
+  }
+  for (const node of strip.querySelectorAll('[data-workspace-preview]')) {
+    node.addEventListener('click', () => {
+      const entry = state.attachments[Number(node.dataset.workspacePreview)]
+      if (!entry) return
+      showCloudProjectFilePreview(
+        { id: entry.workspaceFileId, fileId: entry.workspaceFileId, name: entry.name, sizeBytes: entry.size, mime: entry.workspaceMime || entry.type },
+        { name: entry.name },
+        entry.workspaceRelPath || '',
+        '',
+      )
+    })
+  }
+  bindAttachSort()
   updateSendState()
+}
+
+/** 附件 chip 拖拽重排：只重排 state.attachments，技能 / 岗位 chip 不参与。委托监听绑在条带本体，只注册一次。 */
+let attachSortBound = false
+function bindAttachSort() {
+  if (attachSortBound) return
+  const strip = $('#attach-strip')
+  if (!strip) return
+  attachSortBound = true
+  let dragFrom = null
+  const clearOver = () => strip.querySelectorAll('[data-attach-index]').forEach((c) => c.classList.remove('is-drag-over'))
+  strip.addEventListener('dragstart', (event) => {
+    const chip = event.target.closest?.('[data-attach-index]')
+    if (!chip) return
+    dragFrom = Number(chip.dataset.attachIndex)
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+  })
+  strip.addEventListener('dragover', (event) => {
+    const chip = event.target.closest?.('[data-attach-index]')
+    if (!chip) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    clearOver()
+    chip.classList.add('is-drag-over')
+  })
+  strip.addEventListener('drop', (event) => {
+    const chip = event.target.closest?.('[data-attach-index]')
+    if (!chip || dragFrom === null) return
+    event.preventDefault()
+    const to = Number(chip.dataset.attachIndex)
+    const [moved] = state.attachments.splice(dragFrom, 1)
+    if (moved) state.attachments.splice(to, 0, moved)
+    dragFrom = null
+    renderAttachments()
+  })
+  strip.addEventListener('dragend', () => {
+    dragFrom = null
+    clearOver()
+  })
 }
 
 async function readClipboardImage() {
@@ -40958,10 +41770,421 @@ async function compressImageFile(file) {
   return new File([blob], `${base}.jpg`, { type: 'image/jpeg', lastModified: file.lastModified || Date.now() })
 }
 
+/* 粘贴 / 拖入长文本转引用片段：达到阈值就不进输入框，而是作为文本附件走现有落云空间链路。 */
+const SNIPPET_MIN_CHARS = 500
+const SNIPPET_MIN_LINES = 3
+
+/** 把拖入 / 粘贴的富文本（text/html）轻量转成 Markdown；无法解析时返回空串，由调用方退回纯文本。 */
+function htmlToMarkdown(html) {
+  if (!html) return ''
+  let doc
+  try {
+    doc = new DOMParser().parseFromString(String(html), 'text/html')
+  } catch {
+    return ''
+  }
+  const walk = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return String(node.textContent || '').replace(/\s+/g, ' ')
+    if (node.nodeType !== Node.ELEMENT_NODE) return ''
+    const tag = node.tagName.toLowerCase()
+    const inner = Array.from(node.childNodes).map(walk).join('')
+    switch (tag) {
+      case 'br': return '\n'
+      case 'p': case 'div': case 'section': case 'blockquote': return `\n\n${inner}\n\n`
+      case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6': {
+        const level = Number(tag[1]) || 1
+        return `\n\n${'#'.repeat(level)} ${inner}\n\n`
+      }
+      case 'li': return `\n- ${inner}`
+      case 'ul': case 'ol': return `\n${inner}\n`
+      case 'strong': case 'b': return `**${inner}**`
+      case 'em': case 'i': return `*${inner}*`
+      case 'a': {
+        const href = node.getAttribute('href') || ''
+        return href ? `[${inner}](${href})` : inner
+      }
+      case 'code': return `\`${inner}\``
+      case 'pre': return `\n\n\`\`\`\n${inner.trim()}\n\`\`\`\n\n`
+      case 'img': return `![${node.getAttribute('alt') || ''}](${node.getAttribute('src') || ''})`
+      case 'table': case 'tr': return `\n${inner}`
+      case 'td': case 'th': return `${inner} | `
+      default: return inner
+    }
+  }
+  const out = walk(doc.body || doc)
+  return out.replace(/\n{3,}/g, '\n\n').trim()
+}
+
+function snippetShouldBecomeAttachment(text) {
+  const trimmed = String(text || '').trim()
+  if (!trimmed) return false
+  const lines = trimmed.split(/\r?\n/).filter((line) => line.trim()).length
+  return trimmed.length >= SNIPPET_MIN_CHARS || lines >= SNIPPET_MIN_LINES
+}
+
+function snippetFileTitle(text, uploadId) {
+  const firstLine = String(text || '').split(/\r?\n/)[0]?.trim() || ''
+  const clean = sanitizeChatUploadName(firstLine)
+  if (!clean || clean === '附件') return `粘贴片段-${String(uploadId || '').slice(0, 8)}`
+  return clean
+}
+
+function buildTextSnippetEntry(text) {
+  const normalized = String(text || '').replace(/\r\n?/g, '\n')
+  const bytes = new TextEncoder().encode(normalized).length
+  if (bytes > MAX_TEXT_ATTACHMENT_BYTES) {
+    banner('粘贴内容超过单文件 4.8MB 的文本读取上限，先不转为片段；可拆分后再粘贴。', 'warn')
+    return null
+  }
+  const uploadId = newUploadId()
+  const name = `${snippetFileTitle(normalized, uploadId)}.txt`
+  const file = new File([normalized], name, { type: 'text/plain;charset=utf-8' })
+  return {
+    name,
+    size: file.size,
+    type: 'text/plain;charset=utf-8',
+    file,
+    text: normalized,
+    readable: 'text',
+    previewUrl: '',
+    uploadId,
+    snippet: true,
+  }
+}
+
+function addTextSnippet(text) {
+  const entry = buildTextSnippetEntry(text)
+  if (!entry) return
+  state.attachments.push(entry)
+  renderAttachments()
+}
+
+/** 把附件转回输入框正文：文本类取正文，其余取名称（本地 / 云空间补路径）。 */
+function attachmentToBodyText(entry) {
+  if (!entry) return ''
+  if (entry.readable === 'text' || entry.snippet) return String(entry.text || '')
+  if (entry.conversationId) return String(entry.conversationTitle || entry.name || '')
+  if (entry.source === 'workspace') return String(entry.workspaceRelPath || entry.name || '')
+  if (entry.source === 'local-ref') {
+    const root = String(entry.rootPath || '').replace(/[\\/]+$/, '')
+    const rel = String(entry.relPath || '')
+    if (root && rel) return `${root}/${rel}`
+    return rel || entry.absPath || entry.name || ''
+  }
+  return String(entry.name || '')
+}
+
+/** 把文本插入输入框当前光标处，并同步字数 / 高度 / 聚焦。 */
+function insertTextAtCursor(text) {
+  const input = $('#input')
+  if (!input) return
+  const value = input.value
+  const start = input.selectionStart ?? value.length
+  const end = input.selectionEnd ?? value.length
+  const next = value.slice(0, start) + text + value.slice(end)
+  input.value = next
+  input.selectionStart = input.selectionEnd = start + text.length
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+  autosize()
+  input.focus()
+}
+
+/** 待发送片段：复用现有文件预览弹层展示完整原文，不落盘、不触发上传。 */
+function openSnippetPreview(entry) {
+  const modal = $('#local-file-modal')
+  if (!modal || !entry) return
+  const text = String(entry.text || '')
+  const lines = text ? text.split(/\r?\n/).length : 0
+  const nameEl = $('#local-file-name')
+  const metaEl = $('#local-file-meta')
+  const body = $('#local-file-body')
+  const status = $('#local-file-status')
+  const copy = $('#local-file-copy')
+  const download = $('#local-file-download')
+  if (nameEl) nameEl.textContent = entry.name || '粘贴片段'
+  if (metaEl) metaEl.textContent = `粘贴片段 · ${text.length} 字 · 待发送`
+  if (status) status.textContent = `${lines} 行 · 待发送片段`
+  if (body) body.innerHTML = artifactCodePreviewHtml(text, '文本')
+  if (copy) copy.hidden = true
+  if (download) download.hidden = true
+  modal.dataset.absPath = ''
+  modal.dataset.fileId = ''
+  modal.hidden = false
+}
+
+/** 云空间文件夹引用：只读列出目录后代文件与子文件夹；点击文件复用云端文件预览。 */
+function openFolderPreview(entry) {
+  const modal = $('#local-file-modal')
+  if (!modal || !entry) return
+  const folderPath = workspaceNormalizePath(entry.workspaceFolderPath || entry.workspaceRelPath || '')
+  const name = String(entry.name || folderPath.split('/').pop() || '文件夹').trim()
+  const nameEl = $('#local-file-name')
+  const metaEl = $('#local-file-meta')
+  const body = $('#local-file-body')
+  const status = $('#local-file-status')
+  const copy = $('#local-file-copy')
+  const download = $('#local-file-download')
+  const prefix = folderPath ? `${folderPath}/` : ''
+  const descendants = (state.files || [])
+    .map((file) => ({ file, rel: workspaceFilePath(file) }))
+    .filter(({ rel }) => rel && rel.startsWith(prefix))
+  const childFolders = new Map()
+  for (const { rel } of descendants) {
+    const rest = rel.slice(prefix.length)
+    const slash = rest.indexOf('/')
+    if (slash > 0) childFolders.set(rest.slice(0, slash), true)
+  }
+  const folderRows = [...childFolders.keys()].sort((a, b) => a.localeCompare(b, 'zh-CN', { numeric: true }))
+  const fileRows = descendants
+    .filter(({ rel }) => rel.indexOf('/', prefix.length) < 0)
+    .map(({ file }) => file)
+    .sort((a, b) => {
+      const byTime = (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0)
+      return byTime || String(a?.name || '').localeCompare(String(b?.name || ''), 'zh-CN', { numeric: true })
+    })
+  if (nameEl) nameEl.textContent = name
+  if (metaEl) metaEl.textContent = `云空间文件夹${folderPath ? ` · ${folderPath}` : ''}`
+  if (status) status.textContent = `${fileRows.length} 个文件 · ${folderRows.length} 个子文件夹`
+  if (body) {
+    const folderHtml = folderRows.map((folder) =>
+      `<div class="folder-preview-row is-dir" title="${esc(folder)}"><span class="file-ico is-folder" aria-hidden="true">${WORKSPACE_FOLDER_ICON}</span><span class="folder-preview-name">${esc(folder)}</span></div>`)
+    const fileHtml = fileRows.map((file) => {
+      const rel = workspaceFilePath(file)
+      return `<button class="folder-preview-row" type="button" data-folder-file="${esc(file.id || rel)}" title="${esc(rel)}">
+        <span class="file-ico">${esc((String(file.name).split('.').pop() || 'FILE').slice(0, 4).toUpperCase())}</span>
+        <span class="folder-preview-name">${esc(file.name)}</span>
+        <span class="folder-preview-size">${fmtSize(Number(file.size) || 0)}</span>
+      </button>`
+    })
+    body.innerHTML = folderHtml.concat(fileHtml).join('') ||
+      '<div class="local-file-error">这个文件夹本轮没有列出内容，可在云空间侧栏浏览目录。</div>'
+  }
+  if (copy) copy.hidden = true
+  if (download) download.hidden = true
+  modal.dataset.absPath = folderPath
+  modal.dataset.fileId = ''
+  modal.hidden = false
+  if (!body) return
+  for (const row of body.querySelectorAll('[data-folder-file]')) {
+    row.addEventListener('click', () => {
+      const file = fileById(row.dataset.folderFile)
+      if (!file) return
+      showCloudProjectFilePreview(
+        { id: file.id, fileId: file.id, name: file.name, sizeBytes: file.size, mime: file.mime },
+        { name },
+        workspaceFilePath(file),
+        '',
+      )
+    })
+  }
+}
+
+/** 本地文件夹分组：只读列出同引用根 / 同顶层目录的已收集文件；不重构入列与发送模型。 */
+function openLocalFolderGroup(entry) {
+  const modal = $('#local-file-modal')
+  if (!modal || !entry) return
+  const groupKey = localGroupKey(entry)
+  const members = state.attachments.filter((file) => localGroupKey(file) === groupKey)
+  if (!members.length) return
+  const rootPath = String(entry.rootPath || '').trim()
+  const folderName = String(entry.folderName || '').trim()
+  const groupName = folderName || rootPath.split(/[\\/]/).filter(Boolean).pop() || '本地文件夹'
+  const nameEl = $('#local-file-name')
+  const metaEl = $('#local-file-meta')
+  const body = $('#local-file-body')
+  const status = $('#local-file-status')
+  const copy = $('#local-file-copy')
+  const download = $('#local-file-download')
+  if (nameEl) nameEl.textContent = groupName
+  if (metaEl) metaEl.textContent = `本地文件夹${rootPath ? ` · ${rootPath}` : ''}`
+  if (status) status.textContent = `${members.length} 个文件`
+  if (body) {
+    const rows = members.map((file) => {
+      const rel = String(file.relPath || file.name || '')
+      const ext = (String(file.name).split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
+      return `<button class="folder-preview-row" type="button" data-local-group-file="${esc(file.uploadId || rel)}" title="${esc(rel)}">
+        <span class="file-ico">${esc(ext)}</span>
+        <span class="folder-preview-name">${esc(file.name)}</span>
+        <span class="folder-preview-size">${fmtSize(Number(file.size) || 0)}</span>
+      </button>`
+    })
+    body.innerHTML = rows.join('') || '<div class="local-file-error">这个文件夹本轮没有列出文件。</div>'
+  }
+  if (copy) copy.hidden = true
+  if (download) download.hidden = true
+  modal.dataset.absPath = rootPath
+  modal.dataset.fileId = ''
+  modal.hidden = false
+  if (!body) return
+  for (const row of body.querySelectorAll('[data-local-group-file]')) {
+    row.addEventListener('click', () => {
+      const member = members.find((file) => (file.uploadId || file.relPath || file.name) === row.dataset.localGroupFile)
+      if (!member) return
+      if (member.text) openSnippetPreview(member)
+      else banner('本地文件正文预览需桌面端在线；可在对话中让 Agent 读取该文件。', 'info')
+    })
+  }
+}
+
+/** 递归读完一个 DataTransferItem 目录条目（Chrome/Edge 的 webkitGetAsEntry）。 */
+function readDirectoryEntries(reader) {
+  return new Promise((resolve) => {
+    const all = []
+    const readBatch = () => {
+      reader.readEntries((entries) => {
+        if (!entries.length) return resolve(all)
+        all.push(...entries)
+        readBatch()
+      }, () => resolve(all))
+    }
+    readBatch()
+  })
+}
+
+/**
+ * 遍历拖入的文件 / 文件夹：目录递归收集文件，保留相对路径与顶层目录名。
+ * 浏览器拿不到宿主机绝对路径，这里只保留拖拽条目自带的 webkitRelativePath。
+ */
+async function traverseDroppedFiles(dataTransfer) {
+  const out = []
+  let totalBytes = 0
+  let truncated = false
+  const entries = Array.from(dataTransfer?.items || [])
+    .map((item) => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null))
+    .filter(Boolean)
+
+  async function walk(entry, relDir, topName) {
+    if (out.length >= FOLDER_TRAVERSE_MAX_FILES || totalBytes >= FOLDER_TRAVERSE_MAX_BYTES) {
+      truncated = true
+      return
+    }
+    if (entry.isDirectory) {
+      if (FOLDER_SKIP_DIRS.has(String(entry.name || '').toLowerCase())) return
+      const children = await readDirectoryEntries(entry.createReader())
+      const nextDir = relDir ? `${relDir}/${entry.name}` : entry.name
+      for (const child of children) await walk(child, nextDir, topName || entry.name)
+      return
+    }
+    const file = await new Promise((resolve) => entry.file(resolve, () => resolve(null)))
+    if (!file) return
+    if (totalBytes + file.size > FOLDER_TRAVERSE_MAX_BYTES) {
+      truncated = true
+      return
+    }
+    totalBytes += file.size
+    out.push({ file, relPath: relDir ? `${relDir}/${file.name}` : file.name, folderName: topName || '' })
+  }
+
+  for (const entry of entries) {
+    if (out.length >= FOLDER_TRAVERSE_MAX_FILES) {
+      truncated = true
+      break
+    }
+    await walk(entry, '', entry.isDirectory ? entry.name : '')
+  }
+
+  // 旧浏览器不支持 webkitGetAsEntry：退回 FileList，相对路径取 webkitRelativePath。
+  if (out.length === 0) {
+    for (const file of Array.from(dataTransfer?.files || [])) {
+      const relPath = file.webkitRelativePath || file.name
+      out.push({ file, relPath, folderName: relPath.includes('/') ? relPath.split('/')[0] : '' })
+    }
+  }
+  return { files: out, truncated }
+}
+
+/**
+ * 模式 B：会话切走 / 结束时释放桌面端登记的临时引用根。
+ * 失败静默处理，桌面端另有闲置 TTL 兜底回收；这里只是主动清理入口。
+ */
+function releaseLocalRef(sessionId) {
+  const bridge = window.eabDesktop
+  const id = String(sessionId || '').trim()
+  if (!bridge || typeof bridge.unregisterLocalRef !== 'function' || !id) return
+  Promise.resolve(bridge.unregisterLocalRef({ conversationId: id })).catch(() => {})
+}
+
+/** 注销输入区尚未发送的草稿临时键登记；已落库重绑成会话 id 的条目不在此列。 */
+function releaseDraftLocalRefs() {
+  const bridge = window.eabDesktop
+  if (!bridge || typeof bridge.unregisterLocalRef !== 'function') return
+  for (const file of state.attachments) {
+    const key = String(file?.localRefKey || '').trim()
+    if (key.startsWith('draft_')) {
+      Promise.resolve(bridge.unregisterLocalRef({ conversationId: key })).catch(() => {})
+    }
+  }
+}
+
+/**
+ * 模式 B：首条消息落库拿到 sessionId 后，把草稿临时键登记的本地引用根重绑到会话 id。
+ * `item.pending` 是本轮发送快照；只处理键以 `draft_` 开头的条目，重绑成功后更新本地键。
+ */
+function rebindLocalRefsForSession(item, sessionId) {
+  const bridge = window.eabDesktop
+  const id = String(sessionId || '').trim()
+  if (!bridge || typeof bridge.rebindLocalRef !== 'function' || !id) return
+  const pending = Array.isArray(item?.pending) ? item.pending : []
+  for (const file of pending) {
+    const oldKey = String(file?.localRefKey || '').trim()
+    if (!oldKey.startsWith('draft_')) continue
+    Promise.resolve(bridge.rebindLocalRef({ oldConversationId: oldKey, newConversationId: id }))
+      .then((res) => {
+        if (res?.ok) file.localRefKey = id
+      })
+      .catch(() => {})
+  }
+}
+
+/**
+ * 模式 B：桌面壳下把拖入文件解析成本机绝对路径，并登记会话临时引用根。
+ * 非桌面壳（浏览器）或取不到原生路径时原样返回，条目回退模式 A 上传式。
+ */
+async function resolveDesktopLocalRefs(files) {
+  const bridge = window.eabDesktop
+  if (!bridge || typeof bridge.pathForDroppedFile !== 'function') return files
+  const sessionId = String(state.sessionId || '').trim()
+  const resolved = []
+  for (const item of files) {
+    const absPath = String(bridge.pathForDroppedFile(item.file) || '').trim()
+    if (!absPath) {
+      resolved.push(item)
+      continue
+    }
+    const localKind = item.folderName ? 'folder' : 'file'
+    // 新会话草稿还没有 sessionId：先用临时键登记，首条消息落库后再重绑到会话 id；
+    // 已有会话直接用 sessionId 作为登记键，与切走/结束注销口径一致。
+    const uploadId = item.uploadId || newUploadId()
+    const refKey = sessionId || `draft_${uploadId}`
+    let registered = null
+    if (typeof bridge.registerLocalRef === 'function') {
+      try {
+        registered = await bridge.registerLocalRef({ conversationId: refKey, absPath, localKind })
+      } catch {
+        registered = null
+      }
+    }
+    resolved.push({
+      ...item,
+      uploadId,
+      localKind,
+      absPath,
+      deviceId: String(registered?.deviceId || ''),
+      rootPath: String(registered?.rootPath || ''),
+      localRefKey: registered?.ok ? refKey : '',
+    })
+  }
+  return resolved
+}
+
 async function addFiles(fileList) {
-  const incoming = [...fileList]
-  for (const raw of incoming) {
-    let file = raw
+  const incoming = [...fileList].map((raw) => (raw && raw.file ? raw : { file: raw }))
+  for (const item of incoming) {
+    let file = item.file
+    if (state.attachments.length >= LOCAL_REF_MAX_ITEMS) {
+      banner(`单条消息最多 ${LOCAL_REF_MAX_ITEMS} 个文件 / 引用，先移除部分再添加。`, 'warn')
+      break
+    }
     // 部分浏览器把剪贴板截图给成 0 字节 File；此时退回读剪贴板原图
     if (file.size === 0 && (file.type || '').startsWith('image/')) {
       try {
@@ -40986,6 +42209,7 @@ async function addFiles(fileList) {
       banner(`「${name}」超过单文件 4.8MB 的文本读取上限，无法保证完整读取；请拆分后再上传。`, 'warn')
       continue
     }
+    const relPath = String(item.relPath || '')
     const entry = {
       name,
       size: file.size,
@@ -40994,7 +42218,16 @@ async function addFiles(fileList) {
       text: '',
       readable: 'none',
       previewUrl: type.startsWith('image/') ? URL.createObjectURL(file) : '',
-      uploadId: newUploadId(),
+      uploadId: item.uploadId || newUploadId(),
+      source: 'local-ref',
+      relPath,
+      folderName: String(item.folderName || ''),
+      // 模式 B 路径引用式：桌面壳 IPC 回填的归属设备与原生路径；网页/模式 A 下保持空。
+      localKind: String(item.localKind || ''),
+      deviceId: String(item.deviceId || ''),
+      absPath: String(item.absPath || ''),
+      rootPath: String(item.rootPath || ''),
+      localRefKey: String(item.localRefKey || ''),
     }
     if (isTextLike(file)) {
       try {
@@ -41006,6 +42239,10 @@ async function addFiles(fileList) {
       }
     } else if (type.startsWith('image/')) {
       entry.readable = 'image'
+    }
+    const dedupKey = localAttachmentKey(entry)
+    if (dedupKey && state.attachments.some((existing) => localAttachmentKey(existing) === dedupKey)) {
+      continue
     }
     state.attachments.push(entry)
   }
@@ -41060,17 +42297,25 @@ function updateSendState() {
   scheduleComposerOverflowLayout()
 }
 
+/** 队列卡片更多操作浮动菜单当前对应的待发条目 clientMessageId；空串表示菜单未展开。 */
+let queueMenuId = ''
+
 /** 只在真的出现排队消息时提示；只有一条正在回复的消息时不占输入区。 */
 function renderQueueState() {
   // 会话切换后主按钮必须跟着当前会话的 sending 状态走：
   // A 会话回复中切到 B，B 的按钮应恢复发送；切回 A 再变回暂停。
   updateSendState()
-  const bar = $('#queue-bar')
-  if (!bar) return
+  persistQueues()
+  const panel = $('#queue-panel')
+  if (!panel) return
   const runtime = currentRuntime()
   const queued = runtime.queue.length
-  bar.hidden = queued === 0
-  if (bar.hidden) return
+  panel.hidden = queued === 0
+  if (panel.hidden) {
+    const list = $('#queue-list')
+    if (list) list.innerHTML = ''
+    return
+  }
   const text = runtime.sending
     ? `正在回复，后面还有 ${queued} 条排队`
     : `有 ${queued} 条消息等待发送`
@@ -41081,6 +42326,262 @@ function renderQueueState() {
     stop.textContent = '停止当前回复并发送'
     stop.disabled = !runtime.sending
   }
+  renderQueueList(runtime)
+}
+
+/** 渲染待发队列卡片；正在发送的那条已上屏，不在此列表内。 */
+function renderQueueList(runtime) {
+  const list = $('#queue-list')
+  if (!list) return
+  list.innerHTML = ''
+  runtime.queue.forEach((item, index) => {
+    const clientId = String(item.clientMessageId || '')
+    const row = document.createElement('div')
+    row.className = 'queue-item'
+    row.role = 'listitem'
+    row.dataset.clientId = clientId
+
+    const grip = document.createElement('span')
+    grip.className = 'queue-item-grip'
+    grip.draggable = true
+    grip.title = '拖拽排序'
+    grip.setAttribute('aria-hidden', 'true')
+    grip.innerHTML = '<svg viewBox="0 0 16 16"><circle cx="5.5" cy="3.2" r="1.1" fill="currentColor"></circle><circle cx="10.5" cy="3.2" r="1.1" fill="currentColor"></circle><circle cx="5.5" cy="8" r="1.1" fill="currentColor"></circle><circle cx="10.5" cy="8" r="1.1" fill="currentColor"></circle><circle cx="5.5" cy="12.8" r="1.1" fill="currentColor"></circle><circle cx="10.5" cy="12.8" r="1.1" fill="currentColor"></circle></svg>'
+
+    const body = document.createElement('div')
+    body.className = 'queue-item-body'
+
+    const files = (item.attachmentMeta || []).filter((meta) => meta?.name)
+    const textEl = document.createElement('span')
+    textEl.className = 'queue-item-text'
+    textEl.textContent = item.text || '(附件消息)'
+    body.appendChild(textEl)
+
+    if (files.length) {
+      const filesEl = document.createElement('span')
+      filesEl.className = 'queue-item-files'
+      for (const meta of files.slice(0, 3)) {
+        const chip = document.createElement('span')
+        chip.className = 'queue-item-file'
+        chip.textContent = meta.name
+        filesEl.appendChild(chip)
+      }
+      if (files.length > 3) {
+        const more = document.createElement('span')
+        more.className = 'queue-item-file'
+        more.textContent = `+${files.length - 3}`
+        filesEl.appendChild(more)
+      }
+      body.appendChild(filesEl)
+    }
+
+    const actions = document.createElement('span')
+    actions.className = 'queue-item-actions'
+
+    const more = document.createElement('button')
+    more.className = 'queue-item-more'
+    more.type = 'button'
+    more.title = '更多操作'
+    more.setAttribute('aria-label', '更多操作')
+    more.dataset.queueMore = clientId
+    more.innerHTML = MESSAGE_ACTION_ICONS.more
+
+    actions.append(more)
+    row.append(grip, body, actions)
+    list.appendChild(row)
+  })
+}
+
+/* ---------------- 队列本地持久化 ---------------- */
+
+function queueStorageKey() {
+  const personId = state.me?.person?.id
+  return personId ? `${QUEUE_STORAGE_KEY}.${personId}` : ''
+}
+
+/** 挑选排队条目中可跨刷新恢复的字段，剥离 node / controller 等运行时态。 */
+function serializeQueueItem(item) {
+  return {
+    text: item.text,
+    clientMessageId: item.clientMessageId,
+    modelId: item.modelId,
+    reasoningEffort: item.reasoningEffort,
+    // 只持久化引用式附件；上传式临时附件的 blob 刷新后无法找回，不入库。
+    pending: (item.pending || []).filter(isPersistentAttachment).map((file) => ({ ...file })),
+    attachmentMeta: item.attachmentMeta,
+    spaceKind: item.spaceKind,
+    spaceId: item.spaceId,
+    sessionId: item.sessionId,
+    projectMode: item.projectMode,
+    environment: item.environment,
+    deviceId: item.deviceId,
+    terminalApprovalMode: item.terminalApprovalMode,
+    chatMode: item.chatMode,
+    skillIds: item.skillIds,
+    agentRoleKeys: item.agentRoleKeys,
+    voiceInput: item.voiceInput,
+    voiceConversation: item.voiceConversation,
+    createdAt: item.createdAt,
+  }
+}
+
+/** 把当前所有会话的待发队列快照写入本地（按账号隔离）。 */
+function persistQueues() {
+  const key = queueStorageKey()
+  if (!key) return
+  try {
+    const items = []
+    for (const [, runtime] of state.runtimes) {
+      for (const item of runtime.queue) items.push(serializeQueueItem(item))
+    }
+    localStorage.setItem(key, JSON.stringify({ version: 1, savedAt: Date.now(), items }))
+  } catch {
+    /* 浏览器禁用本地存储时不影响当前会话 */
+  }
+}
+
+/** 页面启动后把上次未发出的排队条目回填回各会话运行时。 */
+function restoreQueues() {
+  const key = queueStorageKey()
+  if (!key) return
+  let raw = null
+  try {
+    raw = JSON.parse(localStorage.getItem(key) || 'null')
+  } catch {
+    return
+  }
+  const items = Array.isArray(raw?.items) ? raw.items : []
+  if (!items.length) return
+  for (const saved of items) {
+    const runtime = runtimeFor(saved?.sessionId || state.sessionId)
+    runtime.queue.push({ ...saved, clientMessageId: saved.clientMessageId || newClientMessageId(), node: null })
+  }
+}
+
+/** 从本地存储清掉指定会话对应的排队快照；会话删除 / 清空时调用。 */
+function clearPersistedQueueForSession(sessionId) {
+  const key = queueStorageKey()
+  if (!key) return
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || 'null')
+    const items = Array.isArray(raw?.items) ? raw.items : []
+    const kept = items.filter((item) => String(item?.sessionId || '') !== String(sessionId || ''))
+    if (kept.length === items.length) return
+    localStorage.setItem(key, JSON.stringify({ version: 1, savedAt: Date.now(), items: kept }))
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 从当前会话队列移除一条待发消息；不影响正在发送的回合。 */
+function removeQueuedItem(clientMessageId) {
+  const runtime = currentRuntime()
+  const index = runtime.queue.findIndex((item) => String(item.clientMessageId) === String(clientMessageId))
+  if (index < 0) return
+  const [removed] = runtime.queue.splice(index, 1)
+  for (const file of removed.pending || []) {
+    if (String(file.previewUrl || '').startsWith('blob:')) URL.revokeObjectURL(file.previewUrl)
+  }
+  if (String(removed.clientMessageId) === String(queueMenuId)) hideQueueMenu()
+  renderQueueState()
+}
+
+/** 把一条待发消息移动到另一条之前（拖拽排序）。 */
+function moveQueuedItem(fromId, toId) {
+  if (!fromId || !toId || fromId === toId) return
+  const runtime = currentRuntime()
+  const from = runtime.queue.findIndex((item) => String(item.clientMessageId) === String(fromId))
+  const to = runtime.queue.findIndex((item) => String(item.clientMessageId) === String(toId))
+  if (from < 0 || to < 0) return
+  const [moved] = runtime.queue.splice(from, 1)
+  runtime.queue.splice(to, 0, moved)
+  renderQueueState()
+}
+
+/** 把一条待发消息与前一项交换（上移按钮）。 */
+function moveQueuedItemUp(clientMessageId) {
+  const runtime = currentRuntime()
+  const index = runtime.queue.findIndex((item) => String(item.clientMessageId) === String(clientMessageId))
+  if (index <= 0) return
+  const [moved] = runtime.queue.splice(index, 1)
+  runtime.queue.splice(index - 1, 0, moved)
+  renderQueueState()
+}
+
+/** 收起队列更多操作菜单。 */
+function hideQueueMenu() {
+  const menu = $('#queue-menu')
+  if (menu) {
+    menu.hidden = true
+    menu.dataset.queueId = ''
+  }
+  queueMenuId = ''
+}
+
+const QUEUE_UP_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12V4M4.5 7.5 8 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"></path></svg>'
+
+/** 在锚点按钮下方展开队列卡片操作菜单；首行上移禁用。 */
+function showQueueMenu(anchor, clientId, index) {
+  const menu = $('#queue-menu')
+  if (!menu) return
+  hideMessageMenu()
+  hideSessionMenu()
+  hideFileMenu()
+  const item = (act, label, icon, options = {}) =>
+    `<button type="button" data-queue-act="${act}" data-queue-id="${clientId}" class="${options.danger ? 'is-danger' : ''}" ${options.disabled ? 'disabled' : ''}>${icon}<span>${label}</span></button>`
+  menu.innerHTML =
+    item('up', '上移', QUEUE_UP_ICON, { disabled: index <= 0 }) +
+    item('remove', '移除', MESSAGE_ACTION_ICONS.delete, { danger: true }) +
+    item('edit', '编辑', MESSAGE_ACTION_ICONS.edit)
+  menu.dataset.queueId = clientId
+  queueMenuId = clientId
+  menu.hidden = false
+  const anchorRect = anchor.getBoundingClientRect()
+  const box = menu.getBoundingClientRect()
+  const left = Math.min(Math.max(8, anchorRect.right - box.width), window.innerWidth - box.width - 8)
+  const top = Math.min(Math.max(8, anchorRect.bottom + 6), window.innerHeight - box.height - 8)
+  menu.style.left = `${left}px`
+  menu.style.top = `${top}px`
+}
+
+function applyQueueAction(act, clientId) {
+  hideQueueMenu()
+  if (act === 'up') moveQueuedItemUp(clientId)
+  else if (act === 'remove') removeQueuedItem(clientId)
+  else if (act === 'edit') editQueuedItem(clientId)
+}
+
+/** 把一条待发消息退回底部对话框草稿：移出队列，文本与持久附件回填输入区。 */
+function editQueuedItem(clientMessageId) {
+  const runtime = currentRuntime()
+  const index = runtime.queue.findIndex((entry) => String(entry.clientMessageId) === String(clientMessageId))
+  if (index < 0) return
+  const [item] = runtime.queue.splice(index, 1)
+  const input = $('#input')
+  const draft = String(item.text || '')
+  input.value = input.value.trim() ? `${input.value.trim()}\n\n${draft}` : draft
+  // 持久 / 引用式附件可还原回草稿；上传式临时附件的 blob 已释放，无法找回，跳过。
+  const restore = (item.pending || []).filter(isPersistentAttachment)
+  const existing = new Set(state.attachments.map((file) => file.uploadId || file.name))
+  for (const file of restore) {
+    const key = file.uploadId || file.name
+    if (key && existing.has(key)) continue
+    state.attachments.push(file)
+    existing.add(key)
+  }
+  for (const file of item.pending || []) {
+    if (!isPersistentAttachment(file) && String(file.previewUrl || '').startsWith('blob:')) {
+      URL.revokeObjectURL(file.previewUrl)
+    }
+  }
+  renderAttachments()
+  autosize()
+  updateSendState()
+  renderQueueState()
+  // 与其它回填输入框的范式对齐：派发 input 事件，确保字数 / 发送态 / 草稿监听走同步路径。
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+  input.focus()
+  input.setSelectionRange(input.value.length, input.value.length)
 }
 
 function stopCurrentReply() {
@@ -41297,7 +42798,25 @@ async function buildAttachmentPayload(list) {
         payload.workspaceFileId = item.workspaceFileId
         payload.workspaceKind = 'file'
         if (item.workspaceRelPath) payload.workspaceRelPath = item.workspaceRelPath
+        if (item.source === 'local-ref') {
+          payload.source = 'local-ref'
+          payload.relPath = item.relPath || ''
+          payload.folderName = item.folderName || ''
+          payload.localKind = item.localKind || ''
+          payload.deviceId = item.deviceId || ''
+          payload.absPath = item.absPath || ''
+          payload.rootPath = item.rootPath || ''
+        }
         return payload
+      }
+      if (item.source === 'local-ref') {
+        payload.source = 'local-ref'
+        payload.relPath = item.relPath || ''
+        payload.folderName = item.folderName || ''
+        payload.localKind = item.localKind || ''
+        payload.deviceId = item.deviceId || ''
+        payload.absPath = item.absPath || ''
+        payload.rootPath = item.rootPath || ''
       }
       if (item.readable === 'text' && item.text) payload.text = item.text
       if (item.readable === 'image' && item.file) payload.dataUrl = await readAsDataUrl(item.file)
@@ -42271,6 +43790,7 @@ async function send(options = {}) {
     }
     return {
       ...base,
+      ...(file.source === 'local-ref' ? { source: 'local-ref', relPath: file.relPath || '', folderName: file.folderName || '' } : {}),
       // 所有空间都先把附件落到工作区，卡片从一开始就显示「保存中」
       workspaceStatus: 'pending',
     }
@@ -42295,6 +43815,9 @@ async function send(options = {}) {
     deviceId: state.sessionId ? null : state.deviceId,
     // 草稿首条消息落库时带上用户当前选的终端审批方式；已有会话以库内为准。
     terminalApprovalMode: normalizeTerminalApprovalMode(state.terminalApprovalMode),
+    chatMode: normalizeChatMode(state.chatMode),
+    skillIds: state.selectedSkills.map((skill) => skill.id),
+    agentRoleKeys: state.selectedRoles.map((role) => role.agentKey),
     runtimeKey: runtime.key,
     voiceInput: Boolean(options.voiceInput),
     voiceConversation: Boolean(options.voiceConversation),
@@ -42306,6 +43829,7 @@ async function send(options = {}) {
   // 其它会话的回复不受影响。
   if (runtime.sending && state.chatSendMode === 'interrupt') {
     const dropped = runtime.queue.splice(0)
+    hideQueueMenu()
     for (const queued of dropped) {
       queued.node?.remove()
       for (const file of queued.pending) {
@@ -42320,15 +43844,11 @@ async function send(options = {}) {
     input.value = ''
     input.style.height = '44px'
   }
-  item.node = appendMessage('me', text, undefined, attachmentMeta, undefined, {
-    createdAt: item.createdAt,
-    animate: true,
-    messageId: item.clientMessageId,
-  })
-  scrollThreadToBottomInstant()
 
   if (!options.keepComposerDraft) {
     state.attachments = pending.filter(isPersistentAttachment)
+    state.selectedSkills = []
+    state.selectedRoles = []
     renderAttachments()
     for (const file of pending) {
       if (!isPersistentAttachment(file) && String(file.previewUrl || '').startsWith('blob:')) URL.revokeObjectURL(file.previewUrl)
@@ -42347,6 +43867,7 @@ async function drainQueue(runtime = currentRuntime()) {
     renderQueueState()
     return
   }
+  hideQueueMenu()
 
   runtime.sending = true
   renderSessions()
@@ -42359,6 +43880,13 @@ async function drainQueue(runtime = currentRuntime()) {
 
   // 队列里的消息可能在等待期间已被切走；回到该会话时才重新挂回消息流。
   const visibleAtStart = runtime.sessionId ? runtime.sessionId === state.sessionId : state.sessionId === null
+  if (!item.node) {
+    item.node = appendMessage('me', item.text, undefined, item.attachmentMeta, undefined, {
+      createdAt: item.createdAt,
+      animate: true,
+      messageId: item.clientMessageId,
+    })
+  }
   if (item.node && !item.node.isConnected && visibleAtStart) {
     $('#thread').appendChild(item.node)
     setEmptyVisible(false)
@@ -42401,6 +43929,10 @@ async function drainQueue(runtime = currentRuntime()) {
         environment: item.environment,
         deviceId: item.deviceId,
         terminalApprovalMode: item.terminalApprovalMode,
+        skillIds: Array.isArray(item.skillIds) ? item.skillIds : [],
+        agentRoleKeys: Array.isArray(item.agentRoleKeys) ? item.agentRoleKeys : [],
+        // 每轮都带模式：新会话靠它落库，老会话兼顾多端切换后的即时同步。
+        mode: item.chatMode,
         // 右侧正在预览的文件：让模型知道「这个文件」指谁；面板没开就不传。
         activeFile: activePreviewFilePayload(),
       },
@@ -42465,8 +43997,12 @@ async function drainQueue(runtime = currentRuntime()) {
               // 草稿已落库，清空未落库草稿标记，后续按正式会话处理。
               state.draftSession = null
               persistChatLocation()
+              // 新建会话首条消息落库后，把草稿里已选的「全部允许」登记成本机电脑授权。
+              if (state.terminalApprovalMode === 'allow') void syncComputerApproval('allow', data.sessionId)
               // 新会话首条消息落库后，把输入区当前常驻引用（含发送过程中新增/删除的）同步一次。
               if (createdSession) void syncSessionReferences()
+              // 草稿临时键登记的本地引用根，重绑到刚落库的会话 id，后续桥接按会话 id 才能命中。
+              if (createdSession) rebindLocalRefsForSession(item, data.sessionId)
             }
             const headTitle = $('#chat-title')?.textContent?.trim() || ''
             if (isCurrentRun && (headTitle === '新对话' || headTitle === '新工作任务')) {
@@ -42558,6 +44094,8 @@ async function drainQueue(runtime = currentRuntime()) {
             if (state.sessionId === null || state.sessionId === data.sessionId) {
               state.sessionId = data.sessionId
               persistChatLocation()
+              // 兜底：meta 未先回填时，在 done 这里再幂等重绑一次草稿临时键。
+              if (createdSession) rebindLocalRefsForSession(item, data.sessionId)
               // 空白任务在这里真正落库，任务头/详情从此按这个会话解析，不再依赖独立任务列表。
               if (state.mode === 'task') {
                 emitTaskContext({
@@ -42722,6 +44260,12 @@ function showLoginAccountModal() {
       <label class="contact-clear" ${contact.phoneMasked ? '' : 'hidden'}><span><input id="contact-phone-clear" type="checkbox" /> 清除已绑定的手机号</span></label>
       <label><span>邮箱${contact.emailMasked ? ` · 当前 ${esc(contact.emailMasked)}` : ''}</span><input id="contact-email" type="email" autocomplete="email" spellcheck="false" placeholder="${contact.emailMasked ? '留空保持不变' : '例如 name@company.com'}" /></label>
       <label class="contact-clear" ${contact.emailMasked ? '' : 'hidden'}><span><input id="contact-email-clear" type="checkbox" /> 清除已绑定的邮箱</span></label>
+      <label class="contact-email-code" id="contact-email-code-row" hidden><span>邮箱验证码
+        <span class="reset-code-row">
+          <input id="contact-email-code" maxlength="6" autocomplete="one-time-code" placeholder="6 位验证码" />
+          <button type="button" id="contact-email-code-send">发送验证码</button>
+        </span>
+      </span></label>
       <label><span>身份证号${contact.nationalIdMasked ? ` · 当前 ${esc(contact.nationalIdMasked)}` : ''}</span><input id="contact-national" type="text" autocomplete="off" spellcheck="false" maxlength="18" placeholder="${contact.nationalIdMasked ? '留空保持不变' : '18 位居民身份证号'}" /></label>
       <label class="contact-clear" ${contact.nationalIdMasked ? '' : 'hidden'}><span><input id="contact-national-clear" type="checkbox" /> 清除已绑定的身份证号</span></label>
       <label><span>当前密码</span><input id="contact-password" type="password" autocomplete="current-password" spellcheck="false" placeholder="绑定必须确认当前登录密码" /></label>
@@ -42755,21 +44299,69 @@ function showLoginAccountModal() {
       field.input.placeholder = field.clear.checked ? '保存后清除' : field.input.placeholder
     })
   }
+
+  const emailField = fields.find((f) => f.key === 'email')
+  const emailCodeRow = overlay.querySelector('#contact-email-code-row')
+  const emailCodeInput = overlay.querySelector('#contact-email-code')
+  const emailCodeSend = overlay.querySelector('#contact-email-code-send')
+  emailField.input.addEventListener('input', () => {
+    emailCodeRow.hidden = !emailField.input.value.trim()
+  })
+  let emailCodeTimer = null
+  emailCodeSend?.addEventListener('click', async () => {
+    const email = emailField.input.value.trim()
+    if (!email) return fail('请先填写要绑定的邮箱', emailField.input)
+    emailCodeSend.disabled = true
+    try {
+      await api('/api/auth/email/code', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email }),
+      })
+      let left = 60
+      emailCodeSend.textContent = `重发(${left}s)`
+      emailCodeTimer = window.setInterval(() => {
+        left -= 1
+        if (left <= 0) {
+          window.clearInterval(emailCodeTimer)
+          emailCodeSend.disabled = false
+          emailCodeSend.textContent = '发送验证码'
+        } else {
+          emailCodeSend.textContent = `重发(${left}s)`
+        }
+      }, 1000)
+    } catch (err) {
+      emailCodeSend.disabled = false
+      fail(err.message || '验证码发送失败，请重试')
+    }
+  })
+
   const submit = async () => {
     if (busy) return
     const password = passwordInput.value
     if (!password) return fail('请输入当前登录密码', passwordInput)
-    const payload = { password }
+    const payload = { verifier: deriveVerifier(password) }
     for (const field of fields) {
       if (field.clear?.checked) payload[field.clearKey] = true
       else if (field.input.value.trim()) payload[field.key] = field.input.value.trim()
+    }
+    if (payload.email) {
+      const code = emailCodeInput.value.trim()
+      if (!code) return fail('请输入邮箱验证码', emailCodeInput)
     }
     busy = true
     saveButton.disabled = true
     saveButton.textContent = '正在保存…'
     stateEl.className = 'modal-state muted'
-    stateEl.textContent = '正在加密提交…'
+    stateEl.textContent = '正在提交…'
     try {
+      if (payload.email) {
+        await api('/api/auth/email/verify', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ email: payload.email, code: emailCodeInput.value.trim() }),
+        })
+      }
       const saved = await api('/api/me/contact', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -42783,7 +44375,7 @@ function showLoginAccountModal() {
       busy = false
       saveButton.disabled = false
       saveButton.textContent = '保存绑定'
-      fail(err.message || '保存失败，请重试', /密码/.test(err.message || '') ? passwordInput : null)
+      fail(friendlyAuthMessage(err, '保存失败，请重试'), /密码/.test(err.message || '') ? passwordInput : null)
     }
   }
   overlay.addEventListener('click', (event) => {
@@ -42819,6 +44411,75 @@ function renderChatSendModeSetting() {
   }
 }
 
+/* 允许远程执行：设备侧授权，只有桌面端能改；网页端把这一组隐藏。 */
+let remoteExecBound = false
+let remoteExecLoading = false
+
+function applyRemoteExecState(next) {
+  const group = $('#settings-remote-exec-group')
+  const segment = $('#settings-remote-exec-segment')
+  const hint = $('#settings-remote-exec-hint')
+  const enabled = next === true
+  if (group) group.hidden = false
+  if (segment) {
+    for (const button of segment.querySelectorAll('[data-remote-exec-value]')) {
+      button.classList.toggle('is-active', (button.dataset.remoteExecValue === 'true') === enabled)
+    }
+  }
+  if (hint) {
+    hint.textContent = enabled ? '手机与 IM 可使用这台电脑' : '关闭时仅在服务器执行'
+  }
+}
+
+function bindRemoteExecSegment() {
+  if (remoteExecBound) return
+  const segment = $('#settings-remote-exec-segment')
+  if (!segment) return
+  remoteExecBound = true
+  segment.addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-remote-exec-value]')
+    if (!button || !desktopBrowserHost || segment.dataset.busy === 'true') return
+    const next = button.dataset.remoteExecValue === 'true'
+    segment.dataset.busy = 'true'
+    const buttons = [...segment.querySelectorAll('[data-remote-exec-value]')]
+    for (const item of buttons) item.disabled = true
+    try {
+      const data = await api('/api/desktop/remote-exec', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      })
+      applyRemoteExecState(data?.state?.enabled === true)
+      banner(next ? '已允许远程执行' : '已关闭远程执行，绑定关系保留', 'ok')
+    } catch (err) {
+      banner(err?.message || '设置没生效，请重试', 'bad')
+      void refreshRemoteExecSetting()
+    } finally {
+      segment.dataset.busy = 'false'
+      for (const item of buttons) item.disabled = false
+    }
+  })
+}
+
+async function refreshRemoteExecSetting() {
+  const group = $('#settings-remote-exec-group')
+  if (!desktopBrowserHost) {
+    if (group) group.hidden = true
+    return
+  }
+  if (remoteExecLoading) return
+  remoteExecLoading = true
+  try {
+    const data = await api('/api/desktop/remote-exec')
+    bindRemoteExecSegment()
+    applyRemoteExecState(data?.state?.enabled === true)
+  } catch {
+    // 桌面端没带设备标识或老版本不认这个接口时直接藏起来，不打扰用户。
+    if (group) group.hidden = true
+  } finally {
+    remoteExecLoading = false
+  }
+}
 function showSettings() {
   const stage = $('#settings-stage')
   if (!stage) return
@@ -42838,6 +44499,7 @@ function showSettings() {
   renderChatSendModeSetting()
   renderVoiceSettings()
   void loadVoiceSettings()
+  void refreshRemoteExecSetting()
   if (desktopBrowserHost) void refreshDesktopServerHint()
 }
 
@@ -42899,6 +44561,10 @@ function selectSettingsTab(tab, options = {}) {
   // 第一次进「本地能力」时拉一次能力包列表，之后只由操作与事件推动。
   if (next === 'local' && desktopBrowserHost?.capabilityList && !capabilityLoaded) {
     void refreshCapabilityPanel()
+  }
+  // 进「客户端」页时跑一次虚拟桌面只读自检；按钮可手动重测。
+  if (next === 'client' && desktopBrowserHost?.virtualDesktopProbe) {
+    void refreshVirtualDesktopProbe()
   }
   if (options.resetScroll) {
     const main = $('#settings-stage .settings-main')
@@ -43223,6 +44889,12 @@ function bindSettings() {
         void updateComputerConfirm(confirmButton.dataset.computerConfirm === 'true')
         return
       }
+      const vdProbeButton = event.target.closest?.('#settings-vd-probe-run')
+      if (vdProbeButton && !vdProbeButton.disabled) {
+        event.preventDefault()
+        void refreshVirtualDesktopProbe()
+        return
+      }
       const categoryButton = event.target.closest?.('[data-notify-category]')
       if (categoryButton && !categoryButton.disabled) {
         event.preventDefault()
@@ -43362,26 +45034,16 @@ let ssoSdkPromise = null
 let ssoBound = false
 let ssoQrLoaded = false
 let ssoQrAppId = null
+let ssoQrPromise = null
+let ssoRefreshTimer = 0
+let ssoQrExpiresAt = 0
+let ssoQrTtlMs = 0
+let ssoQrLoadedAt = 0
 let ssoMethods = null
 let loginMode = 'password'
 let loginModeBound = false
 let ssoWatchTimer = 0
-let qrExpiryTimer = 0
-/** 钉钉登录二维码官方有效期为 15 分钟；到期先罩一层灰，不让用户继续扫死码。 */
-const DINGTALK_QR_TTL_MS = 15 * 60 * 1000
 const SSO_EXCHANGE_TIMEOUT_MS = 15 * 1000
-
-function hideQrExpired() {
-  const overlay = $('#login-qr-expired')
-  if (overlay) overlay.hidden = true
-}
-
-function showQrExpired() {
-  const overlay = $('#login-qr-expired')
-  if (!overlay) return
-  overlay.hidden = false
-  hideSsoError()
-}
 
 function hideSsoError() {
   const errorBox = $('#login-sso-error')
@@ -43412,15 +45074,6 @@ function renderSsoError(err) {
   }
 }
 
-function scheduleQrExpiry() {
-  clearTimeout(qrExpiryTimer)
-  const qr = $('#login-qr')
-  if (qr) qr.dataset.expiresAt = String(Date.now() + DINGTALK_QR_TTL_MS)
-  qrExpiryTimer = window.setTimeout(() => {
-    if (ssoQrLoaded) showQrExpired()
-  }, DINGTALK_QR_TTL_MS)
-}
-
 function loadDingTalkLoginSdk() {
   if (window.DTFrameLogin) return Promise.resolve()
   if (ssoSdkPromise) return ssoSdkPromise
@@ -43435,17 +45088,36 @@ function loadDingTalkLoginSdk() {
   return ssoSdkPromise
 }
 
+function isSsoStateExpired(text) {
+  return /二维码已过期|登录状态不存在|登录状态.*失效|已经使用过|expired/i.test(String(text || ''))
+}
+
 async function showDingTalkQr(force = false) {
+  // 初始化会被选模式、选渠道连续触发；合并成一次，避免同时建两个 state、两个二维码。
+  if (ssoQrPromise) return ssoQrPromise
+  ssoQrPromise = showDingTalkQrInner(force)
+  try {
+    return await ssoQrPromise
+  } finally {
+    ssoQrPromise = null
+  }
+}
+
+async function showDingTalkQrInner(force = false) {
   // 已经渲染过且 AppKey 没变才复用；换机器人后必须重新生成二维码，不能拿旧 client_id 硬扫。
   if (ssoQrLoaded && !force) {
     const current = String(ssoMethods?.dingtalk?.appId || '')
-    if (current && current === ssoQrAppId) return
+    const stale = ssoQrLoadedAt && ssoQrTtlMs && Date.now() - ssoQrLoadedAt >= ssoQrTtlMs - 30_000
+    if (current && current === ssoQrAppId && !stale) return
   }
   const panel = $('#login-sso-dingtalk')
   const frame = $('#login-qr-frame')
   const tab = $('#login-tab-dingtalk')
-  hideQrExpired()
-  clearTimeout(qrExpiryTimer)
+  clearTimeout(ssoRefreshTimer)
+  ssoRefreshTimer = 0
+  ssoQrExpiresAt = 0
+  ssoQrTtlMs = 0
+  ssoQrLoadedAt = 0
   hideSsoError()
   if (tab) tab.disabled = true
   try {
@@ -43489,10 +45161,20 @@ async function showDingTalkQr(force = false) {
             '登录请求超时，请重新扫码或改用账号密码登录',
           )
           markLoginBoot('chat')
-          location.href = (login && login.redirectPath) || '/chat'
+          location.href = loginNextTarget() || (login && login.redirectPath) || '/chat'
         } catch (err) {
           // 扫码/登录失败：撤掉加载层，回到仍可重试的二维码页。
           window.EABBoot?.finish?.(true)
+          if (isSsoStateExpired(String(err?.message || ''))) {
+            // 不是用户扫错，是二维码背后的 state 已过期或已被前一次扫码消费。
+            // 静默换一张新码，只给中性提示，不弹“已过期”的红条。
+            ssoQrLoaded = false
+            hideSsoError()
+            const sub = $('#login-qr-sub')
+            if (sub) sub.textContent = '二维码已自动刷新，请用手机重新扫下面的新二维码。'
+            void showDingTalkQr(true)
+            return
+          }
           renderSsoError(err)
         }
       },
@@ -43502,8 +45184,10 @@ async function showDingTalkQr(force = false) {
         const bootOverlay = document.getElementById('eab-boot')
         if (bootOverlay && !bootOverlay.hidden) window.EABBoot?.finish?.(true)
         const text = String(msg)
+        // 二维码过期/失效：静默换新码，不弹误导性的红条。
         if (/过期|失效|expired|refresh/i.test(text)) {
-          showQrExpired()
+          ssoQrLoaded = false
+          void showDingTalkQr(true)
           return
         }
         renderSsoError(new Error(text))
@@ -43511,7 +45195,20 @@ async function showDingTalkQr(force = false) {
     )
     ssoQrLoaded = true
     ssoQrAppId = data.appId
-    scheduleQrExpiry()
+    ssoQrExpiresAt = Number(data.expiresAt) || 0
+    ssoQrLoadedAt = Date.now()
+    ssoQrTtlMs = Number(data.expiresIn) || (ssoQrExpiresAt ? Math.max(0, ssoQrExpiresAt - Date.now()) : 0)
+    // 服务端 state 只有 5 分钟；二维码挂久了会“看起来没过期、扫了才报过期”。
+    // 到期前 30 秒自动换一张，页面隐藏时等重新可见再换，避免后台空转。
+    if (ssoQrTtlMs) {
+      const delay = Math.max(12_000, ssoQrTtlMs - 30_000)
+      ssoRefreshTimer = window.setTimeout(() => {
+        ssoRefreshTimer = 0
+        if (loginMode !== 'qr' || document.hidden) return
+        ssoQrLoaded = false
+        void showDingTalkQr(true)
+      }, delay)
+    }
   } catch (err) {
     renderSsoError(err)
   } finally {
@@ -43560,11 +45257,13 @@ function paintSsoAppId() {
 }
 
 function paintLoginBrand() {
-  const el = $('#login-brand-name')
-  if (!el) return
   const base = String(window.EABBrand?.current?.chat?.brandName || '').trim() || '企业智能体基座'
   const companyName = String(ssoMethods?.companyName || ssoMethods?.dingtalk?.tenantName || '').trim()
-  el.textContent = companyName ? `${base} · ${companyName}` : base
+  const text = companyName ? `${base} · ${companyName}` : base
+  const el = $('#login-brand-name')
+  if (el) el.textContent = text
+  const resetEl = $('#reset-brand-name')
+  if (resetEl) resetEl.textContent = text
 }
 
 async function setupLoginSso() {
@@ -43585,6 +45284,7 @@ async function setupLoginSso() {
   $('#login-card')?.classList.toggle('has-sso', ding || feishu)
   paintSsoAppId()
   paintLoginBrand()
+  paintResetCodeLabel()
 
   if (!loginModeBound) {
     loginModeBound = true
@@ -43642,6 +45342,7 @@ async function setupLoginSso() {
         const changed = String(next?.dingtalk?.appId || '') !== previous
         ssoMethods = next
         paintLoginBrand()
+        paintResetCodeLabel()
         if (!changed) return
         paintSsoAppId()
         ssoQrLoaded = false
@@ -43655,14 +45356,17 @@ async function setupLoginSso() {
 
   if (ssoBound) return
   ssoBound = true
+  // 页面在后台放久了，回来时先换一张新码，避免拿着已过期的 state 去扫。
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || loginMode !== 'qr') return
+    if (!ssoQrLoadedAt || !ssoQrTtlMs || Date.now() - ssoQrLoadedAt > ssoQrTtlMs - 30_000) {
+      ssoQrLoaded = false
+      void showDingTalkQr(true)
+    }
+  })
   $('#login-tab-dingtalk')?.addEventListener('click', () => selectSsoMethod('dingtalk'))
   $('#login-tab-feishu')?.addEventListener('click', () => selectSsoMethod('feishu'))
   $('#login-qr-refresh')?.addEventListener('click', () => {
-    ssoQrLoaded = false
-    void showDingTalkQr(true)
-  })
-  $('#login-qr-expired')?.addEventListener('click', () => {
-    hideQrExpired()
     ssoQrLoaded = false
     void showDingTalkQr(true)
   })
@@ -44443,6 +46147,26 @@ async function boot() {
   startLiveRunDurationTicker()
   const as = currentAs()
   $('#login-form').addEventListener('submit', doLogin)
+  $('#login-forgot')?.addEventListener('click', () => showLoginPaneReset(true))
+  $('#reset-back')?.addEventListener('click', () => showLoginPaneReset(false))
+  $('#reset-code-send')?.addEventListener('click', sendResetCode)
+  $('#reset-form')?.addEventListener('submit', doResetPassword)
+
+  // 登录 / 重置密码框：小眼睛切换明文密文。
+  const eyeOpen = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1.5 8S3.5 3.5 8 3.5 14.5 8 14.5 8 12.5 12.5 8 12.5 1.5 8 1.5 8Z"/><circle cx="8" cy="8" r="2.2" fill="currentColor" stroke="none"/></svg>'
+  const eyeOff = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1.5 8S3.5 3.5 8 3.5 14.5 8 14.5 8 12.5 12.5 8 12.5 1.5 8 1.5 8Z"/><path d="M3 3l10 10" stroke-linecap="round"/></svg>'
+  const bindLoginEye = (input) => {
+    const eye = input?.closest('.login-pw')?.querySelector('.login-eye')
+    if (!input || !eye) return
+    eye.innerHTML = eyeOpen
+    eye.addEventListener('click', () => {
+      const show = input.type === 'password'
+      input.type = show ? 'text' : 'password'
+      eye.innerHTML = show ? eyeOff : eyeOpen
+      eye.setAttribute('aria-pressed', show ? 'true' : 'false')
+    })
+  }
+  ;['login-password', 'reset-password', 'reset-password-confirm'].forEach((id) => bindLoginEye($('#' + id)))
 
   // 登录页右侧扫码入口由 setupLoginSso() 按公司已配置的渠道动态展示。
 
@@ -44559,6 +46283,7 @@ async function boot() {
     startDesktopPresencePolling()
     void syncDesktopProjectBindings()
     setupChatEvents()
+    restoreQueues()
     await loadActiveRuns()
     // 手机接力进来时 URL 带着会话 id（?session=<id>&relay=1）：手机上 localStorage 是空的，
     // 不按这个 id 落位就会停在一个无关的最新对话上。
@@ -44633,6 +46358,53 @@ watchAnswerFilePeeks()
   })
   $('#queue-stop').addEventListener('click', stopCurrentReply)
   $('#queue-send').addEventListener('click', () => send())
+  const queueList = $('#queue-list')
+  if (queueList) {
+    let dragQueueId = null
+    queueList.addEventListener('click', (event) => {
+      const more = event.target.closest('[data-queue-more]')
+      if (!more) return
+      event.preventDefault()
+      event.stopPropagation()
+      const row = more.closest('.queue-item')
+      const clientId = row?.dataset.clientId || ''
+      const runtime = currentRuntime()
+      const index = runtime.queue.findIndex((it) => String(it.clientMessageId) === String(clientId))
+      showQueueMenu(more, clientId, index)
+    })
+    queueList.addEventListener('dragstart', (event) => {
+      const row = event.target.closest('.queue-item')
+      if (!row) return
+      dragQueueId = row.dataset.clientId
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+    })
+    queueList.addEventListener('dragover', (event) => {
+      const row = event.target.closest('.queue-item')
+      if (!row || !dragQueueId) return
+      event.preventDefault()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+      queueList.querySelectorAll('.queue-item').forEach((r) => r.classList.toggle('is-drag-over', r === row))
+    })
+    queueList.addEventListener('drop', (event) => {
+      const row = event.target.closest('.queue-item')
+      if (!row || !dragQueueId) return
+      event.preventDefault()
+      moveQueuedItem(dragQueueId, row.dataset.clientId)
+      dragQueueId = null
+    })
+    queueList.addEventListener('dragend', () => {
+      dragQueueId = null
+      queueList.querySelectorAll('.queue-item').forEach((r) => r.classList.remove('is-drag-over'))
+    })
+  }
+  const queueMenu = $('#queue-menu')
+  if (queueMenu) {
+    queueMenu.addEventListener('click', (event) => {
+      const action = event.target.closest('[data-queue-act]')
+      if (!action || action.disabled) return
+      applyQueueAction(action.dataset.queueAct, action.dataset.queueId)
+    })
+  }
   $('#voice-mode')?.addEventListener('click', () => {
     if (state.voiceConversation.active) exitVoiceConversation()
     else void enterVoiceConversation()
@@ -44642,10 +46414,13 @@ watchAnswerFilePeeks()
       if (!state.voiceConversation.active) stopWakeListener({ keepEnabled: true })
       return
     }
+    // 回前台先把会话列表对一次账：在外面/别的设备上完成的任务，状态点要跟着变。
+    void loadSessions()
     if (state.wake.enabled && !state.voiceConversation.active) scheduleWakeRestart(120)
   })
   window.addEventListener('pagehide', () => {
     persistBrowserTabsNow()
+    releaseLocalRef(state.sessionId)
     if (!state.voiceConversation.active) stopWakeListener({ keepEnabled: true })
   })
   $('#voice-dock-action')?.addEventListener('click', handleVoiceDockAction)
@@ -44766,15 +46541,283 @@ watchAnswerFilePeeks()
     setThinkingEffort(button.dataset.think)
   })
 
-  // 附件：一个加号入口，菜单向上展开；后续新增能力只需往 add-menu 里加项
+  // 附件：一个加号入口，一级菜单向上展开，带二级 flyout；后续新增能力只需往面板里加项
   const addTrigger = $('#pick-add')
   const addMenu = $('#add-menu')
+  const addFlyout = $('#add-menu-flyout')
+
+  const hideAddFlyout = () => {
+    if (!addFlyout) return
+    addFlyout.hidden = true
+    for (const row of document.querySelectorAll('#add-menu-list [data-add-panel]')) {
+      row.setAttribute('aria-expanded', 'false')
+    }
+    for (const panel of document.querySelectorAll('.add-menu-flyout-list')) {
+      panel.hidden = true
+    }
+  }
+
+  const positionAddFlyout = (row) => {
+    if (!addMenu || !addFlyout || !row) return
+    const menuRect = addMenu.getBoundingClientRect()
+    const rowRect = row.getBoundingClientRect()
+    const parentRect = (addFlyout.offsetParent || addMenu).getBoundingClientRect()
+    const width = Math.min(208, window.innerWidth - 24)
+    addFlyout.style.width = `${width}px`
+    let left = menuRect.right - parentRect.left + 8
+    if (parentRect.left + left + width > window.innerWidth - 12) {
+      left = window.innerWidth - 12 - width - parentRect.left
+    }
+    left = Math.max(12 - parentRect.left, left)
+    addFlyout.style.left = `${left}px`
+    const composerTop = document.querySelector('.composer-box')?.getBoundingClientRect().top ?? window.innerHeight
+    const desiredBottom = composerTop - 8
+    addFlyout.style.maxHeight = `${Math.max(160, Math.min(420, desiredBottom - 12))}px`
+    const flyHeight = addFlyout.offsetHeight
+    const topPage = Math.max(12, Math.min(rowRect.top - 6, desiredBottom - flyHeight))
+    addFlyout.style.top = `${topPage - parentRect.top}px`
+  }
+
+  const openAddPanel = (panel, row) => {
+    const host = $(`#add-panel-${panel}`)
+    if (!addMenu || !addFlyout || !row || !host) return
+    for (const item of document.querySelectorAll('#add-menu-list [data-add-panel]')) {
+      item.setAttribute('aria-expanded', item === row ? 'true' : 'false')
+    }
+    for (const other of document.querySelectorAll('.add-menu-flyout-list')) {
+      other.hidden = other !== host
+    }
+    host.hidden = false
+    addFlyout.hidden = false
+    positionAddFlyout(row)
+    if (panel === 'skill') void ensureSkillPanel()
+    if (panel === 'connector') void ensureConnectorPanel()
+    if (panel === 'expert') void ensureExpertPanel()
+  }
+
+  // 回填顶层钩子：供附件条移除 chip 后同步对应面板选中态。
+  refreshSkillMenu = renderSkillMenu
+  refreshExpertMenu = renderExpertMenu
+
+  async function ensureSkillPanel() {
+    const panel = $('#add-panel-skill')
+    if (!panel) return
+    if (!state.skillCatalogLoaded) {
+      panel.innerHTML = '<div class="add-menu-empty">加载技能中…</div>'
+      try {
+        const data = await api('/api/skills')
+        state.skillCatalog = Array.isArray(data?.skills) ? data.skills : []
+      } catch {
+        state.skillCatalog = []
+      }
+      state.skillCatalogLoaded = true
+    }
+    renderSkillMenu()
+  }
+
+  function renderSkillMenu() {
+    const panel = $('#add-panel-skill')
+    if (!panel) return
+    const selectedIds = new Set(state.selectedSkills.map((skill) => skill.id))
+    const list = state.skillCatalog
+    const itemsHtml = list.length === 0
+      ? '<div class="add-menu-empty">暂无可选用的技能</div>'
+      : list
+          .map((skill) => {
+            const active = selectedIds.has(skill.id)
+            const desc = String(skill.description || '').trim().slice(0, 42)
+            return `<button class="add-menu-sub skill-menu-item${active ? ' is-active' : ''}" type="button" data-skill-id="${esc(skill.id)}" data-skill-name="${esc(skill.name)}" aria-pressed="${active}">
+              <span class="skill-menu-check" aria-hidden="true">${active ? '✓' : ''}</span>
+              <span class="skill-menu-text">
+                <span class="skill-menu-name">${esc(skill.name)}</span>
+                ${desc ? `<span class="skill-menu-desc">${esc(desc)}</span>` : ''}
+              </span>
+            </button>`
+          })
+          .join('')
+    panel.innerHTML = `${itemsHtml}
+      <div class="skill-menu-footer">
+        <button class="add-menu-sub skill-save-item" id="skill-save-btn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5.5 6.2v5.3c0 4 2.7 7.1 6.5 8.5 3.8-1.4 6.5-4.5 6.5-8.5V6.2L12 3Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m9.2 12 1.9 1.9 3.7-3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="skill-menu-text">
+            <span class="skill-menu-name">把本轮对话沉淀为技能</span>
+            <span class="skill-menu-desc">按这套流程生成我的个人技能</span>
+          </span>
+        </button>
+      </div>`
+    for (const btn of panel.querySelectorAll('[data-skill-id]')) {
+      btn.addEventListener('click', () => {
+        const id = String(btn.dataset.skillId || '')
+        const name = String(btn.dataset.skillName || '')
+        const index = state.selectedSkills.findIndex((skill) => skill.id === id)
+        if (index >= 0) state.selectedSkills.splice(index, 1)
+        else state.selectedSkills.push({ id, name })
+        renderSkillMenu()
+        renderAttachments()
+      })
+    }
+    const saveBtn = panel.querySelector('#skill-save-btn')
+    saveBtn?.addEventListener('click', () => {
+      hideAddMenu(true)
+      void send({ text: SAVE_SKILL_PROMPT })
+    })
+  }
+
+  async function ensureConnectorPanel() {
+    const panel = $('#add-panel-connector')
+    if (!panel) return
+    if (!state.connectorsLoaded) {
+      panel.innerHTML = '<div class="add-menu-empty">加载连接器中…</div>'
+      try {
+        const data = await api('/api/connectors')
+        state.connectors = Array.isArray(data?.connectors) ? data.connectors : []
+      } catch {
+        state.connectors = []
+      }
+      state.connectorsLoaded = true
+    }
+    renderConnectorMenu()
+  }
+
+  function renderConnectorMenu() {
+    const panel = $('#add-panel-connector')
+    if (!panel) return
+    const healthMeta = {
+      healthy: { cls: 'is-healthy', label: '在线' },
+      degraded: { cls: 'is-degraded', label: '降级' },
+      offline: { cls: 'is-offline', label: '离线' },
+      unknown: { cls: 'is-offline', label: '未知' },
+    }
+    const kindMeta = {
+      mcp: { label: 'MCP' },
+      bot: { label: '远程专家' },
+    }
+    const list = state.connectors
+    if (list.length === 0) {
+      panel.innerHTML = '<div class="add-menu-empty">暂无已接入的连接器；外部工具由企业在后台统一配置</div>'
+      return
+    }
+    panel.innerHTML = list
+      .map((conn) => {
+        const health = healthMeta[conn.health] ?? healthMeta.unknown
+        const kind = kindMeta[conn.kind] ?? { label: '连接器' }
+        const tools = Array.isArray(conn.tools) ? conn.tools : []
+        const toolsHtml = tools
+          .map((tool) => {
+            const desc = String(tool.description || '').trim().slice(0, 42)
+            return `<div class="conn-tool">
+              <span class="conn-tool-name">${esc(tool.name)}</span>
+              ${desc ? `<span class="conn-tool-desc">${esc(desc)}</span>` : ''}
+            </div>`
+          })
+          .join('')
+        return `<div class="conn-group">
+          <div class="conn-group-head">
+            <span class="conn-group-left">
+              <span class="conn-group-name">${esc(conn.name)}</span>
+              <span class="conn-kind">${kind.label}</span>
+            </span>
+            <span class="conn-health ${health.cls}">${health.label}</span>
+          </div>
+          ${toolsHtml || '<div class="conn-tool-desc">暂无可调用工具</div>'}
+        </div>`
+      })
+      .join('')
+  }
+
+  async function ensureExpertPanel() {
+    const panel = $('#add-panel-expert')
+    if (!panel) return
+    if (!state.expertCatalogLoaded) {
+      panel.innerHTML = '<div class="add-menu-empty">加载专家中…</div>'
+      try {
+        const data = await api('/api/experts')
+        const catalog = data?.experts ?? {}
+        state.expertCatalog = {
+          internal: Array.isArray(catalog.internal) ? catalog.internal : [],
+          remote: Array.isArray(catalog.remote) ? catalog.remote : [],
+        }
+      } catch {
+        state.expertCatalog = { internal: [], remote: [] }
+      }
+      state.expertCatalogLoaded = true
+    }
+    renderExpertMenu()
+  }
+
+  function renderExpertMenu() {
+    const panel = $('#add-panel-expert')
+    if (!panel) return
+    const healthMeta = {
+      healthy: { cls: 'is-healthy', label: '在线' },
+      degraded: { cls: 'is-degraded', label: '降级' },
+      offline: { cls: 'is-offline', label: '离线' },
+      unknown: { cls: 'is-offline', label: '未知' },
+    }
+    const selectedKeys = new Set(state.selectedRoles.map((role) => role.agentKey))
+    const internal = state.expertCatalog.internal || []
+    const remote = state.expertCatalog.remote || []
+
+    const internalHtml = internal.length === 0
+      ? '<div class="add-menu-empty">暂无可选用的内部岗位</div>'
+      : internal
+          .map((role) => {
+            const active = selectedKeys.has(role.agentKey)
+            const desc = String(role.description || '').trim().slice(0, 42)
+            const skills = Array.isArray(role.skills) ? role.skills.join('、') : ''
+            return `<button class="add-menu-sub skill-menu-item${active ? ' is-active' : ''}" type="button" data-role-key="${esc(role.agentKey)}" data-role-name="${esc(role.name)}" aria-pressed="${active}">
+              <span class="skill-menu-check" aria-hidden="true">${active ? '✓' : ''}</span>
+              <span class="skill-menu-text">
+                <span class="skill-menu-name">${esc(role.name)}</span>
+                ${desc ? `<span class="skill-menu-desc">${esc(desc)}</span>` : ''}
+                ${skills ? `<span class="skill-menu-desc">${esc(skills)}</span>` : ''}
+              </span>
+            </button>`
+          })
+          .join('')
+
+    const remoteHtml = remote.length === 0
+      ? ''
+      : `<div class="expert-group-title">远端专家（只读，由系统按需派遣）</div>` + remote
+          .map((peer) => {
+            const health = healthMeta[peer.health] ?? healthMeta.unknown
+            const skills = Array.isArray(peer.skills) && peer.skills.length ? peer.skills.join('、') : '未声明技能'
+            return `<div class="conn-group">
+              <div class="conn-group-head">
+                <span class="conn-group-left">
+                  <span class="conn-group-name">${esc(peer.name)}</span>
+                  <span class="conn-kind">A2A</span>
+                </span>
+                <span class="conn-health ${health.cls}">${health.label}</span>
+              </div>
+              <div class="conn-tool-desc">${esc(skills)}</div>
+            </div>`
+          })
+          .join('')
+
+    panel.innerHTML = `<div class="expert-group-title">优先编队岗位（本轮偏好）</div>${internalHtml}${remoteHtml}`
+
+    for (const btn of panel.querySelectorAll('[data-role-key]')) {
+      btn.addEventListener('click', () => {
+        const agentKey = String(btn.dataset.roleKey || '')
+        const name = String(btn.dataset.roleName || '')
+        const index = state.selectedRoles.findIndex((role) => role.agentKey === agentKey)
+        if (index >= 0) state.selectedRoles.splice(index, 1)
+        else state.selectedRoles.push({ agentKey, name })
+        renderExpertMenu()
+        renderAttachments()
+      })
+    }
+  }
+
   const hideAddMenu = (restoreFocus = false) => {
     if (!addMenu || addMenu.hidden) return
     addMenu.hidden = true
+    hideAddFlyout()
     addTrigger?.setAttribute('aria-expanded', 'false')
     if (restoreFocus) addTrigger?.focus()
   }
+
   addTrigger?.addEventListener('click', (event) => {
     event.stopPropagation()
     const open = addMenu?.hidden
@@ -44782,13 +46825,28 @@ watchAnswerFilePeeks()
     if (open) {
       closeComposerPopovers('add')
       addMenu.hidden = false
+      hideAddFlyout()
       positionComposerPopover(addMenu, addTrigger)
-      $('#add-menu-image')?.focus()
+      const first = addMenu.querySelector('[data-add-panel]')
+      first?.focus()
     } else {
       addMenu.hidden = true
+      hideAddFlyout()
     }
     addTrigger.setAttribute('aria-expanded', open ? 'true' : 'false')
   })
+
+  for (const row of document.querySelectorAll('#add-menu-list [data-add-panel]')) {
+    row.addEventListener('mouseenter', () => {
+      if (!addMenu || addMenu.hidden) return
+      openAddPanel(row.dataset.addPanel, row)
+    })
+    row.addEventListener('click', (event) => {
+      event.stopPropagation()
+      openAddPanel(row.dataset.addPanel, row)
+    })
+  }
+
   document.addEventListener('click', (event) => {
     if (!event.target.closest('#pick-add') && !event.target.closest('#add-menu')) hideAddMenu()
   })
@@ -44822,9 +46880,17 @@ watchAnswerFilePeeks()
       .filter((item) => item.kind === 'file')
       .map((item) => item.getAsFile())
       .filter(Boolean)
-    if (files.length === 0) return
+    if (files.length > 0) {
+      event.preventDefault()
+      addFiles(files)
+      return
+    }
+    const plain = event.clipboardData?.getData('text/plain') || ''
+    const html = event.clipboardData?.getData('text/html') || ''
+    const text = html ? htmlToMarkdown(html) || plain : plain
+    if (!snippetShouldBecomeAttachment(text)) return
     event.preventDefault()
-    addFiles(files)
+    addTextSnippet(text)
   })
 
   // 拖拽对象到输入区：对话和云空间对象只做引用，外部文件仍走上传。
@@ -44842,7 +46908,10 @@ watchAnswerFilePeeks()
   const workspaceDragRef = (event) => dragRef(event, WORKSPACE_DRAG_MIME)
   const conversationDragRef = (event) => dragRef(event, CONVERSATION_DRAG_MIME)
   const hasComposerDrag = (types) =>
-    types.includes(CONVERSATION_DRAG_MIME) || types.includes(WORKSPACE_DRAG_MIME) || types.includes('Files')
+    types.includes(CONVERSATION_DRAG_MIME) ||
+    types.includes(WORKSPACE_DRAG_MIME) ||
+    types.includes('Files') ||
+    types.includes('text/plain')
   composer?.addEventListener('dragenter', (event) => {
     const types = Array.from(event.dataTransfer?.types || [])
     if (hasComposerDrag(types)) composerBox?.classList.add('is-drop-target')
@@ -44857,7 +46926,7 @@ watchAnswerFilePeeks()
   composer?.addEventListener('dragleave', (event) => {
     if (!composer.contains(event.relatedTarget)) clearComposerDrop()
   })
-  composer?.addEventListener('drop', (event) => {
+  composer?.addEventListener('drop', async (event) => {
     const conversationRef = conversationDragRef(event)
     if (conversationRef) {
       event.preventDefault()
@@ -44872,15 +46941,67 @@ watchAnswerFilePeeks()
       addWorkspaceReference(ref)
       return
     }
-    const files = Array.from(event.dataTransfer?.files || [])
-    if (files.length === 0) {
+    const plainText = event.dataTransfer?.getData('text/plain') || ''
+    const htmlText = event.dataTransfer?.getData('text/html') || ''
+    const droppedText = htmlText ? htmlToMarkdown(htmlText) || plainText : plainText
+    if (snippetShouldBecomeAttachment(droppedText)) {
+      event.preventDefault()
+      clearComposerDrop()
+      addTextSnippet(droppedText)
+      return
+    }
+    const collected = await traverseDroppedFiles(event.dataTransfer)
+    if (collected.files.length === 0) {
       clearComposerDrop()
       return
     }
     event.preventDefault()
     clearComposerDrop()
-    addFiles(files)
+    if (collected.truncated) {
+      banner('拖入的文件夹条目较多，已按 200 个文件 / 20MB 上限截取。', 'warn')
+    }
+    const resolved = await resolveDesktopLocalRefs(collected.files)
+    await addFiles(resolved)
   })
+
+  // 页面级拖放提示：拖到页面任意位置即显示全屏遮罩，不必精准落到输入框；松开或拖出窗口后隐藏。
+  let pageDragDepth = 0
+  let pageDropOverlay = null
+  const ensureDropOverlay = () => {
+    if (pageDropOverlay) return pageDropOverlay
+    pageDropOverlay = document.createElement('div')
+    pageDropOverlay.id = 'page-drop-overlay'
+    pageDropOverlay.setAttribute('aria-hidden', 'true')
+    pageDropOverlay.innerHTML = '<div class="page-drop-overlay-card"><span class="page-drop-overlay-glyph" aria-hidden="true">⤓</span><span class="page-drop-overlay-text">松开鼠标，把文件 / 引用加入对话</span></div>'
+    document.body.appendChild(pageDropOverlay)
+    return pageDropOverlay
+  }
+  const showPageDropOverlay = () => ensureDropOverlay().classList.add('is-visible')
+  const hidePageDropOverlay = () => {
+    pageDragDepth = 0
+    pageDropOverlay?.classList.remove('is-visible')
+  }
+  const dragPayloadAccepts = (types) =>
+    types.includes('Files') ||
+    types.includes('text/plain') ||
+    types.includes(WORKSPACE_DRAG_MIME) ||
+    types.includes(CONVERSATION_DRAG_MIME)
+  document.addEventListener('dragenter', (event) => {
+    if (!dragPayloadAccepts(Array.from(event.dataTransfer?.types || []))) return
+    pageDragDepth += 1
+    showPageDropOverlay()
+  })
+  document.addEventListener('dragover', (event) => {
+    if (!dragPayloadAccepts(Array.from(event.dataTransfer?.types || []))) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+    showPageDropOverlay()
+  })
+  document.addEventListener('dragleave', (event) => {
+    pageDragDepth -= 1
+    if (pageDragDepth <= 0 && !event.relatedTarget) hidePageDropOverlay()
+  })
+  document.addEventListener('drop', () => hidePageDropOverlay())
 
   // 会话
   bindSideNav()
@@ -44936,6 +47057,7 @@ watchAnswerFilePeeks()
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return
     if ($('#local-file-modal')?.hidden === false) closeLocalFilePreview()
+    else if (pageDropOverlay?.classList.contains('is-visible')) hidePageDropOverlay()
   })
   $('#project-modal')?.addEventListener('click', (event) => {
     if (event.target === $('#project-modal')) closeProjectModal()
@@ -44989,6 +47111,7 @@ watchAnswerFilePeeks()
     else if (action.dataset.act === 'export-json') void exportSessionFile(sessionId, 'json')
     else if (action.dataset.act === 'rename') renameSession(sessionId, session?.title)
     else if (action.dataset.act === 'task') void showTaskDetailForSession(sessionId)
+    else if (action.dataset.act === 'board') openSessionTaskBoard(sessionId, session)
     else if (action.dataset.act === 'copy-workdir') void copySessionWorkdir(session)
     else if (action.dataset.act === 'open-workdir') openSessionWorkdir(session)
     else if (action.dataset.act === 'branch') void continueInNewChat($('#thread'))
@@ -45232,12 +47355,15 @@ watchAnswerFilePeeks()
   })
   $('#thread').addEventListener('scroll', () => {
     hideMessageMenu()
+    // 队列面板固定在输入框上方、不在消息流滚动容器内，线程滚动不会让队列菜单锚点漂移，
+    // 因此流式 / 恢复期间线程持续滚动时不收起队列菜单，避免菜单被反复关掉而“点不到”。
     hideMemoryPopover()
   }, { passive: true })
   document.addEventListener('click', (event) => {
     if (!event.target.closest('#session-menu') && !event.target.closest('.side-session-more')) hideSessionMenu()
     if (!event.target.closest('#file-menu') && !event.target.closest('.side-file-more')) hideFileMenu()
     if (!event.target.closest('#message-menu')) hideMessageMenu()
+    if (!event.target.closest('#queue-menu') && !event.target.closest('[data-queue-more]')) hideQueueMenu()
     if (!event.target.closest('#memory-popover') && !event.target.closest('[data-memory-reference]')) hideMemoryPopover()
   })
   document.addEventListener('keydown', (event) => {
@@ -45248,6 +47374,7 @@ watchAnswerFilePeeks()
       hideTerminalApprovalMenu()
       hideQuota()
       hideMessageMenu()
+      hideQueueMenu()
       hideMemoryPopover()
     }
   })
@@ -45258,6 +47385,7 @@ watchAnswerFilePeeks()
     hideTerminalApprovalMenu()
     hideQuota()
     hideMessageMenu()
+    hideQueueMenu()
     hideMemoryPopover()
   })
   document.addEventListener('visibilitychange', () => {

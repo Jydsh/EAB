@@ -193,6 +193,8 @@ export interface ChatLiveApprovalEvent {
     expiresAt: number
     status: 'pending' | 'approved' | 'rejected' | 'expired'
     reason?: string | null
+    scope?: 'once' | 'session' | null
+    grantId?: string | null
   }
 }
 

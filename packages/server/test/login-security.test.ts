@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { constants, createCipheriv, publicEncrypt, randomBytes } from 'node:crypto'
+import { pbkdf2Sync } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -7,7 +7,8 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { hashPassword } from '../src/password.js'
+import { deriveClientVerifier, hashClientVerifier, verifyClientVerifier, verifyPassword } from '../src/password.js'
+import { issueEmailCode } from '../src/email-codes.js'
 import { maskAccount, maskEmail, maskNationalId, maskPhone } from '../src/national-id.js'
 
 const dirs: string[] = []
@@ -22,6 +23,11 @@ afterEach(async () => {
 
 const PASSWORD = 'member-pass-123'
 const NATIONAL_ID = '11010519491231002X'
+
+/** 与前端 EabKdf 同口径：PBKDF2-HMAC-SHA256，固定盐，5 万次，32 字节 hex。 */
+function derive(pw: string): string {
+  return pbkdf2Sync(pw, 'eab-client-v1:v1', 50000, 32, 'sha256').toString('hex')
+}
 
 function makeApp() {
   const dir = mkdtempSync(join(tmpdir(), 'eab-login-security-'))
@@ -38,7 +44,7 @@ function makeApp() {
     db.prepare(
       `INSERT INTO users (id, company_id, dept_id, dept_path, name, employee_no, email, mobile, password_hash, password_set_at, status, created_at, updated_at)
        VALUES (?, 'c1', 'd1', '/c1/d1/', ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-    ).run(id, employeeNo, employeeNo, email, mobile, hashPassword(PASSWORD), now, now, now)
+    ).run(id, employeeNo, employeeNo, email, mobile, hashClientVerifier(derive(PASSWORD)), now, now, now)
   }
   addUser('u1', 'M001')
   addUser('u2', 'M002', 'm002@example.com', '13900139002')
@@ -66,32 +72,11 @@ function makeApp() {
   return { app, db }
 }
 
-async function encrypt(app: ReturnType<typeof buildApp>, payload: Record<string, unknown>) {
-  const keyRes = await app.inject({ method: 'GET', url: '/api/security/public-key' })
-  const info = keyRes.json().data as { keyId: string; publicKey: string }
-  const aesKey = randomBytes(32)
-  const iv = randomBytes(12)
-  const plain = JSON.stringify({ ...payload, __ts: Date.now(), __nonce: randomBytes(24).toString('hex') })
-  const cipher = createCipheriv('aes-256-gcm', aesKey, iv)
-  const data = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final(), cipher.getAuthTag()])
-  const wrapped = publicEncrypt(
-    { key: info.publicKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
-    aesKey,
-  )
-  return {
-    __enc: 'v1',
-    keyId: info.keyId,
-    key: wrapped.toString('base64'),
-    iv: iv.toString('base64'),
-    data: data.toString('base64'),
-  }
-}
-
-async function login(app: ReturnType<typeof buildApp>, account: string) {
+async function login(app: ReturnType<typeof buildApp>, account: string, password = PASSWORD) {
   return app.inject({
     method: 'POST',
     url: '/api/auth/login',
-    payload: await encrypt(app, { account, password: PASSWORD }),
+    payload: { account, verifier: derive(password) },
   })
 }
 
@@ -101,7 +86,7 @@ function cookieOf(res: { headers: Record<string, unknown> }) {
   return list.map((item) => String(item).split(';')[0]).filter(Boolean).join('; ')
 }
 
-describe('登录账号与信封加密', () => {
+describe('账号密码派生材料登录', () => {
   it('绑定手机号/邮箱/身份证号后，三类账号都能登录，响应只给掩码', async () => {
     const { app, db } = makeApp()
     const first = await login(app, 'M001')
@@ -112,12 +97,12 @@ describe('登录账号与信封加密', () => {
       method: 'POST',
       url: '/api/me/contact',
       headers: { cookie },
-      payload: await encrypt(app, {
+      payload: {
         phone: '138 0013 8001',
         email: 'EAB-Test@Example.com',
         nationalId: NATIONAL_ID,
-        password: PASSWORD,
-      }),
+        verifier: derive(PASSWORD),
+      },
     })
     expect(bind.statusCode).toBe(200)
     const contact = bind.json().data.contact
@@ -155,7 +140,7 @@ describe('登录账号与信封加密', () => {
         method: 'POST',
         url: '/api/me/contact',
         headers: { cookie: cookieOf(res) },
-        payload: await encrypt(app, { phone: '13800138001', password: PASSWORD }),
+        payload: { phone: '13800138001', verifier: derive(PASSWORD) },
       })
       if (user === 'M002') expect(bind.statusCode).toBe(400)
       else expect(bind.statusCode).toBe(200)
@@ -167,55 +152,69 @@ describe('登录账号与信封加密', () => {
     const first = await login(app, 'M001')
     const cookie = cookieOf(first)
     for (const payload of [
-      { phone: '13900139002', password: PASSWORD },
-      { email: 'M002@Example.com', password: PASSWORD },
+      { phone: '13900139002', verifier: derive(PASSWORD) },
+      { email: 'M002@Example.com', verifier: derive(PASSWORD) },
     ]) {
       const res = await app.inject({
         method: 'POST',
         url: '/api/me/contact',
         headers: { cookie },
-        payload: await encrypt(app, payload),
+        payload,
       })
       expect(res.statusCode).toBe(400)
       expect(res.json().message).toContain('已被其他成员')
     }
   })
 
-  it('修改密码也走信封加密，旧密码改完后新密码可登录', async () => {
+  it('修改密码：旧派生材料校验通过后，新派生材料可登录', async () => {
     const { app } = makeApp()
     const first = await login(app, 'M001')
     const res = await app.inject({
       method: 'POST',
       url: '/api/auth/password',
       headers: { cookie: cookieOf(first) },
-      payload: await encrypt(app, { oldPassword: PASSWORD, newPassword: 'next-pass-456' }),
+      payload: { oldVerifier: derive(PASSWORD), newVerifier: derive('next-pass-456') },
     })
     expect(res.statusCode).toBe(200)
-    const next = await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: await encrypt(app, { account: 'M001', password: 'next-pass-456' }),
-    })
+    const next = await login(app, 'M001', 'next-pass-456')
     expect(next.statusCode).toBe(200)
   })
 
-  it('非回环地址的明文登录直接拒绝，回环 inject 仍保留兼容', async () => {
+  it('未登录改密仍然拒绝', async () => {
     const { app } = makeApp()
-    const plain = await app.inject({
+    const res = await app.inject({
       method: 'POST',
-      url: '/api/auth/login',
-      remoteAddress: '192.168.1.50',
-      payload: { account: 'M001', password: PASSWORD },
+      url: '/api/auth/password',
+      payload: { newVerifier: derive('stranger-789') },
     })
-    expect(plain.statusCode).toBe(401)
-    expect(plain.json().message).toContain('加密传输')
+    expect(res.statusCode).toBe(401)
+  })
 
-    const loopback = await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: { account: 'M001', password: PASSWORD },
+  it('忘记密码：验证码校验通过后重置，新派生材料可登录；错误码被拒', async () => {
+    const { app, db } = makeApp()
+    const code = issueEmailCode(db, {
+      companyId: 'c1',
+      userId: 'u1',
+      emailNorm: 'm001@example.com',
+      purpose: 'reset_password',
     })
-    expect(loopback.statusCode).toBe(200)
+
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/api/auth/password/reset/confirm',
+      payload: { account: 'M001', code: '000000', newVerifier: derive('reset-pass-789') },
+    })
+    expect(bad.statusCode).toBe(400)
+
+    const ok = await app.inject({
+      method: 'POST',
+      url: '/api/auth/password/reset/confirm',
+      payload: { account: 'M001', code, newVerifier: derive('reset-pass-789') },
+    })
+    expect(ok.statusCode).toBe(200)
+
+    const next = await login(app, 'M001', 'reset-pass-789')
+    expect(next.statusCode).toBe(200)
   })
 
   it('掩码工具输出稳定，审计不会出现完整账号', () => {
@@ -224,5 +223,17 @@ describe('登录账号与信封加密', () => {
     expect(maskNationalId('002X')).toBe('**************002X')
     expect(maskAccount('13800138000')).toBe('138****8000')
     expect(maskAccount('11010519491231002X')).toBe('**************002X')
+  })
+
+  it('管理员代设密码入库走 cscrypt 派生口径，不再落旧 scrypt 明文哈希', () => {
+    // 服务端派生材料与前端/Node pbkdf2 口径一致
+    expect(deriveClientVerifier(PASSWORD)).toBe(derive(PASSWORD))
+
+    const stored = hashClientVerifier(deriveClientVerifier(PASSWORD))
+    expect(stored.startsWith('cscrypt$')).toBe(true)
+    // 派生材料 C 能通过新链路校验
+    expect(verifyClientVerifier(stored, derive(PASSWORD))).toBe(true)
+    // 原始明文 P 不能通过（确认不是旧 scrypt 明文哈希口径）
+    expect(verifyPassword(stored, PASSWORD)).toBe(false)
   })
 })

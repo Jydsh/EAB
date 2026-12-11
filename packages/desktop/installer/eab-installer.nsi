@@ -144,7 +144,9 @@ Section "EAB Desktop" SecMain
   ; 不要用 taskkill /T：自动更新的安装脚本是 EAB 的子进程，/T 会把安装器自己一起结束，
   ; 表现为点击“立即重启并安装”后 EAB 关闭、版本没变、也没有重新打开。
   ; 所有 Electron 渲染/GPU 子进程的映像名同样是 EAB.exe，/IM 已经能覆盖它们。
-  nsExec::ExecToLog '"$INSTDIR\EAB.exe" --eab-installer-quit'
+  ; 用 Exec 异步发起，避免旧版本主进程已经起不来时 nsExec 一直等错误弹窗退出。
+  ; 后面仍会轮询进程并兜底 taskkill，所以不需要在这里等返回值。
+  Exec '"$INSTDIR\EAB.exe" --eab-installer-quit'
   StrCpy $R0 0
   eab-wait-exit:
     IntOp $R0 $R0 + 1

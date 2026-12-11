@@ -103,6 +103,35 @@ function normalizeRel(value) {
   return String(value ?? '').replace(/\\/g, '/').replace(/^\/+/, '')
 }
 
+/** 归一化本地绝对路径：统一分隔符为 `/`、盘符小写，去掉结尾分隔符；空输入返回空串。 */
+export function normalizeLocalPath(rawPath) {
+  const trimmed = String(rawPath ?? '').trim()
+  if (!trimmed) return ''
+  const normalized = trimmed.replace(/[\\/]+/g, '/').replace(/\/+$/, '')
+  if (/^[a-zA-Z]:/.test(normalized)) {
+    return normalized[0].toLowerCase() + normalized.slice(1)
+  }
+  return normalized
+}
+
+/** 一组本地绝对路径的最长公共祖先目录；空列表或跨盘符返回空串。 */
+export function commonAncestorDir(paths) {
+  const list = (Array.isArray(paths) ? paths : []).map(normalizeLocalPath).filter(Boolean)
+  if (list.length === 0) return ''
+  const split = (p) => p.split('/').filter(Boolean)
+  let common = split(list[0])
+  for (const next of list.slice(1)) {
+    const parts = split(next)
+    let length = 0
+    const limit = Math.min(common.length, parts.length)
+    while (length < limit && common[length] === parts[length]) length += 1
+    common = common.slice(0, length)
+    if (common.length === 0) break
+  }
+  if (common.length === 0) return ''
+  return common.join('/')
+}
+
 function isSensitivePath(value) {
   const clean = normalizeRel(value).toLowerCase()
   const parts = clean.split('/').filter(Boolean)
@@ -2288,6 +2317,9 @@ export async function searchMachineByName(options = {}) {
   return { ...scanned, elapsedMs: Date.now() - startedAt, indexState: machineIndexStatus() }
 }
 
+/** 会话临时引用根闲置兜底 TTL：过期即失效；会话结束/切走由主动注销清理。 */
+const LOCAL_REF_DEFAULT_TTL_MS = 2 * 60 * 60 * 1000
+
 /**
  * 桌面桥执行入口。bindings 以 projectId 为键，值必须是本机真实目录；
  * 服务端任务不带根路径，因此无法借任务越权读取项目外的文件。
@@ -2295,6 +2327,10 @@ export async function searchMachineByName(options = {}) {
 export class DesktopLocalProjects {
   constructor(options = {}) {
     this.bindings = { ...(options.bindings ?? {}) }
+    // 模式 B 会话临时引用根：只驻留内存，不写正式项目台账、不进项目列表。
+    this.localRefs = new Map()
+    this.localRefTtlMs = Number(options.localRefTtlMs) > 0 ? Number(options.localRefTtlMs) : LOCAL_REF_DEFAULT_TTL_MS
+    this.now = typeof options.now === 'function' ? options.now : Date.now
     this.onChange = typeof options.onChange === 'function' ? options.onChange : null
     // 全盘索引落在桌面端数据目录；不传时退化成每次实时扫描。
     this.indexDir = String(options.indexDir ?? '').trim()
@@ -2316,6 +2352,66 @@ export class DesktopLocalProjects {
     delete this.bindings[id]
     this.onChange?.({ ...this.bindings })
     return { removed }
+  }
+
+  /** 登记会话临时引用根：只驻留内存，realpath 与黑名单复用 describeRoot 既有闸口。 */
+  registerLocalRef(conversationId, rawPath, deviceId = '') {
+    const id = String(conversationId ?? '').trim()
+    if (!id) fail('validation', '会话标识为空')
+    const descriptor = describeRoot(rawPath)
+    this.localRefs.set(id, {
+      rootRealPath: descriptor.rootRealPath,
+      registeredAt: this.now(),
+      deviceId: String(deviceId || ''),
+    })
+    return { conversationId: id, ...descriptor }
+  }
+
+  /** 按会话取回临时引用根；未登记或已过 TTL 返回 null（过期条目随即清出内存）。 */
+  resolveLocalRef(conversationId, now = this.now()) {
+    const id = String(conversationId ?? '').trim()
+    const ref = this.localRefs.get(id)
+    if (!ref) return null
+    if (now - ref.registeredAt > this.localRefTtlMs) {
+      this.localRefs.delete(id)
+      return null
+    }
+    return ref
+  }
+
+  /** 会话结束/切走时主动注销该会话的临时引用根。 */
+  unregisterLocalRef(conversationId) {
+    const id = String(conversationId ?? '').trim()
+    if (!id) return { removed: false }
+    const removed = this.localRefs.delete(id)
+    return { removed }
+  }
+
+  /**
+   * 草稿态先用临时键登记，首条消息落库拿到真实会话 id 后，把条目迁移到会话 id 键下；
+   * 桥接派发以会话 id 为 projectId 槽位，重绑后才能命中。迁移不改根路径与归属设备。
+   */
+  rebindLocalRef(oldConversationId, newConversationId) {
+    const oldId = String(oldConversationId ?? '').trim()
+    const newId = String(newConversationId ?? '').trim()
+    if (!oldId || !newId || oldId === newId) return { rebound: false, reason: 'invalid' }
+    const ref = this.localRefs.get(oldId)
+    if (!ref) return { rebound: false, reason: 'missing' }
+    this.localRefs.set(newId, ref)
+    this.localRefs.delete(oldId)
+    return { rebound: true, conversationId: newId }
+  }
+
+  /** 兜底回收所有已过 TTL 的临时引用根，返回被清出的会话标识列表。 */
+  sweepExpiredLocalRefs(now = this.now()) {
+    const expired = []
+    for (const [id, ref] of this.localRefs) {
+      if (now - ref.registeredAt > this.localRefTtlMs) {
+        this.localRefs.delete(id)
+        expired.push(id)
+      }
+    }
+    return expired
   }
 
   /**
@@ -2410,7 +2506,7 @@ export class DesktopLocalProjects {
           break
       }
       if (job?.op === 'describeRoot') return { ok: true, result: describeRoot(job?.args?.path) }
-      const root = this.bindings[projectId]
+      const root = this.bindings[projectId] ?? this.resolveLocalRef(projectId)?.rootRealPath
       if (!root) {
         fail('conflict', '这个项目还没有在这台电脑上绑定工作目录，请重新创建项目并选择文件夹')
       }

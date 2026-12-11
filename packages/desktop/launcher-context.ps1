@@ -1,4 +1,4 @@
-# D9：读取当前前台控件里被选中的文字（UIA TextPattern）。
+﻿# D9：读取当前前台控件里被选中的文字（UIA TextPattern）。
 #
 # 两种用法：
 #   1. 一次性：powershell -File launcher-context.ps1        → 输出一行 JSON 后退出

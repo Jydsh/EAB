@@ -1,0 +1,22 @@
+{
+  "name": "@eab/mobile",
+  "version": "2026.12.10",
+  "private": true,
+  "type": "module",
+  "description": "EAB 安卓客户端：Capacitor 壳，加载服务端工作台",
+  "scripts": {
+    "sync": "cap sync android",
+    "add:android": "cap add android",
+    "open": "cap open android",
+    "build:debug": "cap sync android && cd android && gradlew.bat assembleDebug",
+    "build:release": "node ../../scripts/build-android.mjs"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/core": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0",
+    "typescript": "^5.6.0"
+  }
+}

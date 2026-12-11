@@ -22,6 +22,7 @@ import {
   listWorkTasksByProject,
   listWorkTasksBySession,
   renameWorkTask,
+  reorderWorkTasks,
   softDeleteWorkTask,
   type WorkTaskStatus,
 } from '../work-tasks.js'
@@ -161,6 +162,19 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
         limit: Number(query.limit) || 50,
       }),
     })
+  })
+
+  /** 批量调整当前视图内任务的手动顺序，前端回传目标 id 顺序。 */
+  app.post('/api/work-tasks/reorder', async (req) => {
+    const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
+    requireScope(actor.subject, SC.CHAT_USE)
+    const body = (req.body ?? {}) as { orderedIds?: unknown }
+    const orderedIds = Array.isArray(body.orderedIds)
+      ? body.orderedIds.map((id) => String(id ?? '').trim()).filter(Boolean)
+      : []
+    const store = relationalStoreFor(deps.db)
+    const tasks = await reorderWorkTasks(store, actor.subject.companyId, actor.person.id, orderedIds)
+    return ok({ tasks })
   })
 
   /** 在一个项目会话里显式新建任务；默认切为当前任务，但不改任何已有任务状态。 */
