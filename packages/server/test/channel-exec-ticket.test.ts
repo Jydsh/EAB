@@ -10,8 +10,8 @@ import {
   consumeChannelExecTicket,
   issueChannelExecTicket,
   purgeExpiredChannelTickets,
-} from '../src/channel-exec-ticket.js'
-import { resolveDesktopDeviceForContext } from '../src/desktop-device-resolve.js'
+} from '../src/channel/channel-exec-ticket.js'
+import { resolveDesktopDeviceForContext } from '../src/desktop/desktop-device-resolve.js'
 
 /**
  * 短时票据：一个回合一张、5 分钟、回合结束作废。

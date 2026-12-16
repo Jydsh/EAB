@@ -30,7 +30,7 @@ vi.mock('../src/llm.js', async (importOriginal) => {
   }
 })
 
-import { AgentTeamStore, listRestartRecoveredTasks, recoverInterruptedAgentTasks } from '../src/agent-team.js'
+import { AgentTeamStore, listRestartRecoveredTasks, recoverInterruptedAgentTasks } from '../src/agent/agent-team.js'
 import { recoverRestartTaskWakes } from '../src/routes/chat.js'
 
 function seed() {

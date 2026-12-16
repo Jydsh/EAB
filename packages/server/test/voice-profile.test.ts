@@ -13,7 +13,7 @@ import {
   updateVoicePreset,
   voiceProfileView,
   voiceSeedOf,
-} from '../src/voice-profile.js'
+} from '../src/voice/voice-profile.js'
 
 const dbs: Db[] = []
 afterEach(() => {

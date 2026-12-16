@@ -21,7 +21,7 @@ import { EabError, EC, ulid } from '@eab/domain'
 import { isWithinRoot, safeJoin } from '@eab/workspace'
 import type { Db } from '@eab/storage'
 import { SqliteChatStore } from './backends/sqlite-chat-store.js'
-import type { ChatTxStore } from './chat-tx-store.js'
+import type { ChatTxStore } from './chat/chat-tx-store.js'
 import type { ActiveSpace } from './space.js'
 
 export const MAX_LOCAL_PROJECTS = 20

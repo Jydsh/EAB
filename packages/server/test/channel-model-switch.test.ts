@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
-import { executeModelSwitchTool, updateConversationModelPreference, SWITCH_CHAT_MODEL_TOOL_SPEC } from '../src/channel-model-switch.js'
+import { executeModelSwitchTool, updateConversationModelPreference, SWITCH_CHAT_MODEL_TOOL_SPEC } from '../src/channel/channel-model-switch.js'
 import { buildSystemPrompt } from '../src/routes/chat.js'
-import type { ChannelModelOption } from '../src/channel-model-command.js'
+import type { ChannelModelOption } from '../src/channel/channel-model-command.js'
 
 const models: ChannelModelOption[] = [
   { id: 'deepseek-v4-flash', name: 'Deepseek V4 Flash' },

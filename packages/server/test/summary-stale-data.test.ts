@@ -6,8 +6,8 @@
  * 还自称“基于历史上下文”。只写一句“摘要已过时”没用，名单本身必须从上下文里删掉。
  */
 import { describe, expect, it } from 'vitest'
-import { stripStaleBusinessData } from '../src/chat-summary.js'
-import { stripBusinessHistory } from '../src/routes/chat.js'
+import { stripStaleBusinessData } from '../src/chat/chat-summary.js'
+import { stripBusinessHistory } from '../src/chat/chat-data-turn.js'
 
 describe('stripStaleBusinessData 摘要业务数据脱敏', () => {
   it('删掉排班名单行，保留目标与偏好', () => {

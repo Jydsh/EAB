@@ -29,9 +29,9 @@ import { normalizeRelativePath, safeJoin, toSlug } from '@eab/workspace'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor, type RequestActor } from '../session.js'
-import { TEXT_EXTENSIONS, isTextEditableFile } from '../workspace-text.js'
+import { TEXT_EXTENSIONS, isTextEditableFile } from '../workspace/workspace-text.js'
 export { isTextEditableFile }
-import { deleteWorkspaceFileMetadata } from '../workspace-recycle.js'
+import { deleteWorkspaceFileMetadata } from '../workspace/workspace-recycle.js'
 import { inspectChatAttachment, isChatAttachmentRelPath } from '../attachment-security.js'
 import {
   createAttachmentObjectStore,
@@ -44,8 +44,8 @@ import {
   workspaceStorageCacheOf,
 } from '../backends/workspace-storage-cache.js'
 import { reconcileWorkspaceStorage } from '../backends/workspace-storage-reconcile.js'
-import { publishChatEvent, type WorkspaceChangeReason } from '../chat-events.js'
-import { sendDingTalkFileToUser } from '../dingtalk-outbound.js'
+import { publishChatEvent, type WorkspaceChangeReason } from '../chat/chat-events.js'
+import { sendDingTalkFileToUser } from '../dingtalk/dingtalk-outbound.js'
 import {
   buildOfficeEditorConfig,
   buildOfficePluginConfig,
@@ -60,18 +60,18 @@ import {
   type OfficeMode,
   type OfficeTokenPayload,
 } from '../onlyoffice.js'
-import { resolveOnlyOffice } from '../onlyoffice-runtime.js'
+import { resolveOnlyOffice } from '../onlyoffice/onlyoffice-runtime.js'
 import {
   NATIVE_OFFICE_MAX_BYTES,
   buildNativeOfficePreview,
   isNativeOfficeFile,
-} from '../office-native-preview.js'
+} from '../office/office-native-preview.js'
 import {
   DEFAULT_COMPANY_QUOTA,
   resolveUserWorkspaceQuota,
   workspaceCapacity,
   workspaceUsedBytes,
-} from '../workspace-quota.js'
+} from '../workspace/workspace-quota.js'
 
 const MAX_TEXT_BYTES = 5 * 1024 * 1024
 

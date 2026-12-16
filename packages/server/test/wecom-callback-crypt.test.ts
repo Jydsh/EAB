@@ -7,8 +7,8 @@ import {
   parseWeComXml,
   wecomSignature,
   wecomSignatureMatches,
-} from '../src/wecom-crypt.js'
-import { clearWeComTokenCache, getWeComAccessToken, splitWeComText } from '../src/wecom-bot.js'
+} from '../src/wecom/wecom-crypt.js'
+import { clearWeComTokenCache, getWeComAccessToken, splitWeComText } from '../src/wecom/wecom-bot.js'
 
 /** 32 字节密钥的 Base64 恰好 44 位，去掉末尾 '=' 就是企微要的 43 位 EncodingAESKey。 */
 const AES_KEY = Buffer.alloc(32, 7).toString('base64').slice(0, 43)

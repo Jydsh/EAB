@@ -1,5 +1,5 @@
 import { describe, expect, it, afterEach } from 'vitest'
-import { createChatCapacity } from '../src/chat-capacity.js'
+import { createChatCapacity } from '../src/chat/chat-capacity.js'
 import { installSharedCache } from './helpers/shared-cache.js'
 import { setBackendRuntimeForTest } from '../src/backends/runtime.js'
 

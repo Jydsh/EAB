@@ -14,7 +14,7 @@ import type { Db } from '@eab/storage'
 import type { ChatMessage } from './llm.js'
 import { callModel } from './llm.js'
 import { parseDelimitedRecords } from './delimited.js'
-import { findModelById, resolveModelForPurpose } from './model-registry.js'
+import { findModelById, resolveModelForPurpose } from './model/model-registry.js'
 import type { ChatToolSpec } from './routes/tools.js'
 
 export const BATCH_READ_TOOL_NAME = 'batch_read'

@@ -8,7 +8,7 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import type { ActiveSpace } from '../src/space.js'
 import { executeTool } from '../src/routes/tools.js'
-import { readDocxOutline, readXlsxOutline } from '../src/office-content.js'
+import { readDocxOutline, readXlsxOutline } from '../src/office/office-content.js'
 
 function setup(options: { space?: Partial<ActiveSpace> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'eab-office-create-'))

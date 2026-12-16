@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { CHART_CATALOG, chartCatalogForChannel } from '@eab/domain'
-import { parseDingTalkChartPartials, parseDingTalkChartRenders } from '../src/dingtalk-chart.js'
-import { buildDingTalkA2UICreateMessages } from '../src/dingtalk-card.js'
+import { parseDingTalkChartPartials, parseDingTalkChartRenders } from '../src/dingtalk/dingtalk-chart.js'
+import { buildDingTalkA2UICreateMessages } from '../src/dingtalk/dingtalk-card.js'
 
 describe('图表目录与钉钉 A2UI 映射', () => {
   it('网页 17 种目录示例都能解析出钉钉原生协议结构（兼容旧消息）', () => {

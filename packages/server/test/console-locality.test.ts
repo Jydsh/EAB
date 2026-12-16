@@ -4,7 +4,7 @@ import {
   isLocalAddress,
   normalizeAddress,
   requestIsLocal,
-} from '../src/console-locality.js'
+} from '../src/console/console-locality.js'
 
 describe('控制台请求来源判断', () => {
   it('识别 IPv4-mapped 回环地址和服务器自身网卡地址', () => {

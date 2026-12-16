@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Db } from '@eab/storage'
-import type { KbBlock } from '../src/kb-splitter.js'
+import type { KbBlock } from '../src/kb/kb-splitter.js'
 
 const { callModelMock } = vi.hoisted(() => ({ callModelMock: vi.fn() }))
 
 vi.mock('../src/llm.js', () => ({ callModel: callModelMock }))
 
-import { cleanBlocksWithModel } from '../src/kb-model-clean.js'
+import { cleanBlocksWithModel } from '../src/kb/kb-model-clean.js'
 
 function blocks(count: number): KbBlock[] {
   return Array.from({ length: count }, (_, index) => ({

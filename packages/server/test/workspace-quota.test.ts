@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { openDatabase } from '@eab/storage'
-import { resolveUserWorkspaceQuota, workspaceCapacity } from '../src/workspace-quota.js'
+import { resolveUserWorkspaceQuota, workspaceCapacity } from '../src/workspace/workspace-quota.js'
 
 function memoryDb() {
   const db = openDatabase({ path: ':memory:' })

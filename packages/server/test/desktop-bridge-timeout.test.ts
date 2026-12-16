@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createDesktopBridgeHub } from '../src/desktop-bridge.js'
+import { createDesktopBridgeHub } from '../src/desktop/desktop-bridge.js'
 
 describe('桌面文件桥超时清理', () => {
   it('任务超时后从 pending 移除，后续轮询不会再把已超时任务领走', async () => {

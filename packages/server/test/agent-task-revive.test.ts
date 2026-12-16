@@ -54,7 +54,7 @@ vi.mock('../src/llm.js', async (importOriginal) => {
 })
 
 import { runAgentTurn } from '../src/routes/chat.js'
-import { AgentTeamStore } from '../src/agent-team.js'
+import { AgentTeamStore } from '../src/agent/agent-team.js'
 
 function testEnv() {
   const db = openDatabase({ path: ':memory:' })

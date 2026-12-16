@@ -14,14 +14,14 @@ import { EC, EabError } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { isConsoleRequest } from '../console-auth.js'
-import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
+import { isConsoleRequest } from '../console/console-auth.js'
+import { assertChatPrimaryWritable } from '../chat/chat-primary-guard.js'
 import { effectiveNetwork } from '../network-settings.js'
 import { runRetention } from '../retention.js'
-import { pruneWorkspaceRecycle, workspaceRootFor } from '../workspace-recycle.js'
-import { pickSystemDirectory } from '../directory-picker.js'
-import { listServerDirectories } from '../directory-browser.js'
-import { hasInteractiveWindowsDesktop, requestIsLocal } from '../console-locality.js'
+import { pruneWorkspaceRecycle, workspaceRootFor } from '../workspace/workspace-recycle.js'
+import { pickSystemDirectory } from '../directory/directory-picker.js'
+import { listServerDirectories } from '../directory/directory-browser.js'
+import { hasInteractiveWindowsDesktop, requestIsLocal } from '../console/console-locality.js'
 import {
   defaultHomeDir,
   readConsoleSettings,
@@ -41,15 +41,15 @@ import {
   agentTeamSettingsView,
   effectiveAgentTeamSettings,
   normalizeAgentMaxWorkers,
-} from '../agent-team-settings.js'
-import { listAgentCards } from '../agent-capability-registry.js'
+} from '../agent/agent-team-settings.js'
+import { listAgentCards } from '../agent/agent-capability-registry.js'
 import {
   probeWebSearch,
   saveWebSearchSettings,
   webSearchSettingsView,
-} from '../web-search-config.js'
-import { browserStatus } from '../browser-session.js'
-import { browserNetworkSettingsView, saveBrowserNetworkSettings } from '../browser-network-config.js'
+} from '../web/web-search-config.js'
+import { browserStatus } from '../browser/browser-session.js'
+import { browserNetworkSettingsView, saveBrowserNetworkSettings } from '../browser/browser-network-config.js'
 
 function requireConsole(req: FastifyRequest, deps: ServerDeps): void {
   if (!isConsoleRequest(req, deps.config)) {

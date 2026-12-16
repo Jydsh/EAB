@@ -5,7 +5,7 @@ import {
   CHAT_DOCUMENT_MAX_BYTES,
   isChatDocumentFilename,
   parseChatDocument,
-} from '../src/chat-attachment-document.js'
+} from '../src/chat/chat-attachment-document.js'
 
 function zip(files: Record<string, string>): Buffer {
   const entries: Record<string, Uint8Array> = {}

@@ -9,7 +9,7 @@ import {
   toolAllowedInMode,
   toolClassOf,
   writeChatMode,
-} from '../src/chat-mode.js'
+} from '../src/chat/chat-mode.js'
 import { toolSpecsForActor } from '../src/routes/tools.js'
 
 describe('会话模式与工具硬约束', () => {

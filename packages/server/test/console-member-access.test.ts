@@ -14,14 +14,15 @@ import { hashPassword, hashClientVerifier } from '../src/password.js'
 function derive(pw: string): string {
   return pbkdf2Sync(pw, 'eab-client-v1:v1', 50000, 32, 'sha256').toString('hex')
 }
-import { createSession, sessionCookie } from '../src/console-auth.js'
+import { createSession, sessionCookie } from '../src/console/console-auth.js'
 import { createEmployeeSession } from '../src/employee-session.js'
+import { bumpHotVersion } from '../src/hot-cache.js'
 import {
   consoleScopesForMember,
   saveConsolePagePermissions,
   saveConsoleRolePagePermissions,
-} from '../src/console-permissions.js'
-import { readToolRoleAccess } from '../src/tool-role-access.js'
+} from '../src/console/console-permissions.js'
+import { readToolRoleAccess } from '../src/tool/tool-role-access.js'
 
 const dirs: string[] = []
 const handles: Db[] = []
@@ -31,6 +32,7 @@ afterEach(async () => {
   for (const app of apps.splice(0)) await app.close()
   for (const db of handles.splice(0)) db.close()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  await bumpHotVersion('org')
 })
 
 function makeApp(overrides: Partial<ServerConfig> = {}) {
@@ -759,5 +761,46 @@ describe('console member access', () => {
       payload: { account: 'M002', verifier: derive('wrong-pass-999') },
     })
     expect(bad.statusCode).toBe(401)
+  })
+
+  it('members 列表的角色按公司隔离，不串其他公司的角色授权', async () => {
+    const { app, db } = makeApp()
+    saveConsolePagePermissions(db, 'c1', 'u1', [{ page: 'org', canView: true }], 'test')
+    const now = Date.now()
+    db.prepare(
+      `INSERT INTO roles (id, company_id, code, name, data_scope, builtin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run('r1', 'c1', 'member', '成员', 'self', 0, now)
+    db.prepare('INSERT INTO user_roles (user_id, role_id, granted_by, granted_at) VALUES (?, ?, ?, ?)')
+      .run('u1', 'r1', 'test', now)
+
+    // 第二家公司：部门 / 成员 / 角色 / 授权，不应出现在 c1 的成员列表里
+    db.prepare('INSERT INTO companies (id, name, slug, status, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run('c2', '第二公司', 'second-co', 'active', now)
+    db.prepare(
+      "INSERT INTO departments (id, company_id, name, path, depth, order_no, created_at) VALUES ('d2', 'c2', '另一部门', '/c2/d2/', 1, 0, ?)",
+    ).run(now)
+    db.prepare(
+      `INSERT INTO users (id, company_id, dept_id, dept_path, name, employee_no, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('u2', 'c2', 'd2', '/c2/d2/', '另一成员', 'M201', 'active', now, now)
+    db.prepare(
+      `INSERT INTO roles (id, company_id, code, name, data_scope, builtin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run('r2', 'c2', 'admin2', '另一管理员', 'self', 0, now)
+    db.prepare('INSERT INTO user_roles (user_id, role_id, granted_by, granted_at) VALUES (?, ?, ?, ?)')
+      .run('u2', 'r2', 'test', now)
+
+    const { cookie } = await login(app)
+    const read = await app.inject({
+      method: 'GET',
+      url: '/api/org/members',
+      headers: { 'x-eab-console': '1', cookie },
+    })
+    expect(read.statusCode).toBe(200)
+    const members = JSON.parse(read.body).data.members as Array<{
+      id: string
+      roles: Array<{ code: string }>
+    }>
+    expect(members.map((m) => m.id)).toEqual(['u1'])
+    expect(members[0].roles.map((r) => r.code)).toEqual(['member'])
   })
 })

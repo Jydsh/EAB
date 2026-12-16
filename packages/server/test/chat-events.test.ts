@@ -2,11 +2,12 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   isChatUserOnline,
   publishChatEvent,
+  publishWorkTaskSessionInvalidated,
   registerChatPresence,
   subscribeChatEvents,
   type ChatLiveDeltaEvent,
   type ChatLiveEvent,
-} from '../src/chat-events.js'
+} from '../src/chat/chat-events.js'
 
 const sample: ChatLiveEvent = {
   type: 'message',
@@ -76,5 +77,39 @@ describe('对话实时事件总线', () => {
     release()
     release()
     expect(isChatUserOnline('c-presence-2', 'u2')).toBe(false)
+  })
+})
+
+describe('工作任务会话失效广播', () => {
+  it('公司、成员、会话任一为空就不投递事件', () => {
+    const listener = vi.fn()
+    const unsubscribe = subscribeChatEvents(listener)
+    publishWorkTaskSessionInvalidated('', 'u1', 's1')
+    publishWorkTaskSessionInvalidated('c1', '', 's1')
+    publishWorkTaskSessionInvalidated('c1', 'u1', '')
+    expect(listener).not.toHaveBeenCalled()
+    unsubscribe()
+  })
+
+  it('完整身份投递一条 session/updated 失效通知，不带任务正文', () => {
+    const listener = vi.fn()
+    const unsubscribe = subscribeChatEvents(listener)
+    publishWorkTaskSessionInvalidated('c1', 'u1', 's1')
+    expect(listener).toHaveBeenCalledTimes(1)
+    const event = listener.mock.calls[0]![0] as {
+      type: string
+      companyId: string
+      userId: string
+      sessionId: string
+      action: string
+      occurredAt: number
+    }
+    expect(event.type).toBe('session')
+    expect(event.companyId).toBe('c1')
+    expect(event.userId).toBe('u1')
+    expect(event.sessionId).toBe('s1')
+    expect(event.action).toBe('updated')
+    expect(typeof event.occurredAt).toBe('number')
+    unsubscribe()
   })
 })

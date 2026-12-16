@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { hardenRuntimePath } from './runtime-permissions.js'
+import { hardenRuntimePath } from './runtime/runtime-permissions.js'
 
 type SecretFile = Record<string, string>
 

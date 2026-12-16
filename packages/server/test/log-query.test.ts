@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { queryLocalLogs, queryLokiLogs } from '../src/log-query.js'
+import { queryLocalLogs, queryLokiLogs } from '../src/log/log-query.js'
 
 const dirs: string[] = []
 afterEach(() => {

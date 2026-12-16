@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
-import { callMcpTool, listMcpTools } from '../src/mcp-client.js'
+import { callMcpTool, listMcpTools } from '../src/mcp/mcp-client.js'
 
 interface Received {
   method: string

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { openDatabase } from '@eab/storage'
 import { SC } from '@eab/domain'
-import { createDesktopBridgeHub, normalizeCapabilities } from '../src/desktop-bridge.js'
+import { createDesktopBridgeHub, normalizeCapabilities } from '../src/desktop/desktop-bridge.js'
 import { toolSpecsForActor, toolSpecsForAgent } from '../src/routes/tools.js'
 
 const dbs: Array<{ close: () => void }> = []

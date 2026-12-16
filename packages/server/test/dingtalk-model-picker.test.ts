@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { handleDingTalkMessage } from '../src/dingtalk-bot.js'
-import { dingTalkClarifyCardState } from '../src/dingtalk-card.js'
+import { handleDingTalkMessage } from '../src/dingtalk/dingtalk-bot.js'
+import { dingTalkClarifyCardState } from '../src/dingtalk/dingtalk-card.js'
 import { storeSecret } from '../src/secrets.js'
 
 const dirs: string[] = []

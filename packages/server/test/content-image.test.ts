@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createServer, type RequestListener, type Server } from 'node:http'
 import { migrate, openDatabase } from '@eab/storage'
 import { callImageGeneration } from '../src/llm.js'
-import { inferModelProfile, modelSupportsPurpose, MODEL_ROUTE_PURPOSES } from '../src/model-registry.js'
-import { routeCapabilities } from '../src/capability-route.js'
+import { inferModelProfile, modelSupportsPurpose, MODEL_ROUTE_PURPOSES } from '../src/model/model-registry.js'
+import { routeCapabilities } from '../src/capability/capability-route.js'
 
 const PNG_1PX = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 

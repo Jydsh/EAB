@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import { SC } from '@eab/domain'
-import { AgentTeamStore } from '../src/agent-team.js'
+import { AgentTeamStore } from '../src/agent/agent-team.js'
 import { executeTool } from '../src/routes/tools.js'
 
 describe('agent.publish_artifact 工具接线', () => {

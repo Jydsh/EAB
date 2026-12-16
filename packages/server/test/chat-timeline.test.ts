@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildAgentTimeline } from '../src/chat-timeline.js'
+import { buildAgentTimeline } from '../src/chat/chat-timeline.js'
 
 describe('统一任务时间线', () => {
   it('按发生时刻把思考段和工具调用排成一条链', () => {

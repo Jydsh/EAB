@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createTurnTimingTracker } from '../src/routes/chat.js'
+import { createTurnTimingTracker } from '../src/chat/chat-timing.js'
 
 describe('chat turn timing', () => {
   it('records first-token latency and splits generation windows at tool boundaries', () => {

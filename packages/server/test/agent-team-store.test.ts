@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { AgentTeamStore, listRestartRecoveredTasks, recoverInterruptedAgentTasks } from '../src/agent-team.js'
-import { protocolStatusOf } from '../src/agent-protocol.js'
+import { AgentTeamStore, listRestartRecoveredTasks, recoverInterruptedAgentTasks } from '../src/agent/agent-team.js'
+import { protocolStatusOf } from '../src/agent/agent-protocol.js'
 
 describe('AgentTeamStore 持久化团队', () => {
   let db: Db

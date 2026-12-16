@@ -14,8 +14,10 @@ import {
   getWorkTaskSessionStats,
   getWorkTaskProjectStats,
   getWorkTaskSessionSummaries,
+  getWorkTaskBoardStats,
   listWorkTasksByProject,
   listWorkTasksBySession,
+  listWorkTasks,
   softDeleteWorkTask,
   markWorkTaskPaused,
   setWorkTaskStatus,
@@ -23,10 +25,11 @@ import {
   renameConversationSession,
   renameWorkTask,
   reorderWorkTasks,
+  reorderWorkTaskBoard,
   softDeleteWorkTaskForSession,
   syncWorkTaskPlan,
   type WorkTaskPlan,
-} from '../src/work-tasks.js'
+} from '../src/work/work-tasks.js'
 import { relationalStoreFor, type RelationalStore } from '../src/backends/relational-store.js'
 
 describe('WorkTask P0 存储与验收', () => {
@@ -603,6 +606,53 @@ describe('WorkTask P0 存储与验收', () => {
     expect(db.prepare('SELECT deleted_at FROM work_tasks WHERE id = ?').get(task.id)).toMatchObject({ deleted_at: expect.any(Number) })
   })
 
+  it('全局任务列表支持标题/目标搜索、分页与全量状态计数', async () => {
+    createSession('s-qs1', '搜索会话一')
+    createSession('s-qs2', '搜索会话二')
+    const mk = (sessionId: string, title: string, goal: string) => createWorkTask(store, {
+      companyId: 'c1',
+      userId: 'u1',
+      sessionId,
+      title,
+      goal,
+      environment: 'local',
+      permissionMode: 'smart',
+    })
+    const titleHit = await mk('s-qs1', '验收报告', '整理交付材料')
+    const goalHit = await mk('s-qs2', '数据整理', '补充蓝莓口径')
+
+    expect((await listWorkTasks(store, 'c1', 'u1', { query: '验收' })).map((task) => task.id)).toEqual([titleHit.id])
+    expect((await listWorkTasks(store, 'c1', 'u1', { query: '蓝莓' })).map((task) => task.id)).toEqual([goalHit.id])
+    expect(await listWorkTasks(store, 'c1', 'u1', { query: '不存在的关键词' })).toHaveLength(0)
+
+    await setWorkTaskStatus(store, titleHit.id, 'completed')
+    await setWorkTaskStatus(store, goalHit.id, 'running')
+    expect((await listWorkTasks(store, 'c1', 'u1', { query: '验收', status: 'completed' })).map((task) => task.id)).toEqual([titleHit.id])
+    expect(await listWorkTasks(store, 'c1', 'u1', { query: '验收', status: 'running' })).toHaveLength(0)
+
+    const page1 = await listWorkTasks(store, 'c1', 'u1', { limit: 1, offset: 0 })
+    const page2 = await listWorkTasks(store, 'c1', 'u1', { limit: 1, offset: 1 })
+    expect(page1).toHaveLength(1)
+    expect(page2).toHaveLength(1)
+    expect(page1[0].id).not.toBe(page2[0].id)
+
+    const group = await listWorkTasks(store, 'c1', 'u1', { statuses: ['completed', 'running'] })
+    expect(group).toHaveLength(2)
+    expect(await listWorkTasks(store, 'c1', 'u1', { statuses: ['failed', 'cancelled'] })).toHaveLength(0)
+
+    const stats = await getWorkTaskBoardStats(store, 'c1', 'u1')
+    expect(stats.total).toBe(2)
+    expect(stats.counts.completed).toBe(1)
+    expect(stats.counts.running).toBe(1)
+    const filteredStats = await getWorkTaskBoardStats(store, 'c1', 'u1', '验收', ['completed'])
+    expect(filteredStats.total).toBe(1)
+    expect(filteredStats.counts.completed).toBe(1)
+    const groupStats = await getWorkTaskBoardStats(store, 'c1', 'u1', '', ['completed'])
+    expect(groupStats.total).toBe(1)
+    expect(groupStats.counts.completed).toBe(1)
+    expect(groupStats.counts.running).toBe(1)
+  })
+
   it('手动排序：重排后清单按新顺序返回，不存在的任务被拒绝', async () => {
     createSession('s-r')
     const mk = (title: string) => createWorkTask(store, {
@@ -627,5 +677,30 @@ describe('WorkTask P0 存储与验收', () => {
 
     await expect(reorderWorkTasks(store, 'c1', 'u1', ['wt_not_exist'])).rejects.toThrow()
     await expect(reorderWorkTasks(store, 'c1', 'u1', [])).rejects.toThrow()
+  })
+
+  it('全局看板排序：跨会话按新顺序落 board_sort_order，空/超限/不属于本人的任务被拒绝', async () => {
+    const mk = (sessionId: string, title: string) => createWorkTask(store, {
+      companyId: 'c1',
+      userId: 'u1',
+      sessionId,
+      title,
+      goal: '全局看板排序',
+      environment: 'local',
+      permissionMode: 'smart',
+    })
+    const a = await mk('s-b1', '看板 A')
+    const b = await mk('s-b2', '看板 B')
+    const c = await mk('s-b3', '看板 C')
+
+    await reorderWorkTaskBoard(store, 'c1', 'u1', [b.id, a.id, c.id])
+    const listed = await listWorkTasks(store, 'c1', 'u1')
+    expect(listed.map((task) => task.id)).toEqual([b.id, a.id, c.id])
+
+    await expect(reorderWorkTaskBoard(store, 'c1', 'u1', [])).rejects.toThrow()
+    await expect(reorderWorkTaskBoard(store, 'c1', 'u1', ['wt_not_exist'])).rejects.toThrow()
+    await expect(
+      reorderWorkTaskBoard(store, 'c1', 'u1', Array.from({ length: 201 }, (_, i) => `wt_${i}`)),
+    ).rejects.toThrow()
   })
 })

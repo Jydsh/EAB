@@ -4,7 +4,7 @@ import {
   buildExtractiveSummary,
   refreshSessionSummary,
   sessionSummaryForPrompt,
-} from '../src/chat-summary.js'
+} from '../src/chat/chat-summary.js'
 
 function db() {
   const database = openDatabase({ path: ':memory:' })

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
 import type { ServerDeps } from '../src/deps.js'
-import { handleDingTalkMessage, inboundAudio, inboundText } from '../src/dingtalk-bot.js'
+import { handleDingTalkMessage, inboundAudio, inboundText } from '../src/dingtalk/dingtalk-bot.js'
 
 describe('钉钉语音消息解析', () => {
   it('audio 消息优先使用钉钉 recognition 作为本轮文本', () => {

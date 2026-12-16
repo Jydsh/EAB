@@ -3,7 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
-    <link rel="icon" href="data:," />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <title>EAB 工作台</title>
     <style>
       /* 首帧兜底：只保留启动层最必要的绘制规则，详细视觉仍由 boot-splash.css 接管。 */
@@ -26,7 +28,7 @@
     <script src="/brand.js?v=20261115c" defer></script>
     <link rel="stylesheet" href="/vendor/xterm/xterm.css?v=20261128term1" />
     <link rel="stylesheet" href="/app.css?v=20261210pwd17" />
-    <link rel="stylesheet" href="/chat.css?v=20261211env1" />
+    <link rel="stylesheet" href="/chat.css?v=20261213search1" />
     <link rel="stylesheet" href="/theme.css?v=20261204dark1" />
     <link rel="stylesheet" href="/ui-motion.css?v=20261124motionE" />
     <link rel="stylesheet" href="/ui-overlay.css?v=20261125uiP28A" />
@@ -194,8 +196,20 @@
         </div>
 
         <div class="side-section" id="side-sessions" hidden>
-          <div class="side-section-title">
+          <div class="side-section-title side-section-title-row">
             <span>最近</span>
+            <button class="side-search-toggle" id="side-search-toggle" type="button" aria-label="搜索对话" aria-expanded="false" title="搜索对话">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5.4"/><path d="M13.2 13.2 17 17"/></svg>
+            </button>
+          </div>
+          <div class="side-search" id="side-search-box" hidden>
+            <span class="side-search-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="9" cy="9" r="5.4"/><path d="M13.2 13.2 17 17"/></svg>
+            </span>
+            <input id="side-search-input" type="search" placeholder="搜索对话" autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="搜索对话" />
+            <button class="side-search-clear" id="side-search-clear" type="button" aria-label="清除搜索" title="清除搜索" hidden>
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+            </button>
           </div>
           <div class="side-sessions" id="session-list"></div>
         </div>
@@ -1970,38 +1984,37 @@
               <span class="login-method-icon">钉</span>钉钉扫码
             </button>
             <button class="login-sso-tab" id="login-tab-feishu" type="button" data-sso="feishu">
-              <span class="login-method-icon">飞</span>飞书登录
+              <span class="login-method-icon">飞</span>飞书扫码
+            </button>
+            <button class="login-sso-tab" id="login-tab-wecom" type="button" data-sso="wecom">
+              <span class="login-method-icon">企</span>企业微信
             </button>
           </div>
 
           <div class="login-sso-body">
             <div class="login-error" id="login-sso-error" hidden></div>
-            <a class="login-error-link" id="login-sso-error-link" href="#" target="_blank" rel="noreferrer" hidden>去钉钉开放平台开通权限 →</a>
-            <div class="login-sso-panel" id="login-sso-dingtalk" hidden>
+            <a class="login-error-link" id="login-sso-error-link" href="#" target="_blank" rel="noreferrer" hidden>去企业后台检查配置 →</a>
+            <div class="login-sso-panel" id="login-sso-panel" hidden>
               <div class="login-qr" id="login-qr">
                 <div class="login-qr-stage">
                   <div class="login-qr-frame" id="login-qr-frame"></div>
                 </div>
-                <div class="login-qr-actions" hidden>
+                <p class="login-qr-state" id="login-qr-state" hidden></p>
+                <div class="login-qr-actions" id="login-qr-actions" hidden>
                   <button class="btn ghost sm" id="login-qr-refresh" type="button">刷新二维码</button>
-                  <a class="link-btn" id="login-qr-open" href="#" target="_blank" rel="noreferrer">改用授权页登录</a>
+                  <a class="link-btn" id="login-qr-open" href="#" target="_blank" rel="noreferrer">在手机打开授权页</a>
                 </div>
                 <div class="login-sso-appid" id="login-sso-appid" hidden></div>
               </div>
             </div>
-            <div class="login-sso-panel login-sso-placeholder" id="login-sso-feishu" hidden>
-              <span class="login-method-icon">飞</span>
-              <strong>飞书扫码登录</strong>
-              <p>这家公司已绑定飞书。飞书扫码登录链路还在接入中，先切到「账号密码」登录。</p>
-            </div>
             <div class="login-sso-empty" id="login-sso-empty" hidden>
               <strong>还没配置企业扫码登录</strong>
-              <p>由公司管理员在控制台「渠道」里绑定钉钉或飞书后，这里会自动出现扫码入口。</p>
+              <p>由公司管理员在控制台「渠道」里绑定钉钉、飞书或企业微信后，这里会自动出现扫码入口。</p>
               <p class="muted">现在可以直接用账号密码登录。</p>
             </div>
           </div>
 
-          <div class="login-qr-foot" id="login-qr-foot">二维码由钉钉官方组件渲染，手机不需要访问本机地址；扫码只用于身份登录。</div>
+          <div class="login-qr-foot" id="login-qr-foot">二维码由 EAB 服务端生成，三端共用同一套企业身份；扫码只用于登录。</div>
         </section>
 
         <section class="login-pane login-pane-password" id="login-pane-password" hidden>
@@ -2075,7 +2088,7 @@
     <script src="/vendor/xterm/xterm.js?v=20261128term1" defer></script>
     <script src="/vendor/xterm/addon-fit.js?v=20261128term1" defer></script>
     <script src="/vendor/pbkdf2-sha256.js?v=20261210kdf1" defer></script>
-    <script src="/chat.js?v=20261211expert6" defer></script>
+    <script src="/chat.js?v=20261213search1" defer></script>
     <script src="/task-workspace.js?v=20261210b2" defer></script>
     <script>
       // D17 手机版：窄屏把长段占位提示换成一句短语，并让手机键盘的回车键显示“发送”。

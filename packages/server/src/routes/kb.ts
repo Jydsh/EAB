@@ -14,7 +14,8 @@ import { loadKbCollectionAcls } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor } from '../session.js'
-import { KB_SOURCE_LABEL } from '../kb-external.js'
+import { KB_SOURCE_LABEL } from '../kb/kb-external.js'
+import { hotReadVersioned } from '../hot-cache.js'
 
 interface CollectionRow {
   id: string
@@ -94,14 +95,22 @@ export function registerKbRoutes(app: FastifyInstance, deps: ServerDeps): void {
       .all(subject.companyId) as unknown as CountRow[]
     const chunkMap = new Map(chunkTotals.map((row) => [row.cid, Number(row.total)]))
 
-    const rows = deps.db
-      .prepare(
-        `SELECT id, name, description, acl_mode, acl_roles, acl_dept_paths, owner_user_id, source_kind
-           FROM kb_collections
-          WHERE company_id = ? AND deleted_at IS NULL AND status = 'active'
-          ORDER BY name`,
-      )
-      .all(subject.companyId) as unknown as CollectionRow[]
+    // 库元信息（名称/描述/ACL/归属/来源）是慢变目录，按公司版本化缓存；
+    // 文档数 / chunk 数 / 可见性是状态型，每次现算，不进缓存。
+    const rows = await hotReadVersioned<CollectionRow[]>(
+      'kb-collections',
+      subject.companyId,
+      15,
+      () =>
+        deps.db
+          .prepare(
+            `SELECT id, name, description, acl_mode, acl_roles, acl_dept_paths, owner_user_id, source_kind
+               FROM kb_collections
+              WHERE company_id = ? AND deleted_at IS NULL AND status = 'active'
+              ORDER BY name`,
+          )
+          .all(subject.companyId) as unknown as CollectionRow[],
+    )
 
     return ok({
       predicate: { reason: filter.reason, sql: compiled.sql, params: compiled.params },

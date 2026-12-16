@@ -1,4 +1,4 @@
-import { app, BrowserWindow, WebContentsView, ipcMain, session, shell, Menu, clipboard, dialog, Tray, nativeImage, Notification, globalShortcut, screen, powerSaveBlocker, crashReporter, protocol, desktopCapturer } from 'electron'
+import { app, BrowserWindow, WebContentsView, ipcMain, session, shell, Menu, clipboard, dialog, Tray, nativeImage, Notification, globalShortcut, screen, powerSaveBlocker, crashReporter, protocol, desktopCapturer, safeStorage } from 'electron'
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync, readdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DesktopLocalProjects } from './local-files.mjs'
 import { FileBridgeError, copyFileVerified, downloadToArtifact, resolveSourceFile } from './file-bridge.mjs'
 import { createLeaseGuard, scopeForChannel } from './lease-guard.mjs'
+import { gitCommit, gitDiff, gitDiscard, gitStage, gitStatus } from './project-git.mjs'
 import {
   computerActionFingerprint,
   createComputerActionTrace,
@@ -84,6 +85,19 @@ const LEASE_PROBE = process.argv.includes('--lease-probe')
 // D9 自检：唤起耗时、上下文采集、提交落到输入框。
 const LAUNCHER_PROBE = process.argv.includes('--launcher-probe')
 const APP_ICON = path.join(here, 'assets', 'eab.ico')
+// 桌面端默认走本机界面（app://eab + Bearer API）；旧远端 /chat 只作为降级入口。
+// 需要排障或临时回退时用 --classic-ui 或 EAB_DESKTOP_UI=0。
+const DESKTOP_UI_ENABLED = !process.argv.includes('--classic-ui')
+  && process.env.EAB_DESKTOP_UI !== '0'
+const DESKTOP_UI_ROOT_CANDIDATES = [
+  path.join(here, 'desktop-ui'),
+  path.join(here, '..', 'desktop-ui', 'dist'),
+]
+function desktopUiRoot() {
+  return DESKTOP_UI_ROOT_CANDIDATES.find((candidate) => existsSync(path.join(candidate, 'index.html'))) || ''
+}
+// 桌面端自己的员工会话凭据：Windows 上用 DPAPI 加密后落盘，不写 localStorage。
+const DESKTOP_CLIENT_TOKEN_FILE = path.join(app.getPath('userData'), 'desktop-client-session.bin')
 
 // 开发态从源码启动时也复用安装版的用户目录与登录配置，避免出现两套账号/标签数据。
 // 本机项目 HTML 预览使用独立的 eab-preview 协议：右侧标签页能加载项目内
@@ -93,6 +107,12 @@ const APP_ICON = path.join(here, 'assets', 'eab.ico')
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'eab-preview',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+  },
+  {
+    // 桌面端自带界面：页面源固定为 app://eab，服务端按这个 Origin 精确放行 CORS。
+    // standard + secure 才能有正常 Origin、fetch、SSE 和 localStorage 语义。
+    scheme: 'app',
     privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
   },
 ])
@@ -2556,8 +2576,8 @@ function computerControlState(sessionId = '', approvalMode = '', oneShotGrantId 
   const target = String(sessionId || '').trim()
   const expiresAt = target ? Number(config.sessions[target] || 0) : 0
   const normalizedApproval = String(approvalMode || '').trim().toLowerCase()
-  // 「全部允许」必须两头对齐：本轮请求确实来自 allow，且用户在这台机器上为同一会话点过 allow。
-  const { override: approvalOverride, expiresAt: approvalExpiresAt } = resolveComputerApprovalOverride({
+  // 操作授权必须两头对齐：本轮请求确实来自胶囊（allow / smart），且用户在这台机器上为同一会话登记过。
+  const { override: approvalOverride, trust: approvalTrust, expiresAt: approvalExpiresAt } = resolveComputerApprovalOverride({
     approvalMode: normalizedApproval,
     approvals: config.approvals,
     sessionId: target,
@@ -2574,6 +2594,7 @@ function computerControlState(sessionId = '', approvalMode = '', oneShotGrantId 
     enabled,
     sessionEnabled: expiresAt > Date.now(),
     approvalOverride,
+    approvalTrust: approvalOverride ? approvalTrust : '',
     oneShotOverride,
     oneShotGrantId: oneShotOverride ? activeOneShotGrantId : null,
     approvalMode: normalizedApproval || 'smart',
@@ -2587,7 +2608,7 @@ function computerControlState(sessionId = '', approvalMode = '', oneShotGrantId 
     authorization: oneShotOverride
       ? '仅本次（一次性授权）'
       : approvalOverride
-        ? '全部允许（操作授权）'
+        ? (approvalTrust === 'smart' ? '按需确认（操作授权）' : '完全访问（操作授权）')
         : config.mode === 'always'
           ? '长期授权（始终允许）'
           : expiresAt > Date.now()
@@ -2628,9 +2649,9 @@ function setComputerControl(payload = {}) {
 }
 
 /**
- * 「操作授权：全部允许」在本机会话里点选后，把它登记成电脑动作的显式授权。
- * 服务端会把会话的 approvalMode=allow 随 computer 请求带下来；只有这里登记过、
- * 且会话 id 一致时才放行，避免网页端远程把会话改成 allow 就绕过本机接管开关。
+ * 「操作授权」胶囊在本机会话里点选后，把它登记成电脑动作的显式授权。
+ * 两档都登记，但记下是哪一档：按需确认（smart）只放行按需确认请求，
+ * 完全访问（allow）才放行完全访问；服务端把会话远程调档也不会让登记档跟着升。
  */
 function setComputerApproval(payload = {}) {
   const sessionId = String(payload.sessionId || '').trim()
@@ -2638,6 +2659,7 @@ function setComputerApproval(payload = {}) {
     throw new Error('当前对话还没有会话标识，无法登记操作授权')
   }
   const allow = payload.allow === true
+  const mode = String(payload.mode || '').trim().toLowerCase() === 'smart' ? 'smart' : 'allow'
   const previous = computerControlConfig()
   const next = {
     mode: previous.mode,
@@ -2646,7 +2668,7 @@ function setComputerApproval(payload = {}) {
     approvals: { ...previous.approvals },
     confirmSensitive: previous.confirmSensitive !== false,
   }
-  if (allow) next.approvals[sessionId] = Date.now() + COMPUTER_SESSION_TTL_MS
+  if (allow) next.approvals[sessionId] = { expiresAt: Date.now() + COMPUTER_SESSION_TTL_MS, mode: mode === 'smart' ? 'smart' : 'allow' }
   else delete next.approvals[sessionId]
   writeLocalConfig({ computerControl: next })
   if (allow) syncComputerAwake(true)
@@ -2655,7 +2677,7 @@ function setComputerApproval(payload = {}) {
   } catch {
     // 窗口关闭时不广播
   }
-  return computerControlState(sessionId, allow ? 'allow' : '')
+  return computerControlState(sessionId, allow ? mode : '')
 }
 
 /**
@@ -3110,6 +3132,26 @@ async function confirmComputerAction(action, args) {
   return true
 }
 
+/**
+ * 「按需确认」档里由助手自己发起的确认：模型判断这一步拿不准，就调 action=confirm
+ * 让你点头，同一次动作链继续。默认按钮放在「取消」，没看清就按回车不会误放。
+ */
+async function confirmComputerStep(reason, detail) {
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined
+  const options = {
+    type: 'question',
+    buttons: ['取消', '允许'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    title: 'EAB 需要你确认',
+    message: reason || '允许 Agent 继续这一步本机操作吗？',
+    detail: detail || '',
+  }
+  const result = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options)
+  return result.response === 1
+}
+
 async function executeComputerBridgeJob(job) {
   const args = job?.args && typeof job.args === 'object' ? job.args : {}
   const action = String(args.action || 'status').trim()
@@ -3141,7 +3183,7 @@ async function executeComputerBridgeJob(job) {
       result: {
         ...state,
         // enabled 才是实际授权结果：mode=always 时长期有效，sessionEnabled 只是“本次对话单次授权”的标记，
-        // approvalOverride 是「操作授权：全部允许」在本机登记后的会话级放行。
+        // approvalOverride 是「按需确认 / 完全访问」在本机登记后的会话级放行。
         authorized: state.enabled === true,
         authorization: state.authorization,
         platform: process.platform,
@@ -3152,13 +3194,29 @@ async function executeComputerBridgeJob(job) {
       },
     }
   }
+  // 助手自己发起的确认：只弹一次对话框，不消耗一次性凭证，也不受授权闸门限制（它本身不执行任何动作）。
+  if (action === 'confirm') {
+    const reason = String(args.reason || '').trim().slice(0, 400)
+    const detail = String(args.detail || '').trim().slice(0, 800)
+    const allowed = await confirmComputerStep(reason, detail)
+    const outcome = {
+      ok: true,
+      result: {
+        allowed,
+        approvalMode: state.approvalMode,
+        hint: allowed ? '用户点了允许，可以继续这一步。' : '用户点了取消，停下来说明并等新指令，不要换着法子重试。',
+      },
+    }
+    logComputerAction(sessionId, args, outcome)
+    return outcome
+  }
   if (!state.enabled) {
     const outcome = {
       ok: false,
       error: {
         status: 'forbidden',
         message: '电脑接管未开启',
-        hint: '请在 EAB 输入区把「操作授权」设为「全部允许」，或在设置 → 客户端开启“本次对话”/“始终允许”；前者对本机当前会话直接生效。',
+        hint: '请在 EAB 输入区把「操作授权」设为「按需确认」或「完全访问」，或在设置 → 客户端开启“本次对话”/“始终允许”；前两档对本机当前会话直接生效。',
       },
     }
     logComputerAction(sessionId, args, outcome)
@@ -4252,11 +4310,77 @@ async function desktopCookieHeader() {
   }
 }
 
+/**
+ * 主进程调服务端 API 用的员工会话值。
+ *
+ * 旧网页登录态仍落在 Electron 远端 Cookie 里；新桌面渲染层以后直接拿 Bearer。
+ * 两种来源最终都变成同一个 `eab_session` 值，服务端按同一条 sessions 记录校验。
+ */
+async function desktopSessionToken() {
+  if (!chatUrl) return ''
+  try {
+    const origin = new URL(chatUrl).origin
+    const secure = new URL(chatUrl)
+    secure.protocol = 'https:'
+    const origins = origin.startsWith('https:') ? [origin] : [origin, secure.origin]
+    for (const url of origins) {
+      const cookies = await webSession().cookies.get({ url })
+      const session = cookies.find((cookie) => cookie.name === 'eab_session')
+      if (session?.value) return session.value
+    }
+    return ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 桌面端自己的员工会话凭据。
+ * 首选 safeStorage（Windows 就是 DPAPI，绑定当前用户）；不可用时退回文件明文并在日志里留痕，
+ * 不让整个登录流程因为系统加密服务异常而不可用。
+ */
+function readDesktopClientToken() {
+  try {
+    if (!existsSync(DESKTOP_CLIENT_TOKEN_FILE)) return ''
+    const raw = readFileSync(DESKTOP_CLIENT_TOKEN_FILE)
+    if (!raw.length) return ''
+    if (safeStorage.isEncryptionAvailable()) {
+      return safeStorage.decryptString(raw)
+    }
+    return raw.toString('utf8')
+  } catch (err) {
+    console.warn('[eab] 读取桌面会话凭据失败:', err?.message || err)
+    return ''
+  }
+}
+
+function writeDesktopClientToken(token) {
+  const value = String(token || '').trim()
+  if (!value) {
+    clearDesktopClientToken()
+    return
+  }
+  mkdirSync(path.dirname(DESKTOP_CLIENT_TOKEN_FILE), { recursive: true })
+  const payload = safeStorage.isEncryptionAvailable()
+    ? safeStorage.encryptString(value)
+    : Buffer.from(value, 'utf8')
+  writeFileSync(DESKTOP_CLIENT_TOKEN_FILE, payload, { mode: 0o600 })
+}
+
+function clearDesktopClientToken() {
+  try {
+    rmSync(DESKTOP_CLIENT_TOKEN_FILE, { force: true })
+  } catch {
+    // 文件不存在或已被占用都不影响退出登录。
+  }
+}
+
 async function bridgeRequest(pathname, options = {}) {
   const base = serverBaseUrl()
   if (!base) throw new Error('尚未配置 EAB 服务器')
   const cookie = await desktopCookieHeader()
-  if (!cookie) throw Object.assign(new Error('尚未登录'), { code: 'UNAUTHORIZED' })
+  const token = readDesktopClientToken() || await desktopSessionToken()
+  if (!cookie && !token) throw Object.assign(new Error('尚未登录'), { code: 'UNAUTHORIZED' })
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), Number(options.timeoutMs) || 35_000)
   try {
@@ -4264,7 +4388,10 @@ async function bridgeRequest(pathname, options = {}) {
       method: options.method || 'GET',
       headers: {
         accept: 'application/json',
-        cookie,
+        ...(cookie ? { cookie } : {}),
+        // 新服务端优先认 Bearer；旧服务端忽略它、继续用 Cookie，升级期两边都能跑。
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        'x-eab-client': 'desktop',
         'x-eab-desktop': '1',
         'x-eab-desktop-device': desktopInfo().deviceId,
         ...(options.body ? { 'content-type': 'application/json' } : {}),
@@ -5113,11 +5240,12 @@ function currentState(pageId, extra = {}) {
     sessionId: String(entry.sessionId || ''),
     fileProjectId: String(entry.fileProjectId || ''),
     url: wc.getURL(),
-    title: wc.getTitle(),
+    title: entry.pluginTitle || wc.getTitle(),
     favicon: entry.favicon || '',
     loading: wc.isLoading(),
     canGoBack: wc.navigationHistory.canGoBack(),
     canGoForward: wc.navigationHistory.canGoForward(),
+    pluginPage: Boolean(entry.pluginPage),
     ...extra,
   }
 }
@@ -5145,7 +5273,7 @@ function browserTabsPayload(sessionId = activeChatSessionId) {
   const target = String(sessionId || '')
   // 文件工作区也按对话归属：切到别的对话就看不到这条标签，切回来再出现。
   const entries = [...browserViews.values()].filter(
-    (entry) => String(entry.sessionId || '') === target,
+    (entry) => !entry.pluginPage && String(entry.sessionId || '') === target,
   )
   const tabs = entries.map((entry) => ({
     pageId: entry.pageId,
@@ -5157,6 +5285,9 @@ function browserTabsPayload(sessionId = activeChatSessionId) {
     favicon: entry.favicon || '',
     fileProjectId: String(entry.fileProjectId || ''),
     active: entry.pageId === activeBrowserPageId,
+    loading: entry.view.webContents.isLoading(),
+    canGoBack: entry.view.webContents.navigationHistory.canGoBack(),
+    canGoForward: entry.view.webContents.navigationHistory.canGoForward(),
   }))
   const activeEntry = browserViews.get(activeBrowserPageId)
   const activePageId = activeEntry && String(activeEntry.sessionId || '') === target
@@ -5209,6 +5340,8 @@ function browserTabsConfigPayload() {
     if (entry.kind === AGENT_BROWSER_KIND) continue
     // 文件工作区不落盘：内容就是项目目录，重启后按需重新打开即可。
     if (entry.fileProjectId) continue
+    // 插件页面是当前窗口里的临时视图，重新打开时再加载，不进标签恢复。
+    if (entry.pluginPage) continue
     const sessionId = String(entry.sessionId || '')
     if (!sessionId || !/^[A-Za-z0-9_-]{1,120}$/.test(sessionId)) continue
     const group = sessions[sessionId] || { activePageId: '', tabs: [] }
@@ -5760,6 +5893,9 @@ async function openNativePage(rawUrl, options = {}) {
     previewAbsPath: String(options.previewAbsPath || ''),
     // 文件工作区标签记住它属于哪个本机项目；关闭、鉴权都靠它区分普通网页标签。
     fileProjectId: String(options.fileProjectId || ''),
+    // 插件页面嵌在主窗口里显示（不是独立窗口，也不进右侧标签列表）。
+    pluginPage: options.pluginPage === true,
+    pluginTitle: String(options.pluginTitle || ''),
     // 驻留回收用它排先后：创建时间兜底，露出画面时刷新 lastShownAt。
     createdAt: Date.now(),
     lastShownAt: Date.now(),
@@ -6402,19 +6538,21 @@ async function executeCapabilityBridgeJob(job) {
 }
 
 async function applyDesktopSessionCookie() {
-  // 仅用于本机自动化验收：显式传 EAB_DESKTOP_COOKIE 时注入当前员工会话。
-  // 打包后的正式应用不走这个分支，正常由用户在窗口内登录。
-  if (app.isPackaged) return
-  const raw = String(process.env.EAB_DESKTOP_COOKIE || '').trim()
-  if (!raw) return
+  if (!chatUrl) return
+  // 桌面凭据与网页会话是同一份 eab_session：主进程接口用 Bearer，插件页面窗口用 Cookie。
+  // 这里把已加密保存的桌面凭据同步成远端 Cookie，插件页面才能在独立窗口里以当前员工身份打开。
+  const token = readDesktopClientToken() || String(process.env.EAB_DESKTOP_COOKIE || '').trim()
+  if (!token) return
   const origin = new URL(chatUrl).origin
   await webSession().cookies.set({
     url: origin,
     name: 'eab_session',
-    value: raw,
+    value: token,
     path: '/',
     httpOnly: true,
     sameSite: 'lax',
+    secure: origin.startsWith('https:'),
+    expirationDate: (Date.now() + 30 * 24 * 60 * 60 * 1000) / 1000,
   })
 }
 
@@ -7040,7 +7178,88 @@ function describeWorkspaceEntryFailure(status, body) {
   }
 }
 
-async function loadChatPage() {
+const DESKTOP_UI_CONTENT_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+}
+
+/**
+ * app://eab 只服务 desktop-ui 构建产物，且禁止 ../ 逃出根目录。
+ * 渲染层需要的服务端数据一律走 fetch + Bearer，不在这里代理 /api。
+ */
+async function handleDesktopUiRequest(request) {
+  const root = desktopUiRoot()
+  if (!root) return new Response('desktop ui not built', { status: 404 })
+  let pathname = '/'
+  try {
+    pathname = decodeURIComponent(new URL(request.url).pathname) || '/'
+  } catch {
+    return new Response('bad request', { status: 400 })
+  }
+  if (pathname === '/') pathname = '/index.html'
+  const target = path.resolve(root, `.${pathname}`)
+  const normalizedRoot = path.resolve(root) + path.sep
+  if (!target.startsWith(normalizedRoot)) {
+    return new Response('not found', { status: 404 })
+  }
+  try {
+    const body = await readFile(target)
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': DESKTOP_UI_CONTENT_TYPES[path.extname(target).toLowerCase()] || 'application/octet-stream',
+        'cache-control': 'no-store',
+      },
+    })
+  } catch (err) {
+    console.warn('[eab-desktop] desktop ui file failed', { target, err })
+    return new Response('not found', { status: 404 })
+  }
+}
+
+function installDesktopUiProtocol() {
+  if (!desktopUiRoot()) return
+  // 主窗口跑在 persist:eab-web-* 独立分区里，协议必须挂到同一个 session 上；
+  // 只挂全局 protocol 会让 app://eab 在主窗口里直接 ERR_FAILED。
+  const targetSession = webSession()
+  if (targetSession.protocol.isProtocolHandled?.('app')) return
+  targetSession.protocol.handle('app', handleDesktopUiRequest)
+}
+
+async function loadDesktopUiPage() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (!desktopUiRoot()) {
+    // 旧构建没有带 desktop-ui 时退回远端页面，避免直接白屏。
+    return loadChatPageLegacy()
+  }
+  destroyAllViews()
+  try {
+    await mainWindow.loadURL('app://eab/index.html')
+  } catch (err) {
+    console.warn('[eab-desktop] desktop ui load failed', err)
+    await loadSetupPage({
+      state: 'error',
+      target: 'app://eab/index.html',
+      reason: 'desktop-ui',
+      message: `桌面端本机界面加载失败：${err?.message || err}`,
+      returnable: false,
+    })
+  }
+}
+
+async function loadChatPageLegacy() {
   if (!mainWindow || mainWindow.isDestroyed()) return
   if (!chatUrl) {
     await loadSetupPage({ state: 'first-run', returnable: false })
@@ -7086,6 +7305,11 @@ async function loadChatPage() {
       returnable: false,
     })
   }
+}
+
+async function loadChatPage() {
+  if (DESKTOP_UI_ENABLED) return loadDesktopUiPage()
+  return loadChatPageLegacy()
 }
 
 /* ── D1：主窗口渲染进程自恢复 ──────────────────────────────────────────
@@ -7364,6 +7588,30 @@ ipcMain.handle('eab:server-info', () => ({
     return active ? { id: active.id, name: active.name } : null
   })(),
 }))
+
+/**
+ * 新桌面渲染层把员工会话交回主进程保管：
+ * - 页面只拿得到“有没有登录”，拿不到另一个窗口的凭据；
+ * - 主进程调 API 时用同一份 token，不再依赖远端 Cookie。
+ */
+ipcMain.handle('eab:client-session-get', (event) => (
+  mainWindowForEvent(event) ? { token: readDesktopClientToken() } : { token: '' }
+))
+ipcMain.handle('eab:client-session-set', async (event, token) => {
+  if (!mainWindowForEvent(event)) throw new Error('只有 EAB 工作台可以保存会话')
+  writeDesktopClientToken(token)
+  if (String(token || '').trim()) await applyDesktopSessionCookie().catch(() => {})
+  return { ok: true }
+})
+ipcMain.handle('eab:client-session-clear', async (event) => {
+  if (!mainWindowForEvent(event)) throw new Error('只有 EAB 工作台可以清除会话')
+  clearDesktopClientToken()
+  if (chatUrl) {
+    const origin = new URL(chatUrl).origin
+    await webSession().cookies.remove(origin, 'eab_session').catch(() => {})
+  }
+  return { ok: true }
+})
 
 ipcMain.handle('eab:desktop-preferences-get', () => desktopPreferences())
 ipcMain.handle('eab:desktop-preferences-set', (_event, patch) => setDesktopPreferences(patch))
@@ -8060,6 +8308,24 @@ ipcMain.handle('eab:open-path', async (_event, targetPath) => {
   return error ? { ok: false, error } : { ok: true }
 })
 
+/**
+ * 只查文件是否存在，不读内容、不跟随目录；用于任务产物/改动落盘状态校准。
+ * 主窗口是可信调用方，但仍只接受本机绝对路径，避免把网络路径当成文件。
+ */
+ipcMain.handle('eab:path-exists', async (event, payload = {}) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    return { exists: false, error: '只有 EAB 工作台可以检查文件状态' }
+  }
+  const target = String(payload?.absPath || '').trim()
+  if (!target) return { exists: false, error: '文件路径不能为空' }
+  if (!/^[a-zA-Z]:[\\/]/.test(target)) return { exists: false, error: '只支持本机绝对路径' }
+  try {
+    return { exists: statSync(target).isFile(), error: '' }
+  } catch {
+    return { exists: false, error: '文件不存在或无法访问' }
+  }
+})
+
 ipcMain.handle('eab:reveal-path', async (_event, targetPath) => {
   const target = String(targetPath || '').trim()
   if (!target) return { ok: false, error: '路径为空' }
@@ -8282,8 +8548,11 @@ function fileBrowserPageIdOf(projectId, sessionId = '') {
     : `${FILE_BROWSER_PAGE_PREFIX}${projectId}`
 }
 
-function fileBrowserTabUrl(projectId) {
-  return `${pathToFileURL(path.join(here, 'file-browser.html')).href}?project=${encodeURIComponent(projectId)}&embed=1`
+function fileBrowserTabUrl(projectId, options = {}) {
+  const query = new URLSearchParams({ project: String(projectId), embed: '1' })
+  // new=file：从新标签页的「新建文件」进来，网页加载完直接停在新建那一行。
+  if (options.newFile === true) query.set('new', 'file')
+  return `${pathToFileURL(path.join(here, 'file-browser.html')).href}?${query.toString()}`
 }
 
 /** 当前所有文件工作区标签的 webContents，用来给 IPC 判发送者。 */
@@ -8295,15 +8564,30 @@ async function openFileBrowserTab(rawProjectId, options = {}) {
   const projectId = String(rawProjectId || '').trim()
   if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) throw new Error('项目编号无效')
   const sessionId = String(options.sessionId || activeChatSessionId || '')
+  const relPath = String(options.relPath || '').trim()
+  const line = Math.max(0, Number(options.line) || 0)
+  const newFile = options.newFile === true
   const pageId = fileBrowserPageIdOf(projectId, sessionId)
   const existing = browserViews.get(pageId)
   if (existing) {
     activeBrowserPageId = pageId
     const state = currentState(pageId, { activate: true })
+    const view = existing.view.webContents
+    if (!view.isDestroyed() && (newFile || relPath)) {
+      const push = () => {
+        if (view.isDestroyed()) return
+        if (newFile) view.send('eab:file-browser-new-file', {})
+        else view.send('eab:file-browser-open-path', { relPath, line })
+      }
+      if (view.isLoading()) view.once('did-finish-load', push)
+      else push()
+    }
     sendBrowserEvent('eab:browser-tab-open', state)
     return { ...state, reused: true }
   }
-  return openNativePage(fileBrowserTabUrl(projectId), {
+  // 新标签的 bootstrap 在页面加载时取一次 pendingOpenPath；必须在 openNativePage 之前排队。
+  if (relPath) pendingOpenPath = { projectId, rel: relPath, line }
+  return openNativePage(fileBrowserTabUrl(projectId, { newFile }), {
     allowAppPage: true,
     pageId,
     preload: path.join(here, 'file-browser-preload.cjs'),
@@ -8376,6 +8660,72 @@ function createFileBrowserWindow(rawProjectId) {
   return { ok: true }
 }
 
+const PLUGIN_PAGE_PREFIX = 'dp_pp_'
+
+function pluginPageIdOf(href) {
+  return `${PLUGIN_PAGE_PREFIX}${crypto.createHash('sha256').update(String(href || '')).digest('hex').slice(0, 16)}`
+}
+
+/**
+ * 插件页面直接嵌在当前工作台窗口里：主进程建一个 WebContentsView，渲染层给出实际矩形。
+ * 不新开 BrowserWindow，也不广播成右侧标签；关闭时由渲染层调用 eab:close 销毁。
+ */
+async function openPluginPageInline(rawUrl, rawTitle) {
+  if (!chatUrl) throw new Error('还没有连接 EAB 服务器')
+  const url = new URL(String(rawUrl || ''))
+  const origin = new URL(chatUrl).origin
+  if (url.origin !== origin) throw new Error('插件页面不在当前服务器')
+  if (!/^\/(plugin-kernel\.html|plugins\/assets\/)/.test(url.pathname)) throw new Error('不是插件页面')
+  const title = String(rawTitle || '插件页面').trim().slice(0, 80) || '插件页面'
+  await applyDesktopSessionCookie()
+  const pageId = pluginPageIdOf(url.href)
+  const existing = browserViews.get(pageId)
+  if (existing && !existing.view.webContents.isDestroyed()) {
+    if (String(existing.view.webContents.getURL() || '') !== url.href) {
+      await existing.view.webContents.loadURL(url.href)
+    }
+    existing.pluginTitle = title
+    existing.sessionId = String(activeChatSessionId || '')
+    activeBrowserPageId = pageId
+    return { ok: true, reused: true, pageId, title, url: url.href }
+  }
+  if (existing) {
+    browserViews.delete(pageId)
+    try {
+      existing.view.webContents.close()
+    } catch {
+      // 已销毁时忽略
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.contentView.removeChildView(existing.view)
+      } catch {
+        // 视图已移除
+      }
+    }
+  }
+  await openNativePage(url.href, {
+    pageId,
+    broadcast: false,
+    activate: true,
+    pluginPage: true,
+    pluginTitle: title,
+  })
+  return { ok: true, pageId, title, url: url.href }
+}
+
+ipcMain.handle('eab:open-plugin-page', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    return { ok: false, error: '只有 EAB 工作台可以打开插件页面' }
+  }
+  try {
+    return await openPluginPageInline(payload?.url, payload?.title)
+  } catch (error) {
+    console.warn('[eab-desktop] open plugin page rejected', error)
+    return { ok: false, error: String(error?.message || '打不开插件页面') }
+  }
+})
+
 /** 文件浏览器的所有数据都来自服务端接口；失败把服务端那句中文原因和错误码一起带回去。 */
 async function fileBrowserApi(pathname, init) {
   const options = { ...(init || {}) }
@@ -8420,7 +8770,12 @@ ipcMain.handle('eab:file-browser-open-tab', async (event, payload) => {
     return { ok: false, error: '只有 EAB 工作台可以打开文件工作区' }
   }
   try {
-    const state = await openFileBrowserTab(payload?.projectId, { sessionId: payload?.sessionId })
+    const state = await openFileBrowserTab(payload?.projectId, {
+      sessionId: payload?.sessionId,
+      relPath: payload?.relPath,
+      line: payload?.line,
+      newFile: payload?.newFile === true,
+    })
     return { ok: true, state }
   } catch (error) {
     console.warn('[eab-desktop] open file workspace tab rejected', error)
@@ -8435,6 +8790,7 @@ ipcMain.handle('eab:file-browser-bootstrap', async (event, payload) => {
   try {
     const listing = await fileBrowserApi(`/api/local-projects/${projectId}/files?path=&depth=1&limit=400`)
     const queued = pendingOpenPath && pendingOpenPath.projectId === projectId ? pendingOpenPath.rel : ''
+    const queuedLine = queued ? Math.max(0, Number(pendingOpenPath.line) || 0) : 0
     if (queued) pendingOpenPath = null
     return {
       ok: true,
@@ -8443,6 +8799,7 @@ ipcMain.handle('eab:file-browser-bootstrap', async (event, payload) => {
       truncated: Boolean(listing.truncated),
       total: Number(listing.total) || 0,
       openPath: queued,
+      openLine: queuedLine,
     }
   } catch (error) {
     return { ok: false, error: String(error?.message || '读不到项目目录') }
@@ -8467,6 +8824,39 @@ ipcMain.handle('eab:file-browser-list', async (event, payload) => {
   } catch (error) {
     return { ok: false, error: String(error?.message || '读不到目录') }
   }
+})
+
+/** 文件工作区的「改动」视图：只读 git status / diff，项目根从本机绑定里取，不接受页面直接给路径。 */
+ipcMain.handle('eab:file-browser-git', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  const rootPath = ensureLocalProjectFs().bindings?.[projectId]
+  if (!rootPath) return { ok: false, error: '这个项目还没有绑定本机文件夹' }
+  const action = String(payload?.action || 'status')
+  if (action === 'status') return gitStatus(rootPath)
+  if (action === 'diff') return gitDiff(rootPath, String(payload?.path || ''), payload?.staged === true)
+  return { ok: false, error: '不支持的 git 操作' }
+})
+
+/** 改动视图的写动作：暂存 / 取消暂存 / 丢弃 / 提交。路径由页面给，但根目录只从本机绑定里取。 */
+ipcMain.handle('eab:file-browser-git-write', async (event, payload) => {
+  assertFileBrowserSender(event)
+  const projectId = String(payload?.projectId || '').trim()
+  if (!/^lp_[A-Za-z0-9]+$/.test(projectId)) return { ok: false, error: '项目编号无效' }
+  const rootPath = ensureLocalProjectFs().bindings?.[projectId]
+  if (!rootPath) return { ok: false, error: '这个项目还没有绑定本机文件夹' }
+  const action = String(payload?.action || '')
+  const paths = Array.isArray(payload?.paths) ? payload.paths : []
+  try {
+    if (action === 'stage') return gitStage(rootPath, paths, true)
+    if (action === 'unstage') return gitStage(rootPath, paths, false)
+    if (action === 'discard') return gitDiscard(rootPath, paths)
+    if (action === 'commit') return gitCommit(rootPath, payload?.message)
+  } catch (error) {
+    return { ok: false, error: String(error?.message || 'git 操作失败') }
+  }
+  return { ok: false, error: '不支持的 git 操作' }
 })
 
 /** 读一个文件给预览区：图片给 dataURL（限 8 MB），文本给源码，其余交给默认应用。 */
@@ -10857,8 +11247,9 @@ ipcMain.handle('eab:diagnostics', async () => {
   }
 })
 
-/* 仅开发自检：直接跑一条 Agent 浏览器任务，用来验证隔离行为；打包版不注册。 */
-if (!app.isPackaged) {
+/* 仅开发自检：直接跑一条 Agent 浏览器任务，用来验证隔离行为；打包版不注册。
+   打包版要在真机上验同一条链路时，用环境变量 EAB_DEV_IPC=1 显式打开（只调用已授权的生产路径，不额外提权）。 */
+if (!app.isPackaged || process.env.EAB_DEV_IPC === '1') {
   ipcMain.handle('eab:dev-agent-browser', (event, args) => {
     if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
       throw new Error('只有工作台页面可以执行 Agent 浏览器自检')
@@ -11120,6 +11511,149 @@ async function exportDesktopDiagnostics(options = {}) {
 }
 
 ipcMain.handle('eab:diagnostics-open-logs', () => openDesktopLogDirectory())
+// 正文图表导出：只接受 PNG/JPEG data URL，限 24MB，另存为路径由用户确认。
+ipcMain.handle('eab:file-save-data-url', async (_event, payload = {}) => {
+  try {
+    const dataUrl = String(payload?.dataUrl || '')
+    const match = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
+    if (!match) return { ok: false, error: '只支持 PNG/JPEG 图片数据' }
+    const buffer = Buffer.from(match[2], 'base64')
+    if (!buffer.length || buffer.length > 24 * 1024 * 1024) return { ok: false, error: '图片数据为空或超过 24MB' }
+    const rawName = String(payload?.defaultName || '').replace(/[\\/:*?"<>|]+/g, '-').trim().slice(0, 80)
+    const defaultName = rawName || `EAB-chart-${new Date().toISOString().slice(0, 10)}.png`
+    const defaultPath = path.join(app.getPath('downloads'), defaultName)
+    const dialogOptions = {
+      title: '导出图表',
+      defaultPath,
+      filters: [{ name: match[1] === 'jpeg' ? 'JPEG 图片' : 'PNG 图片', extensions: [match[1] === 'jpeg' ? 'jpg' : 'png'] }],
+    }
+    const result = mainWindow && !mainWindow.isDestroyed()
+      ? await dialog.showSaveDialog(mainWindow, dialogOptions)
+      : await dialog.showSaveDialog(dialogOptions)
+    if (result.canceled || !result.filePath) return { ok: false, canceled: true }
+    writeFileSync(result.filePath, buffer)
+    return { ok: true, path: result.filePath }
+  } catch (error) {
+    console.warn('[eab-desktop] save data url failed', error)
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+// 插件工具运行记录导出：文本走系统另存为，按 UTF-8 写入 JSON。
+ipcMain.handle('eab:file-save-text', async (event, payload = {}) => {
+  assertMainWindowSender(event)
+  try {
+    const text = String(payload?.text || '')
+    const size = Buffer.byteLength(text, 'utf8')
+    if (!text.trim()) return { ok: false, error: '导出内容为空' }
+    if (size > 8 * 1024 * 1024) return { ok: false, error: '导出内容超过 8MB' }
+    const rawName = String(payload?.defaultName || '').replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, ' ').trim().slice(0, 120)
+    const defaultName = rawName
+      ? (/\.json$/i.test(rawName) ? rawName : `${rawName}.json`)
+      : `EAB-plugin-tool-runs-${new Date().toISOString().slice(0, 10)}.json`
+    const defaultPath = path.join(app.getPath('downloads'), defaultName)
+    const dialogOptions = {
+      title: '导出运行记录',
+      defaultPath,
+      filters: [{ name: 'JSON 文件', extensions: ['json'] }, { name: '所有文件', extensions: ['*'] }],
+    }
+    const result = mainWindow && !mainWindow.isDestroyed()
+      ? await dialog.showSaveDialog(mainWindow, dialogOptions)
+      : await dialog.showSaveDialog(dialogOptions)
+    if (result.canceled || !result.filePath) return { ok: false, canceled: true }
+    writeFileSync(result.filePath, text, 'utf8')
+    return { ok: true, path: result.filePath, size }
+  } catch (error) {
+    console.warn('[eab-desktop] save text file failed', error)
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+// 运行记录导入：系统选择 JSON 文件，读取文本交回渲染层校验。
+ipcMain.handle('eab:file-open-text', async (event) => {
+  assertMainWindowSender(event)
+  try {
+    const dialogOptions = {
+      title: '导入运行记录',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON 文件', extensions: ['json'] }, { name: '所有文件', extensions: ['*'] }],
+    }
+    const result = mainWindow && !mainWindow.isDestroyed()
+      ? await dialog.showOpenDialog(mainWindow, dialogOptions)
+      : await dialog.showOpenDialog(dialogOptions)
+    if (result.canceled || !result.filePaths?.length) return { ok: false, canceled: true }
+    const filePath = result.filePaths[0]
+    const size = statSync(filePath).size
+    if (size > 8 * 1024 * 1024) return { ok: false, error: '运行记录文件超过 8MB' }
+    const text = readFileSync(filePath, 'utf8')
+    if (!text.trim()) return { ok: false, error: '运行记录文件为空' }
+    return { ok: true, path: filePath, name: path.basename(filePath), text, size }
+  } catch (error) {
+    console.warn('[eab-desktop] open text file failed', error)
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+// 运行记录本机留档：只服务桌面工作台，文件放在 userData 下，和配置、日志分开。
+const PLUGIN_RUN_HISTORY_LIMIT = 2 * 1024 * 1024
+const PLUGIN_RUN_HISTORY_TOOL_LIMIT = 200
+const PLUGIN_RUN_HISTORY_FILE = 'plugin-tool-run-history.json'
+
+function pluginRunHistoryPath() {
+  return path.join(app.getPath('userData'), PLUGIN_RUN_HISTORY_FILE)
+}
+
+ipcMain.handle('eab:plugin-run-history-load', (event) => {
+  assertMainWindowSender(event)
+  const file = pluginRunHistoryPath()
+  try {
+    if (!existsSync(file)) return { ok: true, entries: [], path: file }
+    const size = statSync(file).size
+    if (size > PLUGIN_RUN_HISTORY_LIMIT) return { ok: false, error: '运行记录文件超过 2MB' }
+    const text = readFileSync(file, 'utf8')
+    if (!text.trim()) return { ok: true, entries: [], path: file }
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.entries)) {
+      return { ok: false, error: '运行记录文件格式不正确' }
+    }
+    return { ok: true, entries: parsed.entries, path: file, size }
+  } catch (error) {
+    console.warn('[eab-desktop] load plugin run history failed', error)
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
+
+ipcMain.handle('eab:plugin-run-history-save', (event, payload = {}) => {
+  assertMainWindowSender(event)
+  try {
+    if (!Array.isArray(payload?.entries)) return { ok: false, error: '运行记录格式不正确' }
+    const entries = []
+    for (const entry of payload.entries) {
+      const toolId = String(entry?.toolId || '').trim()
+      if (!toolId || toolId.length > 300 || !Array.isArray(entry?.records)) continue
+      const records = entry.records.slice(0, 5)
+      if (!records.length) continue
+      const latestAt = records.reduce((latest, record) => {
+        const at = typeof record?.at === 'number' ? record.at : Date.parse(String(record?.at || ''))
+        return Number.isFinite(at) ? Math.max(latest, at) : latest
+      }, 0)
+      entries.push({ toolId, records, latestAt })
+    }
+    entries.sort((a, b) => b.latestAt - a.latestAt)
+    const kept = entries.slice(0, PLUGIN_RUN_HISTORY_TOOL_LIMIT).map(({ toolId, records }) => ({ toolId, records }))
+    const document = { version: 1, updatedAt: new Date().toISOString(), entries: kept }
+    const text = JSON.stringify(document)
+    if (Buffer.byteLength(text, 'utf8') > PLUGIN_RUN_HISTORY_LIMIT) {
+      return { ok: false, error: '运行记录超过 2MB' }
+    }
+    const file = pluginRunHistoryPath()
+    mkdirSync(path.dirname(file), { recursive: true })
+    const temp = `${file}.${process.pid}.tmp`
+    writeFileSync(temp, text, 'utf8')
+    renameSync(temp, file)
+    return { ok: true, path: file, size: Buffer.byteLength(text, 'utf8'), count: kept.length }
+  } catch (error) {
+    console.warn('[eab-desktop] save plugin run history failed', error)
+    return { ok: false, error: String(error?.message || error) }
+  }
+})
 ipcMain.handle('eab:diagnostics-export', () => exportDesktopDiagnostics())
 // D1：恢复页里的「重新加载工作台」；只重载页面，不动标签页和终端。
 ipcMain.handle('eab:renderer-recover', () => reloadWorkspaceFromRecovery())
@@ -11235,6 +11769,7 @@ app.whenReady().then(async () => {
     }
   }, VD_SWEEP_INTERVAL_MS)
   registerLocalPreviewProtocol()
+  installDesktopUiProtocol()
   // 挂「用 EAB 打开」右键项，注册项始终指向当前这份 exe。
   void registerOpenWith()
   // 冷启动带 --open-file：等桥和服务就绪再把文件窗口叫出来。

@@ -7,7 +7,7 @@ import { migrate, openDatabase } from '@eab/storage'
 import { SC } from '@eab/domain'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { readDocxComments } from '../src/office-content.js'
+import { readDocxComments } from '../src/office/office-content.js'
 import { executeTool } from '../src/routes/tools.js'
 
 function makeDocx(): Buffer {

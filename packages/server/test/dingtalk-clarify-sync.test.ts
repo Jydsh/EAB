@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   notifyDingTalkClarifyFromWeb,
   registerDingTalkClarifySync,
-} from '../src/dingtalk-clarify-sync.js'
+} from '../src/dingtalk/dingtalk-clarify-sync.js'
 
 describe('网页作答同步钉钉澄清卡片', () => {
   it('按会话调用最近登记的处理，并回传答案', async () => {

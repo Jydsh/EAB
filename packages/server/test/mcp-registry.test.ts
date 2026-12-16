@@ -16,7 +16,7 @@ import {
   syncMcpServer,
   executeMcpToolForActor,
   mcpToolFunctionName,
-} from '../src/mcp-registry.js'
+} from '../src/mcp/mcp-registry.js'
 import { resolveSecret } from '../src/secrets.js'
 
 interface Fixture {

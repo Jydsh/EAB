@@ -3,7 +3,7 @@ import {
   allowCredentialTransport,
   isLoopbackAddress,
   trustedCredentialProxyHosts,
-} from '../src/browser-credential-transport.js'
+} from '../src/browser/browser-credential-transport.js'
 
 const local = { peerAddress: '127.0.0.1', headers: {} }
 const remote = { peerAddress: '192.168.10.24', headers: {} }

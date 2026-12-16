@@ -36,7 +36,7 @@ import {
   resolveDocxComment,
   setDocxTrackChanges,
   splitDocxTableMergedCells,
-} from '../src/office-content.js'
+} from '../src/office/office-content.js'
 
 function makeDocx(documentXml: string): Buffer {
   return Buffer.from(

@@ -26,7 +26,7 @@ import {
   type ChatSessionPatch,
   type ChatSessionRecord,
   type ChatStore,
-} from '../chat-store.js'
+} from '../chat/chat-store.js'
 
 export const CHAT_PRIMARY_DDL = `
 CREATE TABLE IF NOT EXISTS eab_chat_sessions (
@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS eab_chat_sessions (
   terminal_approval_mode text NOT NULL DEFAULT 'smart',
   active_task_id text,
   pinned_at bigint,
+  archived_at bigint,
   environment text NOT NULL DEFAULT 'none',
   device_id text
 )
@@ -78,6 +79,7 @@ const SESSION_ALTER_SQL = [
   'ALTER TABLE eab_chat_sessions ADD COLUMN IF NOT EXISTS active_task_id text',
   'ALTER TABLE eab_chat_sessions ADD COLUMN IF NOT EXISTS environment text NOT NULL DEFAULT \'none\'',
   'ALTER TABLE eab_chat_sessions ADD COLUMN IF NOT EXISTS device_id text',
+  'ALTER TABLE eab_chat_sessions ADD COLUMN IF NOT EXISTS archived_at bigint',
 ]
 
 const SESSION_INDEX_SQL = [
@@ -143,6 +145,7 @@ const SESSION_COLUMNS = [
   'terminal_approval_mode',
   'active_task_id',
   'pinned_at',
+  'archived_at',
   'environment',
   'device_id',
 ] as const
@@ -234,6 +237,7 @@ interface SessionRow {
   readonly terminal_approval_mode: string | null
   readonly active_task_id: string | null
   readonly pinned_at: string | number | null
+  readonly archived_at: string | number | null
   readonly environment: string | null
   readonly device_id: string | null
 }
@@ -279,6 +283,7 @@ function sessionOf(row: SessionRow): ChatSessionRecord {
     terminalApprovalMode: row.terminal_approval_mode,
     activeTaskId: row.active_task_id,
     pinnedAt: numberOrNull(row.pinned_at),
+    archivedAt: numberOrNull(row.archived_at),
     environment: row.environment,
     deviceId: row.device_id,
   }
@@ -368,7 +373,7 @@ export class PostgresChatStore implements ChatStore {
     const result = await this.pg.query(
       `SELECT s.id, s.title, s.source, s.space_kind, s.space_id, s.project_mode,
               s.environment, s.device_id, s.desktop_mode, s.created_at, s.updated_at, s.last_message_at,
-              s.last_read_at, s.pinned_at,
+              s.last_read_at, s.pinned_at, s.archived_at,
               EXISTS(
                 SELECT 1 FROM eab_chat_messages m
                  WHERE m.session_id = s.id

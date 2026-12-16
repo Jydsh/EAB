@@ -7,7 +7,7 @@ import {
   searchChatMemoryForDeps,
   shouldAutoRecallChatMemory,
   shouldRecallPastConversations,
-} from '../src/chat-memory.js'
+} from '../src/chat/chat-memory.js'
 
 function db() {
   const database = openDatabase({ path: ':memory:' })

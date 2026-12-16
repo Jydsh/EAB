@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDatabase } from '@eab/storage'
-import { createPluginDevScaffold, installPluginDevBundle, pluginPreviewLink } from '../src/plugin-dev.js'
+import { createPluginDevScaffold, installPluginDevBundle, pluginPreviewLink } from '../src/plugin/plugin-dev.js'
 import { pluginRoot, setPluginRoot } from '../src/plugins.js'
 
 const originalRoot = pluginRoot()

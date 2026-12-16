@@ -5,29 +5,29 @@ import { loadKbCollectionAcls, sqliteBusyStats } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { coordinationBackendStatus } from '../backends/coordination.js'
 import { capabilitiesReady } from '../backends/capabilities.js'
-import { ensureDingTalkUserAvatar } from '../dingtalk-avatar.js'
+import { ensureDingTalkUserAvatar } from '../dingtalk/dingtalk-avatar.js'
 import {
   companyAssistantView,
   readCompanyAssistantAvatar,
   resolveAssistantDataDir,
 } from '../company-assistant.js'
-import { isConsoleRequest, hasConsoleSession } from '../console-auth.js'
-import { pluginToolSemaphore, sharedPluginCapacityStats } from '../plugin-tools.js'
-import { pluginSandboxPoolStats } from '../plugin-sandbox.js'
+import { isConsoleRequest, hasConsoleSession } from '../console/console-auth.js'
+import { pluginToolSemaphore, sharedPluginCapacityStats } from '../plugin/plugin-tools.js'
+import { pluginSandboxPoolStats } from '../plugin/plugin-sandbox.js'
 import { sharedToolCapacityStats, toolConcurrencyStats } from './tools.js'
-import { activeAgentRunCount, cancelAgentRunTree, getAgentRunDetail, listAgentRuns } from '../agent-runtime.js'
-import { toolDurationStats } from '../tool-metrics.js'
-import { getTrace, listTraces, traceMetrics } from '../runtime-trace.js'
+import { activeAgentRunCount, cancelAgentRunTree, getAgentRunDetail, listAgentRuns } from '../agent/agent-runtime.js'
+import { toolDurationStats } from '../tool/tool-metrics.js'
+import { getTrace, listTraces, traceMetrics } from '../runtime/runtime-trace.js'
 import { relationalStoreFor } from '../backends/relational-store.js'
 import { runtimeBreaker } from '../breaker-registry.js'
-import { toolInflightCount, toolInflightSnapshot } from '../tool-inflight.js'
+import { toolInflightCount, toolInflightSnapshot } from '../tool/tool-inflight.js'
 import { requestCancelAgentRun } from '../realtime-control.js'
-import { capabilityList, ok, readVersion } from '../http.js'
+import { API_CONTRACT_VERSION, capabilityList, ok, readVersion } from '../http.js'
 import { actorFor, listPersonas, resolveActor, roleCodesOf } from '../session.js'
 import { contactViewOf } from '../login-identities.js'
 import { callSpeech } from '../llm.js'
-import { ensureVoiceAnchor } from '../voice-anchor.js'
-import { resolveModelForPurpose } from '../model-registry.js'
+import { ensureVoiceAnchor } from '../voice/voice-anchor.js'
+import { resolveModelForPurpose } from '../model/model-registry.js'
 import {
   DEFAULT_VOICE,
   DEFAULT_VOICE_ID,
@@ -40,7 +40,7 @@ import {
   saveVoiceProfile,
   updateVoicePreset,
   voiceProfileView,
-} from '../voice-profile.js'
+} from '../voice/voice-profile.js'
 
 /** 只代理钉钉自己的头像域名，避免把 users.avatar 当作任意 URL 去抓。 */
 function isAllowedAvatarUrl(value: string): boolean {
@@ -146,6 +146,30 @@ export function registerSystemRoutes(app: FastifyInstance, deps: ServerDeps): vo
   })
 
   app.get('/healthz', async () => ok({ status: 'ok', version: readVersion() }))
+
+  /**
+   * 桌面 / 手机启动时先读这一份契约元数据。
+   * 页面不再由服务端提供，客户端只能靠它判断"这台服务当前支持什么、我这个包还能不能用"。
+   */
+  app.get('/api/meta', async (_req, reply) => {
+    reply.header('cache-control', 'no-store')
+    return ok({
+      serverVersion: readVersion(),
+      apiContract: API_CONTRACT_VERSION,
+      // 安装包版本落后于这个值时，客户端应提示升级而不是继续发请求。
+      minClients: { desktop: '2026.12.10', mobile: '2026.12.10' },
+      features: [
+        'auth.bearer',
+        'chat',
+        'chat.shared-sessions',
+        'chat.active-runs',
+        'chat.cross-device',
+        'workspace',
+        'desktop.bridge',
+        'sse',
+      ],
+    })
+  })
 
   app.get('/readyz', async (_req, reply) => {
     deps.db.prepare('SELECT 1 AS ok').get()

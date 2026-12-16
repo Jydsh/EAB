@@ -7,9 +7,9 @@ import {
   createSkillDevScaffold,
   installSkillDevBundle,
   skillPreviewLink,
-} from '../src/skill-dev.js'
+} from '../src/skill/skill-dev.js'
 import { setSkillRoot, skillRoot } from '../src/skills.js'
-import { buildWorkspaceToolView } from '../src/routes/chat.js'
+import { buildWorkspaceToolView } from '../src/chat/chat-tool-views.js'
 
 const originalRoot = skillRoot()
 const temps: string[] = []

@@ -11,7 +11,7 @@ import {
   testDatabaseConnection,
   testDatabaseDraft,
   updateDatabaseConnection,
-} from '../src/database-connections.js'
+} from '../src/database/database-connections.js'
 import { resolveSecret } from '../src/secrets.js'
 
 const tempDirs: string[] = []

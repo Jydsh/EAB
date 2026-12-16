@@ -9,7 +9,7 @@ import {
   pluginSandboxPolicyForRecord,
   pluginSandboxPolicyObservation,
   recordPluginSandboxPolicyObservation,
-} from '../src/plugin-sandbox-policy.js'
+} from '../src/plugin/plugin-sandbox-policy.js'
 
 const roots: string[] = []
 

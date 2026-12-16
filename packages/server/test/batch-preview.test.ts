@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { batchPreviewTable } from '../src/routes/chat.js'
+import { batchPreviewTable } from '../src/chat/chat-model-budget.js'
 
 /** DSH 加班明细行：字段多、值带中文、单行较长，是最容易把预算吃掉的形状。 */
 function dshRows(count: number): Array<Record<string, unknown>> {

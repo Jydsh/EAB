@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
-import type { DingTalkClarifyState } from '../src/dingtalk-card.js'
-import { createDingTalkClarifyCardStore } from '../src/dingtalk-clarify-store.js'
+import type { DingTalkClarifyState } from '../src/dingtalk/dingtalk-card.js'
+import { createDingTalkClarifyCardStore } from '../src/dingtalk/dingtalk-clarify-store.js'
 
 const tempDirs: string[] = []
 

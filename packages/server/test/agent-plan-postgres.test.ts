@@ -7,7 +7,7 @@ import {
   setAgentPlanStatus,
   updateAgentPlanStep,
   writeAgentPlan,
-} from '../src/agent-plan.js'
+} from '../src/agent/agent-plan.js'
 import {
   PostgresRelationalStore,
   toPgPlaceholders,

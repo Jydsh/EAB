@@ -17,7 +17,7 @@ import {
 } from 'node:crypto'
 import { EC, EabError } from '@eab/domain'
 import type { FastifyRequest } from 'fastify'
-import { isDirectLoopback } from './console-auth.js'
+import { isDirectLoopback } from './console/console-auth.js'
 import { claimOnce } from './backends/coordination.js'
 
 const KEY_TTL_MS = 10 * 60 * 1000

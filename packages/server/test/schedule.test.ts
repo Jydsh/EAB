@@ -6,7 +6,9 @@ import {
   bindScheduleSession,
   cancelSchedule,
   createSchedule,
+  executeDueSchedule,
   listScheduleEvents,
+  listSchedules,
   nextRunAt,
   normalizeRule,
   removeSchedule,
@@ -512,4 +514,48 @@ describe('定时任务编辑、重新启用与物理删除', () => {
     ).toThrow(/正在执行/)
     expect(() => removeSchedule(db, me as any, created.id)).toThrow(/正在执行/)
   })
+
+  it('规则 JSON 损坏时列表按 mode 兜底，不拖垮其它任务', () => {
+    const db = testDb()
+    const me = writableActor()
+    const good = create(db, me)
+    insertBrokenRow(db, 'sched_bad', '{"mode":"weekly","time":"08:3')
+
+    const views = listSchedules(db, me as any)
+    expect(views.map((view) => view.id).sort()).toEqual([good.id, 'sched_bad'].sort())
+    const broken = views.find((view) => view.id === 'sched_bad')
+    expect(broken?.mode).toBe('weekly')
+    expect(broken?.rule).toEqual({ mode: 'weekly' })
+  })
+
+  it('到期时规则已损坏的任务直接置错误态，不占执行记录也不派发模型', async () => {
+    const db = testDb()
+    const me = writableActor()
+    create(db, me)
+    insertBrokenRow(db, 'sched_bad', '{"mode":"daily"')
+
+    const row = db.prepare('SELECT * FROM user_schedules WHERE id = ?').get('sched_bad') as unknown as ScheduleRow
+    await executeDueSchedule({ db } as any, row)
+
+    expect(db.prepare('SELECT status, last_error FROM user_schedules WHERE id = ?').get('sched_bad')).toMatchObject({
+      status: 'error',
+      last_error: expect.stringContaining('规则无法解析'),
+    })
+    expect(db.prepare('SELECT COUNT(*) AS count FROM schedule_runs WHERE schedule_id = ?').get('sched_bad')).toEqual({ count: 0 })
+    const events = listScheduleEvents(db, 'sched_bad') as Array<{ type: string; payload_json: string }>
+    expect(events[0]?.type).toBe('error')
+    expect(JSON.parse(events[0]?.payload_json ?? '{}')).toMatchObject({
+      scheduleCode: 'invalid_rule',
+      stage: 'rule_parse',
+    })
+  })
+
+  function insertBrokenRow(db: ReturnType<typeof testDb>, id: string, payload: string) {
+    const now = Date.now()
+    db.prepare(
+      `INSERT INTO user_schedules
+        (id, company_id, user_id, session_id, title, prompt, mode, payload_json, timezone, channel, status, next_run_at, last_run_at, last_error, attempts, created_at, updated_at)
+       VALUES (?, 'c1', 'u1', NULL, '坏规则', '占位提示词', 'weekly', ?, ?, 'web', 'active', ?, NULL, NULL, 0, ?, ?)`,
+    ).run(id, payload, TZ, now - 60_000, now, now)
+  }
 })

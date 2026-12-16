@@ -15,6 +15,9 @@ contextBridge.exposeInMainWorld('eabDesktop', {
     return () => ipcRenderer.removeListener('eab:window-chrome-state', handler)
   },
   getServerInfo: () => ipcRenderer.invoke('eab:server-info'),
+  getClientSession: () => ipcRenderer.invoke('eab:client-session-get'),
+  setClientSession: (token) => ipcRenderer.invoke('eab:client-session-set', String(token || '')),
+  clearClientSession: () => ipcRenderer.invoke('eab:client-session-clear'),
   getDesktopPreferences: () => ipcRenderer.invoke('eab:desktop-preferences-get'),
   getComputerControl: (sessionId, approvalMode = '') =>
     ipcRenderer.invoke('eab:computer-control-get', {
@@ -25,6 +28,7 @@ contextBridge.exposeInMainWorld('eabDesktop', {
     ipcRenderer.invoke('eab:computer-control-approval', {
       sessionId: String(payload?.sessionId || ''),
       allow: payload?.allow === true,
+      mode: payload?.mode === 'smart' ? 'smart' : 'allow',
     }),
   setComputerOneShot: (payload) =>
     ipcRenderer.invoke('eab:computer-control-one-shot', {
@@ -115,6 +119,13 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   deleteProfile: (id) => ipcRenderer.invoke('eab:profile-delete', { id: String(id || '') }),
   returnToChat: () => ipcRenderer.invoke('eab:return-to-chat'),
   getDesktopInfo: () => ipcRenderer.invoke('eab:desktop-info'),
+  /** 操作授权「按需确认 / 完全访问」只放行当前会话；登记和撤销都在本机主进程完成，档位一起记下。 */
+  setComputerApproval: (payload) =>
+    ipcRenderer.invoke('eab:computer-control-approval', {
+      sessionId: String(payload?.sessionId || ''),
+      allow: payload?.allow === true,
+      mode: payload?.mode === 'smart' ? 'smart' : 'allow',
+    }),
   bindProject: (projectId, rootPath) =>
     ipcRenderer.invoke('eab:bind-project', {
       projectId: String(projectId || ''),
@@ -187,6 +198,23 @@ contextBridge.exposeInMainWorld('eabDesktop', {
     }),
   // 文件卡上的内容摘要：只读前面一小段，用来在卡片里显示预览片段/缩略图。
   filePeek: (absPath) => ipcRenderer.invoke('eab:file-peek', { absPath: String(absPath || '') }),
+  // 产物/改动状态校准：只问文件在不在，不读内容。
+  pathExists: (absPath) => ipcRenderer.invoke('eab:path-exists', { absPath: String(absPath || '') }),
+  // 正文图表导出：渲染层生成 PNG data URL，主进程负责另存为，不把 blob: 交给 app:// 解码。
+  saveDataUrl: (options) => ipcRenderer.invoke('eab:file-save-data-url', {
+    dataUrl: String(options?.dataUrl || ''),
+    defaultName: String(options?.defaultName || ''),
+  }),
+  // 运行记录导出：文本直接交给主进程弹系统另存为，写入 UTF-8 JSON。
+  saveTextFile: (options) => ipcRenderer.invoke('eab:file-save-text', {
+    text: String(options?.text || ''),
+    defaultName: String(options?.defaultName || ''),
+  }),
+  // 运行记录导入：系统选择 JSON 文件，文本由主进程按 UTF-8 读回。
+  openTextFile: () => ipcRenderer.invoke('eab:file-open-text'),
+  // 运行记录本机留档：每个工具最近 5 条，按用户数据目录下的单独 JSON 保存。
+  loadRunHistory: () => ipcRenderer.invoke('eab:plugin-run-history-load'),
+  saveRunHistory: (payload) => ipcRenderer.invoke('eab:plugin-run-history-save', payload || {}),
   // 模式 B：拖入文件取原生绝对路径（File.path 已被移除，只能经 webUtils）。
   pathForDroppedFile: (file) => {
     try {
@@ -214,12 +242,20 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       newConversationId: String(payload?.newConversationId || ''),
     }),
   // M5 文件浏览器：主窗口里开一条项目文件工作区标签（不再单开窗口）。
-  openFileWorkspace: (projectId, sessionId) => ipcRenderer.invoke('eab:file-browser-open-tab', {
+  openFileWorkspace: (projectId, sessionId, relPath, line, newFile) => ipcRenderer.invoke('eab:file-browser-open-tab', {
     projectId: String(projectId || ''),
     sessionId: String(sessionId || ''),
+    relPath: String(relPath || ''),
+    line: Math.max(0, Number(line) || 0),
+    newFile: newFile === true,
   }),
   // 老接口保留：真正要「在新窗口打开」时才走它。
   openFileBrowser: (projectId) => ipcRenderer.invoke('eab:file-browser-open-window', { projectId: String(projectId || '') }),
+  // 个人插件页面：服务端页面禁止被 app:// 主界面 iframe，独立窗口按网页版原样打开。
+  openPluginPage: (url, title) => ipcRenderer.invoke('eab:open-plugin-page', {
+    url: String(url || ''),
+    title: String(title || ''),
+  }),
   // 聊天页内联播放本机视频/音频：主进程换成带 token 的 127.0.0.1 地址，支持 Range。
   localMediaUrl: (absPath) => ipcRenderer.invoke('eab:local-media-url', { absPath: String(absPath || '') }),
   // 产物按钮：系统默认应用打开、在资源管理器里选中。

@@ -21,7 +21,7 @@ import {
   startA2AInboundTask,
   waitForInboundTask,
   type A2AInboundTask,
-} from '../a2a-inbound.js'
+} from '../a2a/a2a-inbound.js'
 
 type RpcId = string | number | null
 

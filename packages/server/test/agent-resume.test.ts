@@ -58,7 +58,7 @@ vi.mock('../src/llm.js', async (importOriginal) => {
   }
 })
 
-import { AgentTeamStore } from '../src/agent-team.js'
+import { AgentTeamStore } from '../src/agent/agent-team.js'
 import { runAgentTurn } from '../src/routes/chat.js'
 
 function testEnv() {

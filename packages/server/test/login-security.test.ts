@@ -217,6 +217,31 @@ describe('账号密码派生材料登录', () => {
     expect(next.statusCode).toBe(200)
   })
 
+  it('桌面客户端登录返回 Bearer token，网页登录仍只给 Cookie', async () => {
+    const { app } = makeApp()
+    const desktop = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: { 'x-eab-client': 'desktop' },
+      payload: { account: 'M001', verifier: derive(PASSWORD) },
+    })
+    expect(desktop.statusCode).toBe(200)
+    const token = (desktop.json() as { data: { token?: string; expiresAt?: number } }).data.token
+    expect(token).toBeTruthy()
+    expect((desktop.json() as { data: { expiresAt?: number } }).data.expiresAt).toBeTypeOf('number')
+
+    const bearer = await app.inject({
+      method: 'GET',
+      url: '/api/chat/sessions',
+      headers: { authorization: `Bearer ${token}` },
+    })
+    expect(bearer.statusCode).toBe(200)
+
+    const web = await login(app, 'M001')
+    expect(web.statusCode).toBe(200)
+    expect((web.json() as { data: { token?: string } }).data.token).toBeUndefined()
+  })
+
   it('掩码工具输出稳定，审计不会出现完整账号', () => {
     expect(maskPhone('13800138000')).toBe('138****8000')
     expect(maskEmail('lipeng@example.com')).toBe('li***@example.com')

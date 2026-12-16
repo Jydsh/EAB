@@ -11,23 +11,23 @@ import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor } from '../session.js'
-import { browserNetworkSettingsView } from '../browser-network-config.js'
+import { browserNetworkSettingsView } from '../browser/browser-network-config.js'
 import {
   allowCredentialTransport,
   trustedCredentialProxyHosts,
-} from '../browser-credential-transport.js'
+} from '../browser/browser-credential-transport.js'
 import {
   deleteBrowserCredential,
   getBrowserCredentialStatus,
   readBrowserCredential,
   saveBrowserCredential,
-} from '../browser-credentials.js'
+} from '../browser/browser-credentials.js'
 import {
   deleteBrowserSession,
   getBrowserSessionStatus,
   readBrowserSessionState,
   saveBrowserSession,
-} from '../browser-session-store.js'
+} from '../browser/browser-session-store.js'
 import {
   browserPageState,
   captureBrowserPageFrame,
@@ -44,7 +44,7 @@ import {
   warmBrowserSession,
   type BrowserResult,
   type BrowserScreenshot,
-} from '../browser-session.js'
+} from '../browser/browser-session.js'
 
 /** 工作台的 open/close 不产生截图文件；占位对象只在误触 screenshot 时才可能用到。 */
 function noScreenshot(): BrowserScreenshot {

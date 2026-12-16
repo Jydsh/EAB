@@ -6,8 +6,8 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { Scope } from '@eab/domain'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { notifyToolApprovalPending, syncToolApprovalToDingTalk } from '../src/tool-approval-dingtalk.js'
-import type { ToolApprovalRequest } from '../src/tool-approval.js'
+import { notifyToolApprovalPending, syncToolApprovalToDingTalk } from '../src/tool/tool-approval-dingtalk.js'
+import type { ToolApprovalRequest } from '../src/tool/tool-approval.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

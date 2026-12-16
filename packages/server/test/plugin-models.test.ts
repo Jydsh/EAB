@@ -11,7 +11,7 @@ import {
   setPluginModelActiveResolver,
   setPluginModelsChangedListener,
   syncPluginModels,
-} from '../src/plugin-models.js'
+} from '../src/plugin/plugin-models.js'
 
 const COMPANY = 'c_plugin_models_test'
 

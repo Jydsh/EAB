@@ -90,7 +90,7 @@ vi.mock('../src/llm.js', async (importOriginal) => {
 })
 
 const { runAgentTurn } = await import('../src/routes/chat.js')
-const { ensureWorkTask } = await import('../src/work-tasks.js')
+const { ensureWorkTask } = await import('../src/work/work-tasks.js')
 const { relationalStoreFor } = await import('../src/backends/relational-store.js')
 
 function testEnv() {

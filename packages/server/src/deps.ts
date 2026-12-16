@@ -1,11 +1,11 @@
 import type { Db } from '@eab/storage'
 import type { ServerConfig } from './config.js'
-import type { ChatCapacity } from './chat-capacity.js'
+import type { ChatCapacity } from './chat/chat-capacity.js'
 import type { NetworkApplyResult, NetworkTarget } from './network-settings.js'
 import type { StorageApplyPlan, StorageApplyResult } from './settings.js'
 import type { BackendRuntime } from './backends/runtime.js'
 import type { AttachmentObjectStore } from './object-storage.js'
-import type { DesktopBridgeHub } from './desktop-bridge.js'
+import type { DesktopBridgeHub } from './desktop/desktop-bridge.js'
 
 export interface ServerDeps {
   readonly db: Db

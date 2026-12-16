@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { loadMemoryProfile } from '../src/memory-profile.js'
+import { loadMemoryProfile } from '../src/memory/memory-profile.js'
 import {
   extractMemoryCandidatesByRules,
   extractMemoryShadow,
   insertAutoMemoryCandidate,
-} from '../src/memory-extractor.js'
-import { findStructuredFactConflict, memoryStatus } from '../src/memory-os.js'
-import { selectRelevantLongTermMemories } from '../src/context-policy.js'
+} from '../src/memory/memory-extractor.js'
+import { findStructuredFactConflict, memoryStatus } from '../src/memory/memory-os.js'
+import { selectRelevantLongTermMemories } from '../src/context/context-policy.js'
 
 interface MemoryInput {
   id: string

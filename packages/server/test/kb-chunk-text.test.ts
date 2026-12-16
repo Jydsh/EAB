@@ -4,7 +4,7 @@ import {
   chunkRetrievalText,
   headingPathFromMeta,
   headingLineFromMeta,
-} from '../src/kb-chunk-text.js'
+} from '../src/kb/kb-chunk-text.js'
 
 describe('kb chunk retrieval text', () => {
   it('把标题路径拼到正文前，让制度条框参与关键词和向量召回', () => {

@@ -1043,6 +1043,8 @@ export interface SkillInstallPreview {
   readonly sourcePath: string
   /** 磁盘上是否已有同 id 技能目录；未选择覆盖时应在审批前直接拒绝。 */
   readonly alreadyInstalled: boolean
+  /** 静态扫描命中的条目：移动端在确认安装前把风险摆出来，一条都不藏。 */
+  readonly findings: readonly SkillFinding[]
 }
 
 /**
@@ -1084,6 +1086,7 @@ export function previewSkillInstall(db: Db, sourceDir: string, options: SkillIns
     level: scan.manifest!.level,
     sourcePath: source,
     alreadyInstalled: existsSync(skillDir(scan.manifest!.id)),
+    findings: scan.findings,
   }
 }
 

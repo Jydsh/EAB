@@ -11,7 +11,19 @@ import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import QRCode from 'qrcode'
 import { EC, EabError, isKnownScope, normalizeMobile, ulid } from '@eab/domain'
 import { BUILTIN_ROLES } from '@eab/authz'
-import { appendAudit, flushAuditWrites, verifyAuditChain } from '@eab/storage'
+import { appendAudit, flushAuditWrites, verifyAuditChain, withTransaction } from '@eab/storage'
+import {
+  countDeptBlockers,
+  grantRoles,
+  insertDepartment,
+  insertMember,
+  rebaseDepartmentTree,
+  softDeleteDepartment,
+  softDeleteMember,
+  updateDepartment,
+  updateMemberDirectory,
+} from '../org/org-repo.js'
+import { orgCatalogChanged } from '../org/org-catalog.js'
 import { SqliteAuditReadSource } from '../backends/audit-read.js'
 import {
   applyOrgSync,
@@ -24,16 +36,16 @@ import {
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { resolveActor } from '../session.js'
-import { isConsoleRequest } from '../console-auth.js'
+import { isConsoleRequest } from '../console/console-auth.js'
 import { deriveClientVerifier, hashClientVerifier } from '../password.js'
 import { revokeAllSessions } from '../employee-session.js'
 import { resolveSecret, storeSecret } from '../secrets.js'
 import { companyAssistantView, resolveAssistantDataDir, saveCompanyAssistant } from '../company-assistant.js'
-import { refreshDingTalkStream } from '../dingtalk-bot.js'
-import { createRuntimeBackup } from '../runtime-backup.js'
+import { refreshDingTalkStream } from '../dingtalk/dingtalk-bot.js'
+import { createRuntimeBackup } from '../runtime/runtime-backup.js'
 import { recordSkillApprovalDecision } from '../skills.js'
-import { publishChatEvent } from '../chat-events.js'
-import { syncToolApprovalToDingTalk } from '../tool-approval-dingtalk.js'
+import { publishChatEvent } from '../chat/chat-events.js'
+import { syncToolApprovalToDingTalk } from '../tool/tool-approval-dingtalk.js'
 
 function requireConsole(req: FastifyRequest, deps: ServerDeps): void {
   if (!isConsoleRequest(req, deps.config)) {
@@ -386,6 +398,7 @@ export async function createDingTalkCompany(
       reboundExistingCompany: true,
       ...(input.extra ?? {}),
     })
+    await orgCatalogChanged()
     return {
       company: {
         id: existingCompany.id,
@@ -507,6 +520,8 @@ export async function createDingTalkCompany(
     ...(input.extra ?? {}),
   })
 
+  await orgCatalogChanged()
+
   return {
     company: {
       id: companyId,
@@ -555,33 +570,20 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
       if (!root) throw new EabError(EC.NOT_FOUND, '当前公司没有根部门')
       const parent = req.body?.parentId ? deptOf(deps, companyId, req.body.parentId) : root
       const id = `d_${ulid()}`
-      const path = `${parent.path}${id}/`
       const now = Date.now()
-      const orderNo = Number(
-        (
-          deps.db
-            .prepare('SELECT COALESCE(MAX(order_no), 0) AS n FROM departments WHERE company_id = ? AND parent_id = ?')
-            .get(companyId, parent.id) as { n: number }
-        ).n,
-      )
-      deps.db
-        .prepare(
-          `INSERT INTO departments (id, company_id, parent_id, name, path, depth, order_no, manager_user_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          id,
-          companyId,
-          parent.id,
-          name,
-          path,
-          Number(parent.depth) + 1,
-          orderNo + 1,
-          req.body?.managerUserId ?? null,
-          now,
-        )
+      const created = insertDepartment(deps.db, {
+        id,
+        companyId,
+        parentId: parent.id,
+        parentPath: parent.path,
+        parentDepth: Number(parent.depth),
+        name,
+        managerUserId: req.body?.managerUserId ?? null,
+        now,
+      })
       audit(deps, req, companyId, 'org.dept.create', 'department', id, { name, parentId: parent.id })
-      return ok({ id, name, parentId: parent.id, path })
+      await orgCatalogChanged()
+      return ok({ id, name, parentId: parent.id, path: created.path })
     },
   )
 
@@ -610,40 +612,28 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
       newDepth = Number(parent.depth) + 1
     }
 
-    deps.db.exec('BEGIN')
-    try {
-      deps.db
-        .prepare(
-          'UPDATE departments SET name = ?, parent_id = ?, path = ?, depth = ?, order_no = COALESCE(?, order_no), manager_user_id = ? WHERE id = ?',
-        )
-        .run(
-          name,
-          parentId,
-          newPath,
-          newDepth,
-          req.body?.orderNo ?? null,
-          req.body?.managerUserId === undefined ? null : req.body.managerUserId,
-          dept.id,
-        )
+    withTransaction(deps.db, () => {
+      updateDepartment(deps.db, {
+        id: dept.id,
+        name,
+        parentId,
+        path: newPath,
+        depth: newDepth,
+        orderNo: req.body?.orderNo ?? null,
+        managerUserId: req.body?.managerUserId === undefined ? null : req.body.managerUserId,
+      })
       if (newPath !== dept.path) {
-        const descendants = deps.db
-          .prepare('SELECT id, path FROM departments WHERE company_id = ? AND path LIKE ? AND id <> ?')
-          .all(companyId, `${dept.path}%`, dept.id) as unknown as Array<{ id: string; path: string }>
-        const updateDept = deps.db.prepare('UPDATE departments SET path = ? WHERE id = ?')
-        for (const child of descendants) {
-          updateDept.run(`${newPath}${child.path.slice(dept.path.length)}`, child.id)
-        }
-        deps.db
-          .prepare('UPDATE users SET dept_path = ? || substr(dept_path, ?) WHERE company_id = ? AND dept_path LIKE ?')
-          .run(newPath, dept.path.length + 1, companyId, `${dept.path}%`)
+        rebaseDepartmentTree(deps.db, {
+          companyId,
+          deptId: dept.id,
+          oldPath: dept.path,
+          newPath,
+        })
       }
-      deps.db.exec('COMMIT')
-    } catch (error) {
-      deps.db.exec('ROLLBACK')
-      throw error
-    }
+    })
 
     audit(deps, req, companyId, 'org.dept.update', 'department', dept.id, { name, parentId, newPath, at: now })
+    await orgCatalogChanged()
     return ok({ id: dept.id, name, parentId, path: newPath })
   })
 
@@ -652,21 +642,13 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
     const companyId = companyOf(req, deps)
     const dept = deptOf(deps, companyId, req.params.id)
     if (dept.parent_id === null) throw new EabError(EC.VALIDATION, '根部门不能删除')
-    const children = Number(
-      (deps.db
-        .prepare('SELECT COUNT(*) AS n FROM departments WHERE parent_id = ? AND deleted_at IS NULL')
-        .get(dept.id) as { n: number }).n,
-    )
-    const users = Number(
-      (deps.db
-        .prepare('SELECT COUNT(*) AS n FROM users WHERE dept_id = ? AND deleted_at IS NULL')
-        .get(dept.id) as { n: number }).n,
-    )
-    if (children > 0 || users > 0) {
-      throw new EabError(EC.VALIDATION, `这个部门下还有 ${children} 个子部门、${users} 名成员，先把人和子部门移走`)
+    const blockers = countDeptBlockers(deps.db, dept.id)
+    if (blockers.children > 0 || blockers.users > 0) {
+      throw new EabError(EC.VALIDATION, `这个部门下还有 ${blockers.children} 个子部门、${blockers.users} 名成员，先把人和子部门移走`)
     }
-    deps.db.prepare('UPDATE departments SET deleted_at = ? WHERE id = ?').run(Date.now(), dept.id)
+    softDeleteDepartment(deps.db, dept.id, Date.now())
     audit(deps, req, companyId, 'org.dept.delete', 'department', dept.id, { name: dept.name })
+    await orgCatalogChanged()
     return ok({ deleted: true })
   })
 
@@ -700,27 +682,21 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
     const passwordSetAt = password ? Date.now() : null
     const now = Date.now()
     const id = `u_${ulid()}`
-    deps.db
-      .prepare(
-        `INSERT INTO users (id, company_id, dept_id, dept_path, name, employee_no, title, email, mobile, status, password_hash, password_set_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        companyId,
-        dept.id,
-        dept.path,
-        name,
-        employeeNo,
-        optionalText(req.body?.title, 60),
-        optionalText(req.body?.email, 120),
-        normalizeMobile(optionalText(req.body?.mobile, 30)) || null,
-        'active',
-        passwordHash,
-        passwordSetAt,
-        now,
-        now,
-      )
+    insertMember(deps.db, {
+      id,
+      companyId,
+      deptId: dept.id,
+      deptPath: dept.path,
+      name,
+      employeeNo,
+      title: optionalText(req.body?.title, 60),
+      email: optionalText(req.body?.email, 120),
+      mobile: normalizeMobile(optionalText(req.body?.mobile, 30)) || null,
+      status: 'active',
+      passwordHash,
+      passwordSetAt,
+      now,
+    })
 
     const codes = Array.isArray(req.body?.roles) && req.body.roles.length > 0 ? req.body.roles : ['member']
     const roles = deps.db
@@ -729,12 +705,13 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
     const byCode = new Map(roles.map((role) => [role.code, role.id]))
     const unknown = codes.filter((code) => !byCode.has(code))
     if (unknown.length > 0) throw new EabError(EC.VALIDATION, `未知角色：${unknown.join('、')}`)
-    const insert = deps.db.prepare(
-      'INSERT INTO user_roles (user_id, role_id, granted_by, granted_at) VALUES (?, ?, ?, ?)',
+    grantRoles(
+      deps.db,
+      codes.map((code) => ({ userId: id, roleId: byCode.get(code) as string, grantedBy: 'console-operator', now })),
     )
-    for (const code of codes) insert.run(id, byCode.get(code) as string, 'console-operator', now)
 
     audit(deps, req, companyId, 'org.member.create', 'user', id, { name, employeeNo, deptId: dept.id })
+    await orgCatalogChanged()
     return ok({ id, name, employeeNo, deptId: dept.id, roles: codes, passwordSet: Boolean(passwordHash) })
   })
 
@@ -803,27 +780,17 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
       deptPath = dept.path
     }
     const now = Date.now()
-    deps.db
-      .prepare(
-        `UPDATE users SET name = COALESCE(?, name), title = COALESCE(?, title), email = COALESCE(?, email),
-                mobile = COALESCE(?, mobile), dept_id = ?, dept_path = ?, status = ?,
-                disabled_at = CASE WHEN ? = 'disabled' THEN COALESCE(disabled_at, ?) ELSE NULL END,
-                updated_at = ?
-          WHERE id = ?`,
-      )
-      .run(
-        optionalText(req.body?.name, 40),
-        optionalText(req.body?.title, 60),
-        optionalText(req.body?.email, 120),
-        normalizeMobile(optionalText(req.body?.mobile, 30)) || null,
-        deptId,
-        deptPath,
-        status,
-        status,
-        now,
-        now,
-        user.id,
-      )
+    updateMemberDirectory(deps.db, {
+      id: user.id,
+      name: optionalText(req.body?.name, 40),
+      title: optionalText(req.body?.title, 60),
+      email: optionalText(req.body?.email, 120),
+      mobile: normalizeMobile(optionalText(req.body?.mobile, 30)) || null,
+      deptId,
+      deptPath,
+      status,
+      now,
+    })
     if (status === 'disabled') {
       revokeAllSessions(deps.db, user.id)
       // WS-06：离职/停用后工作区转只读（归档标记），文件不删
@@ -836,6 +803,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
         .run(user.id)
     }
     audit(deps, req, companyId, 'org.member.update', 'user', user.id, { status, deptId })
+    await orgCatalogChanged()
     return ok({ id: user.id, status, deptId })
   })
 
@@ -846,12 +814,14 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
       .prepare('SELECT id, name FROM users WHERE id = ? AND company_id = ? AND deleted_at IS NULL')
       .get(req.params.id, companyId) as { id: string; name: string } | undefined
     if (!user) throw new EabError(EC.NOT_FOUND, '成员不存在或不属于当前公司')
-    deps.db.prepare('UPDATE users SET deleted_at = ?, status = ? WHERE id = ?').run(Date.now(), 'disabled', user.id)
+    const now = Date.now()
+    softDeleteMember(deps.db, user.id, now)
     deps.db
       .prepare('UPDATE workspace_files SET archived_at = ? WHERE owner_user_id = ? AND deleted_at IS NULL')
-      .run(Date.now(), user.id)
+      .run(now, user.id)
     const revoked = revokeAllSessions(deps.db, user.id)
     audit(deps, req, companyId, 'org.member.delete', 'user', user.id, { name: user.name, revoked })
+    await orgCatalogChanged()
     return ok({ deleted: true, revoked })
   })
 
@@ -891,21 +861,19 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
     const unknown = codes.filter((code) => !byCode.has(code))
     if (unknown.length > 0) throw new EabError(EC.VALIDATION, `未知角色：${unknown.join('、')}`)
     const now = Date.now()
-    const insert = deps.db.prepare(
-      'INSERT OR IGNORE INTO user_roles (user_id, role_id, granted_by, granted_at) VALUES (?, ?, ?, ?)',
-    )
-    let changed = 0
+    const grants: Array<{ userId: string; roleId: string; grantedBy: string; now: number }> = []
     for (const userId of userIds) {
       const exists = deps.db
         .prepare('SELECT id FROM users WHERE id = ? AND company_id = ? AND deleted_at IS NULL')
         .get(userId, companyId)
       if (!exists) continue
       for (const code of codes) {
-        insert.run(userId, byCode.get(code) as string, 'console-operator', now)
-        changed += 1
+        grants.push({ userId, roleId: byCode.get(code) as string, grantedBy: 'console-operator', now })
       }
     }
+    const changed = grantRoles(deps.db, grants)
     audit(deps, req, companyId, 'perm.bulk.grant', 'user', null, { userIds, roles: codes })
+    await orgCatalogChanged()
     return ok({ users: userIds.length, grants: changed })
   })
 
@@ -1518,6 +1486,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
           reused: true,
           runId: outcome.runId,
         })
+        await orgCatalogChanged()
         void refreshDingTalkStream(deps).catch((error) =>
           console.warn('[eab] 换机器人后重建钉钉 Stream 失败：', (error as Error).message),
         )
@@ -1737,6 +1706,8 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
         throw error
       }
       audit(deps, req, company.id, 'platform.company.update', 'company', company.id, { name, status })
+      // 根部门名已随公司名同步，组织树/成员目录缓存需失效重取。
+      await orgCatalogChanged()
       return ok({ id: company.id, name, status })
     },
   )

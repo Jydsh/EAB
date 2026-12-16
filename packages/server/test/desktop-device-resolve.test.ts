@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ServerDeps } from '../src/deps.js'
-import { resolveDesktopDeviceForContext } from '../src/desktop-device-resolve.js'
-import { channelDesktopTurn } from '../src/channel-desktop-turn.js'
+import { resolveDesktopDeviceForContext } from '../src/desktop/desktop-device-resolve.js'
+import { channelDesktopTurn } from '../src/channel/channel-desktop-turn.js'
 
 /**
  * 挑机收口：渠道回合（desktopAutoPick=false）不允许自动挑在线设备；

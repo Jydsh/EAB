@@ -5,7 +5,7 @@ import {
   loginGuardKey,
   recordLoginFailure,
   resetLoginGuard,
-} from '../src/console-login-guard.js'
+} from '../src/console/console-login-guard.js'
 
 const options = { maxFailures: 5, lockMs: 10 * 60_000, globalMaxFailures: 30, globalWindowMs: 10 * 60_000 }
 

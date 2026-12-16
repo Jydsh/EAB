@@ -12,9 +12,9 @@ import { dirname, join } from 'node:path'
 import { ALL_SCOPES, EC, EabError, SCOPE_REGISTRY, isKnownScope } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
-import { ok } from '../http.js'
+import { ok, parseList, parseObject } from '../http.js'
 import { resolveActor, CONSOLE_OPERATOR_ID, consoleActor, findActivePerson, actorFor, type RequestActor } from '../session.js'
-import { getDocAsset, listDocAssetSummaries } from '../kb-assets.js'
+import { getDocAsset, listDocAssetSummaries } from '../kb/kb-assets.js'
 import { effectiveNetwork } from '../network-settings.js'
 import { readSecurePayload } from '../secure-login.js'
 import { requestIsSecure } from '../security-headers.js'
@@ -24,19 +24,26 @@ import {
   defaultWorkspaceQuota,
   readWorkspaceQuotaPolicy,
   resolveUserWorkspaceQuota,
-} from '../workspace-quota.js'
+} from '../workspace/workspace-quota.js'
 import {
   reconcileWorkspaceStorage,
   repairWorkspaceQuotaLedger,
 } from '../backends/workspace-storage-reconcile.js'
 import { workspaceRootOf, workspaceStoragePoolFor } from './workspace.js'
-import { resolveLogDir } from '../log-sink.js'
-import { queryLocalLogs, queryLokiLogs } from '../log-query.js'
+import { resolveLogDir } from '../log/log-sink.js'
+import { queryLocalLogs, queryLokiLogs } from '../log/log-query.js'
 import { applyOrgSync, fetchChannelOrg, fetchDingTalkTenant, mapRemoteOrg, pollFeishuScanNative, pollWecomScan, startFeishuScanNative, startWecomScan, verifyFeishuApp } from '@eab/channel'
 import { resolveOrgSyncIntervalMs, syncChannelOrg, type ChannelProvider } from '../org-sync-scheduler.js'
-import { dispatchPluginRpc } from '../plugin-host.js'
+import { dispatchPluginRpc } from '../plugin/plugin-host.js'
 import { hitRate, runAsLeader } from '../backends/coordination.js'
 import { bumpHotVersion } from '../hot-cache.js'
+import { orgCatalogChanged } from '../org/org-catalog.js'
+import {
+  grantRoles,
+  revokeRole,
+  revokeRolesForRole,
+  revokeRolesForUser,
+} from '../org/org-repo.js'
 import {
   decidePermissionRequest,
   defaultPolicyView,
@@ -44,8 +51,8 @@ import {
   isPermissionAdminRole,
   listCompanyPermissionRequests,
   previewWorkflowNodeApprovers,
-} from '../permission-approvals.js'
-import { refreshPermissionApprovalCards } from '../permission-approval-dingtalk.js'
+} from '../permission/permission-approvals.js'
+import { refreshPermissionApprovalCards } from '../permission/permission-approval-dingtalk.js'
 import {
   type ApprovalFlowNode,
   deleteApprovalWorkflow,
@@ -75,9 +82,9 @@ import {
 } from '../task-graph.js'
 import { executeTool } from './tools.js'
 import { runAgentTurn } from './chat.js'
-import { publishChatEvent } from '../chat-events.js'
-import { listPluginChannels, listAllPluginModels, listPluginModels } from '../plugin-models.js'
-import { invalidatePluginToolSpecsEverywhere, pluginToolCatalogFor } from '../plugin-tools.js'
+import { publishChatEvent } from '../chat/chat-events.js'
+import { listPluginChannels, listAllPluginModels, listPluginModels } from '../plugin/plugin-models.js'
+import { invalidatePluginToolSpecsEverywhere, pluginToolCatalogFor } from '../plugin/plugin-tools.js'
 import {
   listCompanyRoleOptions,
   pluginToolAccessId,
@@ -85,9 +92,9 @@ import {
   readToolRoleAccessMap,
   setRoleToolAccess,
   setToolRoleAccess,
-} from '../tool-role-access.js'
+} from '../tool/tool-role-access.js'
 import { TOOLS } from './tools.js'
-import { filterHealthyModels, hydrateModelHealth } from '../model-health.js'
+import { filterHealthyModels, hydrateModelHealth } from '../model/model-health.js'
 import { JOB_KINDS, JOB_WORKER_LEADER_KEY, cancelJob, getJob, jobQueueStats, listJobs, submitJob } from '../job-queue.js'
 import { relationalStoreFor } from '../backends/relational-store.js'
 import { readLeaderOwner } from '../backends/coordination.js'
@@ -96,9 +103,9 @@ import {
   applyPluginModelSettings,
   loadPluginModelSettingsMap,
   savePluginModelSettings,
-} from '../plugin-model-settings.js'
+} from '../plugin/plugin-model-settings.js'
 import { loadPlugins } from '../plugins.js'
-import { KB_SOURCE_LABEL, listExternalDocs, probeExternalCollection, syncObsidianCollection } from '../kb-external.js'
+import { KB_SOURCE_LABEL, listExternalDocs, probeExternalCollection, syncObsidianCollection } from '../kb/kb-external.js'
 import {
   MODEL_CAPABILITIES,
   MODEL_ENDPOINT_KINDS,
@@ -112,8 +119,8 @@ import {
   modelSupportsPurpose,
   normalizeCapability,
   type ModelProfileSuggestion,
-} from '../model-registry.js'
-import { collectionVectorStats, latestKbIndexJob, startKbIndexJob } from '../kb-vector.js'
+} from '../model/model-registry.js'
+import { collectionVectorStats, latestKbIndexJob, startKbIndexJob } from '../kb/kb-vector.js'
 import {
   createKbUploadDocument,
   enqueueDocumentPipeline,
@@ -122,13 +129,13 @@ import {
   saveManualPipelineText,
   startKbPipelineWorker,
   updateManualKbChunk,
-} from '../kb-pipeline.js'
-import { splitKbBlocks } from '../kb-splitter.js'
-import { retrieveKbCore, type KbRetrievalMode } from '../kb-retrieval.js'
-import { pruneKbTestRuns, startKbTestRetentionWorker } from '../kb-testing.js'
+} from '../kb/kb-pipeline.js'
+import { splitKbBlocks } from '../kb/kb-splitter.js'
+import { retrieveKbCore, type KbRetrievalMode } from '../kb/kb-retrieval.js'
+import { pruneKbTestRuns, startKbTestRetentionWorker } from '../kb/kb-testing.js'
 import { callModel } from '../llm.js'
 import { readThinkingConfig, storedThinkingConfig, thinkingConfigOf } from '../thinking.js'
-import { createModelStressState, modelStressSnapshot, runModelStress, type ModelStressState } from '../model-stress.js'
+import { createModelStressState, modelStressSnapshot, runModelStress, type ModelStressState } from '../model/model-stress.js'
 import {
   clearMemberSessionCookie,
   clearSessionCookie,
@@ -143,23 +150,28 @@ import {
   sessionFromRequest,
   setAdminPassword,
   verifyAdminCredentials,
-} from '../console-auth.js'
-import { readConsoleMemberSession, revokeConsoleMemberSession } from '../console-member-session.js'
-import { checkLoginGuard, clearLoginFailures, loginGuardKey, recordLoginFailure } from '../console-login-guard.js'
-import { readConsolePagePermissions } from '../console-permissions.js'
+} from '../console/console-auth.js'
+import { readConsoleMemberSession, revokeConsoleMemberSession } from '../console/console-member-session.js'
+import { checkLoginGuard, clearLoginFailures, loginGuardKey, recordLoginFailure } from '../console/console-login-guard.js'
+import { readConsolePagePermissions } from '../console/console-permissions.js'
 import {
   consoleActionsByPage,
   consolePermissionCatalog,
   consoleVisibleParentPages,
   readConsoleRolePagePermissions,
   saveConsoleRolePagePermissions,
-} from '../console-permissions.js'
+} from '../console/console-permissions.js'
 import { findPerson } from '../session.js'
 
 /** 模型目录变更：清掉原始目录缓存，并把“目录已变化”推给同公司的网页工作台。 */
 async function modelCatalogChanged(companyId: string): Promise<void> {
   await bumpHotVersion('models')
   publishChatEvent({ type: 'models', companyId, revision: Date.now() })
+}
+
+/** 知识库目录元信息变更：清掉库元信息缓存。 */
+async function kbCatalogChanged(): Promise<void> {
+  await bumpHotVersion('kb-collections')
 }
 
 const PROVIDER_KINDS = [
@@ -220,26 +232,6 @@ interface ModelRow {
   input_price_micros_per_million?: number | null
   output_price_micros_per_million?: number | null
   config_json?: string | null
-}
-
-function parseList(raw: string | null): string[] {
-  if (!raw) return []
-  try {
-    const value = JSON.parse(raw) as unknown
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
-  } catch {
-    return []
-  }
-}
-
-function parseObject(raw: string | null | undefined): Record<string, unknown> {
-  if (!raw) return {}
-  try {
-    const value = JSON.parse(raw) as unknown
-    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
-  } catch {
-    return {}
-  }
 }
 
 /** 保存前把思考配置收敛成稳定结构；未开启时直接删掉这个字段。 */
@@ -903,6 +895,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     void refreshPermissionApprovalCards(deps, result.id).catch((error) => {
       console.warn('[eab] 控制台审批后刷新卡片失败：', (error as Error).message)
     })
+    if (decision === 'approve') await orgCatalogChanged()
     return ok({ request: result })
   })
 
@@ -1700,16 +1693,13 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         }
       }
 
-      if (toRemove.length > 0) {
-        const remove = deps.db.prepare('DELETE FROM user_roles WHERE role_id = ? AND user_id = ?')
-        for (const userId of toRemove) remove.run(role.id, userId)
-      }
+      for (const userId of toRemove) revokeRole(deps.db, role.id, userId)
       if (toAdd.length > 0) {
-        const insert = deps.db.prepare(
-          'INSERT OR IGNORE INTO user_roles (user_id, role_id, granted_by, granted_at) VALUES (?, ?, ?, ?)',
-        )
         const now = Date.now()
-        for (const userId of toAdd) insert.run(userId, role.id, 'console-operator', now)
+        grantRoles(
+          deps.db,
+          toAdd.map((userId) => ({ userId, roleId: role.id, grantedBy: 'console-operator', now })),
+        )
       }
 
       appendAudit(deps.db, {
@@ -1723,6 +1713,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         ip: req.ip ?? null,
         channel: 'console',
       })
+      await orgCatalogChanged()
 
       return ok({
         code: role.code,
@@ -1751,7 +1742,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     if (Number(role.builtin) === 1) throw new EabError(EC.VALIDATION, '内置角色不能删除')
 
     // 删除自定义角色时，连带解除所有成员绑定，避免留下指向已删除角色的授权行
-    deps.db.prepare('DELETE FROM user_roles WHERE role_id = ?').run(role.id)
+    revokeRolesForRole(deps.db, role.id)
     deps.db.prepare('DELETE FROM role_scopes WHERE role_id = ?').run(role.id)
     deps.db
       .prepare('DELETE FROM console_role_page_permissions WHERE company_id = ? AND role_id = ?')
@@ -1774,6 +1765,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       ip: req.ip ?? null,
       channel: 'console',
     })
+    await orgCatalogChanged()
     return ok({ code, deleted: true, unboundMembers: Number(role.members) })
   })
 
@@ -2091,11 +2083,13 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       if (unknown.length > 0) throw new EabError(EC.VALIDATION, `未知角色：${unknown.join('、')}`)
       if (wanted.length === 0) throw new EabError(EC.VALIDATION, '至少保留一个角色')
 
-      deps.db.prepare('DELETE FROM user_roles WHERE user_id = ?').run(userId)
-      const insert = deps.db.prepare(
-        'INSERT INTO user_roles (user_id, role_id, granted_by, granted_at) VALUES (?, ?, ?, ?)',
+      revokeRolesForUser(deps.db, userId)
+      const now = Date.now()
+      grantRoles(
+        deps.db,
+        wanted.map((code) => ({ userId, roleId: byCode.get(code) as string, grantedBy: 'console-operator', now })),
       )
-      for (const code of wanted) insert.run(userId, byCode.get(code) as string, 'console-operator', Date.now())
+      await orgCatalogChanged()
       return ok({ userId, name: user.name, roles: wanted })
     },
   )
@@ -2471,6 +2465,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         now,
         now,
       )
+    await kbCatalogChanged()
     return ok({
       collection: {
         id,
@@ -2574,6 +2569,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         Date.now(),
         row.id,
       )
+    await kbCatalogChanged()
     return ok({
       collection: {
         id: row.id,
@@ -2615,6 +2611,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       deps.db.exec('ROLLBACK')
       throw error
     }
+    await kbCatalogChanged()
     return ok({ deleted: true })
   })
 
@@ -5337,7 +5334,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     }
     // 钉钉是主动连网关的长连接，“已绑定”不等于机器人能收消息；
     // 把 Stream 的 connected / registered / error 一并交给控制台，避免静默失联。
-    const dingTalkStream = await import('../dingtalk-bot.js')
+    const dingTalkStream = await import('../dingtalk/dingtalk-bot.js')
       .then((bot) => bot.dingTalkStreamStatus())
       .catch(() => null)
     // 飞书也是主动连开放平台的长连接；绑定成功但事件订阅/权限没配时，
@@ -5633,7 +5630,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
        * 所以 wecom 的「测试连接」直接跑整套自检，逐项告诉管理员错在哪。
        */
       if (provider === 'wecom') {
-        const { checkWeComSetup } = await import('../wecom-check.js')
+        const { checkWeComSetup } = await import('../wecom/wecom-check.js')
         // 控制台在管理端口，回调在对话端口：前端给不出正确的公网地址，
         // 只认显式传参（脚本/探针）或 EAB_PUBLIC_URL，否则按本机对话端口兜底。
         const publicUrl =
@@ -6576,6 +6573,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         channel: 'console',
       })
 
+      await orgCatalogChanged()
+
       return ok({
         binding: {
           provider: 'dingtalk',
@@ -6715,8 +6714,8 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     if (!signature || !timestamp || !nonce || !echostr) {
       throw new EabError(EC.VALIDATION, '企业微信 URL 验证缺少 msg_signature / timestamp / nonce / echostr')
     }
-    const { findWeComChannelBySignature } = await import('../wecom-bot.js')
-    const { decryptWeComPayload } = await import('../wecom-crypt.js')
+    const { findWeComChannelBySignature } = await import('../wecom/wecom-bot.js')
+    const { decryptWeComPayload } = await import('../wecom/wecom-crypt.js')
     const handle = findWeComChannelBySignature(
       deps.db,
       deps.config,
@@ -6754,9 +6753,9 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         const rawBody = typeof req.body === 'string' ? (req.body as unknown as string) : ''
         if (!rawBody) throw new EabError(EC.VALIDATION, '企业微信回调 body 为空')
         const { findWeComChannelByCorpId, findWeComChannelBySignature, handleWeComTextMessage, sendWeComText } = await import(
-          '../wecom-bot.js'
+          '../wecom/wecom-bot.js'
         )
-        const { decryptWeComPayload, parseWeComXml, wecomSignatureMatches } = await import('../wecom-crypt.js')
+        const { decryptWeComPayload, parseWeComXml, wecomSignatureMatches } = await import('../wecom/wecom-crypt.js')
 
         const outer = parseWeComXml(rawBody)
         const signature = String(query.msg_signature ?? '').trim()
@@ -6875,7 +6874,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         if (!timestamp || !sign) throw new EabError(EC.FORBIDDEN, '钉钉回调缺少 timestamp/sign 签名')
         const appSecret = row.secret_ref ? resolveSecret(deps.config.dbPath, row.secret_ref) : ''
         if (!appSecret) throw new EabError(EC.FORBIDDEN, '钉钉渠道 AppSecret 未配置')
-        const { verifyDingTalkCallbackSignature } = await import('../dingtalk-bot.js')
+        const { verifyDingTalkCallbackSignature } = await import('../dingtalk/dingtalk-bot.js')
         if (!verifyDingTalkCallbackSignature({ timestamp, sign, appSecret })) {
           throw new EabError(EC.FORBIDDEN, '钉钉回调签名校验失败')
         }
@@ -6965,13 +6964,13 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         let safeWebhook = ''
         if (sessionWebhook) {
           try {
-            const { normalizeDingTalkSessionWebhook } = await import('../dingtalk-bot.js')
+            const { normalizeDingTalkSessionWebhook } = await import('../dingtalk/dingtalk-bot.js')
             safeWebhook = normalizeDingTalkSessionWebhook(sessionWebhook)
           } catch (error) {
             console.warn('[eab] 钉钉 sessionWebhook 被拒绝：', (error as Error).message)
           }
         }
-        void import('../dingtalk-bot.js')
+        void import('../dingtalk/dingtalk-bot.js')
           .then(async (bot) => {
             const result = await bot.handleDingTalkMessage(deps, payload, { dedupe: false })
             let textSent = !result.text
@@ -6981,7 +6980,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
             }
             if (result.voice && textSent) {
               try {
-                const { sendDingTalkVoiceReply } = await import('../dingtalk-voice.js')
+                const { sendDingTalkVoiceReply } = await import('../dingtalk/dingtalk-voice.js')
                 await sendDingTalkVoiceReply(deps, result.voice.companyId, result.voice.userId, result.voice.text)
               } catch (error) {
                 console.warn('[eab] 钉钉语音回复发送失败：', (error as Error).message)

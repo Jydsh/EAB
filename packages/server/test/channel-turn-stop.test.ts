@@ -7,7 +7,7 @@ import {
   isChannelStopCommand,
   registerChannelTurn,
   requestStopChannelTurn,
-} from '../src/channel-turn-stop.js'
+} from '../src/channel/channel-turn-stop.js'
 
 const dbs: Db[] = []
 

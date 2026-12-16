@@ -11,7 +11,7 @@ import {
   spawnProjectCommand,
   startProjectJob,
   projectRunnerConstants,
-} from '../src/project-runner.js'
+} from '../src/project/project-runner.js'
 
 const roots: string[] = []
 let previousMode: string | undefined

@@ -4,7 +4,7 @@ import {
   resetToolInflightForTest,
   toolInflightCount,
   toolInflightSnapshot,
-} from '../src/tool-inflight.js'
+} from '../src/tool/tool-inflight.js'
 
 describe('正在执行的工具登记', () => {
   it('登记后可按已耗时倒序读出，结束即注销', () => {

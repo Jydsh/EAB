@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { EC } from '@eab/domain'
-import { clearWebSearchCache, searchWeb, webSearchStatus } from '../src/web-search.js'
+import { clearWebSearchCache, searchWeb, webSearchStatus } from '../src/web/web-search.js'
 
 beforeEach(() => clearWebSearchCache())
 

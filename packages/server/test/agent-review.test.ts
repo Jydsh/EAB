@@ -12,7 +12,7 @@ import {
   latestAgentTaskReview,
   recordAgentTaskReview,
   reviewVerdictFromTraces,
-} from '../src/agent-review.js'
+} from '../src/agent/agent-review.js'
 import { executeTool, toolSpecsForAgent } from '../src/routes/tools.js'
 
 describe('独立验收员门禁', () => {

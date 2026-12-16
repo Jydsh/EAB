@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { normalizeDingTalkSessionWebhook, verifyDingTalkCallbackSignature } from '../src/dingtalk-bot.js'
+import { normalizeDingTalkSessionWebhook, verifyDingTalkCallbackSignature } from '../src/dingtalk/dingtalk-bot.js'
 
 function sign(timestamp: string, appSecret: string): string {
   return createHmac('sha256', appSecret).update(`${timestamp}\n${appSecret}`).digest('base64')

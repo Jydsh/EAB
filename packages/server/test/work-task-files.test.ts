@@ -5,9 +5,9 @@ import { join } from 'node:path'
 import { migrate, openDatabase } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { ensureWorkTask } from '../src/work-tasks.js'
-import { recordWorkTaskChange, getWorkTaskChangeByOp, markWorkTaskChange } from '../src/work-task-changes.js'
-import { listWorkTaskFiles } from '../src/work-task-files.js'
+import { ensureWorkTask } from '../src/work/work-tasks.js'
+import { recordWorkTaskChange, getWorkTaskChangeByOp, markWorkTaskChange } from '../src/work/work-task-changes.js'
+import { listWorkTaskFiles } from '../src/work/work-task-files.js'
 import { relationalStoreFor } from '../src/backends/relational-store.js'
 
 /**

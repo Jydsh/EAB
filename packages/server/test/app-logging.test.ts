@@ -6,7 +6,7 @@ import { migrate, openDatabase } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { closeProcessLogSinks } from '../src/log-sink.js'
+import { closeProcessLogSinks } from '../src/log/log-sink.js'
 
 const dirs: string[] = []
 

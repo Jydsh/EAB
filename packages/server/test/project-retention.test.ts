@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
-import { runProjectRetention } from '../src/project-retention.js'
+import { runProjectRetention } from '../src/project/project-retention.js'
 import { runRetention } from '../src/retention.js'
 
 const roots: string[] = []

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { getActiveChatThread, setActiveChatThread } from '../src/channel-thread.js'
+import { getActiveChatThread, setActiveChatThread } from '../src/channel/channel-thread.js'
 
 const dbs: Db[] = []
 

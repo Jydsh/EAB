@@ -9,9 +9,9 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import type { ActiveSpace } from '../src/space.js'
 import { executeTool } from '../src/routes/tools.js'
-import { describeOfficeTemplates, findOfficeTemplate, listOfficeTemplates, officeTemplatesDir, renderOfficeTemplate } from '../src/office-template.js'
-import { checkOfficeDocument } from '../src/office-check.js'
-import { readDocxOutline } from '../src/office-content.js'
+import { describeOfficeTemplates, findOfficeTemplate, listOfficeTemplates, officeTemplatesDir, renderOfficeTemplate } from '../src/office/office-template.js'
+import { checkOfficeDocument } from '../src/office/office-check.js'
+import { readDocxOutline } from '../src/office/office-content.js'
 
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'eab-office-template-'))

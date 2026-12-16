@@ -9,7 +9,7 @@ import {
   memoryBenchmarkDataset,
   runMemoryBenchmark,
   type MemoryBenchmarkCase,
-} from '../src/memory-benchmark.js'
+} from '../src/memory/memory-benchmark.js'
 
 const handles: Db[] = []
 

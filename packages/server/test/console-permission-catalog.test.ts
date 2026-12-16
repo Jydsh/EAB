@@ -4,9 +4,9 @@ import {
   CONSOLE_DOMAINS,
   CONSOLE_PAGES,
   CONSOLE_PAGE_SECTIONS,
-} from '../src/console-pages.js'
-import { consolePermissionCatalog } from '../src/console-permissions.js'
-import { consoleApiRuleFor } from '../src/console-api-access.js'
+} from '../src/console/console-pages.js'
+import { consolePermissionCatalog } from '../src/console/console-permissions.js'
+import { consoleApiRuleFor } from '../src/console/console-api-access.js'
 
 function frontendSystemSectionKeys(): string[] {
   const appJs = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')

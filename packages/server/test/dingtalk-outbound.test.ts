@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { openDatabase, migrate } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { sendDingTalkFileToUser, sendDingTalkRichTextToUser } from '../src/dingtalk-outbound.js'
+import { sendDingTalkFileToUser, sendDingTalkRichTextToUser } from '../src/dingtalk/dingtalk-outbound.js'
 
 const dirs: string[] = []
 

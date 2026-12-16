@@ -8,7 +8,7 @@ import {
   normalizeBrowserOrigin,
   readBrowserCredential,
   saveBrowserCredential,
-} from '../src/browser-credentials.js'
+} from '../src/browser/browser-credentials.js'
 
 function tempDb(): string {
   return join(mkdtempSync(join(tmpdir(), 'eab-browser-cred-')), 'eab.db')

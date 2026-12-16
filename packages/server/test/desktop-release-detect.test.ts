@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { detectDesktopRelease } from '../src/desktop-releases.js'
+import { detectDesktopRelease } from '../src/desktop/desktop-releases.js'
 
 function peHeader(machine: number): Buffer {
   const header = Buffer.alloc(128)

@@ -1,0 +1,993 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="theme-color" content="#ffffff" />
+<meta name="format-detection" content="telephone=no" />
+<title>EAB 工作台</title>
+<link rel="icon" href="data:," />
+<link rel="stylesheet" href="./app.css?v=20261212w46" />
+<script src="./vendor/pbkdf2-sha256.js?v=20261211ft"></script>
+<script src="./vendor/chart-runtime.js?v=20261212vx"></script>
+</head>
+<body>
+
+<main class="app" id="app">
+
+  <!-- ══════════ 登录：账号密码 / 钉钉授权 / 手机接力码 ══════════ -->
+  <section class="screen screen-login" id="screen-login" data-screen="login" hidden>
+    <div class="login-wrap">
+      <span class="mark">EAB</span>
+      <h1 class="login-t">连接你的工作台</h1>
+      <p class="login-s" id="login-company">重庆居易智能科技有限公司</p>
+
+      <!-- 默认这条路：第一次登录只有钉钉能走 -->
+      <button class="btn-primary login-btn login-ding" id="login-dingtalk" type="button" data-state="idle">
+        <span class="login-ding-ico">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2 4.6 7.4v9.2L12 20.8l7.4-4.2V7.4L12 3.2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M8.6 14.2c2.2.6 4.6-.2 6-2.1-1.9.5-3.6.2-4.9-.6 1.6.2 3-.3 3.9-1.3-1.2.3-2.3.2-3.2-.2 1.5-.1 2.6-.7 3.2-1.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </span>
+        <span class="login-ding-text" id="login-ding-text">钉钉授权登录</span>
+        <span class="login-spin" id="login-ding-spin" hidden aria-hidden="true"></span>
+      </button>
+
+      <!-- 备用：设过密码之后才用得上 -->
+      <form class="login-form" id="login-form" autocomplete="on" novalidate hidden>
+        <label class="field-line">
+          <input id="login-account" type="text" inputmode="text" autocomplete="username"
+                 autocapitalize="off" autocorrect="off" spellcheck="false"
+                 placeholder="工号 / 手机号 / 邮箱" aria-label="账号" />
+        </label>
+        <label class="field-line">
+          <input id="login-password" type="password" autocomplete="current-password"
+                 placeholder="密码" aria-label="密码" />
+          <button class="pw-toggle" id="pw-toggle" type="button" aria-label="显示密码">显示</button>
+        </label>
+        <button class="btn-primary login-btn" id="login-submit" type="submit" disabled>登录</button>
+      </form>
+      <div class="login-relay" id="login-relay" hidden>
+        <p class="login-relay-t">在电脑端对话右上角「⋯ → 手机接力」取 8 位码</p>
+        <input class="code-input" id="login-code" type="text" inputmode="text" maxlength="9"
+               autocomplete="one-time-code" autocapitalize="characters" spellcheck="false"
+               placeholder="XXXX-XXXX" aria-label="8 位接力码" />
+        <button class="btn-primary login-btn" id="login-submit-code" type="button" disabled>连接</button>
+        <p class="login-foot">码 3 分钟内有效，一次授权可用 7 天</p>
+      </div>
+
+      <!-- 登录页的错误提示：必须在三条登录路之外，否则钉钉/接力失败时用户什么都看不到 -->
+      <p class="login-err" id="login-err" hidden></p>
+
+      <!--
+        明文连接确认：服务地址填了 http（非本机回环）时，凭据会明文出门。
+        在用户明确点「仍然连接」之前，App 不会把密码/令牌发出去。
+      -->
+      <div class="login-warn" id="login-warn" hidden>
+        <p class="login-warn-t">当前服务是明文 http，登录凭据会明文传输</p>
+        <button class="login-warn-btn" id="login-warn-ok" type="button">仍然连接</button>
+      </div>
+
+      <div class="login-alts">
+        <button class="login-alt" id="login-pw-toggle" type="button">用账号密码登录</button>
+        <span class="login-alt-sep" id="login-alt-sep" aria-hidden="true">·</span>
+        <button class="login-alt" id="login-relay-toggle" type="button">用手机接力码登录</button>
+      </div>
+    </div>
+    <div class="login-bottom">
+      <button class="login-alt" id="login-change" type="button">换一台服务</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 对话：会话列表 ══════════ -->
+  <section class="screen" id="screen-list" data-screen="list" hidden>
+    <header class="bar" id="list-bar">
+      <div class="bar-row">
+        <button class="icon-btn" id="btn-list-drawer" type="button" aria-label="打开对话导航">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        </button>
+        <h1 class="page-title">全部对话</h1>
+        <button class="icon-btn" id="btn-search" type="button" aria-label="搜索对话" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.4" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M16 16l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        </button>
+        <button class="new-btn" id="btn-new" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+          新建
+        </button>
+      </div>
+      <label class="search" id="list-search-box">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.4" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M16 16l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        <input id="list-search" type="search" placeholder="搜索对话" autocomplete="off"
+               autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="搜索对话" />
+      </label>
+      <!-- 多选：长按会话后这一行顶替标题行，只留 取消 / 已选 n / 删除 -->
+      <div class="sel-row" id="sel-bar" hidden>
+        <button class="sel-btn" id="sel-cancel" type="button">取消</button>
+        <span class="sel-count" id="sel-count">未选</span>
+        <button class="sel-btn" id="sel-pin" type="button" disabled>置顶</button>
+        <button class="sel-btn is-danger" id="sel-del" type="button" disabled>删除</button>
+      </div>
+    </header>
+
+    <div class="scroll" id="list-scroll">
+      <div class="notice" id="notice" hidden></div>
+      <div id="list-body">
+        <ul class="sessions" id="session-list" aria-label="会话"></ul>
+        <div class="empty" id="list-empty" hidden>
+          <div class="empty-art" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M20.5 12a8 8 0 0 1-11.7 7.2L4 20.5l1.3-4.6A8 8 0 1 1 20.5 12z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M9 11h6M9 14.5h3.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          </div>
+          <p class="empty-t" id="list-empty-t">还没有对话</p>
+          <p class="empty-s" id="list-empty-s">问点什么，或者让它帮你跑一个任务</p>
+          <button class="btn-primary" id="btn-new-empty" type="button">开始新的对话</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 我的 ══════════ -->
+  <section class="screen" id="screen-me" data-screen="me" hidden>
+    <header class="bar">
+      <div class="bar-row">
+        <button class="icon-btn icon-btn-quiet" id="btn-me-drawer" type="button" aria-label="打开对话导航">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        </button>
+        <h1 class="page-title">我的</h1></div>
+    </header>
+    <div class="scroll">
+      <div class="me-card">
+        <span class="me-avatar" id="me-avatar">E</span>
+        <div style="min-width:0">
+          <p class="me-name" id="me-name">当前成员</p>
+          <p class="me-host" id="me-identity">—</p>
+        </div>
+      </div>
+      <!-- 我的：按分组收纳，每组一张卡片；行由 renderMe 生成 -->
+      <div id="me-groups"></div>
+      <p class="ver" id="me-version"></p>
+    </div>
+  </section>
+
+  <!-- ══════════ 云空间：对话附件 ══════════ -->
+  <section class="screen" id="screen-space" data-screen="space" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-space-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">云空间</h2>
+        <p class="chat-sub" id="space-sub">加载中</p>
+      </div>
+      <button class="icon-btn" id="btn-space-refresh" type="button" aria-label="刷新">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </header>
+    <div class="scroll" id="space-scroll">
+      <div id="space-list"></div>
+      <div class="empty" id="space-empty" hidden>
+        <div class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M4 7.5A1.5 1.5 0 0 1 5.5 6h4l2 2.5h7A1.5 1.5 0 0 1 20 10v7a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17V7.5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        </div>
+        <p class="empty-t">还没有文件</p>
+        <p class="empty-s">在对话里发一张图或一个文件，就会存到这里</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 项目（B4：只读） ══════════ -->
+  <section class="screen" id="screen-project" data-screen="project" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-project-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">项目</h2>
+        <p class="chat-sub" id="project-sub">加载中</p>
+      </div>
+    </header>
+    <div class="scroll" id="project-scroll">
+      <div id="project-list"></div>
+      <div class="empty" id="project-empty" hidden>
+        <div class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.5h8A1.5 1.5 0 0 1 20.5 10v7A1.5 1.5 0 0 1 19 18.5H5A1.5 1.5 0 0 1 3.5 17V7.5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        </div>
+        <p class="empty-t">还没有项目</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 项目里的文件（只读浏览） ══════════ -->
+  <section class="screen" id="screen-proj" data-screen="proj" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-proj-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="proj-title">项目</h2>
+        <p class="chat-sub" id="proj-sub"></p>
+      </div>
+    </header>
+    <div class="scroll" id="proj-scroll">
+      <div id="proj-list"></div>
+    </div>
+  </section>
+
+  <!-- ══════════ 项目里的一个文本文件（只读） ══════════ -->
+  <section class="screen screen-view" id="screen-pfile" data-screen="pfile" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-pfile-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="pfile-title">文件</h2>
+        <p class="chat-sub" id="pfile-sub"></p>
+      </div>
+    </header>
+    <div class="scroll view-scroll" id="pfile-scroll">
+      <div id="pfile-body"></div>
+    </div>
+  </section>
+
+  <!-- ══════════ 已归档（只从「我的」进） ══════════ -->
+  <section class="screen" id="screen-archived" data-screen="archived" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-archived-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">已归档</h2>
+        <p class="chat-sub" id="archived-sub"></p>
+      </div>
+    </header>
+    <div class="scroll" id="archived-scroll">
+      <div id="archived-list"></div>
+      <div class="empty" id="archived-empty" hidden>
+        <div class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M4 6.5h16v3.2H4zM5.6 9.7v8.6h12.8V9.7M9.8 13.2h4.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/></svg>
+        </div>
+        <p class="empty-t">没有归档的对话</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 分享记录：我名下还在生效的只读链接 ══════════ -->
+  <section class="screen" id="screen-shares" data-screen="shares" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-shares-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">分享记录</h2>
+        <p class="chat-sub" id="shares-sub"></p>
+      </div>
+    </header>
+    <div class="scroll" id="shares-scroll">
+      <div id="shares-list"></div>
+      <div class="empty" id="shares-empty" hidden>
+        <div class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="17.2" cy="6.6" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="6.8" cy="12" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="17.2" cy="17.4" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9 10.8 15 7.8M9 13.2l6 3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+        </div>
+        <p class="empty-t">没有分享中的链接</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 收藏：长按消息里存下来的那几条 ══════════ -->
+  <section class="screen" id="screen-saved" data-screen="saved" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-saved-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">收藏</h2>
+        <p class="chat-sub" id="saved-sub"></p>
+      </div>
+      <button class="icon-btn" id="btn-saved-clear" type="button" aria-label="清空收藏" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V5.5A1.5 1.5 0 0 1 11.5 4h1A1.5 1.5 0 0 1 14 5.5V7M7.5 7l.7 11.2A1.8 1.8 0 0 0 10 20h4a1.8 1.8 0 0 0 1.8-1.8L16.5 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </header>
+    <div class="scroll" id="saved-scroll">
+      <div id="saved-list"></div>
+      <div class="empty" id="saved-empty" hidden>
+        <div class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M7 4.5h10A1.5 1.5 0 0 1 18.5 6v14l-6.5-4-6.5 4V6A1.5 1.5 0 0 1 7 4.5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        </div>
+        <p class="empty-t">还没有收藏</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 定时任务：我名下按规则自动跑的那些 ══════════ -->
+  <section class="screen" id="screen-schedules" data-screen="schedules" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-schedules-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">定时任务</h2>
+        <p class="chat-sub" id="schedules-sub"></p>
+      </div>
+      <button class="icon-btn" id="btn-schedules-new" type="button" aria-label="新建定时任务">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </header>
+    <div class="scroll" id="schedules-scroll">
+      <div id="schedules-list"></div>
+      <div class="empty" id="schedules-empty" hidden>
+        <div class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.6" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 8.2V12l2.8 1.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+        </div>
+        <p class="empty-t">没有定时任务</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 新建定时任务：只留三种最常用的重复方式 ══════════ -->
+  <section class="screen" id="screen-schedule-new" data-screen="schedule-new" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-schedule-new-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="ns-title">新建定时任务</h2>
+      </div>
+    </header>
+    <div class="scroll">
+      <div class="form">
+        <label class="form-row is-area">
+          <span class="form-k">任务内容</span>
+          <textarea class="form-v" id="ns-prompt" rows="3"></textarea>
+        </label>
+        <div class="form-row">
+          <span class="form-k">重复</span>
+          <div class="seg" id="ns-mode">
+            <button type="button" data-mode="daily">每天</button>
+            <button type="button" data-mode="weekly">每周</button>
+            <button type="button" data-mode="once">一次</button>
+          </div>
+        </div>
+        <div class="form-row" id="ns-days-row" hidden>
+          <span class="form-k">星期</span>
+          <div class="seg seg-day" id="ns-days">
+            <button type="button" data-day="1">一</button>
+            <button type="button" data-day="2">二</button>
+            <button type="button" data-day="3">三</button>
+            <button type="button" data-day="4">四</button>
+            <button type="button" data-day="5">五</button>
+            <button type="button" data-day="6">六</button>
+            <button type="button" data-day="0">日</button>
+          </div>
+        </div>
+        <div class="form-row" id="ns-date-row" hidden>
+          <span class="form-k">日期</span>
+          <input class="form-v is-time" id="ns-date" type="date" />
+        </div>
+        <label class="form-row">
+          <span class="form-k">时间</span>
+          <input class="form-v is-time" id="ns-time" type="time" value="09:00" />
+        </label>
+      </div>
+      <p class="form-err" id="ns-err" hidden></p>
+    </div>
+    <div class="form-dock">
+      <button class="btn-primary form-submit" id="ns-submit" type="button">创建</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 插件·技能：只显示我本人装的那几个 ══════════ -->
+  <section class="screen" id="screen-plugins" data-screen="plugins" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-plugins-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">插件·技能</h2>
+        <p class="chat-sub" id="plugins-sub"></p>
+      </div>
+      <button class="bar-text" id="btn-add-any" type="button" aria-label="安装插件">安装插件</button>
+    </header>
+    <div class="page-seg" id="plugins-tabs">
+      <button type="button" data-tab="plugins" class="is-on">插件</button>
+      <button type="button" data-tab="skills">技能</button>
+    </div>
+    <div class="scroll" id="plugins-scroll">
+      <div id="plugins-pane">
+        <div id="plugins-list"></div>
+        <div class="empty" id="plugins-empty" hidden>
+          <div class="empty-art" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 3.8 20 8l-8 4.2L4 8zM4 12l8 4.2 8-4.2M4 16l8 4.2 8-4.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+          </div>
+          <p class="empty-t">还没有装插件</p>
+          <button class="btn-primary empty-act" id="plugins-empty-add" type="button">安装插件</button>
+        </div>
+      </div>
+      <div id="skills-pane" hidden>
+        <div id="skills-list"></div>
+        <div class="empty" id="skills-empty" hidden>
+          <div class="empty-art" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 3.8 20 8l-8 4.2L4 8zM4 12l8 4.2 8-4.2M4 16l8 4.2 8-4.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+          </div>
+          <p class="empty-t">还没有装技能</p>
+          <button class="btn-primary empty-act" id="skills-empty-add" type="button">安装技能</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 插件页面：换票据期间顶一下，随后整页交给服务端内核页 ══════════ -->
+  <section class="screen" id="screen-plugin-page" data-screen="plugin-page" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-pp-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="pp-title">插件页面</h2>
+        <p class="chat-sub" id="pp-sub"></p>
+      </div>
+    </header>
+    <div class="pp-stage">
+      <div class="pp-loading" id="pp-loading"><i class="sk sk-block" aria-hidden="true"></i></div>
+      <div class="pp-error" id="pp-error" hidden>
+        <p class="pp-error-t" id="pp-error-t"></p>
+        <div class="pp-error-acts">
+          <button class="btn-primary" id="pp-retry" type="button">重试</button>
+          <button class="pp-back" id="pp-back-detail" type="button">返回插件</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 安装插件：货架 / GitHub / npm，落地都是本人名下 ══════════ -->
+  <section class="screen" id="screen-plugin-add" data-screen="plugin-add" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-pa-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">安装插件</h2>
+      </div>
+    </header>
+    <div class="page-seg" id="pa-src">
+      <button type="button" data-src="catalog" class="is-on">货架</button>
+      <button type="button" data-src="github">GitHub</button>
+      <button type="button" data-src="npm">npm</button>
+    </div>
+    <div class="scroll">
+      <div class="form">
+        <label class="form-row" data-for="catalog">
+          <span class="form-k">插件 ID</span>
+          <input class="form-v" id="pa-catalog" placeholder="eab-plugin-oncall" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        </label>
+        <label class="form-row" data-for="github" hidden>
+          <span class="form-k">仓库</span>
+          <input class="form-v" id="pa-repo" placeholder="owner/repo" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        </label>
+        <label class="form-row" data-for="npm" hidden>
+          <span class="form-k">包名</span>
+          <input class="form-v" id="pa-npm" placeholder="eab-plugin-oncall" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        </label>
+        <label class="form-row" data-for="npm" hidden>
+          <span class="form-k">版本</span>
+          <input class="form-v" id="pa-npm-ver" placeholder="latest" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        </label>
+      </div>
+      <p class="form-err" id="pa-err" hidden></p>
+    </div>
+    <div class="form-dock">
+      <button class="btn-primary form-submit" id="pa-submit" type="button">安装</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 插件详情：它自己写的说明、能给的工具、来路 ══════════ -->
+  <section class="screen" id="screen-plugin" data-screen="plugin" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-plugin-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="plugin-title">插件</h2>
+        <p class="chat-sub" id="plugin-sub"></p>
+      </div>
+      <button class="icon-btn" id="btn-plugin-more" type="button" aria-label="插件操作">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/></svg>
+      </button>
+    </header>
+    <div class="scroll" id="plugin-scroll">
+      <div class="skill-wrap">
+        <div class="bubble" id="plugin-desc"></div>
+        <div id="plugin-config"></div>
+        <h3 class="grp-title" id="plugin-pages-title" hidden>页面</h3>
+        <div id="plugin-pages"></div>
+        <h3 class="grp-title" id="plugin-tools-title">工具</h3>
+        <div id="plugin-tools"></div>
+        <h3 class="grp-title" id="plugin-host-title" hidden>宿主</h3>
+        <div id="plugin-host"></div>
+        <div class="kv-list" id="plugin-info"></div>
+      </div>
+    </div>
+    <div class="form-dock">
+      <button class="btn-primary form-submit" id="plugin-toggle" type="button">停用</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 技能详情：说明原文 + 装它的来路 ══════════ -->
+  <section class="screen" id="screen-skill" data-screen="skill" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-skill-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="skill-title">技能</h2>
+        <p class="chat-sub" id="skill-sub"></p>
+      </div>
+    </header>
+    <div class="scroll" id="skill-scroll">
+      <div class="skill-wrap">
+        <div class="bubble" id="skill-doc"></div>
+        <div class="kv-list" id="skill-info"></div>
+      </div>
+    </div>
+    <div class="form-dock">
+      <button class="btn-primary form-submit" id="skill-toggle" type="button">停用</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 安装技能：仓库或压缩包链接，服务端扫过才落地 ══════════ -->
+  <section class="screen" id="screen-skill-add" data-screen="skill-add" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-skill-add-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">安装技能</h2>
+      </div>
+    </header>
+    <div class="scroll">
+      <div class="form">
+        <label class="form-row">
+          <span class="form-k">仓库</span>
+          <input class="form-v" id="sk-repo" placeholder="owner/repo" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        </label>
+        <label class="form-row">
+          <span class="form-k">链接</span>
+          <input class="form-v" id="sk-url" placeholder="https://" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        </label>
+      </div>
+      <p class="form-err" id="sk-err" hidden></p>
+    </div>
+    <div class="form-dock">
+      <button class="btn-primary form-submit" id="sk-submit" type="button">安装</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 安装前预览：扫出来的风险先摆出来，再决定装不装 ══════════ -->
+  <section class="screen" id="screen-skill-preview" data-screen="skill-preview" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-skill-preview-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="skp-title">安装技能</h2>
+        <p class="chat-sub" id="skp-sub"></p>
+      </div>
+    </header>
+    <div class="scroll">
+      <div class="skill-wrap">
+        <div class="kv-list" id="skp-info"></div>
+      </div>
+    </div>
+    <div class="form-dock">
+      <button class="btn-primary form-submit" id="skp-confirm" type="button">确认安装</button>
+    </div>
+  </section>
+
+  <!-- ══════════ 工作任务：进度、产物、计划 ══════════ -->
+  <section class="screen" id="screen-task" data-screen="task" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-task-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="task-title">工作任务</h2>
+        <p class="chat-sub" id="task-sub"></p>
+      </div>
+      <button class="icon-btn" id="btn-task-more" type="button" aria-label="任务操作" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/></svg>
+      </button>
+    </header>
+    <div class="scroll" id="task-scroll">
+      <h3 class="grp-title" id="task-artifacts-title">产物</h3>
+      <div id="task-artifacts"></div>
+      <h3 class="grp-title" id="task-changes-title">改动</h3>
+      <div id="task-changes"></div>
+      <h3 class="grp-title" id="task-steps-title">计划</h3>
+      <div id="task-steps"></div>
+      <h3 class="grp-title" id="task-events-title">动态</h3>
+      <div id="task-events"></div>
+      <div class="empty" id="task-empty" hidden>
+        <div class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><rect x="4.5" y="5" width="15" height="14" rx="3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8.5 10h7M8.5 13.5h4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+        </div>
+        <p class="empty-t">没有关联任务</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 文件预览：云空间或对话里点开一个文件 ══════════ -->
+  <section class="screen screen-view" id="screen-view" data-screen="view" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-view-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="view-title">文件</h2>
+        <p class="chat-sub" id="view-sub"></p>
+      </div>
+      <button class="icon-btn" id="btn-view-more" type="button" aria-label="更多">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/></svg>
+      </button>
+    </header>
+    <div class="scroll view-scroll" id="view-scroll">
+      <div id="view-body"></div>
+    </div>
+    <div class="view-dock" id="view-dock" hidden>
+      <button class="view-act" id="view-share" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4m0 0L8.5 7.5M12 4l3.5 3.5M5.5 13v5.5A1.5 1.5 0 0 0 7 20h10a1.5 1.5 0 0 0 1.5-1.5V13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        分享
+      </button>
+      <button class="view-act" id="view-open" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-8.5 8.5M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        用其他应用打开
+      </button>
+    </div>
+  </section>
+
+  <!-- 重命名：自己画一个输入框，WebView 的 window.prompt 太丑且有的机型直接不弹 -->
+  <div class="rn-mask" id="rn-mask" hidden>
+    <div class="rn" role="dialog" aria-modal="true" aria-labelledby="rn-title">
+      <b class="rn-title" id="rn-title">重命名</b>
+      <input class="rn-input" id="rn-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="新名称" />
+      <div class="rn-actions">
+        <button class="rn-btn" id="rn-cancel" type="button">取消</button>
+        <button class="rn-btn is-main" id="rn-ok" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════════ 我的：登录密码 ══════════ -->
+  <section class="screen" id="screen-pw" data-screen="pw" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-pw-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">登录密码</h2>
+        <p class="chat-sub" id="pw-sub">用于账号密码登录</p>
+      </div>
+      <span class="icon-btn" aria-hidden="true"></span>
+    </header>
+    <div class="scroll pw-scroll">
+      <form class="pw-form" id="pw-form" novalidate>
+        <label class="field-line" id="pw-old-line" hidden>
+          <input id="pw-old" type="password" autocomplete="current-password" placeholder="当前密码" aria-label="当前密码" />
+        </label>
+        <label class="field-line">
+          <input id="pw-new" type="password" autocomplete="new-password" placeholder="新密码，至少 8 位" aria-label="新密码" />
+        </label>
+        <label class="field-line">
+          <input id="pw-new2" type="password" autocomplete="new-password" placeholder="再输一次" aria-label="确认新密码" />
+        </label>
+        <p class="pw-hint" id="pw-hint">设置后，用「工号 / 手机号 / 邮箱 + 这个密码」也能登录</p>
+        <p class="login-err" id="pw-err" hidden></p>
+        <button class="btn-primary login-btn" id="pw-submit" type="submit" disabled>保存</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ══════════ 我的：朗读与声音 ══════════ -->
+  <section class="screen" id="screen-voice" data-screen="voice" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-voice-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">朗读与声音</h2>
+        <p class="chat-sub" id="voice-sub">回答用哪个声音读出来</p>
+      </div>
+      <span class="icon-btn" aria-hidden="true"></span>
+    </header>
+    <div class="scroll">
+      <div class="rows vp-card" id="voice-list"></div>
+      <button class="vp-add" id="btn-voice-new" type="button">＋ 新建声音方案</button>
+      <p class="vp-tip" id="voice-tip" hidden>服务端还没配置语音合成模型，暂时不能试听。</p>
+    </div>
+  </section>
+
+  <!-- ══════════ 通知：四类 + 免打扰 ══════════ -->
+  <section class="screen" id="screen-notice" data-screen="notice" hidden>
+    <header class="bar bar-chat">
+      <button class="icon-btn" id="btn-notice-back" type="button" aria-label="返回">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="bar-mid">
+        <h2 class="chat-title">通知</h2>
+        <p class="chat-sub" id="notice-sub">—</p>
+      </div>
+      <span class="icon-btn" aria-hidden="true"></span>
+    </header>
+    <div class="scroll">
+      <div class="rows" id="notice-list"></div>
+    </div>
+  </section>
+
+  <!-- 新建声音方案：名称 + 声音描述，两个输入自己画 -->
+  <div class="rn-mask" id="vp-mask" hidden>
+    <div class="rn vp-dlg" role="dialog" aria-modal="true" aria-labelledby="vp-title">
+      <b class="rn-title" id="vp-title">新建声音方案</b>
+      <input class="rn-input" id="vp-name" type="text" maxlength="40" autocomplete="off" placeholder="名称，例如：沉稳男声" aria-label="方案名称" />
+      <textarea class="vp-text" id="vp-desc" maxlength="200" rows="3" placeholder="声音描述，例如：沉稳、清晰的中文男声，语速偏慢" aria-label="声音描述"></textarea>
+      <p class="vp-count" id="vp-count">0 / 200</p>
+      <div class="rn-actions">
+        <button class="rn-btn" id="vp-cancel" type="button">取消</button>
+        <button class="rn-btn is-main" id="vp-ok" type="button">保存并启用</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════════ 对话：消息页 ══════════ -->
+  <section class="screen screen-chat" id="screen-chat" data-screen="chat" hidden>
+    <header class="bar bar-chat">
+      <!-- 抽屉两条路都留着：左上这枚 ≡ 点开，页面任意位置右滑也能拉出（豆包同款手感） -->
+      <div class="bar-left">
+        <button class="icon-btn" id="btn-chat-drawer" type="button" aria-label="打开对话导航" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-chat-new" type="button" aria-label="新建对话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 5.6h8.6M4.6 5.6v12.8h12.8V11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.2 4.4l5.2 5.2-7.4 7.4H6.8v-4.2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="chat-title">新对话</h2>
+        <p class="chat-sub" id="chat-sub">AI 生成可能有误</p>
+      </div>
+      <div class="bar-right">
+        <button class="icon-btn" id="btn-chat-more" type="button" aria-label="更多">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 会话内查找：一条独立横条，进流里而不是浮在消息上，键盘弹出也不遮 -->
+    <div class="find-bar" id="find-bar" hidden>
+      <svg class="find-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M15.6 15.6L20 20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+      <input id="find-input" type="search" placeholder="在这个对话里查找" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="在这个对话里查找" />
+      <span class="find-count" id="find-count"></span>
+      <button class="find-nav" id="find-prev" type="button" aria-label="上一个" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 14.5l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="find-nav" id="find-next" type="button" aria-label="下一个" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="find-close" id="find-close" type="button" aria-label="关闭查找">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+
+    <div class="msgs" id="msgs" aria-live="polite"></div>
+
+    <!-- 空会话：左上角一句问好，下面两列带图标的小卡（豆包首页同一种排法） -->
+    <div class="chat-empty" id="chat-empty" hidden>
+      <p class="chat-empty-t" id="chat-greet">你好</p>
+      <div class="chips" id="chips" hidden></div>
+    </div>
+
+    <div class="dock">
+      <!-- 上滑看旧消息时浮出来：一点回到最新 -->
+      <button class="to-bottom" id="to-bottom" type="button" aria-label="回到最新" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <!-- 输入区上方一排胶囊：这条消息在哪台电脑执行、归哪个项目、放开多少技能，再往后是本轮模型 -->
+      <div class="model-bar" id="model-bar">
+        <button type="button" class="model-chip" id="cap-computer" aria-haspopup="dialog">
+          <span class="cap-ico" id="cap-computer-ico" aria-hidden="true"></span>
+          <span class="model-chip-t" id="cap-computer-t">对话</span>
+        </button>
+        <button type="button" class="model-chip" id="cap-project" aria-haspopup="dialog">
+          <span class="cap-ico" id="cap-project-ico" aria-hidden="true"></span>
+          <span class="model-chip-t" id="cap-project-t">项目</span>
+        </button>
+        <button type="button" class="model-chip" id="cap-mode" aria-haspopup="dialog">
+          <span class="cap-ico" id="cap-mode-ico" aria-hidden="true"></span>
+          <span class="model-chip-t" id="cap-mode-t">执行</span>
+        </button>
+        <button type="button" class="model-chip" id="btn-model" aria-haspopup="dialog">
+          <span class="model-chip-t" id="model-chip-t">自动选择</span>
+        </button>
+      </div>
+      <!-- 待发送附件：上传完才允许发出去 -->
+      <div class="attach-strip" id="attach-strip" hidden></div>
+      <!-- 录音中：只报状态和留一个取消，不占对话区 -->
+      <div class="voice-bar" id="voice-bar" hidden>
+        <span class="voice-dot" aria-hidden="true"></span>
+        <span class="voice-t" id="voice-t">0:00</span>
+        <span class="voice-state" id="voice-state">正在听…</span>
+        <button class="voice-cancel" id="btn-voice-cancel" type="button">取消</button>
+      </div>
+      <!-- 朗读中才出现：语速四档随手换，右边一颗停 -->
+      <div class="speech-bar" id="speech-bar" hidden>
+        <span class="speech-state">朗读中</span>
+        <div class="speech-rates" id="speech-rates">
+          <button type="button" class="speech-rate" data-rate="0.8">0.8×</button>
+          <button type="button" class="speech-rate" data-rate="1">1.0×</button>
+          <button type="button" class="speech-rate" data-rate="1.2">1.2×</button>
+          <button type="button" class="speech-rate" data-rate="1.5">1.5×</button>
+        </div>
+        <button class="speech-stop" id="btn-speech-stop" type="button">停止</button>
+      </div>      <!-- 双击选中的一段话：先在这儿落一条摘录，再决定怎么问 -->
+      <div class="quote-bar" id="quote-bar" hidden>
+        <div class="quote-line">
+          <p class="quote-text" id="quote-text"></p>
+          <button class="quote-clear" id="btn-quote-clear" type="button" aria-label="取消引用">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7 7 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <div class="quote-chips">
+          <button class="quote-chip" id="btn-quote-explain" type="button">解释一下</button>
+          <button class="quote-chip" id="btn-quote-expand" type="button">详细展开</button>
+        </div>
+      </div>
+      <form class="composer" id="composer" autocomplete="off">
+        <div class="field" id="field">
+          <button class="plus" id="btn-plus" type="button" aria-label="添加图片或文件">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5.6v12.8M5.6 12h12.8" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg>
+          </button>
+          <div class="ed">
+            <div class="ed-mirror" id="input-mirror" aria-hidden="true"></div>
+            <textarea id="input" class="editor" rows="1" placeholder="给 EAB 发消息" aria-label="输入消息" aria-multiline="true" enterkeyhint="send" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+          </div>
+          <button class="mic" id="btn-mic" type="button" aria-label="语音输入" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+          </button>
+          <button class="send is-off" id="btn-send" type="button" aria-label="发送" aria-disabled="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <!-- 放大编辑：写到第二行才浮出来，点开是全屏写，写完回填 -->
+          <button class="expand" id="btn-expand" type="button" aria-label="放大编辑">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 10 20 4M20 8.5V4h-4.5M10 14 4 20M4 15.5V20h4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+      </form>
+      <!-- 双击正文选中的那一句：色块自己画，浮条跟着选区走 -->
+      <div class="sel-layer" id="msel-layer" aria-hidden="true" hidden></div>
+      <div class="sel-bar" id="msel-bar" role="dialog" aria-label="选中文字的操作" hidden>
+        <button class="sel-act" id="msel-copy" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 6.5V5.4A1.4 1.4 0 0 0 13.6 4H5.4A1.4 1.4 0 0 0 4 5.4v8.2A1.4 1.4 0 0 0 5.4 15h1.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <span>复制</span>
+        </button>
+        <button class="sel-act" id="msel-speak" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L12 5.4v13.2L7.2 14.5H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M16 9.2a4 4 0 0 1 0 5.6M18.6 6.8a7.6 7.6 0 0 1 0 10.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <span>朗读</span>
+        </button>
+        <button class="sel-act" id="msel-follow" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.4a7.2 7.2 0 0 1-10.6 6.4L5 19.2l1.3-3.6A7.2 7.2 0 1 1 20 11.4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M9.6 11.6h4.6m-2-2 2 2-2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>追问</span>
+        </button>
+      </div>
+            <!-- 系统选择器：拍照 / 相册 / 文件，都走原生 -->
+      <input class="pick" id="pick-camera" type="file" accept="image/*" capture="environment" hidden />
+      <input class="pick" id="pick-gallery" type="file" accept="image/*" multiple hidden />
+      <input class="pick" id="pick-file" type="file" multiple hidden />
+    </div>
+  </section>
+
+  <!-- ══════════ 底部三 Tab ══════════ -->
+  <!-- 长按消息浮出的动作卡：贴着那条消息，不铺满屏（§144） -->
+  <div class="mmenu-mask" id="mmenu-mask" hidden>
+    <div class="mmenu" id="mmenu" role="dialog" aria-modal="true"></div>
+  </div>
+  <!-- 遮罩与底部弹层（删除确认 / 更多） -->
+  <div class="sheet-mask" id="sheet-mask" hidden>
+    <div class="sheet" id="sheet" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <!-- 全屏编辑：长文本在整屏里写，点完成回填到输入框 -->
+  <div class="ef" id="ef" hidden>
+    <div class="ef-sheet">
+      <button class="ef-close" id="ef-close" type="button" aria-label="收起">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20 14 14M18 14H14v4M4 4 10 10M6 10h4V6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="ef-body">
+        <div class="ef-mirror" id="ef-mirror" aria-hidden="true"></div>
+        <textarea class="ef-input" id="ef-input" placeholder="给 EAB 发消息" aria-label="编辑消息" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+      </div>
+      <div class="ef-foot">
+        <button class="ef-send is-off" id="ef-send" type="button" aria-label="发送" aria-disabled="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 应用更新：服务端管理后台上传的 APK，原生下载后交给系统安装器 -->
+  <div class="upt-mask" id="upt-mask" hidden>
+    <div class="upt" role="dialog" aria-modal="true" aria-labelledby="upt-title">
+      <div class="upt-head">
+        <b id="upt-title">发现新版本</b>
+        <button class="upt-x" id="upt-x" type="button" aria-label="关闭">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <p class="upt-ver" id="upt-ver">—</p>
+      <p class="upt-notes" id="upt-notes"></p>
+      <div class="upt-track" id="upt-track" hidden><i id="upt-fill"></i></div>
+      <p class="upt-state" id="upt-state" hidden></p>
+      <button class="upt-primary" id="upt-primary" type="button">立即更新</button>
+      <button class="upt-secondary" id="upt-secondary" type="button">稍后</button>
+    </div>
+  </div>
+
+  <!-- ══════════ 对话页：左滑抽屉（毛玻璃） ══════════ -->
+  <div class="drawer-layer" id="drawer-layer" hidden>
+    <div class="drawer-mask" id="drawer-mask" aria-hidden="true"></div>
+    <aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="对话导航">
+      <div class="drawer-head">
+        <span class="drawer-brand">EAB</span>
+        <input class="drawer-find" id="drawer-find" type="search" placeholder="搜索" autocomplete="off" enterkeyhint="search" hidden>
+        <button class="drawer-search" id="drawer-search" type="button" aria-label="搜索对话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.6" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M16.2 16.2 20.5 20.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <nav class="drawer-nav" id="drawer-nav"></nav>
+      <p class="drawer-sec" id="drawer-sec">最近<button class="drawer-all" id="drawer-all" type="button">全部</button></p>
+      <div class="drawer-list" id="drawer-list"></div>
+      <button class="drawer-me" id="drawer-me" type="button">
+        <span class="drawer-avatar" id="drawer-avatar">E</span>
+        <span class="drawer-me-main">
+          <span class="drawer-me-name" id="drawer-me-name">当前成员</span>
+        </span>
+        <svg class="drawer-me-x" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <span class="drawer-grab" aria-hidden="true"></span>
+    </aside>
+  </div>
+
+  <!-- 图片大图预览 -->
+  <div class="img-viewer" id="img-viewer" hidden>
+    <button class="img-viewer-x" id="img-viewer-x" type="button" aria-label="关闭">×</button>
+    <img id="img-viewer-img" alt="" />
+  </div>
+
+  <div class="chart-viewer" id="chart-viewer" hidden>
+    <button class="img-viewer-x" id="chart-viewer-x" type="button" aria-label="关闭">×</button>
+    <div class="chart-viewer-scroll"><div class="md-chart" id="chart-viewer-slot"></div></div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <!-- 图标提示：手指按住消息里的图标时浮出来，写清这颗图标代表什么、对应多少数据 -->
+  <div class="tip" id="tip" role="status" aria-live="polite" hidden></div>
+
+  <!--
+    首次启动安全提示（只出现一次，记住确认）。
+    不写免责声明套话，只说清楚这个客户端是干什么的、数据往哪儿走。
+  -->
+  <div class="safety" id="safety" role="dialog" aria-modal="true" aria-labelledby="safety-t" hidden>
+    <div class="safety-card">
+      <span class="safety-mark" aria-hidden="true">EAB</span>
+      <h2 class="safety-t" id="safety-t">企业智能体客户端</h2>
+      <p class="safety-d">这个客户端只连接你自己部署的 EAB 服务，不连第三方服务器。对话与文件保存在你的服务器上；手机上只放登录凭据。</p>
+      <ul class="safety-list">
+        <li>只申请联网、通知、语音输入、安装更新四项权限</li>
+        <li>优先使用 TLS 加密连接；明文 http 会先提示再放行</li>
+        <li>源码可审计，没有提权或后台自启逻辑</li>
+      </ul>
+      <button class="btn-primary safety-btn" id="safety-ok" type="button">知道了</button>
+    </div>
+  </div>
+</main>
+
+<script src="./app.js?v=20261212w46"></script>
+</body>
+</html>
+
+
+
+

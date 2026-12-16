@@ -6,7 +6,7 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { AgentTeamStore } from '../src/agent-team.js'
+import { AgentTeamStore } from '../src/agent/agent-team.js'
 import { writeConsoleSettings } from '../src/settings.js'
 
 const dirs: string[] = []

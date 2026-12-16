@@ -9,7 +9,7 @@
  */
 import type { Db } from '@eab/storage'
 import { callModel, type CallResult } from './llm.js'
-import { explainModelRoute, type ModelCapabilityRecord } from './model-registry.js'
+import { explainModelRoute, type ModelCapabilityRecord } from './model/model-registry.js'
 
 export const CHAT_INTENTS = ['org', 'kb', 'chat'] as const
 export type ChatIntent = (typeof CHAT_INTENTS)[number]

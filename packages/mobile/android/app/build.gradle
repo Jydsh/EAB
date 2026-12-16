@@ -19,8 +19,8 @@ android {
         // 版本号口径：versionCode 用日期数字，便于比较；versionName 的正式值由项目负责人按
         // v年月日 约定给出后再改（当前是调试包，带 -dev 后缀，不参与正式分发）。
         // 打包脚本可以用 -PeabVersionName / -PeabVersionCode 覆盖，不必改这份文件。
-        versionCode project.hasProperty('eabVersionCode') ? project.eabVersionCode.toInteger() : 20261210
-        versionName project.hasProperty('eabVersionName') ? project.eabVersionName : "2026.12.10"
+        versionCode project.hasProperty('eabVersionCode') ? project.eabVersionCode.toInteger() : 20261216
+        versionName project.hasProperty('eabVersionName') ? project.eabVersionName : "2026.12.16"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -35,6 +35,12 @@ android {
                 storePassword keystoreProps.getProperty('storePassword')
                 keyAlias keystoreProps.getProperty('keyAlias')
                 keyPassword keystoreProps.getProperty('keyPassword')
+                // 签名方案：v2 给 Android 7~8、v3 给 9+（含密钥轮换能力），v3 必须显式打开（AGP 默认只到 v2）。
+                // v1（JAR 签名）这里也开着，但 minSdk 26 时 AGP 会按"用不上"省略掉——apksigner 报 v1=false 属预期。
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+                enableV4Signing false
             }
         }
     }
@@ -46,6 +52,21 @@ android {
                 signingConfig signingConfigs.release
             }
         }
+    }
+}
+
+/**
+ * 正式包不允许无签名出包。
+ * 以前缺 keystore 时 assembleRelease 只是产出 app-release-unsigned.apk，脚本能发现；
+ * 但万一产物名变了就会被当成正式包发出去，所以这里直接让构建失败。
+ */
+gradle.taskGraph.whenReady { graph ->
+    def wantsRelease = graph.allTasks.any { it.project == project && it.name.toLowerCase().contains('release') }
+    if (wantsRelease && !hasSigning) {
+        throw new GradleException(
+            '缺少发布签名：把 keystore.properties 与 .jks 放到 ' +
+            new File(System.getProperty('user.home'), '.eab/keystore').absolutePath +
+            '（storeFile=keystore/xxx.jks, keyAlias=...）。正式包不允许用调试签名。')
     }
 }
 

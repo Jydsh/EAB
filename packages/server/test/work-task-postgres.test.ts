@@ -15,7 +15,7 @@ import {
   softDeleteWorkTaskForSession,
   syncWorkTaskPlan,
   type WorkTaskPlan,
-} from '../src/work-tasks.js'
+} from '../src/work/work-tasks.js'
 import {
   PostgresRelationalStore,
   type PgTransactionalPool,

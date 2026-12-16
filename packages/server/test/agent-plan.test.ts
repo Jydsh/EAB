@@ -14,7 +14,7 @@ import {
   setAgentPlanStatus,
   updateAgentPlanStep,
   writeAgentPlan,
-} from '../src/agent-plan.js'
+} from '../src/agent/agent-plan.js'
 import { executeTool, toolSpecsForAgent } from '../src/routes/tools.js'
 import { SqliteRelationalStore } from '../src/backends/relational-store.js'
 

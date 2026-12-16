@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { handleDingTalkMessage } from '../src/dingtalk-bot.js'
+import { handleDingTalkMessage } from '../src/dingtalk/dingtalk-bot.js'
 import { findActivePerson, findPerson } from '../src/session.js'
 
 const dirs: string[] = []

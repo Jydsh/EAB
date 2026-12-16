@@ -15,6 +15,7 @@ import {
   getWorkTask,
   getWorkTaskBySession,
   getWorkTaskDetail,
+  getWorkTaskBoardStats,
   getWorkTaskSessionStats,
   getWorkTaskProjectStats,
   isTerminalWorkTaskStatus,
@@ -22,20 +23,21 @@ import {
   listWorkTasksByProject,
   listWorkTasksBySession,
   renameWorkTask,
+  reorderWorkTaskBoard,
   reorderWorkTasks,
   softDeleteWorkTask,
   type WorkTaskStatus,
-} from '../work-tasks.js'
+} from '../work/work-tasks.js'
 import { getLocalProject } from '../local-project.js'
-import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
+import { assertChatPrimaryWritable } from '../chat/chat-primary-guard.js'
 import { relationalStoreFor } from '../backends/relational-store.js'
 import {
   requestWorkTaskCancel,
   requestWorkTaskPause,
   resumeWorkTaskPrompt,
-} from '../work-task-runtime.js'
-import { listWorkTaskChanges } from '../work-task-changes.js'
-import { listWorkTaskFiles } from '../work-task-files.js'
+} from '../work/work-task-runtime.js'
+import { listWorkTaskChanges } from '../work/work-task-changes.js'
+import { listWorkTaskFiles } from '../work/work-task-files.js'
 
 const STATUS_FILTERS = new Set<WorkTaskStatus>([
   'draft',
@@ -50,6 +52,13 @@ const STATUS_FILTERS = new Set<WorkTaskStatus>([
   'failed',
   'cancelled',
 ])
+
+const STATUS_GROUPS: Record<string, WorkTaskStatus[]> = {
+  running: ['draft', 'planning', 'waiting_plan_confirm', 'running', 'waiting_user', 'waiting_approval'],
+  waiting: ['draft', 'waiting_plan_confirm', 'waiting_user', 'waiting_approval', 'paused', 'partial'],
+  completed: ['completed'],
+  failed: ['failed', 'cancelled'],
+}
 
 function taskIdOf(params: unknown): string {
   const id = String((params as { id?: string })?.id ?? '').trim()
@@ -70,7 +79,7 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
   app.get('/api/work-tasks', async (req) => {
     const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
     requireScope(actor.subject, SC.CHAT_USE)
-    const query = (req.query ?? {}) as { sessionId?: string; projectId?: string; status?: string; limit?: string; offset?: string; q?: string }
+    const query = (req.query ?? {}) as { sessionId?: string; projectId?: string; status?: string; statusGroup?: string; limit?: string; offset?: string; q?: string }
     const sessionId = String(query.sessionId ?? '').trim()
     const projectId = String(query.projectId ?? '').trim()
     const store = relationalStoreFor(deps.db)
@@ -156,11 +165,34 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
     const status = query.status && (query.status === 'all' || STATUS_FILTERS.has(query.status as WorkTaskStatus))
       ? query.status
       : null
+    const statusGroup = String(query.statusGroup ?? '').trim()
+    const statuses = STATUS_GROUPS[statusGroup]
+      ?? (status && status !== 'all' ? [status as WorkTaskStatus] : [])
+    const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200)
+    const offset = Math.max(Number(query.offset) || 0, 0)
+    const searchText = String(query.q ?? '').trim().slice(0, 120)
+    const tasks = await listWorkTasks(store, actor.subject.companyId, actor.person.id, {
+      statuses,
+      limit,
+      offset,
+      query: searchText,
+    })
+    const stats = await getWorkTaskBoardStats(
+      store,
+      actor.subject.companyId,
+      actor.person.id,
+      searchText,
+      statuses,
+    )
     return ok({
-      tasks: await listWorkTasks(store, actor.subject.companyId, actor.person.id, {
-        status,
-        limit: Number(query.limit) || 50,
-      }),
+      tasks,
+      total: stats.total,
+      statusCounts: stats.counts,
+      hasMore: offset + tasks.length < stats.total,
+      query: searchText,
+      statusGroup: STATUS_GROUPS[statusGroup] ? statusGroup : '',
+      offset,
+      limit,
     })
   })
 
@@ -174,6 +206,19 @@ export function registerWorkTaskRoutes(app: FastifyInstance, deps: ServerDeps): 
       : []
     const store = relationalStoreFor(deps.db)
     const tasks = await reorderWorkTasks(store, actor.subject.companyId, actor.person.id, orderedIds)
+    return ok({ tasks })
+  })
+
+  /** 桌面端“全部任务”跨会话手动顺序；与项目内 sort_order 分开存。 */
+  app.post('/api/work-tasks/board-reorder', async (req) => {
+    const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
+    requireScope(actor.subject, SC.CHAT_USE)
+    const body = (req.body ?? {}) as { orderedIds?: unknown }
+    const orderedIds = Array.isArray(body.orderedIds)
+      ? body.orderedIds.map((id) => String(id ?? '').trim()).filter(Boolean)
+      : []
+    const store = relationalStoreFor(deps.db)
+    const tasks = await reorderWorkTaskBoard(store, actor.subject.companyId, actor.person.id, orderedIds)
     return ok({ tasks })
   })
 

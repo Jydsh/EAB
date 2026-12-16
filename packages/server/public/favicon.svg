@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="EAB">
+  <!-- EAB 品牌图标母版：手机端启动图标、网页 favicon、桌面端安装包都用这一份几何与配色。
+       图块：圆角 16.4%（=桌面图标的 42/256），对角线渐变 #0b6e5d → #159a80。
+       字标：白色 700 字重，墨迹宽 704（68.75%）、高 248（24.2%）、视觉中心 (512, 502)。 -->
+  <defs>
+    <linearGradient id="eabTile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b6e5d" />
+      <stop offset="1" stop-color="#159a80" />
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="168" fill="url(#eabTile)" />
+  <text x="505" y="480" fill="#ffffff" font-family="'Segoe UI', Inter, 'Helvetica Neue', Arial, sans-serif"
+        font-size="352" font-weight="700" text-anchor="middle" dominant-baseline="central"
+        textLength="744" lengthAdjust="spacing">EAB</text>
+</svg>

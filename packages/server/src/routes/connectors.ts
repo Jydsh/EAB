@@ -9,8 +9,8 @@ import type { FastifyInstance } from 'fastify'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { resolveActor } from '../session.js'
-import { buildMcpCatalog } from '../mcp-registry.js'
-import { buildRemoteBotCatalog } from '../remote-bots.js'
+import { buildMcpCatalog } from '../mcp/mcp-registry.js'
+import { buildRemoteBotCatalog } from '../remote/remote-bots.js'
 
 interface ConnectorTool {
   readonly toolId: string

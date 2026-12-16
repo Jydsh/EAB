@@ -8,11 +8,11 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import type { ActiveSpace } from '../src/space.js'
 import { executeTool, searchToolCatalog } from '../src/routes/tools.js'
-import { ensureWorkTask } from '../src/work-tasks.js'
+import { ensureWorkTask } from '../src/work/work-tasks.js'
 import {
   listWorkTaskChanges,
   recordWorkTaskChange,
-} from '../src/work-task-changes.js'
+} from '../src/work/work-task-changes.js'
 import { relationalStoreFor } from '../src/backends/relational-store.js'
 
 /**

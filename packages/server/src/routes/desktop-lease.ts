@@ -9,12 +9,12 @@ import { EC, EabError, SC } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor } from '../session.js'
-import { assertDesktopOrigin } from '../desktop-bridge.js'
+import { assertDesktopOrigin } from '../desktop/desktop-bridge.js'
 import {
   DESKTOP_CAPABILITIES,
   LEASE_TTL_DEFAULT_MS,
   leaseIssuerFor,
-} from '../capability-lease.js'
+} from '../capability/capability-lease.js'
 
 export function registerDesktopLeaseRoutes(app: FastifyInstance, deps: ServerDeps): void {
   app.post<{

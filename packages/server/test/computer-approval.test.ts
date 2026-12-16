@@ -29,10 +29,21 @@ describe('computer approval grant', () => {
     }).override).toBe(false)
   })
 
-  it('本机登记过但请求不是 allow 时不放行', () => {
-    expect(resolveComputerApprovalOverride({
+  it('登记 allow、请求 smart 时放行（smart 为合法档）', () => {
+    const result = resolveComputerApprovalOverride({
       approvalMode: 'smart',
       approvals: { s1: NOW + 3_600_000 },
+      sessionId: 's1',
+      now: NOW,
+    })
+    expect(result.override).toBe(true)
+    expect(result.trust).toBe('allow')
+  })
+
+  it('登记 smart 档、请求 allow 不能升权', () => {
+    expect(resolveComputerApprovalOverride({
+      approvalMode: 'allow',
+      approvals: { s1: { expiresAt: NOW + 3_600_000, mode: 'smart' } },
       sessionId: 's1',
       now: NOW,
     }).override).toBe(false)
@@ -59,7 +70,7 @@ describe('computer approval grant', () => {
       s2: NOW - 1,
       '../bad': NOW + 60_000,
       '': NOW + 60_000,
-    }, NOW)).toEqual({ s1: NOW + 60_000 })
+    }, NOW)).toEqual({ s1: { expiresAt: NOW + 60_000, mode: 'allow' } })
   })
 })
 

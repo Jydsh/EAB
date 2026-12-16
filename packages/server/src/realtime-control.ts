@@ -10,8 +10,8 @@
  */
 import type { Db } from '@eab/storage'
 import type { PubSubBackend } from './backends/pubsub.js'
-import { cancelChatRun } from './chat-runs.js'
-import { cancelAgentRunTree } from './agent-runtime.js'
+import { cancelChatRun } from './chat/chat-runs.js'
+import { cancelAgentRunTree } from './agent/agent-runtime.js'
 
 const CONTROL_CHANNEL = 'control'
 

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { migrate, openDatabase } from '@eab/storage'
 import { PostgresChatMirror } from '../src/backends/postgres-chat.js'
 import { PostgresChatStore } from '../src/backends/postgres-chat-store.js'
-import type { ChatMessageRecord, ChatSessionRecord } from '../src/chat-store.js'
+import type { ChatMessageRecord, ChatSessionRecord } from '../src/chat/chat-store.js'
 
 const url = process.env.EAB_TEST_POSTGRES_URL
 const maybe = url ? describe : describe.skip

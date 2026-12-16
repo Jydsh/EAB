@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import { SC } from '@eab/domain'
-import { listAgentCards } from '../src/agent-capability-registry.js'
+import { listAgentCards } from '../src/agent/agent-capability-registry.js'
 import { resolveSecret } from '../src/secrets.js'
 import {
   a2aPeerBrief,
@@ -17,7 +17,7 @@ import {
   listA2APeerViews,
   listA2ATasks,
   syncA2APeer,
-} from '../src/a2a-registry.js'
+} from '../src/a2a/a2a-registry.js'
 
 interface Fixture {
   db: Db

@@ -10,14 +10,14 @@ import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor } from '../session.js'
-import { assertDesktopOrigin } from '../desktop-bridge.js'
+import { assertDesktopOrigin } from '../desktop/desktop-bridge.js'
 import {
   createDesktopObserveHub,
   type DesktopObserveHub,
   type DesktopObserveSessionInfo,
   type DesktopObserveInputDraft,
-} from '../desktop-observe-sessions.js'
-import { relayQrDataUrl } from '../chat-relay.js'
+} from '../desktop/desktop-observe-sessions.js'
+import { relayQrDataUrl } from '../chat/chat-relay.js'
 
 // 会话是短生命周期内存状态；进程内单例即可，不跨实例共享。
 

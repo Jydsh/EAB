@@ -6,8 +6,8 @@ import {
   recordAgentRunFormation,
   recordAgentRunSpawnedAgents,
   startAgentRun,
-} from '../src/agent-runtime.js'
-import type { TeamFormationDecision } from '../src/agent-team-formation.js'
+} from '../src/agent/agent-runtime.js'
+import type { TeamFormationDecision } from '../src/agent/agent-team-formation.js'
 
 const dbs: Db[] = []
 

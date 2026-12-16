@@ -12,7 +12,7 @@ import {
   resetAgentTeamsForTest,
   teamRoster,
   workerMessages,
-} from '../src/agent-team.js'
+} from '../src/agent/agent-team.js'
 
 describe('子 Agent 团队登记表', () => {
   beforeEach(() => resetAgentTeamsForTest())

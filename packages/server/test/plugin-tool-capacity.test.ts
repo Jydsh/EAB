@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { executePluginTool, pluginToolSemaphore } from '../src/plugin-tools.js'
+import { executePluginTool, pluginToolSemaphore } from '../src/plugin/plugin-tools.js'
 
 function fakeTool(pluginId: string, execute: (args: Record<string, unknown>) => unknown) {
   return {

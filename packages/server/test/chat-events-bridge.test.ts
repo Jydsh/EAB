@@ -5,7 +5,7 @@ import {
   subscribeChatEvents,
   type ChatLiveEventPayload,
   type ChatSessionEvent,
-} from '../src/chat-events.js'
+} from '../src/chat/chat-events.js'
 import { PUBSUB_INSTANCE_ID, RedisPubSub, type PubSubBackend, type PubSubClientLike } from '../src/backends/pubsub.js'
 
 class FakePubSub implements PubSubBackend {

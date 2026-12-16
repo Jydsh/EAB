@@ -6,7 +6,7 @@ import {
   browserNetworkSettingsView,
   normalizeBrowserPrivateHosts,
   saveBrowserNetworkSettings,
-} from '../src/browser-network-config.js'
+} from '../src/browser/browser-network-config.js'
 
 const dirs: string[] = []
 const previousHomes: Array<string | undefined> = []

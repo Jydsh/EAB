@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { ServerDeps } from '../src/deps.js'
-import { callLocalRefOp, readProjectText } from '../src/project-files.js'
+import { callLocalRefOp, readProjectText } from '../src/project/project-files.js'
 import { localRefLocalProject, localRefProjectFromAttachments, localRefActiveSpace, resolveSessionLocalProject } from '../src/local-project.js'
 
 function fakeBridge() {

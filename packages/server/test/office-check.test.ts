@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { zipSync } from 'fflate'
-import { checkOfficeDocument, type OfficeCheckReport } from '../src/office-check.js'
+import { checkOfficeDocument, type OfficeCheckReport } from '../src/office/office-check.js'
 
 function zip(files: Record<string, string>): Buffer {
   const entries: Record<string, Uint8Array> = {}

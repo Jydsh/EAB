@@ -7,7 +7,7 @@ import {
   memoryDecayWeight,
   memoryStatus,
   normalizeMemoryType,
-} from '../src/memory-os.js'
+} from '../src/memory/memory-os.js'
 
 function db() {
   const database = openDatabase({ path: ':memory:' })

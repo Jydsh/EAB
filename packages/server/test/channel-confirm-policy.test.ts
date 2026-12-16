@@ -5,8 +5,8 @@ import {
   channelConfirmLevelOf,
   ensureToolApproval,
   type ToolApprovalRequest,
-} from '../src/tool-approval.js'
-import { channelApprovalRequiredNotice } from '../src/channel-confirm.js'
+} from '../src/tool/tool-approval.js'
+import { channelApprovalRequiredNotice } from '../src/channel/channel-confirm.js'
 
 const dbs: Db[] = []
 

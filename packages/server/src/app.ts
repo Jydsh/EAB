@@ -16,20 +16,20 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import multipart from '@fastify/multipart'
 import { EC, EabError, toEabError } from '@eab/domain'
 import type { ServerDeps } from './deps.js'
-import { createChatCapacity } from './chat-capacity.js'
-import { processLogStream, resolveLogDir } from './log-sink.js'
-import { readVersion } from './http.js'
+import { createChatCapacity } from './chat/chat-capacity.js'
+import { processLogStream, resolveLogDir } from './log/log-sink.js'
+import { API_CONTRACT_VERSION, readVersion } from './http.js'
 import { buildSecurityHeaders, requestIsSecure } from './security-headers.js'
-import { hasConsoleSession, configureConsoleAuth, memberSessionFromRequest } from './console-auth.js'
-import { readConsoleMemberSession } from './console-member-session.js'
-import { hasAnyConsolePagePermission } from './console-permissions.js'
-import { enforceConsoleMemberAccess } from './console-guard.js'
+import { hasConsoleSession, configureConsoleAuth, memberSessionFromRequest } from './console/console-auth.js'
+import { readConsoleMemberSession } from './console/console-member-session.js'
+import { hasAnyConsolePagePermission } from './console/console-permissions.js'
+import { enforceConsoleMemberAccess } from './console/console-guard.js'
 import { registerConsoleAccessRoutes } from './routes/console-access.js'
-import { initChatEventBridge } from './chat-events.js'
+import { initChatEventBridge } from './chat/chat-events.js'
 import { initRealtimeControl } from './realtime-control.js'
 import { getBackendRuntime } from './backends/runtime.js'
-import { configureDingTalkClarifyCardStore } from './dingtalk-card.js'
-import { createDingTalkClarifyCardStore } from './dingtalk-clarify-store.js'
+import { configureDingTalkClarifyCardStore } from './dingtalk/dingtalk-card.js'
+import { createDingTalkClarifyCardStore } from './dingtalk/dingtalk-clarify-store.js'
 import { readSessionUserId } from './employee-session.js'
 import { findActivePerson } from './session.js'
 import { registerAdminRoutes } from './routes/admin.js'
@@ -37,17 +37,23 @@ import { registerAuthRoutes } from './routes/auth.js'
 import { registerBootRoutes } from './routes/boot.js'
 import { registerBrowserRoutes } from './routes/browser.js'
 import { registerDesktopDownloadRoutes } from './routes/desktop-download.js'
+import { registerMobileAppRoutes } from './routes/mobile-app.js'
+import { registerMobileUploadRoutes } from './routes/mobile-upload.js'
+import { registerChatSearchRoutes } from './routes/chat-search.js'
+import { registerChatSyncRoutes } from './routes/chat-sync.js'
 import { registerConsoleDesktopReleaseRoutes } from './routes/console-desktop-releases.js'
 import { registerChannelRoutes } from './routes/channel.js'
 import { registerChatRoutes } from './routes/chat.js'
+import { registerChatDraftRoutes } from './routes/chat-draft.js'
+import { registerChatShareRoutes } from './routes/chat-share.js'
 import { registerWorkTaskRoutes } from './routes/work-tasks.js'
 import { registerContentRoutes } from './routes/content.js'
 import { registerLocalProjectRoutes } from './routes/local-projects.js'
 import { registerDesktopBridgeRoutes } from './routes/desktop-bridge.js'
 import { registerDesktopObserveRoutes } from './routes/desktop-observe.js'
 import { registerDesktopLeaseRoutes } from './routes/desktop-lease.js'
-import { leaseIssuerFor } from './capability-lease.js'
-import { createDesktopBridgeHub } from './desktop-bridge.js'
+import { leaseIssuerFor } from './capability/capability-lease.js'
+import { createDesktopBridgeHub } from './desktop/desktop-bridge.js'
 import { registerConsoleRoutes } from './routes/console.js'
 import { registerConsoleDatabaseRoutes } from './routes/console-databases.js'
 import { registerConsoleMcpRoutes } from './routes/console-mcp.js'
@@ -88,9 +94,6 @@ const CONTENT_TYPES: Record<string, string> = {
   'voice-pcm-player-worklet.js': 'text/javascript; charset=utf-8',
   'chat.css': 'text/css; charset=utf-8',
   'm-relay.html': 'text/html; charset=utf-8',
-  'm.html': 'text/html; charset=utf-8',
-  'm.css': 'text/css; charset=utf-8',
-  'm.js': 'text/javascript; charset=utf-8',
   'plugin-host.html': 'text/html; charset=utf-8',
   'plugin-kernel.html': 'text/html; charset=utf-8',
   'dsh-runtime.js': 'text/javascript; charset=utf-8',
@@ -147,6 +150,78 @@ function installSurfaceGuard(app: FastifyInstance, surface: AppSurface): void {
         message: `这是管理控制台端口，不提供员工对话入口：${req.method} ${path}。员工工作台请访问另一个端口。`,
       })
     }
+  })
+}
+
+/**
+ * 移动壳的跨源许可（2026-12-11）。
+ *
+ * UI 打包在 APK 里，页面自身的源是 `https://localhost` / `capacitor://localhost`，
+ * 调服务器接口属于跨源，必须显式放行；白名单只收壳自己的源，不能用 `*`。
+ * `null` 只在开发预览开启时放行，方便 file:// 起的自动化测试。
+ */
+const SHELL_ORIGINS = [
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+  'ionic://localhost',
+  // 桌面端新渲染层走 Electron 自定义标准协议，页面源固定为 app://eab。
+  'app://eab',
+]
+
+function installShellCors(app: FastifyInstance, deps: ServerDeps): void {
+  /**
+   * 壳的源有两种写法：Capacitor 固定 `https://localhost`，
+   * 本机联调时端口不固定（`http://localhost:5500`），所以按主机名认，不按整串比。
+   */
+  const isShellOrigin = (origin: string): boolean => {
+    if (SHELL_ORIGINS.includes(origin)) return true
+    if (/^(capacitor|ionic):\/\/localhost$/u.test(origin)) return true
+    const m = /^(https?):\/\/(localhost|127\.0\.0\.1)(?::\d+)?$/u.exec(origin)
+    return Boolean(m)
+  }
+  app.addHook('onRequest', async (req, reply) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : ''
+    if (!origin) return
+    const allowed = isShellOrigin(origin) || (deps.config.devAuth && origin === 'null')
+    if (!allowed) return
+    const corsHeaders: Record<string, string> = {
+      'access-control-allow-origin': origin,
+      vary: 'origin',
+      'access-control-allow-credentials': 'true',
+      'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+      // x-eab-device / x-eab-desktop 必须在这里：少了它们，壳里带设备号或桌面来源标记的请求
+      // 会在预检被拦成 Failed to fetch；新建本地项目正好两个头都带。
+      'access-control-allow-headers':
+        'authorization, content-type, x-eab-client, x-eab-client-version, x-eab-mobile-token, x-eab-device, x-eab-desktop',
+      'access-control-expose-headers': 'x-eab-api-version, x-eab-version',
+      'access-control-max-age': '600',
+      // Chromium 的 Private Network Access：壳页面在内网地址上请求同一内网的服务时，
+      // 预检会带上 Access-Control-Request-Private-Network，不回这个头请求就被拦成 Failed to fetch。
+      'access-control-allow-private-network': 'true',
+    }
+    for (const [name, value] of Object.entries(corsHeaders)) reply.header(name, value)
+    /**
+     * SSE、音频这些接口是 hijack 之后直接 `reply.raw.writeHead(...)` 的，
+     * Fastify 这一层加的头根本不会出现在响应里，跨源读流就会被拦成 Failed to fetch。
+     * 所以在这里把 raw 的 writeHead 包一层，保证流式响应也带上同一套头。
+     */
+    const raw = reply.raw as unknown as {
+      writeHead: ((code: number, headers?: unknown, ...rest: unknown[]) => unknown) & { __eabCors?: boolean }
+    }
+    if (!raw.writeHead.__eabCors) {
+      const original = raw.writeHead.bind(raw)
+      const patched = (code: number, headers?: unknown, ...rest: unknown[]) => {
+        if (headers && typeof headers === 'object') {
+          return original(code, { ...corsHeaders, ...(headers as Record<string, string>) }, ...rest)
+        }
+        return original(code, headers, ...rest)
+      }
+      ;(patched as unknown as { __eabCors?: boolean }).__eabCors = true
+      raw.writeHead = patched
+    }
+    // 预检不落到业务路由，也不会碰身份解析
+    if (req.method === 'OPTIONS') return reply.code(204).send()
   })
 }
 
@@ -369,6 +444,7 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   })
 
   installSurfaceGuard(app, surface)
+  installShellCors(app, deps)
   installBodyBudgetGuard(app, deps)
   // 成员后台会话的页面权限守卫：必须在所有 console 路由注册前挂上。
   app.addHook('onRequest', async (req) => enforceConsoleMemberAccess(req, deps))
@@ -396,6 +472,7 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
 
   app.addHook('onSend', async (req: FastifyRequest, reply: FastifyReply) => {
     reply.header('x-eab-version', readVersion())
+    reply.header('x-eab-api-version', API_CONTRACT_VERSION)
     // 安全头对所有响应生效（含 SSE 与静态资源）：以前只回版本号，
     // 控制台可被第三方 iframe 套壳、也没有任何注入缓解。
     const security = buildSecurityHeaders({ secure: requestIsSecure(req.headers as Record<string, unknown>, req.protocol) })
@@ -450,20 +527,25 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
      */
     app.get('/m/relay', async (_req, reply) => servePublic('m-relay.html', reply))
     /**
-     * 移动端独立页面（B0/B1）。
-     * 手机不复用 chat.html：桌面页里的终端、网页标签、右栏工作台在手机上不存在，
-     * 这里是一套按手机 IA 重写的轻量页面，只共享服务端协议。
+     * 移动端页面已改为打包进 APK（2026-12-11）：服务端不再托管 /m，
+     * 手机端 UI 随壳发布，这里只提供接口。
+     * 下面这个探针就是壳判断"这台服务能不能用、版本够不够"的入口。
      */
-    app.get('/m', async (_req, reply) => {
+    app.get('/api/mobile/hello', async (_req, reply) => {
       reply.header('cache-control', 'no-store')
-      return servePublic('m.html', reply)
+      return {
+        ok: true,
+        data: {
+          status: 'ok',
+          version: readVersion(),
+          mobileApi: 1,
+          // 壳需要知道服务端支持哪些能力，避免"能连上但按下去报错"
+          chat: true,
+          tasks: true,
+          stream: true,
+        },
+      }
     })
-    app.get('/m.html', async (_req, reply) => {
-      reply.header('cache-control', 'no-store')
-      return servePublic('m.html', reply)
-    })
-    app.get('/m.css', async (_req, reply) => servePublic('m.css', reply))
-    app.get('/m.js', async (_req, reply) => servePublic('m.js', reply))
     app.get('/chat.js', async (_req, reply) => servePublic('chat.js', reply))
   app.get('/task-workspace.js', async (_req, reply) => servePublic('task-workspace.js', reply))
     // AudioWorklet 模块必须由同源脚本 URL 加载，不能塞进普通 JS 闭包。
@@ -568,6 +650,12 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     )
   }
 
+  // 品牌图标：手机端桌面图标与网页标签页来自同一份母版（assets/brand/eab-icon.svg），
+  // 位图由 scripts/build-brand-icons.mjs 生成，这里只按白名单放行这几个文件。
+  const brandIcons = ['favicon.svg', 'favicon-32.png', 'favicon-192.png', 'apple-touch-icon.png', 'app-icon-512.png']
+  for (const file of brandIcons) {
+    app.get(`/${file}`, async (_req, reply) => servePublic(file, reply, 'public, max-age=3600'))
+  }
   app.get('/favicon.ico', async (_req, reply) => reply.code(204).send())
 
   // ---- API ----
@@ -582,6 +670,8 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerPermissionRoutes(app, deps)
   registerKbRoutes(app, deps)
   registerChatRoutes(app, bridgeDeps)
+  registerChatDraftRoutes(app, bridgeDeps)
+  registerChatShareRoutes(app, bridgeDeps)
   registerWorkTaskRoutes(app, bridgeDeps)
   registerLocalProjectRoutes(app, bridgeDeps)
   registerDesktopBridgeRoutes(app, bridgeDeps)
@@ -610,6 +700,10 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerWorkspaceRoutes(app, deps)
   registerBrowserRoutes(app, deps)
   registerDesktopDownloadRoutes(app, deps)
+  registerMobileAppRoutes(app, deps)
+  registerMobileUploadRoutes(app, deps)
+  registerChatSearchRoutes(app, deps)
+  registerChatSyncRoutes(app, deps)
   registerToolRoutes(app, bridgeDeps)
 
   app.setNotFoundHandler((req, reply) => {
@@ -630,3 +724,4 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
 
   return app
 }
+

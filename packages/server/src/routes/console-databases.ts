@@ -10,7 +10,7 @@ import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { resolveActor } from '../session.js'
-import { isConsoleRequest } from '../console-auth.js'
+import { isConsoleRequest } from '../console/console-auth.js'
 import {
   createDatabaseConnection,
   deleteDatabaseConnection,
@@ -20,7 +20,7 @@ import {
   testDatabaseDraft,
   updateDatabaseConnection,
   type DatabaseConnectionView,
-} from '../database-connections.js'
+} from '../database/database-connections.js'
 import { reloadBackends } from '../backends/runtime.js'
 
 function consoleCompany(req: FastifyRequest, deps: ServerDeps): string {

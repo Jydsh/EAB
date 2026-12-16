@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { openDatabase } from '@eab/storage'
 import { SC } from '@eab/domain'
-import { companyScope, pluginInstanceKey, userScope, type PluginScope } from '../src/plugin-scope.js'
+import { companyScope, pluginInstanceKey, userScope, type PluginScope } from '../src/plugin/plugin-scope.js'
 import {
   clearPluginContributions,
   pluginToolCatalogFor,
@@ -10,7 +10,7 @@ import {
   prefersPersonalPluginTools,
   registerPluginTool,
   resolvePluginToolForActor,
-} from '../src/plugin-tools.js'
+} from '../src/plugin/plugin-tools.js'
 import { toolSpecsForActor, toolSpecsForAgent, searchToolCatalog } from '../src/routes/tools.js'
 
 const dbs: Array<{ close: () => void }> = []

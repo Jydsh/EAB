@@ -11,7 +11,7 @@ import {
   projectSandboxLaunch,
   resolveProjectExecMode,
   runProjectCommand,
-} from '../src/project-runner.js'
+} from '../src/project/project-runner.js'
 
 const original = { ...process.env }
 const dirs: string[] = []

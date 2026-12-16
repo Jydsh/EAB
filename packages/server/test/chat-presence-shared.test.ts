@@ -6,7 +6,7 @@ import {
   isChatUserOnlineAsync,
   registerChatPresence,
   resetChatPresenceForTest,
-} from '../src/chat-events.js'
+} from '../src/chat/chat-events.js'
 
 afterEach(() => {
   setBackendRuntimeForTest(undefined)

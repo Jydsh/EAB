@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import { SC } from '@eab/domain'
 import { executeTool } from '../src/routes/tools.js'
-import { contentDigest, editProjectText, writeProjectText } from '../src/project-files.js'
+import { contentDigest, editProjectText, writeProjectText } from '../src/project/project-files.js'
 import { createCloudProject } from '../src/local-project.js'
 
 const sha256 = (text: string) => createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex')

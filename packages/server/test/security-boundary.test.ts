@@ -22,6 +22,7 @@ import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
 import { hashClientVerifier } from '../src/password.js'
 import { createEmployeeSession } from '../src/employee-session.js'
+import { bumpHotVersion } from '../src/hot-cache.js'
 
 const dirs: string[] = []
 const handles: Db[] = []
@@ -31,6 +32,7 @@ afterEach(async () => {
   for (const app of apps.splice(0)) await app.close()
   for (const db of handles.splice(0)) db.close()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  await bumpHotVersion('org')
 })
 
 const PASSWORD = 'member-pass-123'

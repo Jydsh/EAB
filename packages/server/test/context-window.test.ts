@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatMessage } from '../src/llm.js'
-import { capToolResultText, compactMessagesForModelCall, compressMessagesForContext, estimateTokens } from '../src/context-window.js'
+import { capToolResultText, compactMessagesForModelCall, compressMessagesForContext, estimateTokens } from '../src/context/context-window.js'
 
 function chat(role: ChatMessage['role'], text: string): ChatMessage {
   return { role, content: text }

@@ -8,7 +8,7 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import type { ActiveSpace } from '../src/space.js'
 import { executeTool } from '../src/routes/tools.js'
-import { localProjectInstructions } from '../src/project-instructions.js'
+import { localProjectInstructions } from '../src/project/project-instructions.js'
 
 function setup(instructions = '') {
   const dir = mkdtempSync(join(tmpdir(), 'eab-fs-stat-'))

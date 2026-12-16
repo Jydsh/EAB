@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { refreshDingTalkUserAvatar } from '../src/dingtalk-avatar.js'
+import { refreshDingTalkUserAvatar } from '../src/dingtalk/dingtalk-avatar.js'
 
 interface FakeUser {
   avatar: string | null

@@ -147,7 +147,7 @@ function serverEnv({ chatPort, adminPort, modelBase }) {
   env.EAB_CHAT_QUEUE_TIMEOUT_MS = '240000'
   env.EAB_CHAT_USER_MAX_IN_FLIGHT = '0'
   env.EAB_CHAT_USER_MESSAGES_PER_MINUTE = '20'
-  env.EAB_CHAT_MODEL_MAX_CONCURRENT = '4'
+  env.EAB_CHAT_MODEL_MAX_CONCURRENT = process.env.EAB_CHAT_MODEL_MAX_CONCURRENT ?? '4'
   env.EAB_CHAT_COMPANY_MAX_CONCURRENT = '8'
   env.EAB_TOOL_MAX_CONCURRENT = '8'
   env.EAB_TOOL_QUEUE_LIMIT = '200'
@@ -455,6 +455,7 @@ async function readSse(res, startedAt) {
     done: doneAt !== null,
     error,
     textLength: typeof donePayload?.text === 'string' ? donePayload.text.length : 0,
+    stages: donePayload?.timing?.stages ?? null,
   }
 }
 
@@ -484,6 +485,7 @@ async function chatOnce(base, session, text) {
       firstTokenMs: null,
       totalMs: performance.now() - startedAt,
       error: error instanceof Error ? error.message : String(error),
+      stages: null,
     }
   }
   if (!res.ok) {
@@ -495,6 +497,7 @@ async function chatOnce(base, session, text) {
       firstTokenMs: null,
       totalMs: performance.now() - startedAt,
       error: body.slice(0, 240),
+      stages: null,
     }
   }
   try {
@@ -506,6 +509,7 @@ async function chatOnce(base, session, text) {
       totalMs: round(metrics.totalMs ?? performance.now() - startedAt),
       error: metrics.error,
       textLength: metrics.textLength,
+      stages: metrics.stages,
     }
   } catch (error) {
     return {
@@ -514,6 +518,7 @@ async function chatOnce(base, session, text) {
       firstTokenMs: null,
       totalMs: performance.now() - startedAt,
       error: error instanceof Error ? error.message : String(error),
+      stages: null,
     }
   } finally {
     clearTimeout(timeout)
@@ -761,11 +766,21 @@ async function main() {
   const chatDuration = performance.now() - chatStarted
   const chatFirst = chatResults.map((item) => item.firstTokenMs).filter((value) => Number.isFinite(value))
   const chatTotal = chatResults.map((item) => item.totalMs).filter((value) => Number.isFinite(value))
+  const STAGE_NAMES = ['auth', 'req', 'attachments', 'session', 'retrieval', 'prompt', 'persist']
+  const stagesByChat = Object.fromEntries(STAGE_NAMES.map((name) => [name, []]))
+  for (const item of chatResults) {
+    for (const name of STAGE_NAMES) {
+      const value = item.stages?.[name]
+      if (Number.isFinite(value)) stagesByChat[name].push(value)
+    }
+  }
+  const stagesSummary = Object.fromEntries(STAGE_NAMES.map((name) => [name, summarize(stagesByChat[name])]))
   const chatScenario = {
     ...analyze(chatResults),
     latencyMs: summarize(chatTotal),
     firstTokenMs: summarize(chatFirst),
     totalMs: summarize(chatTotal),
+    stages: stagesSummary,
     durationMs: round(chatDuration),
     throughputTurnsPerSec: round(chatResults.length / (chatDuration / 1000)),
     peakQueue: metrics.peakQueued,
@@ -778,6 +793,10 @@ async function main() {
   printScenario('chat-50', chatScenario)
   log(`  吞吐 ${chatScenario.throughputTurnsPerSec} turn/s，队列峰值 ${chatScenario.peakQueue}，活跃峰值 ${chatScenario.peakActive}`)
   log(`  RSS 峰值 ${(chatScenario.peakRssBytes / 1024 / 1024).toFixed(1)}MB，SQLITE_BUSY ${chatScenario.sqliteBusy}`)
+  for (const name of STAGE_NAMES) {
+    const stage = stagesSummary[name]
+    if (stage.count > 0) log(`  准备段 ${name} P50 ${stage.p50}ms · P95 ${stage.p95}ms · max ${stage.max}ms`)
+  }
 
   // 工具：50 并发打同一个只读工具；工具执行走 `acquireCoordinationSlot`，默认每工具 8 个名额。
   // 注意：/metrics 的 `eab_tool_queued` 仍读旧的 `toolSemaphore`，和执行路径不是同一个对象，

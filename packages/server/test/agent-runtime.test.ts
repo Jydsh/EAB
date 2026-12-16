@@ -10,9 +10,9 @@ import {
   recordAgentStep,
   startAgentRun,
   sweepOrphanAgentRuns,
-} from '../src/agent-runtime.js'
+} from '../src/agent/agent-runtime.js'
 import { isRunAlive } from '../src/backends/coordination.js'
-import { listPendingToolApprovalsForSession } from '../src/tool-approval.js'
+import { listPendingToolApprovalsForSession } from '../src/tool/tool-approval.js'
 
 function db() {
   const database = openDatabase({ path: ':memory:' })

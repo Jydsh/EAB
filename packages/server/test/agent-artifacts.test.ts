@@ -3,8 +3,8 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { AgentTeamStore } from '../src/agent-team.js'
-import { publishAgentArtifact } from '../src/agent-artifacts.js'
+import { AgentTeamStore } from '../src/agent/agent-team.js'
+import { publishAgentArtifact } from '../src/agent/agent-artifacts.js'
 
 describe('Agent 产物登记', () => {
   let db: Db

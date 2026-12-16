@@ -6,7 +6,7 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { storeSecret } from '../src/secrets.js'
-import { handleWeComTextMessage, loadWeComConfig, resolveWeComActor } from '../src/wecom-bot.js'
+import { handleWeComTextMessage, loadWeComConfig, resolveWeComActor } from '../src/wecom/wecom-bot.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

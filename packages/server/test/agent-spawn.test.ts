@@ -474,7 +474,7 @@ vi.mock('../src/llm.js', async (importOriginal) => {
   }
 })
 
-import { listAgentRuns } from '../src/agent-runtime.js'
+import { listAgentRuns } from '../src/agent/agent-runtime.js'
 import { runAgentTurn } from '../src/routes/chat.js'
 
 function testEnv() {

@@ -12,7 +12,7 @@ import {
   toolArgsDigest,
   toolRisk,
   type ToolApprovalRequest,
-} from '../src/tool-approval.js'
+} from '../src/tool/tool-approval.js'
 
 import { TOOLS } from '../src/routes/tools.js'
 

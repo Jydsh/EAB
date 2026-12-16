@@ -14,7 +14,7 @@
  */
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { pluginDataRoot, userScope, type PluginScope } from './plugin-scope.js'
+import { pluginDataRoot, userScope, type PluginScope } from './plugin/plugin-scope.js'
 import {
   copyFileSync,
   cpSync,
@@ -30,12 +30,12 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EC, EabError, SC } from '@eab/domain'
 import type { Db } from '@eab/storage'
 import { readVersion } from './http.js'
-import { parsePluginCapabilities, type PluginCapabilities } from './plugin-capabilities.js'
+import { parsePluginCapabilities, type PluginCapabilities } from './plugin/plugin-capabilities.js'
 
 export interface PluginPage {
   readonly id: string
@@ -2312,10 +2312,6 @@ export function personalPluginPackageDir(companyId: string, userId: string, plug
   return join(pluginRootPath, PERSONAL_PACKAGE_ROOT, segment(companyId), segment(userId), pluginId)
 }
 
-export function personalPluginPackageRel(companyId: string, userId: string, pluginId: string): string {
-  return relative(pluginRootPath, personalPluginPackageDir(companyId, userId, pluginId)).replace(/\\/g, '/')
-}
-
 export function readPersonalPluginDirectory(
   companyId: string,
   userId: string,
@@ -2432,8 +2428,4 @@ export function listPluginPackageDirectories(): Array<{ id: string; dir: string 
   return out
 }
 
-
-export function relativeToRoot(path: string): string {
-  return relative(pluginRootPath, path)
-}
 

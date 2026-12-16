@@ -6,8 +6,8 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { toolArgsDigest } from '../src/tool-approval.js'
-import { handleToolApprovalCardCallback, isToolApprovalCardSession } from '../src/tool-approval-dingtalk.js'
+import { toolArgsDigest } from '../src/tool/tool-approval.js'
+import { handleToolApprovalCardCallback, isToolApprovalCardSession } from '../src/tool/tool-approval-dingtalk.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

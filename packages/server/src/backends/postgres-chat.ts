@@ -10,7 +10,7 @@
  * 这是「会话域」的 PostgreSQL 读写分离切片；SQLite 仍是写权威。
  */
 import type { Db } from '@eab/storage'
-import type { ChatMessageRecord, ChatSessionRecord } from '../chat-store.js'
+import type { ChatMessageRecord, ChatSessionRecord } from '../chat/chat-store.js'
 import type { PgQueryable } from './postgres.js'
 import type { PostgresChatStore } from './postgres-chat-store.js'
 import type { BackendStatus } from './types.js'
@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS eab_chat_sessions_mirror (
   last_read_at bigint,
   last_assistant_at bigint,
   pinned_at bigint,
+  archived_at bigint,
   mirrored_at timestamptz NOT NULL DEFAULT now()
 )
 `
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS eab_chat_messages_mirror (
 
 const ALTER_SQL = [
   'ALTER TABLE eab_chat_sessions_mirror ADD COLUMN IF NOT EXISTS pinned_at bigint',
+  'ALTER TABLE eab_chat_sessions_mirror ADD COLUMN IF NOT EXISTS archived_at bigint',
 ]
 
 const INDEX_SQL = [
@@ -90,7 +92,7 @@ const UPSERT_SQL = `
 INSERT INTO eab_chat_sessions_mirror (
   id, company_id, user_id, title, created_at, updated_at, last_message_at, deleted_at,
   source, external_id, space_kind, space_id, model_id, reasoning_effort,
-  open_conversation_id, last_read_at, last_assistant_at, pinned_at
+  open_conversation_id, last_read_at, last_assistant_at, pinned_at, archived_at
 ) VALUES ?
 ON CONFLICT (id) DO UPDATE SET
   company_id = EXCLUDED.company_id,
@@ -110,6 +112,7 @@ ON CONFLICT (id) DO UPDATE SET
   last_read_at = EXCLUDED.last_read_at,
   last_assistant_at = EXCLUDED.last_assistant_at,
   pinned_at = EXCLUDED.pinned_at,
+  archived_at = EXCLUDED.archived_at,
   mirrored_at = now()
 `
 
@@ -135,7 +138,7 @@ SELECT o.id AS outbox_id, o.op AS outbox_op, o.entity_id AS entity_id,
        s.id AS session_id, s.company_id, s.user_id, s.title, s.created_at, s.updated_at,
        s.last_message_at, s.deleted_at, s.source, s.external_id, s.space_kind, s.space_id,
        s.model_id, s.reasoning_effort, s.open_conversation_id, s.last_read_at, s.last_assistant_at,
-       s.pinned_at, s.references_json, s.project_mode, s.terminal_approval_mode,
+       s.pinned_at, s.archived_at, s.references_json, s.project_mode, s.terminal_approval_mode,
        s.active_task_id, s.environment, s.device_id
   FROM eab_pg_outbox o
   LEFT JOIN chat_sessions s ON s.id = o.entity_id
@@ -191,6 +194,7 @@ interface OutboxRow {
   last_read_at?: number | null
   last_assistant_at?: number | null
   pinned_at?: number | null
+  archived_at?: number | null
   references_json?: string | null
   project_mode?: string | null
   terminal_approval_mode?: string | null
@@ -284,13 +288,14 @@ export class PostgresChatMirror {
       row.last_read_at ?? null,
       row.last_assistant_at ?? null,
       row.pinned_at ?? null,
+      row.archived_at ?? null,
     ]
   }
 
   private buildUpsert(rows: readonly OutboxRow[]): { sql: string; values: unknown[] } {
     const tuples = rows.map((_row, index) => {
-      const offset = index * 18
-      return `(${Array.from({ length: 18 }, (_value, column) => `$${offset + column + 1}`).join(', ')})`
+      const offset = index * 19
+      return `(${Array.from({ length: 19 }, (_value, column) => `$${offset + column + 1}`).join(', ')})`
     })
     return {
       sql: UPSERT_SQL.replace('VALUES ?', `VALUES ${tuples.join(', ')}`),
@@ -494,7 +499,7 @@ export class PostgresChatMirror {
 
   async listSessions(query: ChatSessionListQuery): Promise<readonly Record<string, unknown>[]> {
     const rows = await this.pg.query(
-      `SELECT id, title, source, created_at, updated_at, last_message_at, last_read_at, pinned_at,
+      `SELECT id, title, source, created_at, updated_at, last_message_at, last_read_at, pinned_at, archived_at,
               CASE
                 WHEN last_assistant_at IS NOT NULL
                  AND last_assistant_at > COALESCE(last_read_at, 0) THEN 1

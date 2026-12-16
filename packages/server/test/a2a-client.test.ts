@@ -8,7 +8,7 @@ import {
   normalizeA2AEndpoint,
   sendA2AMessage,
   summarizeA2ATask,
-} from '../src/a2a-client.js'
+} from '../src/a2a/a2a-client.js'
 
 const servers: Array<ReturnType<typeof createServer>> = []
 

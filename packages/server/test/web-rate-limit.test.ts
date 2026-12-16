@@ -4,7 +4,7 @@ import {
   consumeWebToolRateLimit,
   resetWebToolRateLimit,
   webToolRateLimit,
-} from '../src/web-rate-limit.js'
+} from '../src/web/web-rate-limit.js'
 import { EabError } from '@eab/domain'
 
 beforeEach(() => resetWebToolRateLimit())

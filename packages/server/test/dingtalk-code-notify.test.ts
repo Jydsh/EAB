@@ -7,7 +7,7 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
 import { hashClientVerifier } from '../src/password.js'
-import { sendDingTalkText, dingTalkExternalId } from '../src/dingtalk-code-notify.js'
+import { sendDingTalkText, dingTalkExternalId } from '../src/dingtalk/dingtalk-code-notify.js'
 
 const dirs: string[] = []
 const apps: ReturnType<typeof buildApp>[] = []

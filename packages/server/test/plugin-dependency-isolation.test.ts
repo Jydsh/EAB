@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import {
   preparePluginDependencies,
   type HostInstance,
-} from '../src/plugin-host.js'
+} from '../src/plugin/plugin-host.js'
 
 describe('插件依赖启动隔离', () => {
   it('单个插件依赖安装失败只记在实例上，不中断其他插件启动', async () => {

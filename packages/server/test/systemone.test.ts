@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import { migrate, openDatabase } from '@eab/storage'
 import { callSystemOne } from '../src/llm.js'
-import { planSubAgentModelsWithDecision } from '../src/agent-model-router.js'
-import { MODEL_ENDPOINT_KINDS, MODEL_ROUTE_PURPOSES, inferModelProfile, modelSupportsPurpose } from '../src/model-registry.js'
+import { planSubAgentModelsWithDecision } from '../src/agent/agent-model-router.js'
+import { MODEL_ENDPOINT_KINDS, MODEL_ROUTE_PURPOSES, inferModelProfile, modelSupportsPurpose } from '../src/model/model-registry.js'
 
 function seededDb(baseUrl: string) {
   const db = openDatabase({ path: ':memory:' })

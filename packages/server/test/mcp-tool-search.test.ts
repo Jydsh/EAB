@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { openDatabase, migrate } from '@eab/storage'
 import { SC } from '@eab/domain'
 import { searchToolCatalog, toolSpecsForActor, toolSpecsForAgent } from '../src/routes/tools.js'
-import { mcpToolFunctionName } from '../src/mcp-registry.js'
+import { mcpToolFunctionName } from '../src/mcp/mcp-registry.js'
 
 function env(includeScope = true) {
   const db = openDatabase({ path: ':memory:' })

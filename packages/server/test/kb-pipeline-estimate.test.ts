@@ -5,7 +5,7 @@ import {
   modelCleanTimeoutMs,
   remainingPipelineSeconds,
   type KbEstimateInput,
-} from '../src/kb-pipeline-estimate.js'
+} from '../src/kb/kb-pipeline-estimate.js'
 
 function input(chars: number, overrides: Partial<KbEstimateInput> = {}): KbEstimateInput {
   return {

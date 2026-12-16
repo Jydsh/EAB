@@ -18,7 +18,7 @@ import {
   typeBrowserPageText,
   type BrowserResult,
   type BrowserRuntimeOptions,
-} from '../src/browser-session.js'
+} from '../src/browser/browser-session.js'
 
 const HTML = `<!doctype html>
 <html><head><title>EAB Browser Test</title></head>

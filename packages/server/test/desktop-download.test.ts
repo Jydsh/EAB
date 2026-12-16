@@ -157,6 +157,25 @@ describe('桌面安装包后台分发', () => {
     expect(setup.headers['content-disposition']).toContain('EAB-Setup-2026.11.30-x64.exe')
   })
 
+  it('后台上传旧版本时更新清单仍取上传与本地构建中的最新版本', async () => {
+    const { app } = makeApp(true, 'console')
+    await app.ready()
+    const older = Buffer.from('uploaded-older-installer')
+    const uploaded = await installerRequest(
+      app,
+      { platform: 'win32', arch: 'x64', version: '2026.11.25', notes: '旧包不应盖住本地新包' },
+      'EAB-Setup-2026.11.25-x64.exe',
+      older,
+    )
+    expect(uploaded.statusCode).toBe(200)
+    const update = await app.inject({ method: 'GET', url: '/api/desktop/update?currentVersion=2026.11.24' })
+    expect(update.statusCode).toBe(200)
+    expect(update.json()).toMatchObject({ data: { version: '2026.11.26', hasUpdate: true } })
+    const setup = await app.inject({ method: 'GET', url: '/download/desktop/setup' })
+    expect(setup.statusCode).toBe(200)
+    expect(setup.body).toBe(Buffer.from('fake-eab-setup').toString())
+  })
+
   it('同平台同架构同版本重复上传时覆盖旧包，仅保留一个槽位', async () => {
     const { app } = makeApp(false, 'console')
     await app.ready()

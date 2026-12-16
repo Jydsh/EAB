@@ -7,8 +7,8 @@ import {
   finishChannelTurn,
   getChannelTurn,
   listRecoverableChannelTurns,
-} from '../src/channel-turns.js'
-import { recoverInterruptedDingTalkTurns, mergeResumeAnswer } from '../src/dingtalk-bot.js'
+} from '../src/channel/channel-turns.js'
+import { recoverInterruptedDingTalkTurns, mergeResumeAnswer } from '../src/dingtalk/dingtalk-bot.js'
 
 function seedDb() {
   const db = openDatabase({ path: ':memory:' })

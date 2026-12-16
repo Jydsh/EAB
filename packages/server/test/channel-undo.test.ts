@@ -5,7 +5,7 @@ import {
   findLatestUndoableChange,
   isChannelUndoCommand,
   undoLatestChannelChange,
-} from '../src/channel-undo.js'
+} from '../src/channel/channel-undo.js'
 
 const dbs: Db[] = []
 

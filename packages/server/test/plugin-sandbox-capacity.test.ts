@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { computePluginSandboxCapacity } from '../src/plugin-sandbox-capacity.js'
+import { computePluginSandboxCapacity } from '../src/plugin/plugin-sandbox-capacity.js'
 
 function capacity(vcpu: number, totalMemoryMb: number, env: NodeJS.ProcessEnv = {}) {
   return computePluginSandboxCapacity({ vcpu, totalMemoryMb, env })

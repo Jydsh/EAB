@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { EC } from '@eab/domain'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { ensureToolApproval } from '../src/tool-approval.js'
+import { ensureToolApproval } from '../src/tool/tool-approval.js'
 import {
   channelConfirmMissText,
   confirmCodeOf,
@@ -11,7 +11,7 @@ import {
   recordChannelConfirmIntent,
   recordIntentForApprovalError,
   takeChannelConfirmIntent,
-} from '../src/channel-confirm.js'
+} from '../src/channel/channel-confirm.js'
 
 const dbs: Db[] = []
 

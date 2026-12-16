@@ -25,7 +25,9 @@ const config: CapacitorConfig = {
     errorPath: 'index.html',
   },
   android: {
-    allowMixedContent: false,
+    // 内网服务大多是 http；本地页是 https://localhost，跨源拉接口会被当成混合内容拦掉。
+    // 这台壳只加载自己打包的页面、只连用户自己填的服务，所以放开混合内容。
+    allowMixedContent: true,
     captureInput: true,
     webContentsDebuggingEnabled: false,
   },

@@ -7,7 +7,7 @@
  * 数字不会被误判。
  */
 import { describe, expect, it } from 'vitest'
-import { scheduleCountMismatches } from '../src/routes/chat.js'
+import { scheduleCountMismatches } from '../src/chat/chat-data-turn.js'
 import type { RowStats } from '../src/batch-results.js'
 
 const stats: RowStats = {

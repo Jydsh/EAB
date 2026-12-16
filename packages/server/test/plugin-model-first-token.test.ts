@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { callPluginModel, registerPluginAdapter } from '../src/plugin-models.js'
+import { callPluginModel, registerPluginAdapter } from '../src/plugin/plugin-models.js'
 
 const COMPANY = 'c_plugin_first_token_test'
 const MODEL_ID = 'plugin:hang-route:hang%2Fmodel'

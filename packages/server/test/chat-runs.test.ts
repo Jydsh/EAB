@@ -7,7 +7,7 @@ import {
   noteChatRunDelta,
   noteChatRunTool,
   noteChatRunToolResult,
-} from '../src/chat-runs.js'
+} from '../src/chat/chat-runs.js'
 
 function run(overrides: Partial<Parameters<typeof beginChatRun>[0]> = {}) {
   return beginChatRun({

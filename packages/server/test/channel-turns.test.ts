@@ -8,7 +8,7 @@ import {
   listRecoverableChannelTurns,
   setChannelTurnCard,
   setChannelTurnProgress,
-} from '../src/channel-turns.js'
+} from '../src/channel/channel-turns.js'
 
 function memoryDb() {
   const db = openDatabase({ path: ':memory:' })

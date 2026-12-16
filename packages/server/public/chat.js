@@ -1736,9 +1736,65 @@ function isChartSpecCode(code) {
     || (Array.isArray(spec.series) && spec.series.length > 0)
 }
 
+/* tool-leak:start —— 与 @eab/domain/src/tool-leak.ts 同一套规则，改一边就得改另一边。
+   网页版是经典脚本，没法 import TS，所以留一份镜像，由 .eab-dev/tool-leak-parity.mjs 逐条比对。 */
+/** 模型偶尔把工具调用协议当正文吐出来（<tool_call><function=browser>），渲染前清掉。 */
+const TOOL_HOLD = [
+  '<tool_call>', '</tool_call>', '<tool_calls>', '</tool_calls>',
+  '<tool_result>', '</tool_result>', '<tool_use>', '</tool_use>',
+  '<function=',
+]
+
+/** 正文里的 ``` 围栏段不能被清洗：那里的 <tool_call> 是文档示例 */
+function splitToolFences(text) {
+  const out = []
+  let buf = []
+  let fenced = false
+  const flush = () => {
+    if (!buf.length) return
+    out.push({ fenced, body: buf.join('\n') })
+    buf = []
+  }
+  for (const line of text.split('\n')) {
+    if (/^\s*```/.test(line)) {
+      if (!fenced) { flush(); buf.push(line); fenced = true } else { buf.push(line); flush(); fenced = false }
+      continue
+    }
+    buf.push(line)
+  }
+  flush()
+  return out
+}
+
+function holdHalfTag(text) {
+  const s = text.replace(/[ \t]+$/, '')
+  const at = s.lastIndexOf('<')
+  if (at < 0) return text
+  const tail = s.slice(at)
+  if (tail.length > 24) return text
+  if (TOOL_HOLD.some((tag) => tag.startsWith(tail))) return s.slice(0, at)
+  return text
+}
+
+function sanitizeToolLeak(raw) {
+  const text = String(raw == null ? '' : raw)
+  if (!text) return ''
+  const segs = splitToolFences(text)
+  const out = segs.map((seg, i) => {
+    if (seg.fenced) return seg.body
+    let s = seg.body
+    s = s.replace(/<tool_calls?\b[^>]*>[\s\S]*?<\/tool_calls?>/gi, '')
+    s = s.replace(/<tool_calls?\b[^>]*>[\s\S]*$/i, '')
+    s = s.replace(/<\/?(?:tool_(?:call|result|use)s?|function)\b[^>]*>/gi, '')
+    return i === segs.length - 1 ? holdHalfTag(s) : s
+  })
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').replace(/[ \t]+\n/g, '\n').trim()
+}
+/* tool-leak:end */
+
 /** Markdown：标题、列表、表格、引用、分隔线、代码块、行内代码、加粗、斜体、链接、图片。 */
 function renderAnswer(text, options = {}) {
-  let source = esc(String(text ?? '').replace(/\r\n?/g, '\n'))
+  let source = esc(sanitizeToolLeak(String(text ?? '')).replace(/\r\n?/g, '\n'))
   let partialChartCode = ''
   // 流式输出时图表 JSON 还没闭合：不再把半截代码整段丢掉，
   // 先把已经完整的数据点画出来；一个点都没有时显示“图表生成中”。
@@ -2356,6 +2412,11 @@ const state = {
   sessionRefreshTimer: 0,
   /** 会话列表请求序号：旧快照晚到时不能覆盖新快照。 */
   sessionLoadSeq: 0,
+  /** 会话列表搜索：输入词（标题本地过滤）、正文命中快照、请求序号与加载态。 */
+  sessionQuery: '',
+  sessionSearchHits: new Map(),
+  sessionSearchSeq: 0,
+  sessionSearchLoading: false,
   files: [],
   /** 当前所在的云空间虚拟目录（由文件 relPath 归并出来，空串为根目录）。 */
   workspacePath: '',
@@ -3415,17 +3476,28 @@ function sessionTaskDot(session) {
   return `<span class="side-task-dot is-${esc(tone)}" role="status" aria-label="${esc(label)}" title="${esc(label)}"></span>`
 }
 
+function currentSessionQuery() {
+  return String(state.sessionQuery || '').trim().toLowerCase()
+}
+
+function sessionMatchesQuery(session, q) {
+  if (!q) return true
+  if (String(session.title || '').toLowerCase().includes(q)) return true
+  return state.sessionSearchHits.has(session.id)
+}
+
 function renderSessions() {
   const box = $('#session-list')
   if (state.view === 'workspace') renderWorkspaceHome()
   // 最近只放“不属于项目树”的会话：普通对话、云任务、以及从项目任务切回对话的会话；
   // 本地项目工作任务统一挂在下面的项目分组里，任务/对话共用同一套行样式。
+  const q = currentSessionQuery()
   const sessions = sortSessionsByRecent(state.sessions).filter(
-    (session) => !sessionInProjectTree(session),
+    (session) => !sessionInProjectTree(session) && sessionMatchesQuery(session, q),
   )
   $('#side-sessions').hidden = sessions.length === 0 && !state.me
   if (sessions.length === 0) {
-    box.innerHTML = '<div class="side-session-empty">还没有对话</div>'
+    box.innerHTML = `<div class="side-session-empty">${q ? '没有找到对话' : '还没有对话'}</div>`
     syncSideSectionSplit()
     return
   }
@@ -3436,6 +3508,10 @@ function renderSessions() {
         session.source === 'dingtalk' ? String(session.title || '').replace(/^钉钉\s*·\s*/, '') : session.title
       const running = sessionIsRunning(session.id)
       const task = sessionShowsTaskGlyph(session)
+      const hit = state.sessionSearchHits.get(session.id)
+      const snippet = hit && hit.matchedIn === 'message' && hit.snippet
+        ? `<span class="side-session-snippet">${esc(hit.snippet)}</span>`
+        : ''
       return `<div class="side-session ${session.id === state.sessionId ? 'active' : ''} ${session.pinnedAt ? 'is-pinned' : ''}" data-session="${esc(session.id)}">
         <button class="side-session-main" type="button" data-open="${esc(session.id)}" title="${esc(session.title)}">
           <span class="side-session-icon side-session-drag ${task ? 'is-task' : ''}" draggable="true" title="拖动到对话区可发起新会话" aria-hidden="true">${sideSessionGlyph(task)}</span>${
@@ -3446,7 +3522,7 @@ function renderSessions() {
               : ''
         }${
           session.source === 'dingtalk' ? '<span class="side-session-source">钉钉</span>' : ''
-        }${sessionTaskDot(session)}${sessionTitleMarkup(displayTitle, 'recent')}</button>
+        }${sessionTaskDot(session)}<span class="side-session-copy">${sessionTitleMarkup(displayTitle, 'recent')}${snippet}</span></button>
         ${sessionRowActions(session, 'recent')}
       </div>`
     })
@@ -3497,6 +3573,72 @@ function renderSessions() {
   }
   syncSessionTitleMarquees(box)
   syncSideSectionSplit()
+}
+
+let sideSearchTimer = 0
+
+function clearSideSearch() {
+  state.sessionQuery = ''
+  state.sessionSearchHits = new Map()
+  state.sessionSearchLoading = false
+  const input = $('#side-search-input')
+  if (input) input.value = ''
+  const clearBtn = $('#side-search-clear')
+  if (clearBtn) clearBtn.hidden = true
+  renderSessions()
+}
+
+function setSideSearchOpen(open) {
+  const box = $('#side-search-box')
+  const toggle = $('#side-search-toggle')
+  if (!box || !toggle) return
+  box.hidden = !open
+  toggle.setAttribute('aria-expanded', open ? 'true' : 'false')
+  if (open) {
+    setTimeout(() => $('#side-search-input')?.focus(), 30)
+  } else {
+    clearSideSearch()
+  }
+}
+
+async function scheduleSideSearch() {
+  const input = $('#side-search-input')
+  const clearBtn = $('#side-search-clear')
+  const q = String(input?.value || '').trim()
+  state.sessionQuery = q
+  if (clearBtn) clearBtn.hidden = !q
+  clearTimeout(sideSearchTimer)
+  const seq = ++state.sessionSearchSeq
+  if (!q) {
+    state.sessionSearchHits = new Map()
+    state.sessionSearchLoading = false
+    renderSessions()
+    return
+  }
+  state.sessionSearchLoading = true
+  renderSessions()
+  sideSearchTimer = setTimeout(async () => {
+    try {
+      const data = await api(`/api/chat/search?q=${encodeURIComponent(q)}&limit=20`)
+      if (seq !== state.sessionSearchSeq) return
+      const hits = new Map()
+      for (const item of Array.isArray(data?.items) ? data.items : []) {
+        if (item && item.sessionId) {
+          hits.set(item.sessionId, {
+            snippet: item.snippet || '',
+            matchedIn: item.matchedIn || 'title',
+            role: item.role || '',
+          })
+        }
+      }
+      state.sessionSearchHits = hits
+    } catch {
+      if (seq !== state.sessionSearchSeq) return
+      state.sessionSearchHits = new Map()
+    }
+    state.sessionSearchLoading = false
+    renderSessions()
+  }, 260)
 }
 
 /** 切换会话/模式后把当前会话滚到可见位置：最近列表和项目树共用一次定位。 */
@@ -31446,7 +31588,8 @@ function attachmentCardHtml(file) {
   if (status === 'unsaved') return unsavedAttachmentHtml(file)
   if (!id) {
     // 旧消息没有 workspaceFileId，保持原来的文字 chip；不强行补预览。
-    return `<span>${esc(name)} · ${esc(size)}${file.batchId ? ' · 已接管' : ''}</span>`
+    const oldOrigin = file.source === 'local-ref' ? ' · 本地文件' : ''
+    return `<span>${esc(name)} · ${esc(size)}${oldOrigin}${file.batchId ? ' · 已接管' : ''}</span>`
   }
   if (isRasterImageAttachment(file)) {
     const url = attachmentPreviewUrl(file)
@@ -31456,12 +31599,22 @@ function attachmentCardHtml(file) {
   }
   const parseLabel = attachmentParseLabel(file)
   const extLabel = (name.split('.').pop() || '').toLowerCase()
-  const localRel = file.source === 'local-ref' ? String(file.relPath || '') : ''
+  const isLocalRef = file.source === 'local-ref'
+  const localRel = isLocalRef ? String(file.relPath || '') : ''
   const localDir = localRel && localRel.includes('/') ? localRel.slice(0, localRel.lastIndexOf('/')) : ''
-  const dirPrefix = localDir ? `${localDir} · ` : ''
-  const metaText = file.persistent
-    ? `${size}${parseLabel ? ` · ${parseLabel}` : ''} · 云空间文件`
-    : `${dirPrefix}${extLabel && extLabel !== name.toLowerCase() ? `${extLabel} · ` : ''}${size}${parseLabel ? ` · ${parseLabel}` : ''}`
+  const localDeviceName = isLocalRef ? runtimeDeviceDisplayName(file.deviceId) : ''
+  const originLabel = file.persistent
+    ? '云空间文件'
+    : isLocalRef
+      ? `本地文件${localDeviceName ? ` · ${localDeviceName}` : ''}`
+      : ''
+  const metaParts = []
+  if (!file.persistent && localDir) metaParts.push(localDir)
+  if (!file.persistent && extLabel && extLabel !== name.toLowerCase()) metaParts.push(extLabel)
+  metaParts.push(size)
+  if (parseLabel) metaParts.push(parseLabel)
+  if (originLabel) metaParts.push(originLabel)
+  const metaText = metaParts.join(' · ')
   return `<button class="bubble-attach is-file" type="button" data-attachment-open="${esc(id)}" data-attachment-file-id="${esc(id)}" data-attachment-name="${esc(name)}" data-attachment-size="${esc(size)}" aria-label="预览文件 ${esc(name)}">
     <span class="bubble-attach-icon" data-kind="${esc(attachmentKindLabel(file))}" aria-hidden="true">${esc(attachmentKindLabel(file))}</span>
     <span class="bubble-attach-body"><span class="bubble-attach-name">${esc(name)}</span><span class="bubble-attach-meta">${esc(metaText)}</span></span>
@@ -45030,20 +45183,40 @@ function bindSettings() {
   })
 }
 
-let ssoSdkPromise = null
-let ssoBound = false
-let ssoQrLoaded = false
-let ssoQrAppId = null
-let ssoQrPromise = null
-let ssoRefreshTimer = 0
-let ssoQrExpiresAt = 0
-let ssoQrTtlMs = 0
-let ssoQrLoadedAt = 0
 let ssoMethods = null
 let loginMode = 'password'
 let loginModeBound = false
 let ssoWatchTimer = 0
-const SSO_EXCHANGE_TIMEOUT_MS = 15 * 1000
+let ssoBound = false
+let ssoActiveProvider = ''
+let qrTicket = ''
+let qrProvider = ''
+let qrExpiresAt = 0
+let qrPollTimer = 0
+let qrGeneration = 0
+const SSO_PROVIDER_ORDER = ['dingtalk', 'feishu', 'wecom']
+const SSO_PROVIDER_TEXT = {
+  dingtalk: {
+    name: '钉钉',
+    sub: '打开手机钉钉扫一扫，确认后这台电脑会自动登录。',
+    foot: '二维码由 EAB 服务端生成；手机需要能访问当前服务地址，扫码只用于企业身份登录。',
+  },
+  feishu: {
+    name: '飞书',
+    sub: '打开手机飞书扫一扫，确认后这台电脑会自动登录。',
+    foot: '二维码由 EAB 服务端生成；手机需要能访问当前服务地址，扫码只用于企业身份登录。',
+  },
+  wecom: {
+    name: '企业微信',
+    sub: '打开手机企业微信扫一扫，确认后这台电脑会自动登录。',
+    foot: '二维码由 EAB 服务端生成；手机需要能访问当前服务地址，扫码只用于企业身份登录。',
+  },
+}
+const SSO_TAB_IDS = {
+  dingtalk: '#login-tab-dingtalk',
+  feishu: '#login-tab-feishu',
+  wecom: '#login-tab-wecom',
+}
 
 function hideSsoError() {
   const errorBox = $('#login-sso-error')
@@ -45074,150 +45247,213 @@ function renderSsoError(err) {
   }
 }
 
-function loadDingTalkLoginSdk() {
-  if (window.DTFrameLogin) return Promise.resolve()
-  if (ssoSdkPromise) return ssoSdkPromise
-  ssoSdkPromise = new Promise((resolve, reject) => {
-    const script = document.createElement('script')
-    script.src = 'https://g.alicdn.com/dingding/h5-dingtalk-login/0.21.0/ddlogin.js'
-    script.async = true
-    script.onload = () => resolve()
-    script.onerror = () => reject(new Error('钉钉扫码组件加载失败，请检查网络或刷新本页重试'))
-    document.head.appendChild(script)
-  })
-  return ssoSdkPromise
+function ssoProviderEntries() {
+  const raw = Array.isArray(ssoMethods?.providers) ? ssoMethods.providers : []
+  const list = raw
+    .filter((item) => item && SSO_PROVIDER_ORDER.includes(item.provider))
+    .map((item) => ({
+      provider: item.provider,
+      label: String(item.label || SSO_PROVIDER_TEXT[item.provider]?.name || item.provider),
+      configured: Boolean(item.configured),
+      tenantName: String(item.tenantName || ''),
+    }))
+  if (list.length) return list
+  return SSO_PROVIDER_ORDER
+    .map((provider) => ({ ...(ssoMethods?.[provider] || {}), provider }))
+    .filter((item) => SSO_PROVIDER_ORDER.includes(item.provider))
+    .map((item) => ({
+      provider: item.provider,
+      label: String(item.label || SSO_PROVIDER_TEXT[item.provider]?.name || item.provider),
+      configured: Boolean(item.configured),
+      tenantName: String(item.tenantName || ''),
+    }))
 }
 
-function isSsoStateExpired(text) {
-  return /二维码已过期|登录状态不存在|登录状态.*失效|已经使用过|expired/i.test(String(text || ''))
+function configuredSsoProviders() {
+  return ssoProviderEntries().filter((item) => item.configured)
 }
 
-async function showDingTalkQr(force = false) {
-  // 初始化会被选模式、选渠道连续触发；合并成一次，避免同时建两个 state、两个二维码。
-  if (ssoQrPromise) return ssoQrPromise
-  ssoQrPromise = showDingTalkQrInner(force)
-  try {
-    return await ssoQrPromise
-  } finally {
-    ssoQrPromise = null
+function ssoProviderText(provider) {
+  return SSO_PROVIDER_TEXT[provider] || SSO_PROVIDER_TEXT.dingtalk
+}
+
+function setQrState(text, ready = false) {
+  const el = $('#login-qr-state')
+  if (!el) return
+  el.textContent = text
+  el.hidden = !text
+  el.classList.toggle('is-ready', ready)
+}
+
+function stopQrPoll() {
+  if (qrPollTimer) {
+    clearTimeout(qrPollTimer)
+    qrPollTimer = 0
   }
 }
 
-async function showDingTalkQrInner(force = false) {
-  // 已经渲染过且 AppKey 没变才复用；换机器人后必须重新生成二维码，不能拿旧 client_id 硬扫。
-  if (ssoQrLoaded && !force) {
-    const current = String(ssoMethods?.dingtalk?.appId || '')
-    const stale = ssoQrLoadedAt && ssoQrTtlMs && Date.now() - ssoQrLoadedAt >= ssoQrTtlMs - 30_000
-    if (current && current === ssoQrAppId && !stale) return
+function resetQrTicket() {
+  qrGeneration += 1
+  stopQrPoll()
+  qrTicket = ''
+  qrProvider = ''
+  qrExpiresAt = 0
+}
+
+function syncSsoTabs() {
+  const configured = configuredSsoProviders()
+  const tabs = $('#login-sso-tabs')
+  for (const provider of SSO_PROVIDER_ORDER) {
+    const tab = $(SSO_TAB_IDS[provider])
+    if (!tab) continue
+    const item = configured.find((entry) => entry.provider === provider)
+    tab.hidden = !item
+    tab.classList.toggle('is-active', provider === ssoActiveProvider)
+    const icon = tab.querySelector('.login-method-icon')
+    if (icon && item?.label && tab.dataset.ssoLabel !== item.label) {
+      icon.textContent = item.label.slice(0, 1)
+      const textNode = [...tab.childNodes].find((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim())
+      if (textNode) textNode.textContent = `${item.label.slice(1)}扫码`
+      tab.dataset.ssoLabel = item.label
+    }
   }
-  const panel = $('#login-sso-dingtalk')
-  const frame = $('#login-qr-frame')
-  const tab = $('#login-tab-dingtalk')
-  clearTimeout(ssoRefreshTimer)
-  ssoRefreshTimer = 0
-  ssoQrExpiresAt = 0
-  ssoQrTtlMs = 0
-  ssoQrLoadedAt = 0
-  hideSsoError()
-  if (tab) tab.disabled = true
+  if (tabs) tabs.hidden = configured.length <= 1
+  $('.login-sso-body')?.classList.toggle('with-tabs', configured.length > 1)
+  return configured
+}
+
+async function claimQrLogin(generation) {
+  if (generation !== qrGeneration || !qrTicket) return
+  const ticket = qrTicket
+  window.EABBoot?.beginLogin?.('已确认扫码，正在进入工作台…')
+  setQrState('手机已确认，正在进入工作台…', true)
   try {
-    const company = new URLSearchParams(location.search).get('company') || ''
-    const query = company ? `?company=${encodeURIComponent(company)}` : ''
-    const data = await api(`/api/auth/dingtalk/start${query}`)
-    if (!data.url || !data.appId) throw new Error('没有拿到钉钉登录地址')
-    panel.hidden = false
-    frame.innerHTML = ''
-    const openLink = $('#login-qr-open')
-    if (openLink) openLink.href = data.url
-    await loadDingTalkLoginSdk()
-    if (typeof window.DTFrameLogin !== 'function') {
-      throw new Error('钉钉扫码组件加载失败，请刷新本页重试')
-    }
-    window.DTFrameLogin(
-      { id: 'login-qr-frame', width: 260, height: 260 },
-      {
-        redirect_uri: encodeURIComponent(`${location.origin}/api/auth/dingtalk/callback`),
-        client_id: data.appId,
-        scope: 'openid',
-        response_type: 'code',
-        state: data.state,
-        prompt: 'consent',
-      },
-      async (result) => {
-        // 钉钉组件确认扫码后先铺加载层，避免停在二维码上等 exchange 返回。
-        window.EABBoot?.beginLogin?.('已识别扫码，正在登录…')
-        try {
-          const login = await withTimeout(
-            api('/api/auth/dingtalk/exchange', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({
-                company,
-                authCode: result.authCode,
-                state: result.state || data.state,
-              }),
-            }),
-            SSO_EXCHANGE_TIMEOUT_MS,
-            '登录请求超时，请重新扫码或改用账号密码登录',
-          )
-          markLoginBoot('chat')
-          location.href = loginNextTarget() || (login && login.redirectPath) || '/chat'
-        } catch (err) {
-          // 扫码/登录失败：撤掉加载层，回到仍可重试的二维码页。
-          window.EABBoot?.finish?.(true)
-          if (isSsoStateExpired(String(err?.message || ''))) {
-            // 不是用户扫错，是二维码背后的 state 已过期或已被前一次扫码消费。
-            // 静默换一张新码，只给中性提示，不弹“已过期”的红条。
-            ssoQrLoaded = false
-            hideSsoError()
-            const sub = $('#login-qr-sub')
-            if (sub) sub.textContent = '二维码已自动刷新，请用手机重新扫下面的新二维码。'
-            void showDingTalkQr(true)
-            return
-          }
-          renderSsoError(err)
-        }
-      },
-      (msg) => {
-        // 组件偶尔会用空消息回调一次；此时二维码通常仍可扫，不弹误导性的红条
-        if (!msg) return
-        const bootOverlay = document.getElementById('eab-boot')
-        if (bootOverlay && !bootOverlay.hidden) window.EABBoot?.finish?.(true)
-        const text = String(msg)
-        // 二维码过期/失效：静默换新码，不弹误导性的红条。
-        if (/过期|失效|expired|refresh/i.test(text)) {
-          ssoQrLoaded = false
-          void showDingTalkQr(true)
-          return
-        }
-        renderSsoError(new Error(text))
-      },
-    )
-    ssoQrLoaded = true
-    ssoQrAppId = data.appId
-    ssoQrExpiresAt = Number(data.expiresAt) || 0
-    ssoQrLoadedAt = Date.now()
-    ssoQrTtlMs = Number(data.expiresIn) || (ssoQrExpiresAt ? Math.max(0, ssoQrExpiresAt - Date.now()) : 0)
-    // 服务端 state 只有 5 分钟；二维码挂久了会“看起来没过期、扫了才报过期”。
-    // 到期前 30 秒自动换一张，页面隐藏时等重新可见再换，避免后台空转。
-    if (ssoQrTtlMs) {
-      const delay = Math.max(12_000, ssoQrTtlMs - 30_000)
-      ssoRefreshTimer = window.setTimeout(() => {
-        ssoRefreshTimer = 0
-        if (loginMode !== 'qr' || document.hidden) return
-        ssoQrLoaded = false
-        void showDingTalkQr(true)
-      }, delay)
-    }
+    const claimed = await api('/api/auth/sso/qr/claim', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ticket }),
+    })
+    if (generation !== qrGeneration) return
+    markLoginBoot('chat')
+    location.href = loginNextTarget() || (claimed && claimed.redirectPath) || '/chat'
   } catch (err) {
+    window.EABBoot?.finish?.(true)
+    if (generation !== qrGeneration) return
+    setQrState('')
     renderSsoError(err)
-  } finally {
-    if (tab) tab.disabled = false
+    const actions = $('#login-qr-actions')
+    if (actions) actions.hidden = false
+  }
+}
+
+async function pollSsoQr(generation, ticket) {
+  if (generation !== qrGeneration || ticket !== qrTicket) return
+  if (qrExpiresAt && Date.now() >= qrExpiresAt) {
+    setQrState('二维码已过期，请刷新后重新扫码')
+    renderSsoError(new Error('二维码已过期，请刷新后重新扫码'))
+    const actions = $('#login-qr-actions')
+    if (actions) actions.hidden = false
+    return
+  }
+  try {
+    const result = await api('/api/auth/sso/qr/poll', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ticket }),
+    })
+    if (generation !== qrGeneration || ticket !== qrTicket) return
+    if (result?.status === 'ready') {
+      await claimQrLogin(generation)
+      return
+    }
+    if (result?.status === 'failed') {
+      setQrState('')
+      renderSsoError(new Error(result.message || '扫码登录失败，请刷新二维码重试'))
+      const actions = $('#login-qr-actions')
+      if (actions) actions.hidden = false
+      return
+    }
+    setQrState('等待手机扫码并确认…')
+    qrPollTimer = window.setTimeout(() => {
+      qrPollTimer = 0
+      void pollSsoQr(generation, ticket)
+    }, 1600)
+  } catch (err) {
+    if (generation !== qrGeneration) return
+    setQrState('')
+    renderSsoError(err)
+    const actions = $('#login-qr-actions')
+    if (actions) actions.hidden = false
+  }
+}
+
+async function showSsoQr(provider, force = false) {
+  const entry = configuredSsoProviders().find((item) => item.provider === provider)
+  if (!entry) return
+  // 同一渠道、同一张未过期票据直接复用，切回扫码页时不用重新生成。
+  if (!force && qrTicket && qrProvider === provider && Date.now() < qrExpiresAt - 5000) return
+  resetQrTicket()
+  const generation = qrGeneration
+  qrProvider = provider
+  ssoActiveProvider = provider
+  syncSsoTabs()
+  hideSsoError()
+  const panel = $('#login-sso-panel')
+  const frame = $('#login-qr-frame')
+  const actions = $('#login-qr-actions')
+  const openLink = $('#login-qr-open')
+  if (panel) panel.hidden = false
+  if (frame) frame.innerHTML = '<span class="login-qr-loading">正在生成二维码…</span>'
+  if (actions) actions.hidden = true
+  if (openLink) {
+    openLink.hidden = true
+    openLink.href = '#'
+  }
+  setQrState('')
+  const text = ssoProviderText(provider)
+  const sub = $('#login-qr-sub')
+  if (sub) sub.textContent = text.sub
+  try {
+    const data = await api('/api/auth/sso/qr/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider }),
+    })
+    if (generation !== qrGeneration) return
+    if (!data?.ticket || !data?.qrSvg) throw new Error('服务端没有返回可用二维码')
+    qrTicket = String(data.ticket)
+    qrExpiresAt = Number(data.expiresAt) || (Date.now() + Number(data.expiresIn || 300) * 1000)
+    if (frame) {
+      frame.innerHTML = ''
+      const img = document.createElement('img')
+      img.alt = `${text.name}扫码登录二维码`
+      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data.qrSvg)}`
+      frame.appendChild(img)
+    }
+    if (openLink && data.url) {
+      openLink.href = data.url
+      openLink.hidden = false
+    }
+    if (actions) actions.hidden = false
+    setQrState('等待手机扫码并确认…')
+    qrPollTimer = window.setTimeout(() => {
+      qrPollTimer = 0
+      void pollSsoQr(generation, qrTicket)
+    }, 1600)
+  } catch (err) {
+    if (generation !== qrGeneration) return
+    qrTicket = ''
+    qrProvider = ''
+    if (frame) frame.innerHTML = ''
+    setQrState('')
+    renderSsoError(err)
+    if (actions) actions.hidden = false
   }
 }
 
 function selectLoginMode(mode) {
-  const qr = mode === 'qr'
+  const configured = configuredSsoProviders()
+  const qr = mode === 'qr' && configured.length > 0
   loginMode = qr ? 'qr' : 'password'
   $('#login-card')?.classList.toggle('is-password-mode', !qr)
   $('#login-mode-qr')?.classList.toggle('is-active', qr)
@@ -45226,30 +45462,32 @@ function selectLoginMode(mode) {
   const panePassword = $('#login-pane-password')
   if (paneQr) paneQr.hidden = !qr
   if (panePassword) panePassword.hidden = qr
-  if (!qr) return
-  if (ssoMethods?.dingtalk?.configured) void showDingTalkQr(false)
+  if (!qr) {
+    resetQrTicket()
+    return
+  }
+  if (!ssoActiveProvider || !configured.some((item) => item.provider === ssoActiveProvider)) {
+    ssoActiveProvider = configured[0].provider
+  }
+  syncSsoTabs()
+  void showSsoQr(ssoActiveProvider, false)
 }
 
 function selectSsoMethod(method) {
-  const isDing = method === 'dingtalk'
-  $('#login-tab-dingtalk')?.classList.toggle('is-active', isDing)
-  $('#login-tab-feishu')?.classList.toggle('is-active', !isDing)
-  $('#login-sso-dingtalk').hidden = !isDing
-  $('#login-sso-feishu').hidden = isDing
+  const entry = configuredSsoProviders().find((item) => item.provider === method)
+  if (!entry) return
+  ssoActiveProvider = method
+  syncSsoTabs()
   hideSsoError()
   const sub = $('#login-qr-sub')
   const foot = $('#login-qr-foot')
-  if (sub) sub.textContent = isDing
-    ? '打开手机钉钉扫一扫，确认后这台电脑会自动登录。'
-    : '飞书扫码登录链路还在接入中；可先切到「账号密码」登录。'
-  if (foot) foot.textContent = isDing
-    ? '二维码由钉钉官方组件渲染，手机不需要访问本机地址；扫码只用于身份登录。'
-    : '飞书扫码登录接入中；企业身份与权限仍按公司、部门、角色隔离。'
-  if (isDing && ssoMethods?.dingtalk?.configured) void showDingTalkQr(false)
+  if (sub) sub.textContent = ssoProviderText(method).sub
+  if (foot) foot.textContent = ssoProviderText(method).foot
+  if (loginMode === 'qr') void showSsoQr(method, false)
 }
 
 function paintSsoAppId() {
-  // AppKey 是内部路由排障信息，登录页不给普通员工展示。
+  // AppKey、租户 ID 属于内部排障信息，登录页不给普通员工展示。
   const appIdEl = $('#login-sso-appid')
   if (!appIdEl) return
   appIdEl.hidden = true
@@ -45258,7 +45496,7 @@ function paintSsoAppId() {
 
 function paintLoginBrand() {
   const base = String(window.EABBrand?.current?.chat?.brandName || '').trim() || '企业智能体基座'
-  const companyName = String(ssoMethods?.companyName || ssoMethods?.dingtalk?.tenantName || '').trim()
+  const companyName = String(ssoMethods?.companyName || '').trim()
   const text = companyName ? `${base} · ${companyName}` : base
   const el = $('#login-brand-name')
   if (el) el.textContent = text
@@ -45273,15 +45511,12 @@ async function setupLoginSso() {
   const paneQr = $('#login-pane-qr')
   const panePassword = $('#login-pane-password')
   try {
-    const company = new URLSearchParams(location.search).get('company') || ''
-    const query = company ? `?company=${encodeURIComponent(company)}` : ''
-    ssoMethods = await api(`/api/auth/methods${query}`)
+    ssoMethods = await api('/api/auth/methods')
   } catch {
     ssoMethods = null
   }
-  const ding = Boolean(ssoMethods?.dingtalk?.configured)
-  const feishu = Boolean(ssoMethods?.feishu?.configured)
-  $('#login-card')?.classList.toggle('has-sso', ding || feishu)
+  const configured = configuredSsoProviders()
+  $('#login-card')?.classList.toggle('has-sso', configured.length > 0)
   paintSsoAppId()
   paintLoginBrand()
   paintResetCodeLabel()
@@ -45291,85 +45526,77 @@ async function setupLoginSso() {
     $('#login-mode-qr')?.addEventListener('click', () => selectLoginMode('qr'))
     $('#login-mode-password')?.addEventListener('click', () => selectLoginMode('password'))
   }
-
-  $('#login-mode-qr').hidden = !(ding || feishu)
-  if (!ding && !feishu) {
-    // 没配扫码：账号密码是唯一入口，不显示二维码面板。
-    modeTabs.hidden = false
-    tabs.hidden = true
-    $('#login-sso-dingtalk').hidden = true
-    $('#login-sso-feishu').hidden = true
-    empty.hidden = false
-    selectLoginMode('password')
-    if (panePassword) panePassword.hidden = false
-    return
-  }
-
-  // 配了扫码：扫码是主入口，账号密码是次级模式。
-  modeTabs.hidden = false
-  if (paneQr) paneQr.hidden = false
-  if (panePassword) panePassword.hidden = true
-  loginMode = 'qr'
-  const qrSub = $('#login-qr-sub')
-  if (qrSub) qrSub.textContent = ding
-    ? '打开手机钉钉扫一扫，确认后这台电脑会自动登录。'
-    : '打开手机飞书扫一扫，确认后这台电脑会自动登录。'
-
-  empty.hidden = true
-  tabs.hidden = !(ding && feishu)
-  $('.login-sso-body')?.classList.toggle('with-tabs', !tabs.hidden)
-  if (ding) {
-    $('#login-tab-dingtalk').hidden = false
-    $('#login-tab-feishu').hidden = !feishu
-    selectSsoMethod('dingtalk')
-  } else {
-    $('#login-tab-dingtalk').hidden = true
-    $('#login-tab-feishu').hidden = false
-    selectSsoMethod('feishu')
-  }
-
-  /**
-   * 控制台换机器人时，登录页可能一直开着。
-   * 每 30 秒核对一次 AppKey：变了就丢缓存，重新出二维码，避免一直扫旧码报 900103。
-   */
-  if (!ssoWatchTimer) {
-    ssoWatchTimer = setInterval(async () => {
-      const previous = String(ssoMethods?.dingtalk?.appId || '')
+  if (!ssoBound) {
+    ssoBound = true
+    for (const provider of SSO_PROVIDER_ORDER) {
+      $(SSO_TAB_IDS[provider])?.addEventListener('click', () => selectSsoMethod(provider))
+    }
+    $('#login-qr-refresh')?.addEventListener('click', () => {
+      void showSsoQr(ssoActiveProvider, true)
+    })
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || loginMode !== 'qr') return
+      if (!qrTicket || (qrExpiresAt && Date.now() >= qrExpiresAt - 30_000)) {
+        void showSsoQr(ssoActiveProvider, true)
+      }
+    })
+    ssoWatchTimer = window.setInterval(async () => {
       try {
-        const company = new URLSearchParams(location.search).get('company') || ''
-        const query = company ? `?company=${encodeURIComponent(company)}` : ''
-        const next = await api(`/api/auth/methods${query}`)
-        const changed = String(next?.dingtalk?.appId || '') !== previous
+        const next = await api('/api/auth/methods')
         ssoMethods = next
         paintLoginBrand()
-        paintResetCodeLabel()
-        if (!changed) return
         paintSsoAppId()
-        ssoQrLoaded = false
-        ssoQrAppId = null
-        if (loginMode === 'qr' && next?.dingtalk?.configured) void showDingTalkQr(true)
+        const nextConfigured = configuredSsoProviders()
+        if (!nextConfigured.length) {
+          resetQrTicket()
+          selectLoginMode('password')
+          if (modeTabs) modeTabs.hidden = false
+          if (panePassword) panePassword.hidden = false
+          if (empty) empty.hidden = false
+          syncSsoTabs()
+          return
+        }
+        if (!nextConfigured.some((item) => item.provider === ssoActiveProvider)) {
+          ssoActiveProvider = nextConfigured[0].provider
+        }
+        syncSsoTabs()
+        if (loginMode === 'qr') {
+          const sub = $('#login-qr-sub')
+          if (sub) sub.textContent = ssoProviderText(ssoActiveProvider).sub
+          if (!qrTicket) void showSsoQr(ssoActiveProvider, false)
+        }
       } catch {
         /* 网络抖动不影响当前二维码 */
       }
     }, 30_000)
   }
 
-  if (ssoBound) return
-  ssoBound = true
-  // 页面在后台放久了，回来时先换一张新码，避免拿着已过期的 state 去扫。
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden || loginMode !== 'qr') return
-    if (!ssoQrLoadedAt || !ssoQrTtlMs || Date.now() - ssoQrLoadedAt > ssoQrTtlMs - 30_000) {
-      ssoQrLoaded = false
-      void showDingTalkQr(true)
-    }
-  })
-  $('#login-tab-dingtalk')?.addEventListener('click', () => selectSsoMethod('dingtalk'))
-  $('#login-tab-feishu')?.addEventListener('click', () => selectSsoMethod('feishu'))
-  $('#login-qr-refresh')?.addEventListener('click', () => {
-    ssoQrLoaded = false
-    void showDingTalkQr(true)
-  })
+  if (!configured.length) {
+    // 没配扫码：账号密码是唯一入口，不显示二维码面板。
+    if (modeTabs) modeTabs.hidden = false
+    if ($('#login-mode-qr')) $('#login-mode-qr').hidden = true
+    if (tabs) tabs.hidden = true
+    if ($('#login-sso-panel')) $('#login-sso-panel').hidden = true
+    if (empty) empty.hidden = false
+    if (panePassword) panePassword.hidden = false
+    selectLoginMode('password')
+    return
+  }
+
+  // 配了扫码：扫码是主入口，账号密码是次级模式。
+  if (modeTabs) modeTabs.hidden = false
+  if ($('#login-mode-qr')) $('#login-mode-qr').hidden = false
+  if (paneQr) paneQr.hidden = false
+  if (panePassword) panePassword.hidden = true
+  if (empty) empty.hidden = true
+  loginMode = 'qr'
+  if (!ssoActiveProvider) ssoActiveProvider = configured[0].provider
+  syncSsoTabs()
+  const sub = $('#login-qr-sub')
+  const foot = $('#login-qr-foot')
+  if (sub) sub.textContent = ssoProviderText(ssoActiveProvider).sub
+  if (foot) foot.textContent = ssoProviderText(ssoActiveProvider).foot
+  void showSsoQr(ssoActiveProvider, false)
 }
 
 let sidePeekCloseTimer = 0
@@ -45522,6 +45749,25 @@ function setSidebarCollapsed(collapsed, options = {}) {
     }
   }
   syncSideSectionSplit()
+}
+
+function bindSessionSearch() {
+  const toggle = $('#side-search-toggle')
+  const input = $('#side-search-input')
+  const clearBtn = $('#side-search-clear')
+  if (!toggle || !input) return
+  toggle.addEventListener('click', () => {
+    const box = $('#side-search-box')
+    setSideSearchOpen(box ? box.hidden !== false : true)
+  })
+  input.addEventListener('input', () => void scheduleSideSearch())
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') setSideSearchOpen(false)
+  })
+  clearBtn?.addEventListener('click', () => {
+    clearSideSearch()
+    input.focus()
+  })
 }
 
 function initSidebarToggle() {
@@ -46171,6 +46417,7 @@ async function boot() {
   // 登录页右侧扫码入口由 setupLoginSso() 按公司已配置的渠道动态展示。
 
   initSidebarToggle()
+  bindSessionSearch()
   bindFileSplitResizer()
   restoreTeamSplitRatio()
   restoreWebSplitRatio()

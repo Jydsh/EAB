@@ -29,10 +29,10 @@ import {
   memoryStatus,
   normalizeMemoryType,
   type MemoryType,
-} from '../memory-os.js'
-import { memoryAutoConfirmEnabled, memoryAutoExtractMode, personalMemoryAutoActivates, structuredFactFromContent } from '../memory-extractor.js'
-import { lastMemoryMaintenanceRun, runMemoryMaintenance } from '../memory-maintenance.js'
-import { lastMemoryBenchmarkRun, memoryBenchmarkDataset, runMemoryBenchmark } from '../memory-benchmark.js'
+} from '../memory/memory-os.js'
+import { memoryAutoConfirmEnabled, memoryAutoExtractMode, personalMemoryAutoActivates, structuredFactFromContent } from '../memory/memory-extractor.js'
+import { lastMemoryMaintenanceRun, runMemoryMaintenance } from '../memory/memory-maintenance.js'
+import { lastMemoryBenchmarkRun, memoryBenchmarkDataset, runMemoryBenchmark } from '../memory/memory-benchmark.js'
 
 type ScopeType = 'user' | 'dept' | 'company'
 

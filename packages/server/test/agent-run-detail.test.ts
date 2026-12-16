@@ -6,7 +6,7 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { getAgentRunDetail } from '../src/agent-runtime.js'
+import { getAgentRunDetail } from '../src/agent/agent-runtime.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

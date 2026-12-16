@@ -10,14 +10,14 @@ import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { resolveActor } from '../session.js'
-import { isConsoleRequest } from '../console-auth.js'
+import { isConsoleRequest } from '../console/console-auth.js'
 import {
   createRemoteBot,
   deleteRemoteBot,
   getRemoteBotView,
   listRemoteBotViews,
   updateRemoteBot,
-} from '../remote-bots.js'
+} from '../remote/remote-bots.js'
 
 function consoleCompany(req: FastifyRequest, deps: ServerDeps): string {
   if (!isConsoleRequest(req, deps.config)) {

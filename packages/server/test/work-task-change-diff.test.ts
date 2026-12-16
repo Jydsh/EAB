@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDatabase } from '@eab/storage'
-import { ensureWorkTask } from '../src/work-tasks.js'
+import { ensureWorkTask } from '../src/work/work-tasks.js'
 import {
   listWorkTaskChanges,
   normalizeWorkTaskChangeDiff,
   recordWorkTaskChange,
-} from '../src/work-task-changes.js'
+} from '../src/work/work-task-changes.js'
 import { relationalStoreFor, type RelationalStore } from '../src/backends/relational-store.js'
 
 /**

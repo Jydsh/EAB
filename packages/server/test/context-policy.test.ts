@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { selectRelevantLongTermMemories } from '../src/context-policy.js'
+import { selectRelevantLongTermMemories } from '../src/context/context-policy.js'
 
 const memories = [
   {

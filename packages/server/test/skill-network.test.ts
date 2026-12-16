@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:http'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { stageSkillFromArchive, stageSkillFromGithub } from '../src/skill-network.js'
+import { stageSkillFromArchive, stageSkillFromGithub } from '../src/skill/skill-network.js'
 
 const MANIFEST = {
   id: 'network-skill',

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { openDatabase } from '@eab/storage'
-import { createPluginDbBroker } from '../src/plugin-sandbox-db-broker.js'
+import { createPluginDbBroker } from '../src/plugin/plugin-sandbox-db-broker.js'
 
 const roots: string[] = []
 

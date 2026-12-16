@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createModelStressState, modelStressSnapshot, runModelStress } from '../src/model-stress.js'
+import { createModelStressState, modelStressSnapshot, runModelStress } from '../src/model/model-stress.js'
 
 describe('model stress runner', () => {
   it('respects the concurrency cap and aggregates successes and failures', async () => {

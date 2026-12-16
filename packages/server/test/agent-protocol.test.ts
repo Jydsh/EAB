@@ -6,7 +6,7 @@ import {
   parseTaskBudget,
   protocolStatusOf,
   normalizeTaskPhase,
-} from '../src/agent-protocol.js'
+} from '../src/agent/agent-protocol.js'
 
 describe('agent protocol core', () => {
   it('把内部生命周期与暂停原因合成对外状态', () => {

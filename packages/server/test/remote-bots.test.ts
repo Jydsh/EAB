@@ -13,12 +13,12 @@ import {
   hasUsableRemoteBots,
   remoteBotToolSpecsFor,
   resolveRemoteBotForActor,
-} from '../src/remote-bots.js'
+} from '../src/remote/remote-bots.js'
 import {
   buildBotRequestBody,
   callRemoteBot,
   extractBotText,
-} from '../src/remote-bot-client.js'
+} from '../src/remote/remote-bot-client.js'
 
 interface Fixture {
   db: Db

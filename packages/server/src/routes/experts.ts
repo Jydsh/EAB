@@ -13,8 +13,8 @@ import type { FastifyInstance } from 'fastify'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { resolveActor } from '../session.js'
-import { listAgentCards, AGENT_ROLE_PRIORITY } from '../agent-capability-registry.js'
-import { listA2APeers } from '../a2a-registry.js'
+import { listAgentCards, AGENT_ROLE_PRIORITY } from '../agent/agent-capability-registry.js'
+import { listA2APeers } from '../a2a/a2a-registry.js'
 
 interface InternalExpert {
   readonly agentKey: string

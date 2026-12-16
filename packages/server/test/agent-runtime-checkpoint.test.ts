@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
-import { checkpointAgentRun, startAgentRun } from '../src/agent-runtime.js'
+import { checkpointAgentRun, startAgentRun } from '../src/agent/agent-runtime.js'
 
 describe('Agent 检查点持久化', () => {
   it('超长检查点仍然写入合法 JSON，恢复时不会 parse 失败', () => {

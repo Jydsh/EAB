@@ -19,10 +19,11 @@ import {
   clearChannelDesktopBinding,
   getChannelDesktopBinding,
   setChannelDesktopBinding,
-} from '../channel-desktop.js'
-import { executeChannelUnbind, previewChannelUnbind } from '../channel-unbind.js'
+} from '../channel/channel-desktop.js'
+import { executeChannelUnbind, previewChannelUnbind } from '../channel/channel-unbind.js'
+import { orgCatalogChanged } from '../org/org-catalog.js'
 import { refreshFeishuStream } from '../feishu-bot.js'
-import { refreshDingTalkStream } from '../dingtalk-bot.js'
+import { refreshDingTalkStream } from '../dingtalk/dingtalk-bot.js'
 
 export type BindableProvider = 'feishu' | 'dingtalk' | 'wecom'
 
@@ -368,6 +369,7 @@ export function registerChannelRoutes(app: FastifyInstance, deps: ServerDeps): v
       actorUserId: subject.userId,
       ip: req.ip ?? null,
     })
+    await orgCatalogChanged()
 
     // 解绑已提交；连接刷新失败不影响数据库结果，只把状态带回控制台
     let streamRefreshFailed = false

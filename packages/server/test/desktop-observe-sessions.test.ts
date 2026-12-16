@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createDesktopObserveHub, type DesktopObserveLifecycleEvent } from '../src/desktop-observe-sessions.js'
+import { createDesktopObserveHub, type DesktopObserveLifecycleEvent } from '../src/desktop/desktop-observe-sessions.js'
 
 function frame(seq = 1) {
   return {

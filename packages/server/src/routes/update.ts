@@ -7,7 +7,7 @@ import { EC, EabError } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { isConsoleRequest } from '../console-auth.js'
+import { isConsoleRequest } from '../console/console-auth.js'
 import { cancelUpdateStart, checkForUpdate, getCachedUpdateStatus, markUpdateStartFailed, readLastUpdateResult, startUpdate, waitForUpdaterStarted } from '../update.js'
 
 function requireConsole(req: FastifyRequest, deps: ServerDeps): void {

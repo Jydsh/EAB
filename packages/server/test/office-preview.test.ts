@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { strToU8, zipSync } from 'fflate'
-import { buildOfficePreview, isOfficePreviewExt, type OfficeDocxView, type OfficePptxView, type OfficeXlsxView } from '../src/office-preview.js'
+import { buildOfficePreview, isOfficePreviewExt, type OfficeDocxView, type OfficePptxView, type OfficeXlsxView } from '../src/office/office-preview.js'
 
 function makeDocx(documentXml: string): Buffer {
   return Buffer.from(

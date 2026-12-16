@@ -60,6 +60,19 @@ contextBridge.exposeInMainWorld('eabFiles', {
     path: String(relPath || ''),
     page: Number(page) || 1,
   }),
+  // 改动视图的写动作：只接受 action + 项目内相对路径（提交另带一行提交信息），项目根由主进程查本机绑定。
+  gitWrite: (action, options) => call('eab:file-browser-git-write', {
+    projectId: String(options?.projectId || ''),
+    action: String(action || ''),
+    paths: Array.isArray(options?.paths) ? options.paths.map((item) => String(item || '')) : [],
+    message: String(options?.message || ''),
+  }),
+  git: (action, options) => call('eab:file-browser-git', {
+    projectId: String(options?.projectId || ''),
+    action: String(action || 'status'),
+    path: String(options?.path || ''),
+    staged: options?.staged === true,
+  }),
   // 拖拽：从资源管理器拖进来的 File 只能经 webUtils 拿真实路径（File.path 已被移除）。
   pathForFile: (file) => {
     try {
@@ -103,11 +116,21 @@ contextBridge.exposeInMainWorld('eabFiles', {
     ipcRenderer.on('eab:file-browser-release-request', listener)
     return () => ipcRenderer.removeListener('eab:file-browser-release-request', listener)
   },
-  // 系统「用 EAB 打开」连续投递到同一个窗口：主进程推相对路径，页面换标签。
+  // 系统「用 EAB 打开」或任务改动定位：主进程推相对路径和行号，页面换标签并定位。
   onOpenPath: (handler) => {
     if (typeof handler !== 'function') return () => {}
-    const listener = (_event, relPath) => handler(String(relPath || ''))
+    const listener = (_event, payload) => {
+      if (payload && typeof payload === 'object') handler(String(payload.relPath || ''), Math.max(0, Number(payload.line) || 0))
+      else handler(String(payload || ''), 0)
+    }
     ipcRenderer.on('eab:file-browser-open-path', listener)
     return () => ipcRenderer.removeListener('eab:file-browser-open-path', listener)
+  },
+  // 新标签页的「新建文件」：主进程推一条就落到树头那个新建输入框。
+  onNewFile: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = () => handler()
+    ipcRenderer.on('eab:file-browser-new-file', listener)
+    return () => ipcRenderer.removeListener('eab:file-browser-new-file', listener)
   },
 })

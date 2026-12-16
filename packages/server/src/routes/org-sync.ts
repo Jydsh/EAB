@@ -9,6 +9,7 @@ import { applyOrgSync, mapRemoteOrg, mockFeishuOrg } from '@eab/channel'
 import { EC, EabError, SC } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
+import { orgCatalogChanged } from '../org/org-catalog.js'
 import { resolveActor } from '../session.js'
 
 interface RunRow {
@@ -185,6 +186,7 @@ export function registerOrgSyncRoutes(app: FastifyInstance, deps: ServerDeps): v
     })
 
     const outcome = applyOrgSync(deps.db, { plan, now: Date.now(), recycleAfter: 2 })
+    await orgCatalogChanged()
 
     return ok({
       runId: outcome.runId,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { EC, EabError } from '@eab/domain'
-import { listPluginModels, registerPluginAdapter } from '../src/plugin-models.js'
+import { listPluginModels, registerPluginAdapter } from '../src/plugin/plugin-models.js'
 import {
   filterHealthyModels,
   filterHealthyModelsForChat,
@@ -13,7 +13,7 @@ import {
   probePluginModel,
   shouldMarkModelFailure,
   sortModelsForChat,
-} from '../src/model-health.js'
+} from '../src/model/model-health.js'
 
 function pluginId(provider: string, model: string): string {
   return `plugin:${encodeURIComponent(provider)}:${encodeURIComponent(model)}`

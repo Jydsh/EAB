@@ -9,11 +9,11 @@ import type {
   ChatSessionListRow,
   ChatSessionPatch,
   ChatSessionRecord,
-} from '../src/chat-store.js'
+} from '../src/chat/chat-store.js'
 import type { PostgresChatStore } from '../src/backends/postgres-chat-store.js'
 import { SqliteChatStore } from '../src/backends/sqlite-chat-store.js'
-import { DualChatStore } from '../src/chat-dual-store.js'
-import { ChatIntentFlusher } from '../src/chat-intent-flusher.js'
+import { DualChatStore } from '../src/chat/chat-dual-store.js'
+import { ChatIntentFlusher } from '../src/chat/chat-intent-flusher.js'
 
 class FakePostgresStore {
   sessions = new Map<string, ChatSessionRecord>()

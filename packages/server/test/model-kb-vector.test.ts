@@ -9,7 +9,7 @@ import {
   inferModelProfile,
   listModelCapabilities,
   resolveModelForPurpose,
-} from '../src/model-registry.js'
+} from '../src/model/model-registry.js'
 import {
   collectionVectorStats,
   cosineSimilarity,
@@ -18,7 +18,7 @@ import {
   indexKbCollection,
   latestKbIndexJob,
   startKbIndexJob,
-} from '../src/kb-vector.js'
+} from '../src/kb/kb-vector.js'
 import { retrieveKb } from '../src/routes/chat.js'
 import { callRerank } from '../src/llm.js'
 import type { RequestActor } from '../src/session.js'

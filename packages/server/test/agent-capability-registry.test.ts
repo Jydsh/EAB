@@ -6,7 +6,7 @@ import {
   listAgentCards,
   resolvePreferredRoles,
   runtimeAgentCard,
-} from '../src/agent-capability-registry.js'
+} from '../src/agent/agent-capability-registry.js'
 
 const handles: Db[] = []
 

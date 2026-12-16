@@ -98,6 +98,44 @@
   .row .label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .row.dir .label { font-weight: 500; }
   .row.file .label { color: #4b525c; }
+
+  /* 改动视图：字母是 git 的状态码，增删行数用弱色区分，主色仍然只留给选中态。 */
+  .git-row {
+    display: flex; align-items: center; gap: 6px;
+    height: 27px; padding: 0 8px 0 10px; border-radius: 7px;
+    cursor: pointer; white-space: nowrap;
+  }
+  .git-row:hover { background: #f3f5f6; }
+  .git-row.active { background: var(--accent-weak); }
+  .git-row .git-code { width: 14px; flex: 0 0 14px; text-align: center; font-size: 11px; color: #8a9199; }
+  .git-row .label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #3d444d; }
+  .git-row .git-num { flex: 0 0 auto; font-size: 11px; font-variant-numeric: tabular-nums; }
+  .git-row .git-num.plus { color: #2f6f4f; }
+  .git-row .git-num.minus { color: #96322c; }
+  .git-side { flex: 0 0 auto; display: flex; align-items: center; justify-content: flex-end; min-width: 58px; gap: 2px; }
+  .git-acts { display: none; gap: 2px; }
+  .git-act {
+    width: 20px; height: 20px; padding: 0; border: 0; border-radius: 5px; background: transparent;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: #8a9199; cursor: pointer;
+  }
+  .git-act svg { width: 13px; height: 13px; }
+  .git-act:hover { background: #e4e9ec; color: #2b3138; }
+  .git-row:hover .git-num, .git-row:focus-within .git-num { display: none; }
+  .git-row:hover .git-acts, .git-row:focus-within .git-acts { display: flex; }
+  .git-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px 4px; color: var(--sub); font-size: 11.5px; }
+  .git-head .branch { color: #3d444d; }
+  .git-head .count { color: #8a9199; }
+  .git-head .git-tools { margin-left: auto; display: flex; gap: 2px; }
+  .git-act:disabled { opacity: .35; cursor: default; }
+  .git-act:disabled:hover { background: transparent; }
+  .diff-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; border-top: 1px solid #f2f4f6; }
+  .git-diff { margin: 0; padding: 6px 0; font: 12px/1.55 ui-monospace, "Cascadia Mono", Consolas, monospace; white-space: pre; }
+  .git-diff .dl { display: block; padding: 0 12px; }
+  .git-diff .dl.add { background: rgba(47, 111, 79, .08); color: #24603f; }
+  .git-diff .dl.del { background: rgba(150, 50, 44, .07); color: #8a2f2a; }
+  .git-diff .dl.hunk { background: #f5f7f8; color: #5b6167; }
+  .git-diff .dl.meta { color: #8a9199; }
   .row.muted .label { color: #b7bdc4; }
   /* 移动等待期：源条目留个淡色底并压暗，能落脚的文件夹亮起来，其余行按 muted 处理。 */
   .row.move-src { background: #eef1f3; opacity: .6; }
@@ -213,8 +251,12 @@
     padding: 12px 0 40px 0; flex: 1 1 auto; overflow-x: auto;
     font: 12.5px/1.72 Consolas, "Courier New", monospace; color: #2f353c;
   }
-  .src-line { display: flex; }
+  .src-line { display: flex; position: relative; }
   .src-line:hover { background: #f7f9fa; }
+  .src-line.is-target { color: #1f262e; }
+  .src-line.is-target::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; background: #d9a300; }
+  .src-line.is-target .src-text { font-weight: 600; }
+  .src-line.is-target .src-no { color: #8a6400; font-weight: 600; }
   .src-no {
     flex: 0 0 52px; padding-right: 12px; text-align: right;
     color: #b0b7bf; user-select: none;
@@ -349,6 +391,12 @@
   .saveas-input:focus { outline: none; border-color: var(--accent); }
   .saveas-error { min-height: 16px; margin-top: 8px; font-size: 12px; color: #a1443a; }
   .saveas-error .btn { margin-left: 8px; padding: 1px 8px; }
+  .commit-input {
+    width: 100%; margin-top: 12px; padding: 7px 10px; border: 1px solid #e3e6ea; border-radius: 8px;
+    background: #fff; color: #2f353c; font-size: 12.5px;
+  }
+  .commit-input:focus { outline: none; border-color: var(--accent); }
+  #act-commit[hidden] { display: none; }
 
   /* ---------- 右侧 AI 栏 ---------- */
   .ai-panel {
@@ -494,6 +542,8 @@
     <div class="bar-acts">
       <button class="btn ghost" id="act-ai">问 AI</button>
       <button class="btn ghost" id="act-reveal-root">在资源管理器打开</button>
+      <button class="btn ghost" id="act-git">改动</button>
+      <button class="btn ghost" id="act-commit" hidden>提交</button>
       <button class="btn ghost" id="act-refresh">刷新</button>
     </div>
   </header>
@@ -588,6 +638,18 @@
     </div>
   </div>
 </div>
+<div class="confirm-mask" id="commit-mask" hidden>
+  <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="commit-title">
+    <h3 id="commit-title">提交改动</h3>
+    <p id="commit-note"></p>
+    <input class="commit-input" id="commit-msg" spellcheck="false" placeholder="提交信息" />
+    <div class="saveas-error" id="commit-error"></div>
+    <div class="acts">
+      <button class="btn ghost" id="commit-cancel">取消</button>
+      <button class="btn" id="commit-ok">提交</button>
+    </div>
+  </div>
+</div>
 <script>
 (() => {
   const el = (id) => document.getElementById(id)
@@ -596,6 +658,8 @@
   // embed=1 表示这个页面是被主窗口当成一条标签嵌进来的，别再画自己的标题栏。
   const embedded = params.get('embed') === '1'
   if (embedded) document.querySelector('.app')?.classList.add('is-embed')
+  // new=file：从主窗口新标签页的「新建文件」进来，树画好后直接拉出新建那一行。
+  let pendingNewFile = params.get('new') === 'file'
 
   const state = {
     project: null,
@@ -611,6 +675,14 @@
     dir: '',              // 树头当前层：新建/刷新都作用在这一层
     writable: true,       // 只读项目不给新建/改名/删除入口
     moving: null,         // { path, name, type }：正在等用户点目标文件夹
+    gitMode: false,       // 左侧树切到「改动」清单
+    gitFiles: [],         // [{ path, index, worktree, untracked, staged, added, deleted, binary }]
+    gitBranch: '',
+    gitIsRepo: true,
+    gitError: '',
+    gitLoading: false,
+    gitTruncated: false,
+    gitBusy: false,
   }
 
   const TEXT_EXT = new Set(['md','markdown','txt','json','js','mjs','cjs','ts','tsx','jsx','css','html','htm','xml','yml','yaml','sql','py','sh','ps1','bat','log','csv','ini','toml','conf','env','vue','java','c','cpp','h','hpp','cs','go','rs','php','rb','kt','swift','dockerfile','gitignore'])
@@ -699,9 +771,297 @@
     }).join('')
   }
 
+  // 暂存 / 取消暂存 / 丢弃：一个箭头进、一个箭头出、一个回退圈。
+  const ICON_STAGE = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.2V4.8M5 7.6 8 4.6l3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+  const ICON_UNSTAGE = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.8v7.4M5 8.4 8 11.4l3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+  const ICON_DISCARD = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.6 6.2a4.2 4.2 0 1 0-.5 3.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M4.5 3.2v3.2h3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+
+  const ICON_STAGE_ALL = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 9.4V3.3M5 6.2 8 3.1l3 3.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.6 12.6h8.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>'
+
+  /** 丢弃会把文件内容改回提交版本，先确认一次；暂存只是动索引，点一下就走。 */
+  async function runGitAction(kind, relPath) {
+    if (!relPath || state.gitBusy) return
+    if (kind === 'discard') {
+      const file = state.gitFiles.find((item) => item.path === relPath)
+      const untracked = file?.untracked === true
+      const ok = await askConfirm({
+        title: untracked ? '删除这个新文件？' : '丢弃这个文件的改动？',
+        text: untracked
+          ? `「${relPath}」还没进过 git，丢弃会把它从磁盘上删掉，找不回来。`
+          : `「${relPath}」会回到上次提交的样子，这次改的内容找不回来。`,
+        okText: untracked ? '删除文件' : '丢弃改动',
+      })
+      if (!ok) return
+    }
+    state.gitBusy = true
+    let res
+    try {
+      res = await window.eabFiles.gitWrite(kind, { projectId, paths: [relPath] })
+    } catch (error) {
+      res = { ok: false, error: String(error?.message || 'git 操作没成功') }
+    }
+    state.gitBusy = false
+    if (!res || res.ok === false) {
+      toast(res?.error || 'git 操作没成功')
+      return
+    }
+    const verb = kind === 'stage' ? '已暂存' : kind === 'unstage' ? '已取消暂存' : '已丢弃'
+    toast(`${verb}：${relPath}`)
+    // 丢弃换掉了磁盘内容：这个文件开着的普通标签关掉再打开就是提交版本，别让人对着旧内容。
+    if (kind === 'discard') closeStaleFileTabs(relPath)
+    setStatus(`${verb} ${relPath}`)
+    await loadGitStatus()
+    await refreshDiffTabs()
+  }
+
+  /** 整组操作：一次收拾全部改动。丢弃会连未跟踪的新文件一起删，确认文案要说清数量。 */
+  async function runBulkGit(kind) {
+    if (state.gitBusy || !state.gitFiles.length) return
+    const files = state.gitFiles
+    if (kind === 'discard') {
+      const untracked = files.filter((file) => file.untracked).length
+      const ok = await askConfirm({
+        title: '丢弃全部改动？',
+        text: `${files.length} 个文件都会回到上次提交的样子${untracked ? `，其中 ${untracked} 个新文件还没进过 git，会被从磁盘上删掉` : ''}，找不回来。`,
+        okText: '全部丢弃',
+      })
+      if (!ok) return
+    }
+    const targets = kind === 'stage'
+      ? files.filter((file) => !file.staged).map((file) => file.path)
+      : files.map((file) => file.path)
+    if (!targets.length) {
+      toast('没有需要暂存的文件')
+      return
+    }
+    state.gitBusy = true
+    let res
+    try {
+      res = await window.eabFiles.gitWrite(kind, { projectId, paths: targets })
+    } catch (error) {
+      res = { ok: false, error: String(error?.message || 'git 操作没成功') }
+    }
+    state.gitBusy = false
+    const blocked = Array.isArray(res?.blocked) ? res.blocked.length : 0
+    if (!res || res.ok === false) {
+      toast(res?.error || 'git 操作没成功')
+      // 批量里被拦下的只是暂存过的新文件，其余已经处理过，仍然要刷新清单。
+      if (!blocked) return
+    }
+    if (kind === 'stage') {
+      const text = `已暂存 ${targets.length} 个文件`
+      toast(text)
+      setStatus(text)
+    } else {
+      const removed = Array.isArray(res?.removed) ? res.removed.length : 0
+      const restored = Array.isArray(res?.restored) ? res.restored.length : 0
+      const text = `已丢弃 ${restored + removed} 个文件的改动${blocked ? `，${blocked} 个暂存过的新文件要先取消暂存` : ''}`
+      toast(text)
+      for (const filePath of targets) closeStaleFileTabs(filePath)
+      setStatus(text)
+    }
+    await loadGitStatus()
+    await refreshDiffTabs()
+  }
+
+  /** 提交只带暂存区：没有暂存内容时按钮直接不可用，不让人撞 git 的报错。 */
+  function openCommit() {
+    if (state.gitBusy) return
+    const staged = state.gitFiles.filter((file) => file.staged).length
+    el('commit-note').textContent = staged ? `已暂存 ${staged} 个文件` : '暂存区没有内容，先暂存要提交的文件'
+    el('commit-ok').disabled = !staged
+    el('commit-msg').value = ''
+    el('commit-error').textContent = ''
+    openMask(el('commit-mask'))
+    setTimeout(() => el('commit-msg').focus(), 30)
+  }
+
+  function closeCommit() {
+    closeMask(el('commit-mask'))
+    const button = el('act-commit')
+    if (button && !button.hidden) button.focus()
+  }
+
+  /** 提交后这些改动已经进历史，暂存口径的 diff 标签没有内容可看，一起关掉。 */
+  function closeStagedDiffTabs() {
+    const before = state.tabs.length
+    state.tabs = state.tabs.filter((tab) => !(tab.kind === 'diff' && tab.staged))
+    if (state.tabs.length === before) return
+    state.active = Math.max(0, Math.min(state.active, state.tabs.length - 1))
+    renderTabs(); renderTree(); renderPreview()
+  }
+
+  async function submitCommit() {
+    const message = el('commit-msg').value.trim()
+    if (!message) {
+      el('commit-error').textContent = '提交信息不能为空'
+      setTimeout(() => el('commit-msg').focus(), 20)
+      return
+    }
+    el('commit-ok').disabled = true
+    let res
+    try {
+      res = await window.eabFiles.gitWrite('commit', { projectId, message })
+    } catch (error) {
+      res = { ok: false, error: String(error?.message || '提交没成功') }
+    }
+    el('commit-ok').disabled = false
+    if (!res || res.ok === false) {
+      el('commit-error').textContent = res?.error || '提交没成功'
+      return
+    }
+    closeMask(el('commit-mask'))
+    const short = String(res.hash || '')
+    const text = `已提交 ${short} · ${res.files || 0} 个文件`
+    toast(text)
+    // 先关标签再写状态栏：关掉最后一个标签会让预览区回空态，那边会顺手把状态栏改成项目路径。
+    closeStagedDiffTabs()
+    setStatus(text)
+    await loadGitStatus()
+    await refreshDiffTabs()
+    const button = el('act-commit')
+    if (button && !button.hidden) button.focus()
+  }
+
+  function closeStaleFileTabs(relPath) {
+    const before = state.tabs.length
+    const activePath = state.tabs[state.active]?.path || ''
+    // 普通标签关掉是因为磁盘内容变了；diff 标签关掉是因为改动已经不存在，留着只会显示空的 +0 / -0。
+    state.tabs = state.tabs.filter((tab) => (tab.kind === 'diff' ? tab.diffPath !== relPath : tab.path !== relPath))
+    if (state.tabs.length === before) return
+    for (const set of [state.dirty, state.editing, state.mdSource]) set.delete(relPath)
+    state.conflict.delete(relPath)
+    const nextIndex = state.tabs.findIndex((tab) => tab.path === activePath)
+    state.active = nextIndex >= 0 ? nextIndex : Math.max(0, Math.min(state.active, state.tabs.length - 1))
+    renderTabs(); renderTree(); renderPreview()
+  }
+
+  /** 暂存 / 丢弃之后，已经开着的 diff 页要重拉，否则还挂着旧的增删行。 */
+  async function refreshDiffTabs() {
+    const diffTabs = state.tabs.filter((tab) => tab.kind === 'diff')
+    if (!diffTabs.length) return
+    for (const tab of diffTabs) {
+      // 标签停在「未暂存」时点暂存，工作区不再有差异，重拉会得到空内容；先让口径跟上文件当前态。
+      const file = state.gitFiles.find((item) => item.path === tab.diffPath)
+      if (file) tab.staged = Boolean(file.staged)
+      try {
+        const res = await window.eabFiles.git('diff', { projectId, path: tab.diffPath, staged: tab.staged })
+        tab.diff = res && res.ok !== false ? res : { ok: false, error: res?.error || '拿不到这个文件的改动' }
+      } catch (error) {
+        tab.diff = { ok: false, error: String(error?.message || '拿不到这个文件的改动') }
+      }
+    }
+    renderTabs(); renderPreview()
+  }
+
+  function gitRowsHtml() {
+    if (state.gitLoading) return '<div class="tree-hint">读取改动…</div>'
+    if (state.gitError) return `<div class="tree-empty">${esc(state.gitError)}</div>`
+    if (!state.gitIsRepo) return '<div class="tree-empty">这个项目不是 git 仓库</div>'
+    if (!state.gitFiles.length) return '<div class="tree-empty">工作区和暂存区都没有改动</div>'
+    const count = state.gitTruncated ? `前 ${state.gitFiles.length} 个文件` : `${state.gitFiles.length} 个文件`
+    const stageable = state.gitFiles.filter((file) => !file.staged).length
+    const head =
+      `<div class="git-head"><span class="branch">${esc(state.gitBranch || '工作区')}</span><span class="count">${count}</span>` +
+      `<span class="git-tools">` +
+      `<button class="git-act" type="button" data-git-bulk="stage" title="暂存全部改动" aria-label="暂存全部改动"${stageable ? '' : ' disabled'}>${ICON_STAGE_ALL}</button>` +
+      `<button class="git-act" type="button" data-git-bulk="discard" title="丢弃全部改动" aria-label="丢弃全部改动">${ICON_DISCARD}</button>` +
+      `</span></div>`
+    return head + state.gitFiles.map((file) => {
+      const active = state.tabs[state.active]?.diffPath === file.path
+      const code = file.untracked ? '?' : (file.index && file.index !== ' ' && file.index !== '?' ? file.index : file.worktree)
+      const nums = file.binary
+        ? '<span class="git-num">二进制</span>'
+        : `<span class="git-num plus">+${file.added || 0}</span><span class="git-num minus">-${file.deleted || 0}</span>`
+      const stageAct = file.staged ? 'unstage' : 'stage'
+      const stageLabel = file.staged ? '取消暂存' : '暂存这个文件'
+      return (
+        `<div class="git-row${active ? ' active' : ''}" data-git-path="${esc(file.path)}" data-git-staged="${file.staged ? 1 : 0}" title="${esc(file.path)}">` +
+        `<span class="git-code">${esc(code || 'M')}</span>` +
+        `<span class="label">${esc(file.path.split('/').pop())}</span>` +
+        `<span class="git-side">${nums}<span class="git-acts">` +
+        `<button class="git-act" type="button" data-git-act="${stageAct}" data-git-path="${esc(file.path)}" title="${stageLabel}" aria-label="${stageLabel} ${esc(file.path)}">${file.staged ? ICON_UNSTAGE : ICON_STAGE}</button>` +
+        `<button class="git-act" type="button" data-git-act="discard" data-git-path="${esc(file.path)}" title="丢弃改动" aria-label="丢弃改动 ${esc(file.path)}">${ICON_DISCARD}</button>` +
+        `</span></span>` +
+        `</div>`
+      )
+    }).join('')
+  }
+
+  async function loadGitStatus() {
+    if (!projectId) return
+    state.gitLoading = true
+    state.gitError = ''
+    if (state.gitMode) renderTree()
+    const res = await window.eabFiles.git('status', { projectId })
+    state.gitLoading = false
+    if (!res || res.ok === false) {
+      state.gitIsRepo = true
+      state.gitFiles = []
+      state.gitBranch = ''
+      state.gitTruncated = false
+      state.gitError = res?.error || '读不到改动'
+    } else {
+      state.gitIsRepo = res.isRepo !== false
+      state.gitFiles = Array.isArray(res.files) ? res.files : []
+      state.gitBranch = String(res.branch || '')
+      state.gitTruncated = res.truncated === true
+    }
+    if (state.gitMode) renderTree()
+  }
+
+  /** 单个文件的 diff 单独开一页：标签上就是文件名，关掉不影响原文件的阅读标签。 */
+  async function openDiff(relPath, staged) {
+    const key = `diff:${staged ? 'staged:' : ''}${relPath}`
+    const exist = state.tabs.findIndex((item) => item.path === key)
+    if (exist >= 0) {
+      state.active = exist
+      renderTabs(); renderTree(); renderPreview()
+      return
+    }
+    const name = relPath.split('/').pop() || relPath
+    const tab = {
+      path: key, diffPath: relPath, name, absPath: '', ext: '', kind: 'diff',
+      text: '', lines: 0, size: 0, updatedAt: 0, dataUrl: '', error: '',
+      staged: Boolean(staged), diff: null, targetLine: 0,
+    }
+    state.tabs.push(tab)
+    state.active = state.tabs.length - 1
+    renderTabs(); renderTree(); renderPreview()
+    try {
+      const res = await window.eabFiles.git('diff', { projectId, path: relPath, staged: Boolean(staged) })
+      tab.diff = res && res.ok !== false ? res : { ok: false, error: res?.error || '拿不到这个文件的改动' }
+    } catch (error) {
+      // 桥调用本身失败（比如主进程还没就绪）也要落到错误态，别让标签一直停在「读取改动…」。
+      tab.diff = { ok: false, error: String(error?.message || '拿不到这个文件的改动') }
+    }
+    if (state.tabs[state.active] === tab) { renderTabs(); renderPreview() }
+    else if (state.tabs.includes(tab)) renderTabs()
+  }
+
+  function diffHtml(tab) {
+    const diff = tab.diff
+    if (!diff) return '<div class="empty"><div>读取改动…</div></div>'
+    if (diff.ok === false) return `<div class="error-box">${esc(diff.error || '拿不到这个文件的改动')}</div>`
+    if (diff.binary) return '<div class="notice-box">二进制文件，文本 diff 看不出来。</div>'
+    if (!String(diff.text || '').trim()) return '<div class="empty"><div>这个文件没有文本改动</div></div>'
+    const body = String(diff.text).split('\n').map((line) => {
+      // diff 自己的文件头（--- / +++）也以加减号开头，按头部灰字处理，别染成增删行。
+      const header = /^diff --git |^index |^--- (a\/|\/dev\/null)|^\+\+\+ (b\/|\/dev\/null)|^new file |^deleted file |^similarity |^rename /.test(line)
+      let cls = 'meta'
+      if (!header && line.startsWith('@@')) cls = 'hunk'
+      else if (!header && line.startsWith('+')) cls = 'add'
+      else if (!header && line.startsWith('-')) cls = 'del'
+      return `<span class="dl ${cls}">${esc(line || ' ')}</span>`
+    }).join('')
+    const note = diff.truncated ? '<div class="office-note">改动太长，这里只显示前 200 KB。</div>' : ''
+    return `<div class="diff-wrap"><pre class="git-diff">${body}</pre></div>${note}`
+  }
+
   function renderTree() {
-    el('tree-rows').innerHTML = rowsHtml('')
+    el('tree-rows').innerHTML = state.gitMode ? gitRowsHtml() : rowsHtml('')
     setTools()
+    updateTreeLabel()
   }
 
   function rowsBox() {
@@ -733,6 +1093,13 @@
       return
     }
     if (head) head.classList.remove('move-target')
+    const commitButton = el('act-commit')
+    if (commitButton) commitButton.hidden = !state.gitMode
+    if (state.gitMode) {
+      label.textContent = '改动'
+      label.title = state.gitBranch ? `当前分支 ${state.gitBranch}` : '工作区改动'
+      return
+    }
     label.textContent = state.dir || '项目目录'
     label.title = state.dir || '项目根目录'
   }
@@ -822,7 +1189,7 @@
       closeMenu()
       if (act === 'rename') startRename(row, entry)
       if (act === 'move') startMove(entry)
-      if (act === 'delete') void removeEntry(entry)
+      if (act === 'delete') void removeEntry(entry, row)
     })
     openMenuNode = menu
     setTimeout(() => document.addEventListener('click', closeMenu, { once: true }), 0)
@@ -1110,13 +1477,76 @@
     input.addEventListener('blur', () => { if (!done) drop() })
   }
 
+  // ---------- 浮层键盘模型 ----------
+  // 与主窗口 overlayTrap 同口径：Tab 在层内绕圈；焦点被鼠标带到层外时先收进来；
+  // Esc 只收最上面那一层，收完把焦点还给触发它的控件；层内没有可用控件时不接管。
+  const MASK_FOCUSABLE =
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+  const maskTriggers = new WeakMap()
+
+  function maskFocusables(mask) {
+    return Array.from(mask.querySelectorAll(MASK_FOCUSABLE)).filter(
+      (item) => item.offsetParent !== null || item === document.activeElement,
+    )
+  }
+
+  function openMask(mask) {
+    const active = document.activeElement
+    if (active && active !== document.body) maskTriggers.set(mask, active)
+    else maskTriggers.delete(mask)
+    mask.hidden = false
+  }
+
+  /** 收层后把焦点还回去；用户已经自己把焦点放到别处时不抢。 */
+  function closeMask(mask, options) {
+    mask.hidden = true
+    const trigger = maskTriggers.get(mask)
+    maskTriggers.delete(mask)
+    if (options && options.noRestore) return
+    // 收层时布局还没重排完，等一拍再判断焦点去处，否则读到的一定是那张正在消失的卡片。
+    setTimeout(() => {
+      const active = document.activeElement
+      if (active && active !== document.body && document.contains(active) && !mask.contains(active)) return
+      if (trigger && document.contains(trigger) && !trigger.hidden) trigger.focus()
+    }, 0)
+  }
+
+  function trapMaskTab(event, mask) {
+    if (event.key !== 'Tab') return false
+    const items = maskFocusables(mask)
+    if (items.length === 0) return false
+    const first = items[0]
+    const last = items[items.length - 1]
+    const active = document.activeElement
+    if (!active || !mask.contains(active)) {
+      event.preventDefault()
+      ;(event.shiftKey ? last : first).focus()
+      return true
+    }
+    if (!event.shiftKey && active === last) { event.preventDefault(); first.focus(); return true }
+    if (event.shiftKey && active === first) { event.preventDefault(); last.focus(); return true }
+    return false
+  }
+
+  /** 一次只开一层；DOM 里越靠后越在上层，所以倒着找第一个可见的。 */
+  function topMask() {
+    const ids = ['commit-mask', 'saveas-mask', 'ask-mask', 'confirm-mask']
+    for (const id of ids) {
+      const mask = el(id)
+      if (mask && !mask.hidden) return mask
+    }
+    return null
+  }
+
   /** 应用内确认卡：桌面端不弹原生 confirm，样式与关窗确认卡保持一致。 */
   let askResolve = null
   function askConfirm(options) {
     el('ask-title').textContent = String(options?.title || '确定继续？')
     el('ask-text').textContent = String(options?.text || '')
     el('ask-ok').textContent = String(options?.okText || '确定')
-    el('ask-mask').hidden = false
+    openMask(el('ask-mask'))
+    // 触发它的按钮常常是「更多」菜单里的一项，菜单一收那个节点就没了，改由调用方指定落点。
+    if (options?.returnFocus) maskTriggers.set(el('ask-mask'), options.returnFocus)
     el('ask-cancel').focus()
     return new Promise((resolve) => { askResolve = resolve })
   }
@@ -1124,18 +1554,28 @@
     if (!askResolve) return
     const done = askResolve
     askResolve = null
-    el('ask-mask').hidden = true
+    closeMask(el('ask-mask'))
     done(value)
   }
   el('ask-cancel').addEventListener('click', () => settleAsk(false))
   el('ask-ok').addEventListener('click', () => settleAsk(true))
+  // 四个浮层共用：Tab 绕圈、Esc 收层并把焦点还给触发控件、叠层只收最上面那层。
   document.addEventListener('keydown', (event) => {
-    if (el('ask-mask').hidden) return
-    if (event.key === 'Escape') { event.preventDefault(); settleAsk(false) }
-    else if (event.key === 'Enter') { event.preventDefault(); settleAsk(true) }
+    const mask = topMask()
+    if (!mask) return
+    if (trapMaskTab(event, mask)) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      if (mask.id === 'ask-mask') settleAsk(false)
+      else if (mask.id === 'saveas-mask') closeSaveAs()
+      else if (mask.id === 'commit-mask') closeCommit()
+      else if (mask.id === 'confirm-mask') el('confirm-stay').click()
+    }
+    // Enter 不在这里统一接管：删除确认默认聚焦「取消」，让原生按钮吃 Enter 才是它该做的
+    // （否则焦点明明在取消上、按回车却把文件删了）。
   })
 
-  async function removeEntry(entry) {
+  async function removeEntry(entry, row) {
     const name = String(entry.name || entry.path || '')
     const relPath = String(entry.path || '')
     const isDir = entry.type === 'dir'
@@ -1145,6 +1585,7 @@
         ? `「${name}」和它里面的文件会一起从这个项目里删掉，删除后可以在任务面板里撤回一次。`
         : `「${name}」会从这个项目里删掉，删除后可以在任务面板里撤回一次。`,
       okText: '删除',
+      returnFocus: row ? row.querySelector('.more') : null,
     })
     if (!ok) return
     const res = await window.eabFiles.remove(projectId, relPath)
@@ -1197,17 +1638,18 @@
     )).join('')
   }
 
-  async function openFile(relPath) {
+  async function openFile(relPath, line = 0) {
     const exist = state.tabs.findIndex((item) => item.path === relPath)
     if (exist >= 0) {
       state.active = exist
+      state.tabs[exist].targetLine = Math.max(0, Number(line) || 0)
       renderTabs(); renderTree(); renderPreview()
       return
     }
     const name = relPath.split('/').pop() || relPath
     const absPath = absOf(relPath)
     const ext = extOf(relPath)
-    const tab = { path: relPath, name, absPath, ext, kind: '', text: '', lines: 0, size: 0, updatedAt: 0, dataUrl: '', error: '', office: null, sheetIndex: 0, pdf: null, pdfLoading: false }
+    const tab = { path: relPath, name, absPath, ext, kind: '', text: '', lines: 0, size: 0, updatedAt: 0, dataUrl: '', error: '', office: null, sheetIndex: 0, pdf: null, pdfLoading: false, targetLine: Math.max(0, Number(line) || 0) }
     state.tabs.push(tab)
     state.active = state.tabs.length - 1
     renderTabs(); renderTree(); renderPreview()
@@ -1356,6 +1798,13 @@
       setStatus(state.project ? `${state.project.name} · ${state.project.rootPath || ''}` : '')
       return
     }
+    if (tab.kind === 'diff') {
+      const head = `<div class="file-head"><span class="path" title="${esc(tab.diffPath)}">${esc(tab.diffPath)}${tab.staged ? ' · 已暂存' : ''}</span></div>`
+      box.innerHTML = head + diffHtml(tab)
+      const diff = tab.diff
+      setStatus(diff ? `${tab.diffPath} · +${diff.added || 0} / -${diff.deleted || 0}${diff.truncated ? ' · 已截断' : ''}` : `${tab.diffPath} · 读取改动…`)
+      return
+    }
     const isText = tab.kind === 'text'
     const editing = isText && (state.editing.has(tab.path) || state.conflict.has(tab.path))
     const head = (
@@ -1428,8 +1877,9 @@
       setStatus(`${tab.path} · Markdown · ${tab.lines || 0} 行 · ${sizeOf(tab.size)}`)
       return
     }
-    box.innerHTML = head + codeHtml(tab.text)
+    box.innerHTML = head + codeHtml(tab.text, tab.targetLine)
     setStatus(`${tab.path} · ${tab.lines || 0} 行 · ${sizeOf(tab.size)}`)
+    scrollPreviewToLine(tab.targetLine)
   }
 
   // ---------- 拖拽 ----------
@@ -1573,22 +2023,16 @@
       return
     }
     el('confirm-files').textContent = pending.slice(0, 4).join('、') + (pending.length > 4 ? ` 等 ${pending.length} 个文件` : '')
-    el('confirm-mask').hidden = false
+    openMask(el('confirm-mask'))
     el('confirm-stay').focus()
   }
   el('confirm-stay').addEventListener('click', () => {
-    el('confirm-mask').hidden = true
+    closeMask(el('confirm-mask'))
     setStatus('没有关窗，改动还在')
   })
   el('confirm-quit').addEventListener('click', () => {
-    el('confirm-mask').hidden = true
+    closeMask(el('confirm-mask'), { noRestore: true })
     window.eabFiles.confirmClose()
-  })
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !el('confirm-mask').hidden) {
-      event.preventDefault()
-      el('confirm-stay').click()
-    }
   })
   window.eabFiles.onCloseRequest?.(askBeforeClose)
   // 主进程要回收离屏视图时会先问这一句：有未保存改动就回 false，宁可多占内存也不丢稿。
@@ -1612,12 +2056,12 @@
     const input = el('saveas-path')
     input.value = defaultSaveAsName(tab.path)
     el('saveas-error').textContent = ''
-    el('saveas-mask').hidden = false
+    openMask(el('saveas-mask'))
     input.focus()
     input.select()
   }
   function closeSaveAs() {
-    el('saveas-mask').hidden = true
+    closeMask(el('saveas-mask'))
     saveAsTarget = null
   }
 
@@ -1665,9 +2109,6 @@
     if (event.key === 'Enter') {
       event.preventDefault()
       void doSaveAs(false)
-    } else if (event.key === 'Escape') {
-      event.preventDefault()
-      closeSaveAs()
     }
   })
 
@@ -2187,11 +2628,20 @@
     return `${tab.path} · ${size}`
   }
 
-  function codeHtml(text) {
+  function codeHtml(text, targetLine = 0) {
     const lines = String(text || '').replace(/\n$/, '').split('\n')
+    const target = Math.max(0, Number(targetLine) || 0)
     return '<div class="code-wrap"><div class="code">' + lines.map((line, index) => (
-      `<div class="src-line"><span class="src-no">${index + 1}</span><span class="src-text">${esc(line) || ' '}</span></div>`
+      `<div class="src-line${index + 1 === target ? ' is-target' : ''}" data-line="${index + 1}"><span class="src-no">${index + 1}</span><span class="src-text">${esc(line) || ' '}</span></div>`
     )).join('') + '</div></div>'
+  }
+
+  function scrollPreviewToLine(line) {
+    const target = Math.max(0, Number(line) || 0)
+    if (!target) return
+    const row = el('preview').querySelector(`.src-line[data-line="${target}"]`)
+    if (!row) return
+    requestAnimationFrame(() => row.scrollIntoView({ block: 'center' }))
   }
 
   // ---------- 极简 markdown ----------
@@ -2281,6 +2731,19 @@
       return
     }
     if (event.target.closest('.new-row')) return
+    const gitAct = event.target.closest('.git-act')
+    if (gitAct) {
+      event.preventDefault()
+      if (gitAct.disabled) return
+      if (gitAct.dataset.gitBulk) void runBulkGit(gitAct.dataset.gitBulk)
+      else void runGitAction(gitAct.dataset.gitAct || '', gitAct.dataset.gitPath || '')
+      return
+    }
+    const gitRow = event.target.closest('.git-row')
+    if (gitRow) {
+      void openDiff(gitRow.dataset.gitPath || '', gitRow.dataset.gitStaged === '1')
+      return
+    }
     const row = event.target.closest('.row')
     if (!row) return
     const relPath = row.dataset.path || ''
@@ -2401,11 +2864,35 @@
     if (res && res.ok === false) setStatus(res.error || '定位失败')
   })
 
-  el('act-refresh').addEventListener('click', () => { void boot(true) })
+  el('act-git').addEventListener('click', () => {
+    state.gitMode = !state.gitMode
+    el('act-git').classList.toggle('is-on', state.gitMode)
+    if (state.gitMode) void loadGitStatus()
+    else renderTree()
+  })
+
+  el('act-commit').addEventListener('click', () => openCommit())
+  el('commit-cancel').addEventListener('click', () => closeCommit())
+  el('commit-ok').addEventListener('click', () => { void submitCommit() })
+  el('commit-msg').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') { event.preventDefault(); void submitCommit() }
+  })
+  el('commit-mask').addEventListener('click', (event) => {
+    if (event.target === el('commit-mask')) closeCommit()
+  })
+
+  el('act-refresh').addEventListener('click', async () => {
+    await boot(true)
+    // 改动视图的数据不经过目录树：boot 只管文件树，git 清单要自己再拉一次。
+    if (state.gitMode) await loadGitStatus()
+  })
   el('btn-new-file').addEventListener('click', () => { void startNew('file') })
   el('btn-new-dir').addEventListener('click', () => { void startNew('dir') })
   // 树头的刷新只刷当前层，展开着的其它目录保持原样。
-  el('btn-refresh').addEventListener('click', () => { void refreshLayer(state.dir) })
+  el('btn-refresh').addEventListener('click', () => {
+    if (state.gitMode) void loadGitStatus()
+    else void refreshLayer(state.dir)
+  })
 
   async function boot(isRefresh) {
     el('tree-rows').innerHTML = '<div class="tree-hint">加载中…</div>'
@@ -2437,24 +2924,32 @@
     renderTree()
     renderPreview()
     // 「打开方式 → EAB」带进来的文件：冷启动从 bootstrap 拿，热启动从 IPC 推。
-    if (res.openPath) await openFromShell(res.openPath)
+    if (res.openPath) await openFromShell(res.openPath, res.openLine || 0)
+    if (pendingNewFile) {
+      pendingNewFile = false
+      await startNew('file')
+    }
   }
 
-  /** 系统用 EAB 打开某个文件时，落到标签页并把树展开到它。 */
-  async function openFromShell(relPath) {
+  /** 系统用 EAB 打开某个文件或任务改动定位时，落到标签页并把树展开到它。 */
+  async function openFromShell(relPath, line = 0) {
     const rel = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '')
     if (!rel) return
+    // 要定位到具体行时必须看源码；Markdown 默认排版视图没有行号。
+    if (Number(line) > 0 && MD_EXT.has(extOf(rel))) state.mdSource.add(rel)
     try {
       await revealInTree(rel)
     } catch {
       /* 树展开失败也照样把文件打开 */
     }
-    await openFile(rel)
+    await openFile(rel, line)
   }
 
   void boot(false)
   // 同一项目重复「用 EAB 打开」时窗口不重建，靠这条推送换文件。
-  window.eabFiles.onOpenPath((rel) => { void openFromShell(rel) })
+  window.eabFiles.onOpenPath((rel, line) => { void openFromShell(rel, line) })
+  // 已经开着的文件工作区再点一次「新建文件」：不再重建标签，直接把新建那一行拉出来。
+  window.eabFiles.onNewFile?.(() => { void startNew('file') })
 })()
 </script>
 </body>

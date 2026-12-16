@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { openDatabase, migrate } from '@eab/storage'
-import { beginChatRun, cancelChatRun } from '../src/chat-runs.js'
+import { beginChatRun, cancelChatRun } from '../src/chat/chat-runs.js'
 import { initRealtimeControl, requestCancelAgentRun, requestCancelChatRun } from '../src/realtime-control.js'
 import type { PubSubBackend } from '../src/backends/pubsub.js'
 

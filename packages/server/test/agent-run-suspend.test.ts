@@ -6,7 +6,7 @@ import {
   resumeAgentRun,
   suspendAgentRun,
   sweepSuspendedRuns,
-} from '../src/agent-runtime.js'
+} from '../src/agent/agent-runtime.js'
 
 function testDb() {
   const db = openDatabase({ path: ':memory:' })

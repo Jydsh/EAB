@@ -10,6 +10,7 @@ import { EC, EabError } from '@eab/domain'
 import type { Db } from '@eab/storage'
 import type { ServerConfig } from './config.js'
 import { resolveSecret } from './secrets.js'
+import { orgCatalogChanged } from './org/org-catalog.js'
 import { runAsLeader } from './backends/coordination.js'
 
 export type ChannelProvider = 'feishu' | 'dingtalk' | 'wecom'
@@ -173,6 +174,8 @@ export async function syncChannelOrg(
         SET last_sync_status = 'ok', last_sync_error = NULL, updated_at = ?
       WHERE company_id = ? AND provider = ?`,
   ).run(Date.now(), companyId, provider)
+
+  await orgCatalogChanged()
 
   return {
     provider,

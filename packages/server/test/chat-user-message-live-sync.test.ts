@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { publishChatEvent, subscribeChatEvents } from '../src/chat-events.js'
+import { publishChatEvent, subscribeChatEvents } from '../src/chat/chat-events.js'
 
 const routeSource = readFileSync(new URL('../src/routes/chat.ts', import.meta.url), 'utf8')
 const clientSource = readFileSync(new URL('../public/chat.js', import.meta.url), 'utf8')

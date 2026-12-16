@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { inboundFileAttachments } from '../src/dingtalk-bot.js'
+import { inboundFileAttachments } from '../src/dingtalk/dingtalk-bot.js'
 
 describe('钉钉文件消息解析', () => {
   it('file 消息带 downloadCode 和 fileName', () => {

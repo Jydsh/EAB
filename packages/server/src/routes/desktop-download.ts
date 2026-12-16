@@ -10,13 +10,12 @@ import {
   desktopReleaseDownloadUrl,
   desktopReleaseRoot,
   findDesktopRelease,
-  latestDesktopRelease as latestUploadedRelease,
   listDesktopReleaseFiles,
   onDesktopReleaseChanged,
   resolveDesktopStoredPath,
   type DesktopReleaseFile,
   type DesktopReleaseRecord,
-} from '../desktop-releases.js'
+} from '../desktop/desktop-releases.js'
 import { desktopDownloadPage, type DownloadPageRelease } from './desktop-download-page.js'
 
 const SETUP_RE = /^EAB-Setup-([\w.-]+)-x64\.exe$/i
@@ -213,10 +212,6 @@ function readReleaseManifest(dir: string): DesktopRelease | null {
   }
 }
 
-function localRelease(): DesktopRelease | null {
-  return listSetupReleases()[0] || null
-}
-
 function uploadedToRelease(release: DesktopReleaseRecord): DesktopRelease | null {
   try {
     const file = resolveDesktopStoredPath(release.storedPath)
@@ -298,13 +293,16 @@ async function remoteRelease(): Promise<DesktopRelease | null> {
 }
 
 async function desktopRelease(deps: ServerDeps): Promise<DesktopRelease | null> {
-  const uploaded = latestUploadedRelease(deps.db, 'win32', 'x64', 'stable')
-  if (uploaded) {
-    const release = uploadedToRelease(uploaded)
-    if (release) return release
-  }
-  const local = localRelease()
-  if (local) return local
+  // 上传目录、历史构建目录可能同时存在多个版本；更新清单必须取其中最新的一条，
+  // 不能假设“后台最近上传”一定比开发机历史构建新。
+  const uploaded = uploadedCatalog(deps).filter(
+    (release) => release.platform === 'win32' && release.arch === 'x64',
+  )
+  const local = listSetupReleases()
+  const catalog = [...uploaded, ...local].sort(
+    (left, right) => compareVersions(right.version, left.version),
+  )
+  if (catalog[0]) return catalog[0]
   return remoteRelease()
 }
 
@@ -465,7 +463,7 @@ export function registerDesktopDownloadRoutes(app: FastifyInstance, deps: Server
       version: release.version,
       currentVersion,
       hasUpdate: platform === 'win32' && arch === 'x64' && hasUpdate,
-      downloadUrl: '/download/desktop/setup',
+      downloadUrl: release.downloadUrl || '/download/desktop/setup',
       fileName: release.fileName,
       size: release.size,
       sha256: release.sha256,

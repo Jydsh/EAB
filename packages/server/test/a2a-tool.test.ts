@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import { SC } from '@eab/domain'
-import { createA2APeer, listA2ATasks, syncA2APeer } from '../src/a2a-registry.js'
+import { createA2APeer, listA2ATasks, syncA2APeer } from '../src/a2a/a2a-registry.js'
 import { executeTool, toolSpecsForAgent } from '../src/routes/tools.js'
 
 const cleanup: Array<() => Promise<void> | void> = []

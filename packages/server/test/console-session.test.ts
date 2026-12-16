@@ -7,7 +7,7 @@ import {
   hasConsoleSession,
   sessionFromRequest,
   setAdminPassword,
-} from '../src/console-auth.js'
+} from '../src/console/console-auth.js'
 
 function configWith(password: string): ServerConfig {
   return { adminUser: 'admin', adminPassword: password } as ServerConfig

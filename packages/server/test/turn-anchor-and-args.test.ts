@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { missingRequiredParams, multiPersonWarning, turnChecklistAnchor, wantsBusinessDataAnswer } from '../src/routes/chat.js'
+import { missingRequiredParams, multiPersonWarning, wantsBusinessDataAnswer } from '../src/chat/chat-data-turn.js'
+import { turnChecklistAnchor } from '../src/chat/chat-prompt-text.js'
 
 describe('turnChecklistAnchor', () => {
   it('把本轮原话放在系统提示最后一段，并写明不许沿用上一轮结论', () => {

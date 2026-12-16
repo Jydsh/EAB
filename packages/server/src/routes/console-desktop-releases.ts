@@ -9,7 +9,7 @@ import { EC, EabError, ulid } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { isConsoleRequest } from '../console-auth.js'
+import { isConsoleRequest } from '../console/console-auth.js'
 import {
   DESKTOP_RELEASE_ARCHES,
   DESKTOP_RELEASE_CHANNELS,
@@ -35,7 +35,7 @@ import {
   type DesktopReleaseChannel,
   type DesktopReleasePlatform,
   type DesktopReleaseRecord,
-} from '../desktop-releases.js'
+} from '../desktop/desktop-releases.js'
 
 const MAX_NOTES_LENGTH = 500
 const DETECT_PREFIX_BYTES = 4096

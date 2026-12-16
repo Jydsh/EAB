@@ -7,7 +7,7 @@
  * 这里锁住两条兜底：识别旧能力性结论，并在有明确贴题接口时把本轮第一步锁给它。
  */
 import { describe, expect, it } from 'vitest'
-import { pickBusinessToolForQuestion, staleCapabilityConclusion, staleToolRecovery } from '../src/routes/chat.js'
+import { pickBusinessToolForQuestion, staleCapabilityConclusion, staleToolRecovery } from '../src/chat/chat-data-turn.js'
 
 const scheduleTool = {
   function: {

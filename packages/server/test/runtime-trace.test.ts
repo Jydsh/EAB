@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
 import { SqliteRelationalStore } from '../src/backends/relational-store.js'
-import { endSpan, finishTrace, getTrace, listTraces, startSpan, startTrace, traceMetrics } from '../src/runtime-trace.js'
+import { endSpan, finishTrace, getTrace, listTraces, startSpan, startTrace, traceMetrics } from '../src/runtime/runtime-trace.js'
 
 function store() {
   const database = openDatabase({ path: ':memory:' })

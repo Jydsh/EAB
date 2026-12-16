@@ -1,6 +1,6 @@
 {
   "name": "eab",
-  "version": "2026.12.10",
+  "version": "2026.12.16",
   "private": true,
   "type": "module",
   "description": "EAB 企业智能体基座（Enterprise Agent Base）",
@@ -19,6 +19,7 @@
     "test:watch": "vitest",
     "eval:agent": "tsx scripts/eval-agent.ts",
     "eval:kb": "tsx scripts/eval-kb.ts",
+    "guard:mobile": "node .eab-dev/mobile-bundle-guard.mjs",
     "verify": "pnpm typecheck && pnpm test && pnpm eval:agent && pnpm eval:kb",
     "verify:release": "pnpm verify",
     "smoke": "node scripts/smoke-http.mjs && node scripts/smoke-platform.mjs",
@@ -27,6 +28,7 @@
     "perf:enforce": "node scripts/perf.mjs --enforce",
     "dev": "pnpm --silent --filter @eab/server dev",
     "desktop": "pnpm --filter @eab/desktop start",
+    "desktop:ui": "pnpm --filter @eab/desktop-ui build",
     "desktop:build": "pnpm --filter @eab/desktop build:win",
     "desktop:installer": "pnpm --filter @eab/desktop build:installer",
     "compat:virtual": "node scripts/virtual-desktop-compat-matrix.mjs",

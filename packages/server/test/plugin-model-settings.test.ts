@@ -5,7 +5,7 @@ import {
   applyPluginModelSettings,
   loadPluginModelSettingsMap,
   savePluginModelSettings,
-} from '../src/plugin-model-settings.js'
+} from '../src/plugin/plugin-model-settings.js'
 
 describe('插件模型配置', () => {
   it('默认 member；保存后按公司持久化可见角色', () => {

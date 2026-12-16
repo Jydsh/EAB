@@ -12,12 +12,12 @@ import { tmpdir } from 'node:os'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { EC, EabError, SC } from '@eab/domain'
-import { hasConsoleSession, isConsoleRequest } from '../console-auth.js'
+import { hasConsoleSession, isConsoleRequest } from '../console/console-auth.js'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { dispatchPluginRpc, dispatchPluginWeb, listPluginHostStatuses, pluginHostStatus, refreshPluginHosts } from '../plugin-host.js'
-import { invalidatePluginToolSpecsEverywhere, pluginToolCatalogFor } from '../plugin-tools.js'
-import { userScope } from '../plugin-scope.js'
+import { dispatchPluginRpc, dispatchPluginWeb, listPluginHostStatuses, pluginHostStatus, refreshPluginHosts } from '../plugin/plugin-host.js'
+import { invalidatePluginToolSpecsEverywhere, pluginToolCatalogFor } from '../plugin/plugin-tools.js'
+import { userScope } from '../plugin/plugin-scope.js'
 import {
   installPluginFromGithub,
   installPluginFromNpm,
@@ -37,6 +37,8 @@ import {
   type PluginRecord,
 } from '../plugins.js'
 import { consoleActor, resolveActor } from '../session.js'
+import { createEmployeeSession, sessionCookieHeader } from '../employee-session.js'
+import { issuePluginPageTicket, verifyPluginPageTicket } from '../plugin-page-ticket.js'
 
 const ASSET_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -559,6 +561,114 @@ export function registerPluginRoutes(app: FastifyInstance, deps: ServerDeps): vo
     await refreshPluginHosts(deps.db, dshOptions(deps))
     await invalidatePluginToolSpecsEverywhere()
     return ok(result)
+  })
+
+  /**
+   * 手机端打开插件页面的第一步：用 Bearer 换一张 10 分钟票据。
+   *
+   * 手机端页面在 APK 里（`https://localhost`），和服务器不同源，iframe 既带不上 Bearer、
+   * 也种不下 cookie；所以这里只发一张票据，App 顶层导航到下面的兑换入口，由服务器把
+   * 员工会话种进自己的域，之后页面就与桌面端完全同一条链路。
+   */
+  app.post<{ Params: { id: string }; Body: { entry?: string; title?: string; view?: string; theme?: string } }>(
+    '/api/my/plugins/:id/page-ticket',
+    async (req) => {
+      const { subject } = resolveActor(deps.db, deps.config, req)
+      requireScope(subject, SC.PLUGIN_LIST)
+      const plugins = loadPluginsForUser(deps.db, subject.companyId, subject.userId)
+      const plugin = plugins.find((item) => item.id === req.params.id)
+      if (!plugin) throw new EabError(EC.NOT_FOUND, `插件不存在或未启用：${req.params.id}`)
+
+      const pages = plugin.pages ?? []
+      const wanted = typeof req.body?.entry === 'string' ? req.body.entry.trim() : ''
+      const page = wanted
+        ? pages.find((item) => item.file === wanted || item.id === wanted)
+        : pages[0]
+      if (!page) throw new EabError(EC.VALIDATION, wanted ? `插件没有这个页面：${wanted}` : '插件没有声明页面')
+
+      const title = typeof req.body?.title === 'string' && req.body.title.trim()
+        ? req.body.title.trim()
+        : page.title || plugin.name || plugin.id
+      // 只有「设置」这一个深链视图：内核页就三个页签，多开一个口子只是多一份要守的逻辑。
+      const view = req.body?.view === 'settings' ? 'settings' : ''
+      // 主题跟着换票请求一起进来，塞进票据：兑换那一跳是顶层导航，没有别的通道能带它。
+      const theme = req.body?.theme === 'dark' ? 'dark' : req.body?.theme === 'light' ? 'light' : ''
+      const { ticket, expiresAt } = issuePluginPageTicket(deps.config.dbPath, {
+        companyId: subject.companyId,
+        userId: subject.userId,
+        pluginId: plugin.id,
+        entry: page.file,
+        title,
+        view,
+        theme,
+      })
+      return ok({
+        url: `/plugin-page/go?t=${encodeURIComponent(ticket)}`,
+        entry: page.file,
+        title,
+        kind: page.kind ?? 'html',
+        view,
+        theme,
+        expiresAt,
+      })
+    },
+  )
+
+  /**
+   * 插件页面票据兑换：这一跳是顶层导航，能把员工会话正常种进服务器域，
+   * 然后 302 到内核页（dsh-client）或插件自己的静态页面，页面代码原样执行。
+   */
+  app.get<{ Querystring: { t?: string } }>('/plugin-page/go', async (req, reply) => {
+    reply.header('cache-control', 'no-store')
+    const payload = verifyPluginPageTicket(deps.config.dbPath, req.query.t)
+    if (!payload) {
+      return reply
+        .code(401)
+        .type('text/html; charset=utf-8')
+        .send('<!doctype html><meta charset="utf-8"><title>插件页不可用</title><p>打开链接已失效，请回 App 重新进入。</p>')
+    }
+    if (payload.companyId !== deps.config.companyId) {
+      return reply
+        .code(403)
+        .type('text/html; charset=utf-8')
+        .send('<!doctype html><meta charset="utf-8"><title>插件页不可用</title><p>插件页不属于当前公司。</p>')
+    }
+    const plugins = loadPluginsForUser(deps.db, payload.companyId, payload.userId)
+    const plugin = plugins.find((item) => item.id === payload.pluginId)
+    if (!plugin) {
+      return reply
+        .code(404)
+        .type('text/html; charset=utf-8')
+        .send('<!doctype html><meta charset="utf-8"><title>插件页不可用</title><p>插件已卸载或未启用。</p>')
+    }
+    // 会话只给 2 小时：够用户把配置页面用完，不用把 7 天会话种在一台借来的手机上。
+    const session = createEmployeeSession(deps.db, payload.userId, req)
+    reply.header('set-cookie', sessionCookieHeader(req, session.cookie, 2 * 3600))
+
+    const page = (plugin.pages ?? []).find((item) => item.file === payload.entry)
+    const kind = page?.kind === 'dsh-client' ? 'dsh-client' : 'html'
+    if (kind === 'dsh-client') {
+      const params = new URLSearchParams({
+        id: plugin.id,
+        entry: payload.entry,
+        company: payload.companyId,
+        version: plugin.version || '',
+        title: payload.title,
+        scope: 'user',
+        mobile: '1',
+      })
+      if (plugin.checksum) params.set('h', plugin.checksum)
+      // 视图来自票据（不是外来的 query），手机端要「配置」就直接落在设置页签。
+      if (payload.view === 'settings') params.set('view', 'settings')
+      // 主题同理：App 深色时内核页直接以深色渲染，不留一帧白底。
+      if (payload.theme === 'dark' || payload.theme === 'light') params.set('theme', payload.theme)
+      return reply.redirect(`/plugin-kernel.html?${params.toString()}`, 302)
+    }
+    const path = payload.entry.split('/').map((part) => encodeURIComponent(part)).join('/')
+    return reply.redirect(
+      `/plugins/assets/${encodeURIComponent(plugin.id)}/${path}?scope=user&company=${encodeURIComponent(payload.companyId)}&mobile=1`,
+      302,
+    )
   })
 
   app.post<{ Params: { id: string }; Body: { enabled?: boolean } }>(

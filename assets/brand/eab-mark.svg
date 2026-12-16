@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- 只有字标、没有底色：给 Android 自适应图标的前景层用（底色由 ic_launcher_background 的渐变矢量提供）。
+       坐标与 eab-icon.svg 完全对齐，所以按 108dp 画布画进 72dp 方框就能和母版等比。 -->
+  <text x="505" y="480" fill="#ffffff" font-family="'Segoe UI', Inter, 'Helvetica Neue', Arial, sans-serif"
+        font-size="352" font-weight="700" text-anchor="middle" dominant-baseline="central"
+        textLength="744" lengthAdjust="spacing">EAB</text>
+</svg>

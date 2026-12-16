@@ -161,7 +161,15 @@ export function createLeaseGuard({ request, log = () => undefined, now = () => D
   async function assert(channel, options = {}) {
     const scope = scopeForChannel(channel)
     if (!scope) return { ok: true, scope: '', leaseId: '', mode }
-    const ensured = await ensure(options)
+    // 缓存里已有的能力继续保留，只把这次动作缺的那一类补进去。
+    // 否则 UI 按动作逐类申请租约时，后一次会把前一次的能力覆盖掉，
+    // 标签页/文件/终端会互相把对方挤掉。
+    const currentScopes = Array.isArray(lease?.scopes) ? lease.scopes : []
+    const hasScope = currentScopes.includes(scope) && !expired()
+    const wanted = hasScope
+      ? undefined
+      : Array.from(new Set([...currentScopes, scope])).filter((item) => DESKTOP_CAPABILITIES.includes(item))
+    const ensured = await ensure({ ...options, ...(wanted ? { requested: wanted } : {}) })
     if (ensured.mode === 'legacy') {
       logLine('info', 'lease action (legacy)', { channel, scope, leaseId: '' })
       return { ok: true, scope, leaseId: '', mode: 'legacy' }

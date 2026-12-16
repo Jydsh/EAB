@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { SC } from '@eab/domain'
 import { migrate, openDatabase } from '@eab/storage'
-import { isModelHealthy, preferredModelId, sortModelsForChat } from '../src/model-health.js'
-import { listPluginModels, registerPluginAdapter } from '../src/plugin-models.js'
+import { isModelHealthy, preferredModelId, sortModelsForChat } from '../src/model/model-health.js'
+import { listPluginModels, registerPluginAdapter } from '../src/plugin/plugin-models.js'
 import { modelFailoverNotice, runAgentTurn, shouldPersistFailoverModel } from '../src/routes/chat.js'
 import { breakerKey, runtimeBreaker } from '../src/breaker-registry.js'
 

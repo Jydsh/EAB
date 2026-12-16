@@ -13,7 +13,7 @@ import ffmpegStatic from 'ffmpeg-static'
 import { EC, EabError } from '@eab/domain'
 import type { Db } from '@eab/storage'
 import { callModel, callTranscription, type ChatMessage, type LlmContentPart } from './llm.js'
-import { resolveModelForPurpose, type ModelCapabilityRecord } from './model-registry.js'
+import { resolveModelForPurpose, type ModelCapabilityRecord } from './model/model-registry.js'
 
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024
 const MAX_DURATION_SEC = 600

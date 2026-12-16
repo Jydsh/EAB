@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mergeContinuationRun } from '../src/chat-continuation.js'
+import { mergeContinuationRun } from '../src/chat/chat-continuation.js'
 
 describe('引导续跑 meta 合并', () => {
   it('把上一轮的思考、工具和时序链接在本轮后面，不覆盖', () => {

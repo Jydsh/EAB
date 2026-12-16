@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { splitStreamRelease, promptContextFor, toolResultBudgetForChat, dedupeToolSpecs } from '../src/routes/chat.js'
+import { splitStreamRelease } from '../src/chat/chat-data-turn.js'
+import { promptContextFor, toolResultBudgetForChat, dedupeToolSpecs } from '../src/chat/chat-model-budget.js'
 
 describe('chat stream release', () => {
   it('把批量回放的长正文切成稳定的小段', () => {

@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#FFFFFF</color>
+    <!-- 兜底色：自适应图标真正的底色在 drawable/ic_launcher_background.xml 的渐变里。 -->
+    <color name="ic_launcher_background">#0B6E5D</color>
 </resources>

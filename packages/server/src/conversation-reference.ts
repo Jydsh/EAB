@@ -4,7 +4,7 @@
  */
 import { EC, EabError } from '@eab/domain'
 import type { Db } from '@eab/storage'
-import { extractMemoryTerms } from './chat-memory.js'
+import { extractMemoryTerms } from './chat/chat-memory.js'
 
 export const CONVERSATION_READ_TOOL_NAME = 'conversation_read'
 

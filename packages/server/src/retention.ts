@@ -13,10 +13,10 @@
  * 清理是可重复执行的幂等操作：按时间阈值删除，重复跑只会删到同样的边界。
  */
 import type { AuditPruneResult, Db } from '@eab/storage'
-import type { ChatTxStore } from './chat-tx-store.js'
+import type { ChatTxStore } from './chat/chat-tx-store.js'
 import { runAsLeader } from './backends/coordination.js'
 import { pruneAuditLogs, withTransaction } from '@eab/storage'
-import { runProjectRetention, type ProjectRetentionResult } from './project-retention.js'
+import { runProjectRetention, type ProjectRetentionResult } from './project/project-retention.js'
 
 export interface RetentionStats {
   [table: string]: number

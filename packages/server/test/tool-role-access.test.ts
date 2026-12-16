@@ -8,7 +8,7 @@ import {
   setRoleToolAccess,
   setToolRoleAccess,
   toolAllowedForRoles,
-} from '../src/tool-role-access.js'
+} from '../src/tool/tool-role-access.js'
 import { executeTool, toolSpecsForActor, toolSpecsForAgent } from '../src/routes/tools.js'
 import {
   clearPluginContributions,
@@ -17,8 +17,8 @@ import {
   registerPluginTool,
   resolvePluginToolByCatalogId,
   resolvePluginToolForActor,
-} from '../src/plugin-tools.js'
-import { companyScope, pluginInstanceKey, userScope } from '../src/plugin-scope.js'
+} from '../src/plugin/plugin-tools.js'
+import { companyScope, pluginInstanceKey, userScope } from '../src/plugin/plugin-scope.js'
 
 const dbs: Array<{ close: () => void }> = []
 const pluginKeys: string[] = []

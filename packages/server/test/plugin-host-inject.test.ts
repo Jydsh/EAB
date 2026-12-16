@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { openDatabase } from '@eab/storage'
 import { SC } from '@eab/domain'
-import { makeContext, type HostInstance } from '../src/plugin-host.js'
-import { clearPluginContributions, pluginPromptTexts } from '../src/plugin-tools.js'
+import { makeContext, type HostInstance } from '../src/plugin/plugin-host.js'
+import { clearPluginContributions, pluginPromptTexts } from '../src/plugin/plugin-tools.js'
 
 function instance(): HostInstance {
   return {

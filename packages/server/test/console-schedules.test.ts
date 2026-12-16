@@ -6,7 +6,7 @@ import {
   listCompanySchedules,
   pauseCompanySchedule,
   resumeCompanySchedule,
-} from '../src/console-schedules.js'
+} from '../src/console/console-schedules.js'
 import { appendScheduleEvent } from '../src/schedule.js'
 
 const NOW = Date.parse('2026-11-13T10:00:00+08:00')

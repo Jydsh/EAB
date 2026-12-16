@@ -16,9 +16,9 @@ import { buildSubject, createRoleLookup, type RoleDefinition, type RoleLookup } 
 import { EC, EabError, type DataScope, type Scope, type Subject } from '@eab/domain'
 import type { Db } from '@eab/storage'
 import type { ServerConfig } from './config.js'
-import { isConsoleRequest, memberSessionFromRequest } from './console-auth.js'
-import { readConsoleMemberSession } from './console-member-session.js'
-import { consoleScopesForMember } from './console-permissions.js'
+import { isConsoleRequest, memberSessionFromRequest } from './console/console-auth.js'
+import { readConsoleMemberSession } from './console/console-member-session.js'
+import { consoleScopesForMember } from './console/console-permissions.js'
 import { readSessionUserId } from './employee-session.js'
 
 export interface PersonRow {

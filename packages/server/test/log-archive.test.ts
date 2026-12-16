@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createLogArchiveUploader } from '../src/log-archive.js'
+import { createLogArchiveUploader } from '../src/log/log-archive.js'
 import type { ServerConfig } from '../src/config.js'
 
 const dirs: string[] = []

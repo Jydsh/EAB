@@ -23,15 +23,15 @@ import { EC, EabError, SC } from '@eab/domain'
 import { runAsLeader } from './backends/coordination.js'
 import type { ServerDeps } from './deps.js'
 import { actorFor, findActivePerson, type RequestActor } from './session.js'
-import { resolveModelForPurpose } from './model-registry.js'
-import { publishChatEvent, type ChatLiveToolEventPayload } from './chat-events.js'
-import { dingTalkRecipientOf, sendDingTalkRichTextToUser, startDingTalkAICardToUser } from './dingtalk-outbound.js'
-import type { DingTalkAICardStream, DingTalkToolRecord } from './dingtalk-card.js'
-import { memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldRecallPastConversations } from './chat-memory.js'
-import type { ChatStore } from './chat-store.js'
+import { resolveModelForPurpose } from './model/model-registry.js'
+import { publishChatEvent, type ChatLiveToolEventPayload } from './chat/chat-events.js'
+import { dingTalkRecipientOf, sendDingTalkRichTextToUser, startDingTalkAICardToUser } from './dingtalk/dingtalk-outbound.js'
+import type { DingTalkAICardStream, DingTalkToolRecord } from './dingtalk/dingtalk-card.js'
+import { memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldRecallPastConversations } from './chat/chat-memory.js'
+import type { ChatStore } from './chat/chat-store.js'
 import { SqliteChatStore } from './backends/sqlite-chat-store.js'
-import { chatWriteStoreOf } from './chat-write.js'
-import { refreshSessionSummary, sessionSummaryForPrompt } from './chat-summary.js'
+import { chatWriteStoreOf } from './chat/chat-write.js'
+import { refreshSessionSummary, sessionSummaryForPrompt } from './chat/chat-summary.js'
 
 export type ScheduleMode = 'once' | 'daily' | 'weekly' | 'interval'
 export type ScheduleChannel = 'dingtalk' | 'web'
@@ -534,8 +534,22 @@ export function toLocalIso(epoch: number, timezone: string, withSeconds = false)
   return withSeconds ? `${base}:${pad(p.second)}` : base
 }
 
+/** 读规则：单行 payload 坏掉不能让整张列表跟着 500，退回库里那份 mode 继续展示。 */
+function readRule(row: ScheduleRow): ScheduleRule {
+  try {
+    const parsed: unknown = JSON.parse(row.payload_json)
+    if (parsed && typeof parsed === 'object' && typeof (parsed as ScheduleRule).mode === 'string') {
+      return parsed as ScheduleRule
+    }
+  } catch {
+    // 落到下面的兜底
+  }
+  console.warn(`[eab] 定时任务规则无法解析，按 mode 列兜底：${row.id}`)
+  return { mode: row.mode as ScheduleMode }
+}
+
 function rowView(row: ScheduleRow): ScheduleView {
-  const rule = JSON.parse(row.payload_json) as ScheduleRule
+  const rule = readRule(row)
   const withSeconds = rule.mode === 'interval' && rule.intervalUnit === 'second'
   return {
     id: row.id,
@@ -1475,9 +1489,34 @@ async function runSchedule(deps: ServerDeps, row: ScheduleRow, runId: string): P
   return { resultText, delivered, deliveryError }
 }
 
-async function executeDueSchedule(deps: ServerDeps, row: ScheduleRow): Promise<void> {
+export async function executeDueSchedule(deps: ServerDeps, row: ScheduleRow): Promise<void> {
   const now = Date.now()
   const runId = `run_${randomUUID()}`
+
+  // 规则坏掉的到期任务先判死：不派发模型、不占运行记录，直接置错误态并留事件。
+  // 走到执行阶段才炸的话，会白跑三次模型（每次都要等 MAX_ATTEMPTS 才停）。
+  let rule: ScheduleRule
+  try {
+    rule = JSON.parse(row.payload_json) as ScheduleRule
+  } catch (error) {
+    const message = `规则无法解析：${(error as Error).message}`
+    deps.db
+      .prepare('UPDATE user_schedules SET status = \'error\', last_error = ?, updated_at = ? WHERE id = ?')
+      .run(message.slice(0, 1000), now, row.id)
+    try {
+      appendScheduleEvent(deps.db, {
+        scheduleId: row.id,
+        companyId: row.company_id,
+        userId: row.user_id,
+        type: 'error',
+        payload: { error: message.slice(0, 1000), scheduleCode: 'invalid_rule', stage: 'rule_parse' },
+      }, now)
+    } catch (eventError) {
+      console.warn('[eab] 规则损坏事件写入失败：', (eventError as Error).message)
+    }
+    console.warn(`[eab] 定时任务规则损坏，已置为错误态：${row.id}`)
+    return
+  }
   const inserted = deps.db
     .prepare(
       `INSERT OR IGNORE INTO schedule_runs
@@ -1518,7 +1557,6 @@ async function executeDueSchedule(deps: ServerDeps, row: ScheduleRow): Promise<v
       )
       .run(finishedAt, outcome.resultText.slice(0, 8000), outcome.delivered ? 'sent' : 'failed', outcome.deliveryError ?? null, runId)
 
-    const rule = JSON.parse(row.payload_json) as ScheduleRule
     if (rule.mode === 'once') {
       deps.db
         .prepare('UPDATE user_schedules SET status = \'done\', last_error = ?, updated_at = ? WHERE id = ?')

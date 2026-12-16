@@ -11,7 +11,7 @@ import type {
   ChatMessageRecord,
   ChatSessionListRow,
   ChatSessionRecord,
-} from '../chat-store.js'
+} from '../chat/chat-store.js'
 import { SqliteChatStore } from './sqlite-chat-store.js'
 import { PostgresChatMirror } from './postgres-chat.js'
 import type { PostgresChatStore } from './postgres-chat-store.js'

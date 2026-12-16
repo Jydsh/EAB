@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>DSH 插件</title>
 <script type="importmap">
 {
@@ -25,54 +25,408 @@
 <link rel="preload" as="script" href="/vendor/dsh-kernel/renderer.js" />
 <link rel="preload" as="script" href="/vendor/react.production.min.js" />
 <link rel="preload" as="script" href="/vendor/react-dom.production.min.js" />
+<script>
+  /* 深色由 App 传进来（?theme=dark|light）：用户在 App 里选的主题不该被系统设置推翻；
+     没传就跟系统走。先定属性再上样式表，不然打开会先白一下。 */
+  (() => {
+    const pick = () => {
+      const asked = new URLSearchParams(location.search).get('theme')
+      if (asked === 'dark' || asked === 'light') return asked
+      return typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+    }
+    document.documentElement.dataset.theme = pick()
+    try {
+      matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+        document.documentElement.dataset.theme = pick()
+      })
+    } catch { /* 老内核不支持 change 事件，就按打开时的主题走 */ }
+  })()
+</script>
 <link rel="stylesheet" href="/vendor/dsh-kernel/primitives.css" />
 <style>
+  /* ── 调色板 ──
+     primitives.css 只消费 --dsw-* token：它一个 token 都不定义，也没有深色版本。
+     所以插件内容（气泡、菜单、代码块、骨架、提示条）最后是什么颜色，全看这里。
+     深色只换 token 的值，插件自己一行都不用改。 */
   :root {
     color-scheme: light;
-    --dsw-alias-bg: #f6f8f7;
-    --dsw-alias-bg-elevated: #ffffff;
-    --dsw-alias-text: #1f2937;
-    --dsw-alias-text-muted: #6b7280;
-    --dsw-alias-border: #e4e7ec;
-    --dsw-alias-primary: #0f766e;
-    --dsw-alias-primary-soft: #e6f4f2;
+    /* primitives 用 font: 简写取值，尺寸/行高/字族必须写全 */
+    --dsw-font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    --dsw-font-xs-13: 13px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    --dsw-font-markdown-base: 14px/1.75 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    --dsw-font-markdown-base-strong: 600 14px/1.75 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    --dsw-font-markdown-h1: 600 22px/1.4 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    --dsw-font-markdown-h2: 600 18px/1.45 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    --dsw-font-markdown-h3: 600 16px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    --dsw-font-markdown-h4: 600 14px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    --dsw-font-markdown-table: 13px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    --dsw-font-markdown-table-head: 600 13px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    --dsw-font-markdown-code-font-family: ui-monospace, Consolas, "Cascadia Mono", monospace;
+    --dsw-font-markdown-code: 13px/1.6 ui-monospace, Consolas, "Cascadia Mono", monospace;
+    --dsw-font-markdown-code-block: 13px/1.65 ui-monospace, Consolas, "Cascadia Mono", monospace;
+
+    --dsw-radius-xs: 4px;
+    --dsw-radius-sm: 6px;
+    --dsw-radius-md: 8px;
+    --dsw-radius-lg: 12px;
+    --dsw-radius-xl: 16px;
+    --dsw-radius-panel: 16px;
+
+    --dsw-elevation-soft: 0 1px 2px rgba(15, 23, 42, .06);
+    --dsw-elevation-panel: 0 8px 24px rgba(15, 23, 42, .08);
+    --dsw-elevation-prominent: 0 16px 40px rgba(15, 23, 42, .16);
+    --dsw-shadow-lv3: 0 16px 40px rgba(15, 23, 42, .16);
+    --dsw-focus-ring-color: rgba(15, 118, 110, .45);
+    --dsw-focus-ring-width: 2px;
+    --dsw-mask-blur: blur(4px);
+    --dsw-menu-backdrop-filter: blur(12px);
+
+    --dsw-alias-bg-base: #f6f8f7;
+    --dsw-alias-bg-layer-1: #ffffff;
+    --dsw-alias-bg-layer-2: #ffffff;
+    --dsw-alias-bg-layer-3: #f1f5f4;
+    --dsw-alias-bg-layer-4: #e9eeec;
+    --dsw-alias-bg-mask-1: rgba(15, 23, 42, .34);
+    --dsw-alias-bg-module-platform: #eef2f1;
+    --dsw-alias-bg-skeleton: #eceeed;
+
+    --dsw-alias-label-primary: #1f2937;
+    --dsw-alias-label-secondary: #4b5563;
+    --dsw-alias-label-tertiary: #6b7280;
+    --dsw-alias-label-caption: #9aa3a1;
+    --dsw-alias-label-dimmed: #b6bebc;
+    --dsw-alias-label-shimmer: #d7dcda;
+    --dsw-alias-label-error: #b42318;
+    --dsw-alias-label-primary-foreground: #ffffff;
+
+    --dsw-alias-border-l1: #e9eeec;
+    --dsw-alias-border-l2: #e4e7ec;
+    --dsw-alias-border-l2-darkmode-thin: rgba(15, 23, 42, .06);
+    --dsw-alias-border-l3: #d5dbd9;
+    --dsw-alias-border-l4: #c3cac8;
+
+    --dsw-alias-brand-primary: #0f766e;
+    --dsw-alias-brand-soft: #e6f4f2;
+    --dsw-alias-button-primary-fill: #0f6b5c;
+    --dsw-alias-button-primary-hover: #0b5548;
+    --dsw-alias-button-ghost-active-fill: rgba(15, 118, 110, .10);
+    --dsw-alias-button-ghost-active-border: #0f766e;
+    --dsw-alias-button-tool-bar-fill: #ffffff;
+    --dsw-alias-button-tool-bar-hover: #f1f5f4;
+    --dsw-alias-interactive-bg-hover: rgba(15, 23, 42, .05);
+    --dsw-alias-interactive-bg-active: rgba(15, 23, 42, .09);
+    --dsw-alias-interactive-bg-hover-danger: rgba(180, 35, 24, .08);
+
+    --dsw-alias-state-business-primary: #2563eb;
+    --dsw-alias-state-error-primary: #b42318;
+    --dsw-alias-state-idle-primary: #94a3b8;
+    --dsw-alias-state-success-primary: #15803d;
+    --dsw-alias-state-success-tertiary: #dcfce7;
+    --dsw-alias-state-warn-primary: #b45309;
+    --dsw-alias-state-warn-label: #b45309;
+    --dsw-alias-state-warn-tertiary: #fef3c7;
+
+    --dsw-alias-markdown-code-block: #f3f4f6;
+    --dsw-alias-markdown-code-block-banner: #e9ecef;
+    --dsw-alias-markdown-inline-code: #eef1f0;
+    --dsw-alias-code-diff-added: rgba(21, 128, 61, .12);
+    --dsw-alias-code-diff-deleted: rgba(180, 35, 24, .12);
+    --dsw-alias-link: #0f766e;
+
+    --dsw-menu-surface-fill: #ffffff;
+    --dsw-alias-menu-group-header-fill: #f6f8f7;
+    --dsw-alias-menu-icon: #6b7280;
+    --dsw-hovercard-bg: #ffffff;
+    --dsw-alias-tooltip-bg: #1f2937;
+    --dsw-alias-tooltip-key-bg: #374151;
+    --dsw-alias-toast-bg: #1f2937;
+    --dsw-alias-toast-label: #ffffff;
+    --dsw-alias-switch-thumb: #ffffff;
+    --dsw-alias-scrollbar-bg-l2: rgba(15, 23, 42, .16);
+    --dsw-alias-scrollbar-hover-l2: rgba(15, 23, 42, .28);
+    --dsw-specific-bubble: #f1f5f4;
+    --dsw-specific-input-major: #ffffff;
+    --dsw-specific-menu: #ffffff;
+
+    /* 固定色：不随主题变，插件拿来画品牌 / 状态点 */
+    --dsw-static-amber-400: #fbbf24;
+    --dsw-static-amber-500: #f59e0b;
+    --dsw-static-deepseek-400: #4d6bfe;
+    --dsw-static-deepseek-450: #3b5cf0;
+    --dsw-static-deepseek-500: #2f4be0;
+    --dsw-static-green-500: #22c55e;
+    --dsw-static-neutral-bluish-00: #ffffff;
+    --dsw-static-neutral-bluish-300: #cbd5e1;
+    --dsw-static-red-600: #dc2626;
+
+    /* 壳自己的两块提示条底色 */
+    --pk-danger-soft: #fef2f2;
+    --pk-danger-line: #fecaca;
+    --pk-warn-soft: #fffbeb;
+    --pk-warn-line: #fde68a;
+
+    /* 老别名：内核页旧样式和第三方插件的旧写法还在用，统一指到新 token */
+    --dsw-alias-bg: var(--dsw-alias-bg-base);
+    --dsw-alias-bg-elevated: var(--dsw-alias-bg-layer-1);
+    --dsw-alias-text: var(--dsw-alias-label-primary);
+    --dsw-alias-text-muted: var(--dsw-alias-label-tertiary);
+    --dsw-alias-border: var(--dsw-alias-border-l2);
+    --dsw-alias-primary: var(--dsw-alias-brand-primary);
+    --dsw-alias-primary-soft: var(--dsw-alias-brand-soft);
     --dsw-alias-radius: 12px;
     --dsw-alias-gap: 12px;
   }
+
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --dsw-elevation-soft: 0 1px 2px rgba(0, 0, 0, .5);
+    --dsw-elevation-panel: 0 8px 24px rgba(0, 0, 0, .5);
+    --dsw-elevation-prominent: 0 16px 40px rgba(0, 0, 0, .6);
+    --dsw-shadow-lv3: 0 16px 40px rgba(0, 0, 0, .6);
+    --dsw-focus-ring-color: rgba(45, 212, 191, .55);
+
+    --dsw-alias-bg-base: #101413;
+    --dsw-alias-bg-layer-1: #171b1a;
+    --dsw-alias-bg-layer-2: #1b201f;
+    --dsw-alias-bg-layer-3: #212726;
+    --dsw-alias-bg-layer-4: #282f2d;
+    --dsw-alias-bg-mask-1: rgba(0, 0, 0, .6);
+    --dsw-alias-bg-module-platform: #1b201f;
+    --dsw-alias-bg-skeleton: #232928;
+
+    --dsw-alias-label-primary: #e8edeb;
+    --dsw-alias-label-secondary: #b0bab7;
+    --dsw-alias-label-tertiary: #8b9693;
+    --dsw-alias-label-caption: #6f7a77;
+    --dsw-alias-label-dimmed: #59615f;
+    --dsw-alias-label-shimmer: #333a39;
+    --dsw-alias-label-error: #f97066;
+    --dsw-alias-label-primary-foreground: #0b100f;
+
+    --dsw-alias-border-l1: #232928;
+    --dsw-alias-border-l2: #2b3230;
+    --dsw-alias-border-l2-darkmode-thin: rgba(255, 255, 255, .10);
+    --dsw-alias-border-l3: #39403e;
+    --dsw-alias-border-l4: #47504d;
+
+    --dsw-alias-brand-primary: #2dd4bf;
+    --dsw-alias-brand-soft: rgba(45, 212, 191, .16);
+    --dsw-alias-button-primary-fill: #14a89a;
+    --dsw-alias-button-primary-hover: #17c2b1;
+    --dsw-alias-button-ghost-active-fill: rgba(45, 212, 191, .16);
+    --dsw-alias-button-ghost-active-border: #2dd4bf;
+    --dsw-alias-button-tool-bar-fill: #1b201f;
+    --dsw-alias-button-tool-bar-hover: #232928;
+    --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, .06);
+    --dsw-alias-interactive-bg-active: rgba(255, 255, 255, .10);
+    --dsw-alias-interactive-bg-hover-danger: rgba(249, 112, 102, .16);
+
+    --dsw-alias-state-business-primary: #7aa7ff;
+    --dsw-alias-state-error-primary: #f97066;
+    --dsw-alias-state-idle-primary: #6b7674;
+    --dsw-alias-state-success-primary: #4ade80;
+    --dsw-alias-state-success-tertiary: rgba(74, 222, 128, .16);
+    --dsw-alias-state-warn-primary: #fbbf24;
+    --dsw-alias-state-warn-label: #fbbf24;
+    --dsw-alias-state-warn-tertiary: rgba(251, 191, 36, .16);
+
+    --dsw-alias-markdown-code-block: #121615;
+    --dsw-alias-markdown-code-block-banner: #1b201f;
+    --dsw-alias-markdown-inline-code: #262c2b;
+    --dsw-alias-code-diff-added: rgba(74, 222, 128, .16);
+    --dsw-alias-code-diff-deleted: rgba(249, 112, 102, .16);
+    --dsw-alias-link: #4fd1c5;
+
+    --dsw-menu-surface-fill: #1d2221;
+    --dsw-alias-menu-group-header-fill: #171b1a;
+    --dsw-alias-menu-icon: #97a19e;
+    --dsw-hovercard-bg: #1d2221;
+    --dsw-alias-tooltip-bg: #2b3230;
+    --dsw-alias-tooltip-key-bg: #39403e;
+    --dsw-alias-toast-bg: #2b3230;
+    --dsw-alias-toast-label: #e8edeb;
+    --dsw-alias-switch-thumb: #e8edeb;
+    --dsw-alias-scrollbar-bg-l2: rgba(255, 255, 255, .16);
+    --dsw-alias-scrollbar-hover-l2: rgba(255, 255, 255, .26);
+    --dsw-specific-bubble: #1d2221;
+    --dsw-specific-input-major: #171b1a;
+    --dsw-specific-menu: #1d2221;
+
+    --pk-danger-soft: #2b1412;
+    --pk-danger-line: #5a2420;
+    --pk-warn-soft: #2e2410;
+    --pk-warn-line: #5a4415;
+  }
+
   * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; color: #1f2937; background: #f6f8f7; }
-  .pk-top { min-width: 0; display: flex; align-items: center; gap: 12px; padding: 14px 20px; background: #fff; border-bottom: 1px solid #e4e7ec; position: sticky; top: 0; z-index: 5; }
-  .pk-mark { width: 34px; height: 34px; border-radius: 10px; background: #e6f4f2; color: #0f766e; display: grid; place-items: center; font-weight: 700; }
+  body { margin: 0; font: 14px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); }
+  .pk-top { min-width: 0; display: flex; align-items: center; gap: 12px; padding: 14px 20px; background: var(--dsw-alias-bg-layer-1); border-bottom: 1px solid var(--dsw-alias-border-l2); position: sticky; top: 0; z-index: 5; }
+  .pk-mark { width: 34px; height: 34px; border-radius: 10px; background: var(--dsw-alias-primary-soft); color: var(--dsw-alias-primary); display: grid; place-items: center; font-weight: 700; }
   .pk-name { font-weight: 700; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .pk-sub { color: #6b7280; font-size: 12px; margin-top: 2px; }
-  .pk-badge { white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; background: #f0fdfa; color: #0f766e; border: 1px solid #ccfbf1; font-size: 12px; }
-  .pk-badge.warn { background: #fffbeb; color: #b45309; border-color: #fde68a; }
+  .pk-sub { color: var(--dsw-alias-label-tertiary); font-size: 12px; margin-top: 2px; }
+  .pk-badge { white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; background: var(--dsw-alias-primary-soft); color: var(--dsw-alias-primary); border: 1px solid var(--dsw-alias-primary-soft); font-size: 12px; }
+  .pk-badge.warn { background: var(--pk-warn-soft); color: var(--dsw-alias-state-warn-label); border-color: var(--pk-warn-line); }
   .pk-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
-  .pk-btn { white-space: nowrap; appearance: none; border: 1px solid #d1d5db; background: #fff; color: #374151; border-radius: 8px; padding: 5px 11px; font-size: 12px; cursor: pointer; }
-  .pk-btn:hover { border-color: #0f766e; color: #0f766e; }
+  .pk-btn { white-space: nowrap; appearance: none; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); border-radius: 8px; padding: 5px 11px; font-size: 12px; cursor: pointer; }
+  .pk-btn:hover { border-color: var(--dsw-alias-primary); color: var(--dsw-alias-primary); }
   .pk-shell { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: calc(100vh - 63px); }
   .pk-kernel-shell { display: grid; grid-template-columns: minmax(0, 1fr); min-height: calc(100vh - 63px); }
   .pk-kernel-shell.has-top-rail { grid-template-rows: auto minmax(0, 1fr); }
   .pk-kernel-rail {
     display: flex; align-items: center; gap: 10px; min-width: 0;
-    background: #fff; border-right: 0; border-bottom: 1px solid #e4e7ec; padding: 8px 20px; overflow-x: auto;
+    background: var(--dsw-alias-bg-layer-1); border-right: 0; border-bottom: 1px solid var(--dsw-alias-border-l2); padding: 8px 20px; overflow-x: auto;
   }
-  .pk-kernel-rail-title { flex: none; color: #94a3b8; font-size: 11px; letter-spacing: .06em; }
+  .pk-kernel-rail-title { flex: none; color: var(--dsw-alias-label-caption); font-size: 11px; letter-spacing: .06em; }
   .pk-kernel-rail-items { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .pk-kernel-rail-items > * { flex: none; }
   .pk-kernel-main { padding: 18px 20px 40px; min-width: 0; }
   .pk-kernel-tabs { display: flex; gap: 6px; margin-bottom: 10px; }
-  .pk-kernel-tab { appearance: none; border: 1px solid #d1d5db; background: #fff; color: #6b7280; border-radius: 8px; padding: 4px 12px; font-size: 12px; cursor: pointer; }
-  .pk-kernel-tab.active { border-color: #0f766e; color: #0f766e; background: #f0fdfa; }
-  .pk-kernel-panel { background: #fff; border: 1px solid #e4e7ec; border-radius: 12px; padding: 18px; min-height: 360px; }
-  .pk-rail { background: #fff; border-right: 1px solid #e4e7ec; padding: 14px 10px; min-width: 0; }
-  .pk-rail-title { font-size: 11px; letter-spacing: .08em; color: #94a3b8; padding: 4px 10px 8px; text-transform: uppercase; }
+  .pk-kernel-tab { appearance: none; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-tertiary); border-radius: 8px; padding: 4px 12px; font-size: 12px; cursor: pointer; }
+  .pk-kernel-tab.active { border-color: var(--dsw-alias-primary); color: var(--dsw-alias-primary); background: var(--dsw-alias-primary-soft); }
+  .pk-kernel-panel { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; padding: 18px; min-height: 360px; }
+  .pk-rail { background: var(--dsw-alias-bg-layer-1); border-right: 1px solid var(--dsw-alias-border-l2); padding: 14px 10px; min-width: 0; }
+  .pk-rail-title { font-size: 11px; letter-spacing: .08em; color: var(--dsw-alias-label-caption); padding: 4px 10px 8px; text-transform: uppercase; }
   .pk-main { padding: 18px 20px 40px; min-width: 0; }
-  .pk-panel { background: #fff; border: 1px solid #e4e7ec; border-radius: 12px; padding: 18px; min-height: 360px; }
-  .pk-error { color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; white-space: pre-wrap; }
-  .pk-gap { color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; white-space: pre-wrap; }
+  .pk-panel { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; padding: 18px; min-height: 360px; }
+  .pk-error { color: var(--dsw-alias-label-error); background: var(--pk-danger-soft); border: 1px solid var(--pk-danger-line); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; white-space: pre-wrap; }
+  .pk-gap { color: var(--dsw-alias-state-warn-label); background: var(--pk-warn-soft); border: 1px solid var(--pk-warn-line); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px; white-space: pre-wrap; }
   .pk-hidden { display: none; }
-  .pk-empty { color: #6b7280; padding: 40px 10px; text-align: center; }
+  .pk-empty { color: var(--dsw-alias-label-tertiary); padding: 40px 10px; text-align: center; }
+  /* §164 骨架与失败重试：默认只给手机，桌面端保持原样（见 body[data-mobile="1"] 块） */
+  .pk-skel { display: none; }
+  .pk-retry { display: none; }
+
+  /* ── 手机端（App 顶层打开，URL 带 mobile=1）──
+     桌面端的 63px 顶栏、4px 页签内边距、20px 外边距，在 390 宽屏上都不成立：
+     顶栏会挤成两行、页签点不到、刘海和底部横条会盖住内容。 */
+  /* §203 状态栏高度：安卓 15 边到边之后 env(safe-area-inset-*) 在这个 WebView 里恒为 0，
+     顶栏会直接压在状态栏下面。真实值只有原生知道，由 eabNative.insets() / eabApplyInsets 写进这两个变量，
+     浏览器里没有壳，退回 env()。下面所有取值只认这两个变量。 */
+  :root {
+    --pk-inset-top: env(safe-area-inset-top, 0px);
+    --pk-inset-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  body[data-mobile="1"] { -webkit-tap-highlight-color: transparent; overscroll-behavior-y: contain; }
+  body[data-mobile="1"] .pk-top {
+    height: calc(52px + var(--pk-inset-top));
+    padding: var(--pk-inset-top) 8px 0;
+    gap: 4px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+  /* 格式徽章和方块标记在手机上纯占位：插件名已经写清楚了它是什么 */
+  body[data-mobile="1"] .pk-mark,
+  body[data-mobile="1"] #pk-format { display: none; }
+  /* 标题块拿走剩下所有宽度，副行单行省略：中文长标题不许再把顶栏顶成两行 */
+  body[data-mobile="1"] .pk-top > div:nth-child(2) { min-width: 0; flex: 1 1 auto; overflow: hidden; padding: 0 4px; }
+  body[data-mobile="1"] .pk-name { font-size: 16px; line-height: 1.25; }
+  /* 标题超长行尾渐隐，和手机端会话列表同一套：省略号在 16px 上只剩三个点，反而闹 */
+  body[data-mobile="1"] .pk-name.is-clipped {
+    text-overflow: clip;
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent);
+    mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent);
+  }
+  body[data-mobile="1"] .pk-sub { font-size: 11px; line-height: 1.3; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* 状态：四个汉字在 390 宽上要 70px，正是顶栏挤爆的主因，手机上收成一个 8px 圆点 */
+  body[data-mobile="1"] #pk-status {
+    flex: none; width: 8px; height: 8px; padding: 0; margin: 0 4px 0 2px;
+    border: 0; border-radius: 50%; font-size: 0; overflow: hidden;
+    background: var(--dsw-alias-primary);
+  }
+  body[data-mobile="1"] #pk-status.warn { background: var(--dsw-alias-state-warn-label); }
+  /* 两颗钮一律 40×40 图标钮：文字版「重新加载」74px、「返回」48px，怎么排都得挤 */
+  body[data-mobile="1"] .pk-right { flex: none; gap: 4px; margin-left: 0; }
+  body[data-mobile="1"] #pk-back,
+  body[data-mobile="1"] #pk-reload {
+    flex: none; width: 40px; min-width: 40px; min-height: 40px; padding: 0;
+    display: grid; place-items: center; font-size: 0; gap: 0;
+    color: var(--dsw-alias-label-primary);
+  }
+  /* display: grid 会盖掉 UA 的 [hidden]{display:none}，这里补回来 */
+  body[data-mobile="1"] #pk-back[hidden],
+  body[data-mobile="1"] #pk-reload[hidden] { display: none; }
+  /* 图标走 mask + currentColor：深浅两套主题不用各写一份颜色 */
+  body[data-mobile="1"] #pk-back::before,
+  body[data-mobile="1"] #pk-reload::before {
+    content: ''; width: 20px; height: 20px; background: currentColor;
+    -webkit-mask-position: center; mask-position: center;
+    -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
+    -webkit-mask-size: 20px 20px; mask-size: 20px 20px;
+  }
+  body[data-mobile="1"] #pk-back::before {
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15 18l-6-6 6-6'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15 18l-6-6 6-6'/%3E%3C/svg%3E");
+  }
+  body[data-mobile="1"] #pk-reload::before {
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-3.5-7.1'/%3E%3Cpath d='M21 3v6h-6'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-3.5-7.1'/%3E%3Cpath d='M21 3v6h-6'/%3E%3C/svg%3E");
+  }
+  body[data-mobile="1"] .pk-shell,
+  body[data-mobile="1"] .pk-kernel-shell {
+    min-height: calc(100vh - var(--pk-top-h, 56px));
+    min-height: calc(100dvh - var(--pk-top-h, 56px));
+  }
+  body[data-mobile="1"] .pk-main,
+  body[data-mobile="1"] .pk-kernel-main { padding: 12px 12px calc(24px + var(--pk-inset-bottom)); }
+  /* 页签跟着顶栏一起吸住：插件页面往往很长，翻下去还得能换页签 */
+  body[data-mobile="1"] .pk-kernel-tabs {
+    position: sticky;
+    top: var(--pk-top-h, 56px);
+    z-index: 4;
+    gap: 8px;
+    margin: 0 -12px 12px;
+    padding: 8px 12px;
+    background: var(--dsw-alias-bg-base);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  body[data-mobile="1"] .pk-kernel-tabs::-webkit-scrollbar { display: none; }
+  body[data-mobile="1"] .pk-kernel-tab { flex: none; min-height: 40px; padding: 0 16px; font-size: 14px; border-radius: 10px; }
+  body[data-mobile="1"] .pk-panel,
+  body[data-mobile="1"] .pk-kernel-panel { padding: 14px; min-height: 0; }
+  body[data-mobile="1"] .pk-kernel-rail { padding: 8px 12px; }
+  /* 骨架：形状先到位，文字随后填。灰条宽度按内容常见分布错开，避免一眼假 */
+  /* 骨架、占位文字、错误卡、主按钮都直接挂 body，手机上得自己让出左右 12；
+     真实插件内容自带 padding，所以不碰 #pk-root，避免双层缩进 */
+  body[data-mobile="1"] .pk-skel { display: grid; gap: 12px; padding: 4px 12px; }
+  body[data-mobile="1"] #pk-root > .pk-empty { padding: 24px 12px; }
+  body[data-mobile="1"] #pk-error,
+  body[data-mobile="1"] #pk-gap { margin: 0 12px 12px; }
+  body[data-mobile="1"] .pk-skel-line,
+  body[data-mobile="1"] .pk-skel-card {
+    border-radius: 8px;
+    background: var(--dsw-alias-bg-skeleton, #eceeed);
+    animation: pk-skel-breathe 1.6s ease-in-out infinite;
+  }
+  body[data-mobile="1"] .pk-skel-line { height: 14px; }
+  body[data-mobile="1"] .pk-skel-line.is-title { height: 20px; }
+  body[data-mobile="1"] .pk-skel-line.is-short { width: 46%; }
+  body[data-mobile="1"] .pk-skel-line.is-mid { width: 72%; }
+  body[data-mobile="1"] .pk-skel-line.is-long { width: 92%; }
+  body[data-mobile="1"] .pk-skel-card { height: 132px; }
+  /* 骨架在时，那行「正在加载…」文字只在读屏里读，不占版面 */
+  body[data-mobile="1"] #pk-root > .pk-skel + .pk-empty {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+  }
+  /* 状态点：加载中脉冲，失败变红。就绪是稳定主色点 */
+  body[data-mobile="1"] #pk-status.is-busy {
+    background: var(--dsw-alias-label-caption);
+    animation: pk-status-pulse 1.5s ease-in-out infinite;
+  }
+  body[data-mobile="1"] #pk-status.is-bad { background: var(--dsw-alias-label-error); animation: none; }
+  /* 失败态的主按钮：手机上不该让用户去找顶栏那个刷新图标 */
+  body[data-mobile="1"] .pk-retry {
+    display: block; width: calc(100% - 24px); min-height: 44px; margin: -4px 12px 16px;
+    appearance: none; border: 0; border-radius: 10px; cursor: pointer;
+    background: var(--dsw-alias-primary); color: var(--dsw-alias-label-primary-foreground, #ffffff);
+    font-size: 15px; font-weight: 600;
+  }
+  body[data-mobile="1"] .pk-retry.pk-hidden { display: none; }
+  /* 慢提示的按钮挂在骨架下面，不是错误卡下面：上边距要正，别再往上顶 */
+  body[data-mobile="1"] .pk-retry.is-slow { margin: 8px 12px 16px; }
+  @keyframes pk-status-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+  @keyframes pk-skel-breathe { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
 </style>
 </head>
 <body>
@@ -85,12 +439,75 @@
   <span class="pk-badge" id="pk-format">DSH 插件</span>
   <span class="pk-badge warn" id="pk-status">内核启动中</span>
   <div class="pk-right">
+    <button class="pk-btn" id="pk-back" type="button" hidden>返回</button>
     <button class="pk-btn" id="pk-reload" type="button">重新加载</button>
   </div>
 </div>
+<script>
+  /* 手机端是从 App 顶层跳进来的（见 /plugin-page/go），留一个回到 App 的出口。 */
+  (() => {
+    const query = new URLSearchParams(location.search)
+    if (query.get('mobile') !== '1') return
+    document.body.dataset.mobile = '1'
+    // 顶栏是 sticky 的，页签要贴在它下面；标题万一换行，固定写死的高度就错位了，所以量出来。
+    const top = document.querySelector('.pk-top')
+    const syncTop = () => {
+      if (!top) return
+      const height = Math.round(top.getBoundingClientRect().height)
+      if (height > 0) document.documentElement.style.setProperty('--pk-top-h', height + 'px')
+    }
+    // 标题是异步写进来的（插件元信息到货才填），溢出与否只能量完再判
+    const nameEl = document.getElementById('pk-name')
+    const fitName = () => {
+      if (!nameEl) return
+      nameEl.classList.toggle('is-clipped', nameEl.scrollWidth > nameEl.clientWidth + 1)
+    }
+    syncTop()
+    fitName()
+    if (nameEl && typeof MutationObserver === 'function') {
+      new MutationObserver(fitName).observe(nameEl, { childList: true, characterData: true, subtree: true })
+    }
+    const syncTopAndName = () => { syncTop(); fitName() }
+    if (top && typeof ResizeObserver === 'function') new ResizeObserver(syncTopAndName).observe(top)
+    window.addEventListener('orientationchange', syncTop)
+
+    /* §203 状态栏 / 导航条占位：先同步取一次（错过原生第一次推送也不会漏），
+       之后原生按变化再调 window.eabApplyInsets；顶栏高度变了 ResizeObserver 会把
+       --pk-top-h 重新量一遍，页签 sticky 的 top 自动跟着走。 */
+    const applyInsets = (raw) => {
+      let n = raw
+      if (typeof n === 'string') { try { n = JSON.parse(n) } catch { n = null } }
+      if (!n || typeof n !== 'object') return
+      const px = (v) => { const num = Number(v); return Number.isFinite(num) && num > 0 ? Math.round(num) : 0 }
+      const top = px(n.top)
+      const bottom = px(n.bottom)
+      if (!top && !bottom) return
+      const root = document.documentElement
+      if (top) root.style.setProperty('--pk-inset-top', top + 'px')
+      if (bottom) root.style.setProperty('--pk-inset-bottom', bottom + 'px')
+      syncTop()
+    }
+    window.eabApplyInsets = applyInsets
+    try { if (window.eabNative && window.eabNative.insets) applyInsets(window.eabNative.insets()) } catch { /* 浏览器里没有壳 */ }
+    const back = document.getElementById('pk-back')
+    if (back) {
+      back.hidden = false
+      back.addEventListener('click', () => history.back())
+    }
+  })()
+</script>
 <div class="pk-error pk-hidden" id="pk-error"></div>
+<button class="pk-retry pk-hidden" id="pk-error-retry" type="button">重新加载</button>
 <div class="pk-gap pk-hidden" id="pk-gap"></div>
 <div id="pk-root">
+  <div class="pk-skel" aria-hidden="true">
+    <div class="pk-skel-line is-title is-mid"></div>
+    <div class="pk-skel-line is-long"></div>
+    <div class="pk-skel-line is-mid"></div>
+    <div class="pk-skel-card"></div>
+    <div class="pk-skel-line is-long"></div>
+    <div class="pk-skel-line is-short"></div>
+  </div>
   <div class="pk-empty">正在加载插件页面…</div>
 </div>
 
@@ -107,6 +524,15 @@
   const version = query.get('version') || ''
   const checksum = query.get('h') || ''
   const warmOnly = query.get('warm') === '1'
+  /**
+   * 内核卡在某个 await 上时，骨架会一直呼吸——用户分不清「在加载」和「死了」。
+   * 阈值故意取长（20s）：慢网首屏确实要等十几秒，太短反而误伤；?slow= 只给验收与真机调参。
+   */
+  const slowMs = (() => {
+    const raw = Number(query.get('slow'))
+    if (!Number.isFinite(raw) || raw <= 0) return 20000
+    return Math.min(120000, Math.max(500, Math.round(raw)))
+  })()
   const title = query.get('title') || pluginId
   const scope = query.get('scope') === 'user' ? 'user' : 'console'
   const asUser = query.get('as') || ''
@@ -143,6 +569,23 @@
   const nameEl = document.getElementById('pk-name')
   const subEl = document.getElementById('pk-sub')
   const statusEl = document.getElementById('pk-status')
+    /* pk-status-title-sync：手机上状态是一个圆点，文字只在 title/读屏里出现 */
+    if (statusEl && typeof MutationObserver === 'function') {
+      /**
+       * 手机顶栏的状态是一个圆点，文字看不见了，所以语义得挂在点上：
+       * 加载中脉冲、失败变红、就绪稳住。判断只看文案，所有写入点都能覆盖到。
+       */
+      const syncStatusTitle = () => {
+        statusEl.title = statusEl.textContent || ''
+        const text = statusEl.textContent || ''
+        const bad = text.indexOf('失败') >= 0 || text.indexOf('出错') >= 0
+        const ready = !bad && text.indexOf('已就绪') >= 0
+        statusEl.classList.toggle('is-bad', bad)
+        statusEl.classList.toggle('is-busy', !bad && !ready)
+      }
+      syncStatusTitle()
+      new MutationObserver(syncStatusTitle).observe(statusEl, { childList: true, characterData: true, subtree: true })
+    }
   const errorEl = document.getElementById('pk-error')
   const gapEl = document.getElementById('pk-gap')
   const mountEl = document.getElementById('pk-root')
@@ -151,9 +594,119 @@
   subEl.textContent = pluginId + (version ? ' · v' + version : '') + (scope === 'user' ? ' · 个人安装' : '')
   document.title = title + ' · DSH 插件'
 
+  const retryEl = document.getElementById('pk-error-retry')
+  if (retryEl) retryEl.addEventListener('click', () => location.reload())
+
+  /* ── 兜底 ──
+     settled：启动这条链已经有结论了（成功或失败），慢提示与运行期兜底都不再介入。
+     mounted：内核已经 mount 出真实插件页面，此时才轮到「运行期报错」兜底，
+              启动期的错误归 failKernel，两套不叠。 */
+  let settled = false
+  let mounted = false
+  let slowTimer = 0
+  let runtimeErrorCount = 0
+  // 第一次接住后它就接管了判定：报错会把顶栏文案改成「插件页面出错」，
+  // 若还按文案判「已就绪」，第二次起就自己把自己挡住。
+  let runtimeArmed = false
+
+  let slowRetryEl = null
+
+  function removeSlowRetry() {
+    if (!slowRetryEl) return
+    try { slowRetryEl.remove() } catch (_) {}
+    slowRetryEl = null
+  }
+
+  function clearSlowHint() {
+    if (slowTimer) { clearTimeout(slowTimer); slowTimer = 0 }
+    removeSlowRetry()
+  }
+
+  /** 到点还没结论：状态换成「较慢」，并把重新加载露出来。加载本身不打断。 */
+  function armSlowHint() {
+    if (settled || warmOnly) return
+    clearSlowHint()
+    slowTimer = setTimeout(() => {
+      slowTimer = 0
+      if (settled) return
+      statusEl.textContent = '内核加载较慢…'
+      // 挂在骨架后面：用户的阅读顺序是「骨架 → 还在转 → 有个重新加载」
+      if (!slowRetryEl) {
+        slowRetryEl = document.createElement('button')
+        slowRetryEl.type = 'button'
+        slowRetryEl.id = 'pk-slow-retry'
+        slowRetryEl.className = 'pk-retry is-slow'
+        slowRetryEl.textContent = '重新加载'
+        slowRetryEl.addEventListener('click', () => location.reload())
+        mountEl.appendChild(slowRetryEl)
+      }
+    }, slowMs)
+  }
+
+  /**
+   * 运行期报错：插件自己的组件或事件里抛了没接住的错。React 生产构建会把渲染期错误
+   * 重新抛到全局，这里统一收成一个可读的错误卡，而不是让页面白掉。
+   * 只认第一次：后面同一个坏组件会连环抛，刷屏只会盖住真正的第一现场。
+   */
+  /** 运行期兜底是否生效：内核已 mount，或顶栏已写「已就绪」（两者在生产里是同一时刻） */
+  function isMounted() {
+    return runtimeArmed || mounted || (statusEl.textContent || '').indexOf('已就绪') >= 0
+  }
+
+  function reportRuntimeError(error) {
+    if (!isMounted()) return false
+    runtimeArmed = true
+    runtimeErrorCount += 1
+    if (runtimeErrorCount > 1) {
+      if (errorEl.textContent) {
+        errorEl.textContent = errorEl.textContent.replace(/\n\n（另有 \d+ 处错误）$/, '')
+          + '\n\n（另有 ' + (runtimeErrorCount - 1) + ' 处错误）'
+      }
+      return true
+    }
+    const message = error && (error.stack || error.message) ? (error.stack || error.message) : String(error)
+    statusEl.textContent = '插件页面出错'
+    statusEl.classList.add('warn')
+    // 启动失败那句「插件页面没有启动」是另一条分工，留着会各说各话
+    try {
+      mountEl.querySelectorAll('.pk-empty').forEach((el) => el.remove())
+    } catch (_) {}
+    showError('插件 ' + pluginId + ' 的页面在执行时出错：\n' + message)
+    return true
+  }
+
+  // 生产构建下的渲染错误和事件回调错误都会走到全局；资源加载失败（img/script 的 error 事件）
+  // 不算页面执行出错，用 target 是否为 window 过滤掉。
+  window.addEventListener('error', (event) => {
+    if (!isMounted()) return
+    if (event && event.target && event.target !== window) return
+    reportRuntimeError((event && event.error) || (event && event.message) || 'unknown error')
+  })
+  window.addEventListener('unhandledrejection', (event) => {
+    if (!isMounted()) return
+    reportRuntimeError((event && event.reason) || 'unhandled rejection')
+  })
+
+  /**
+   * 加载中的占位：手机上出骨架（形状先到位），桌面上退回原来那行灰字。
+   * 两者都留在 DOM 里，由 CSS 决定谁可见——读屏在两种形态下都能读到这段文字。
+   */
+  function loadingMarkup(message) {
+    return '<div class="pk-skel" aria-hidden="true">'
+      + '<div class="pk-skel-line is-title is-mid"></div>'
+      + '<div class="pk-skel-line is-long"></div>'
+      + '<div class="pk-skel-line is-mid"></div>'
+      + '<div class="pk-skel-card"></div>'
+      + '<div class="pk-skel-line is-long"></div>'
+      + '<div class="pk-skel-line is-short"></div>'
+      + '</div>'
+      + '<div class="pk-empty">' + message + '</div>'
+  }
+
   function showError(message) {
     errorEl.textContent = message
     errorEl.classList.remove('pk-hidden')
+    if (retryEl) retryEl.classList.remove('pk-hidden')
   }
 
   // 未声明 slot 不能静默：官方 SlotCore 会抛 "slot ... is not declared"，
@@ -445,7 +998,14 @@
     const selectedSessionId = readSelectedSessionId()
     // 没有选中会话时 conversation.view 会渲染成空统计，不如不显示这个页签。
     const hasConversation = Boolean(selectedSessionId) && !!(registry && registry.entries && registry.entries('conversation.view').length)
-    const [view, setView] = React.useState(hasMain ? 'main' : (hasConversation ? 'conversation' : 'settings'))
+    // 手机端「配置」进来时带 ?view=settings；插件没注册设置槽位就退回它有的那个视图，
+    // 不然会停在一张「还没有注册 main 页面」的空页上。
+    const requestedView = new URLSearchParams(location.search).get('view') || ''
+    const viewAvailable = (name) => (name === 'main' && hasMain) || (name === 'conversation' && hasConversation) || (name === 'settings' && hasSettings)
+    const initialView = viewAvailable(requestedView)
+      ? requestedView
+      : (hasMain ? 'main' : (hasConversation ? 'conversation' : 'settings'))
+    const [view, setView] = React.useState(initialView)
     const showSettings = view === 'settings' && hasSettings
     const showConversation = view === 'conversation' && hasConversation
     const sidebar = renderSlot('sidebar.panellist', { activePanelId: active })
@@ -505,7 +1065,8 @@
   async function boot() {
     if (!warmOnly) {
       statusEl.textContent = '正在加载共享内核'
-      mountEl.innerHTML = '<div class="pk-empty">正在加载共享内核…</div>'
+      mountEl.innerHTML = loadingMarkup('正在加载共享内核…')
+      armSlowHint()
     }
     // Cordis / slots / primitives 互不依赖，并发加载；renderer 依赖前两者注册的全局模块加载器。
     const [Cordis, Slots, primitives] = await Promise.all([
@@ -590,7 +1151,7 @@
       + (version ? '&v=' + encodeURIComponent(version) : '')
       + (checksum ? '&h=' + encodeURIComponent(checksum) : '')
     statusEl.textContent = '正在加载插件代码'
-    mountEl.innerHTML = '<div class="pk-empty">正在加载插件代码…</div>'
+    mountEl.innerHTML = loadingMarkup('正在加载插件代码…')
     await loadScript(assetUrl)
     const factory = factories.get(pluginId)
     if (!factory) throw new Error('client bundle 没有注册 ModuleLoader 模块：' + pluginId)
@@ -605,13 +1166,17 @@
     // 不再固定 sleep 500ms：插件通常在本轮 apply 内就注册了 slot；轮询到第一个
     // slot 立即挂载，只有异步注册时才等到最多 500ms。
     statusEl.textContent = '正在渲染页面'
-    mountEl.innerHTML = '<div class="pk-empty">正在渲染插件页面…</div>'
+    mountEl.innerHTML = loadingMarkup('正在渲染插件页面…')
     await waitForPluginSlots(ctx)
 
     statusEl.textContent = '内核已就绪'
     statusEl.classList.remove('warn')
+    settled = true
+    clearSlowHint()
+    if (retryEl) retryEl.classList.add('pk-hidden')
     mountEl.innerHTML = ''
     ctx.uiRenderer.mount(mountEl)
+    mounted = true
     subEl.textContent = pluginId + (version ? ' · v' + version : '') + ' · ' + (mainEntryCount(ctx) || 0) + ' 个页面' + (scope === 'user' ? ' · 个人安装' : '')
   }
 
@@ -667,13 +1232,23 @@
     })
   }
 
-  boot().catch((error) => {
+  /** 启动失败：状态点转红、错误卡带原因、主区给一句能照做的提示 */
+  function failKernel(error) {
+    settled = true
+    clearSlowHint()
     statusEl.textContent = '内核启动失败'
     statusEl.classList.add('warn')
     const message = (error && error.stack) || String(error)
     showError('插件 ' + pluginId + (entry ? '（入口 ' + entry + '）' : '') + ' 启动失败：\n' + message)
-    mountEl.innerHTML = '<div class="pk-empty">插件页面没有启动。可以点右上角「重新加载」重试；若反复失败，请检查插件版本或入口文件。</div>'
-  })
+    mountEl.innerHTML = '<div class="pk-empty">插件页面没有启动。若反复失败，请检查插件版本或入口文件。</div>'
+  }
+
+  boot().catch(failKernel)
+  // 留给验收脚本与真机诊断：不必等真实失败，也能看到失败态长什么样
+  window.eabKernelFail = failKernel
+  // 真机诊断：插件页白掉时在控制台调一次，判断是不是兜底没接住
+  window.eabKernelRuntimeError = reportRuntimeError
+  window.eabKernelRuntimeState = () => ({ settled, mounted, slowMs, runtimeErrorCount, runtimeArmed })
 })()
 </script>
 </body>

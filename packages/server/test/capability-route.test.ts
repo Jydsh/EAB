@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isSingleFileOfficeEdit, officeToolIdsForQuery, routeCapabilities } from '../src/capability-route.js'
+import { isSingleFileOfficeEdit, officeToolIdsForQuery, routeCapabilities } from '../src/capability/capability-route.js'
 
 describe('本轮能力路由', () => {
   it('普通问答不加载 Office、文件、项目、定时和开发工具', () => {

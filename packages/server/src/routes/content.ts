@@ -12,7 +12,7 @@ import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor, type RequestActor } from '../session.js'
 import { callImageGeneration } from '../llm.js'
-import { resolveModelForPurpose } from '../model-registry.js'
+import { resolveModelForPurpose } from '../model/model-registry.js'
 import { analyzeVideoBuffer, renderVideoReport, type VideoAnalysisResult } from '../video-analysis.js'
 import {
   readUserWorkspaceFileAsync,

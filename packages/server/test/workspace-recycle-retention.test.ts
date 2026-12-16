@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
-import { pruneWorkspaceRecycle } from '../src/workspace-recycle.js'
+import { pruneWorkspaceRecycle } from '../src/workspace/workspace-recycle.js'
 
 const roots: string[] = []
 const day = 86_400_000

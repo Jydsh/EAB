@@ -2,4 +2,6 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-path name="my_images" path="." />
     <cache-path name="my_cache_images" path="." />
+    <!-- 新版本 APK 下到应用私有的外部目录，安装时要能被系统安装器读到 -->
+    <external-files-path name="eab_updates" path="." />
 </paths>

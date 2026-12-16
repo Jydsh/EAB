@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { decideTeamFormation } from '../src/agent-team-formation.js'
+import { decideTeamFormation } from '../src/agent/agent-team-formation.js'
 
 function decide(text: string, activeFile?: { id: string; relPath?: string }) {
   return decideTeamFormation({ text, activeFile })

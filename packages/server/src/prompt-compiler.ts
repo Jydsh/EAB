@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { estimateTokens } from './context-window.js'
+import { estimateTokens } from './context/context-window.js'
 
 /**
  * 系统提示的固定六段。段顺序就是最终拼装顺序：

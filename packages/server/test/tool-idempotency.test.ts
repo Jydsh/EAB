@@ -16,7 +16,7 @@ import {
   hashToolArgs,
   resolveToolOperationKey,
   TOOL_OPERATION_RUNNING_TTL_MS,
-} from '../src/tool-idempotency.js'
+} from '../src/tool/tool-idempotency.js'
 
 const dirs: string[] = []
 

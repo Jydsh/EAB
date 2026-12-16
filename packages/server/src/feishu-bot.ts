@@ -14,26 +14,28 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { ulid } from '@eab/domain'
 import { appendAudit, type Db } from '@eab/storage'
+import { grantRole } from './org/org-repo.js'
+import { orgCatalogChanged } from './org/org-catalog.js'
 import { actorFor, findActivePerson, type RequestActor } from './session.js'
-import { channelDesktopTurn } from './channel-desktop-turn.js'
+import { channelDesktopTurn } from './channel/channel-desktop-turn.js'
 import {
   CHANNEL_STOP_IDLE_TEXT,
   channelStopDoneText,
   isChannelStopCommand,
   registerChannelTurn,
   requestStopChannelTurn,
-} from './channel-turn-stop.js'
-import { isChannelUndoCommand, undoLatestChannelChange } from './channel-undo.js'
-import { getActiveChatThread } from './channel-thread.js'
-import { cancelChatRunsForUser } from './chat-runs.js'
-import { consumeChannelExecTicket } from './channel-exec-ticket.js'
+} from './channel/channel-turn-stop.js'
+import { isChannelUndoCommand, undoLatestChannelChange } from './channel/channel-undo.js'
+import { getActiveChatThread } from './channel/channel-thread.js'
+import { cancelChatRunsForUser } from './chat/chat-runs.js'
+import { consumeChannelExecTicket } from './channel/channel-exec-ticket.js'
 import {
   channelConfirmMissText,
   decideChannelConfirmIntent,
   parseChannelConfirmCommand,
   recordIntentForApprovalError,
   takeChannelConfirmIntent,
-} from './channel-confirm.js'
+} from './channel/channel-confirm.js'
 import type { ServerDeps } from './deps.js'
 import { resolveSecret } from './secrets.js'
 import type { ChatMessage as LlmMessage } from './llm.js'
@@ -54,15 +56,15 @@ import {
   type AgentTurnResult,
 } from './routes/chat.js'
 import { assertChatQuota } from './quota.js'
-import { chatWriteStoreOf } from './chat-write.js'
-import { planChannelModelCommand } from './channel-model-command.js'
-import { memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldRecallPastConversations } from './chat-memory.js'
-import { refreshSessionSummary, sessionSummaryForPrompt } from './chat-summary.js'
-import { extractMemoryShadow } from './memory-extractor.js'
-import { SWITCH_CHAT_MODEL_TOOL_SPEC, updateConversationModelPreference, type ModelSwitchContext } from './channel-model-switch.js'
-import { publishChatEvent } from './chat-events.js'
+import { chatWriteStoreOf } from './chat/chat-write.js'
+import { planChannelModelCommand } from './channel/channel-model-command.js'
+import { memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldRecallPastConversations } from './chat/chat-memory.js'
+import { refreshSessionSummary, sessionSummaryForPrompt } from './chat/chat-summary.js'
+import { extractMemoryShadow } from './memory/memory-extractor.js'
+import { SWITCH_CHAT_MODEL_TOOL_SPEC, updateConversationModelPreference, type ModelSwitchContext } from './channel/channel-model-switch.js'
+import { publishChatEvent } from './chat/chat-events.js'
 import { acquireLeaderHold, claimOnce, readLeaderOwner, type LeaderHold, type LeaderOwner } from './backends/coordination.js'
-import { pluginPromptTexts } from './plugin-tools.js'
+import { pluginPromptTexts } from './plugin/plugin-tools.js'
 import { toolSpecsForAgent } from './routes/tools.js'
 
 /* ---------------- 配置与连接状态 ---------------- */
@@ -609,7 +611,10 @@ export async function handleFeishuEvent(
   }
 
   try {
-    const actor = resolveFeishuActor(deps.db, deps.companyId, senderId)
+    const resolved = resolveFeishuActor(deps.db, deps.companyId, senderId)
+    const actor = resolved.actor
+    // 兜底自动建号会写 users / user_roles，纳入组织目录缓存失效口径，避免 15s 快照内成员目录看不到新成员。
+    if (resolved.provisioned) await orgCatalogChanged()
     const writeStore = chatWriteStoreOf(deps)
     if (!actor) {
       const text =
@@ -1073,7 +1078,11 @@ function parseFeishuText(message: { message_type?: string; content?: string }): 
 
 /* ---------------- 身份兜底 ---------------- */
 
-function resolveFeishuActor(db: Db, companyId: string, externalId: string): RequestActor | null {
+function resolveFeishuActor(
+  db: Db,
+  companyId: string,
+  externalId: string,
+): { actor: RequestActor | null; provisioned: boolean } {
   const bound = db
     .prepare(
       `SELECT ci.user_id
@@ -1087,7 +1096,7 @@ function resolveFeishuActor(db: Db, companyId: string, externalId: string): Requ
     .get(externalId, companyId) as { user_id: string } | undefined
   if (bound?.user_id) {
     const person = findActivePerson(db, bound.user_id)
-    return person ? actorFor(db, person) : null
+    return { actor: person ? actorFor(db, person) : null, provisioned: false }
   }
 
   // 身份仍在但成员已停用/删除时，不再走“自动建成员”兜底，否则会把离职成员重新激活。
@@ -1099,12 +1108,12 @@ function resolveFeishuActor(db: Db, companyId: string, externalId: string): Requ
         LIMIT 1`,
     )
     .get(externalId) as { hit: number } | undefined
-  if (blocked) return null
+  if (blocked) return { actor: null, provisioned: false }
 
   const userId = provisionFeishuUser(db, companyId, externalId)
-  if (!userId) return null
+  if (!userId) return { actor: null, provisioned: false }
   const person = findActivePerson(db, userId)
-  return person ? actorFor(db, person) : null
+  return { actor: person ? actorFor(db, person) : null, provisioned: true }
 }
 
 /**
@@ -1171,10 +1180,7 @@ function provisionFeishuUser(db: Db, companyId: string, openId: string): string 
     ).run(ulid(now), companyId, openId, userId, now)
   }
 
-  db.prepare(
-    `INSERT OR IGNORE INTO user_roles (user_id, role_id, granted_by, granted_at, expires_at)
-     VALUES (?, ?, 'auto:feishu', ?, NULL)`,
-  ).run(userId, role.id, now)
+  grantRole(db, { userId, roleId: role.id, grantedBy: 'auto:feishu', now })
 
   appendAudit(db, {
     companyId,

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
 import { resolveAutoBackends } from '../src/backends/auto.js'
-import { createDatabaseConnection } from '../src/database-connections.js'
+import { createDatabaseConnection } from '../src/database/database-connections.js'
 
 const tempDirs: string[] = []
 

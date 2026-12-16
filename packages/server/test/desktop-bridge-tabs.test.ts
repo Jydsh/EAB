@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createDesktopBridgeHub } from '../src/desktop-bridge.js'
+import { createDesktopBridgeHub } from '../src/desktop/desktop-bridge.js'
 
 describe('桌面浏览器标签按会话隔离', () => {
   it('只返回当前会话上报的标签，不串到其它对话', () => {

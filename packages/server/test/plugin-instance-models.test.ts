@@ -4,8 +4,8 @@ import {
   listPluginModels,
   registerPluginAdapter,
   removePluginModelsForPlugin,
-} from '../src/plugin-models.js'
-import { userScope } from '../src/plugin-scope.js'
+} from '../src/plugin/plugin-models.js'
+import { userScope } from '../src/plugin/plugin-scope.js'
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 

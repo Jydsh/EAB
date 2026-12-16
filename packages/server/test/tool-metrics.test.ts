@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
-import { toolDurationStats } from '../src/tool-metrics.js'
+import { toolDurationStats } from '../src/tool/tool-metrics.js'
 
 function testDb() {
   const db = openDatabase({ path: ':memory:' })

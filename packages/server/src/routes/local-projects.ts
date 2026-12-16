@@ -13,8 +13,8 @@ import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor, actorFor, findActivePerson, type RequestActor } from '../session.js'
 import { verifyPreviewTicket } from '../preview-ticket.js'
-import { assertDesktopOrigin } from '../desktop-bridge.js'
-import { assertChatPrimaryWritable } from '../chat-primary-guard.js'
+import { assertDesktopOrigin } from '../desktop/desktop-bridge.js'
+import { assertChatPrimaryWritable } from '../chat/chat-primary-guard.js'
 import {
   deleteProjectEntry,
   describeDesktopRoot,
@@ -26,8 +26,8 @@ import {
   renameProjectEntry,
   statProjectEntry,
   writeProjectText,
-} from '../project-files.js'
-import { buildOfficePreview, isOfficePreviewExt } from '../office-preview.js'
+} from '../project/project-files.js'
+import { buildOfficePreview, isOfficePreviewExt } from '../office/office-preview.js'
 import { renderPdfPage } from '../pdf-preview.js'
 import {
   cloudProjectPrefix,
@@ -41,7 +41,7 @@ import {
   type LocalProject,
 } from '../local-project.js'
 import { deleteUserWorkspaceFile, userScopeDir } from './workspace.js'
-import { publishChatEvent } from '../chat-events.js'
+import { publishChatEvent } from '../chat/chat-events.js'
 
 /**
  * 项目列表变化：同一员工的其他页面（网页端、桌面端、多标签）收到后重拉项目快照。

@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { countTextLines, isTextEditableFile, readTextFileRange, searchWorkspaceText } from '../src/workspace-text.js'
+import { countTextLines, isTextEditableFile, readTextFileRange, searchWorkspaceText } from '../src/workspace/workspace-text.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'eab-workspace-text-'))
 afterAll(() => rmSync(dir, { recursive: true, force: true }))

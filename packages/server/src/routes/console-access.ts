@@ -25,9 +25,9 @@ import {
   sessionCookie,
   sessionFromRequest,
   verifyAdminCredentials,
-} from '../console-auth.js'
+} from '../console/console-auth.js'
 import { effectiveNetwork } from '../network-settings.js'
-import { createConsoleMemberSession, readConsoleMemberSession } from '../console-member-session.js'
+import { createConsoleMemberSession, readConsoleMemberSession } from '../console/console-member-session.js'
 import { requestIsSecure } from '../security-headers.js'
 import {
   canConfigureMemberConsoleAccess,
@@ -40,11 +40,11 @@ import {
   readMemberConsolePagePermissions,
   readUserRoleConsolePagePermissions,
   saveConsolePagePermissions,
-} from '../console-permissions.js'
+} from '../console/console-permissions.js'
 import { findUserByLoginAccount, type LoginUserRow } from '../login-identities.js'
 import { maskAccount } from '../national-id.js'
 import { readSecurePayload } from '../secure-login.js'
-import { CONSOLE_PAGE_KEYS, consolePageActionMetas, consolePageSections } from '../console-pages.js'
+import { CONSOLE_PAGE_KEYS, consolePageActionMetas, consolePageSections } from '../console/console-pages.js'
 import { readSessionUserId } from '../employee-session.js'
 import { findActivePerson, findPerson, roleCodesOf } from '../session.js'
 

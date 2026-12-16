@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { EC } from '@eab/domain'
-import { clearWebFetchCache, decodeHtmlBuffer, extractHtml, htmlToText, webFetch } from '../src/web-fetch.js'
+import { clearWebFetchCache, decodeHtmlBuffer, extractHtml, htmlToText, webFetch } from '../src/web/web-fetch.js'
 
 const servers: Server[] = []
 

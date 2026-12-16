@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { resolveRuntimePolicy } from '../src/runtime-policy.js'
+import { resolveRuntimePolicy } from '../src/runtime/runtime-policy.js'
 
 describe('RuntimePolicy', () => {
   it('操作本机电脑拿到 24 轮，不会被 chat 的 4 轮在第三下按键就截断', () => {

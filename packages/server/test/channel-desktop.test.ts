@@ -10,8 +10,8 @@ import {
   getChannelDesktopBinding,
   resolveChannelExecutionDevice,
   setChannelDesktopBinding,
-} from '../src/channel-desktop.js'
-import { setRemoteExecEnabled } from '../src/desktop-remote-exec.js'
+} from '../src/channel/channel-desktop.js'
+import { setRemoteExecEnabled } from '../src/desktop/desktop-remote-exec.js'
 
 /**
  * P1-2 第一层：渠道桌面绑定。只验「绑了能查到、覆盖只留一台、解绑干净、

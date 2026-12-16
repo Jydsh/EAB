@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path'
 import type { Db } from '@eab/storage'
 import { applyOrgSync, fetchChannelOrg, mapRemoteOrg } from '@eab/channel'
 import { deleteSecret, resolveSecret, storeSecret } from './secrets.js'
+import { orgCatalogChanged } from './org/org-catalog.js'
 export const EAB_DSH_PROFILE = 'web'
 export const DSH_IM_PACKAGE = '@xmanrui/dsh-im'
 /** 兼容层版本：让插件日志/界面能看出这是 EAB 提供的 dsh-im 兼容实现 */
@@ -345,6 +346,7 @@ async function syncDingTalkOrg(db: Db, options: DshImOptions): Promise<void> {
         SET last_synced_at = ?, last_sync_run_id = ?, updated_at = ?
       WHERE company_id = ? AND provider = 'dingtalk'`,
   ).run(Date.now(), outcome.runId, Date.now(), options.companyId)
+  await orgCatalogChanged()
   console.info(
     `[dsh-im] 插件绑定的钉钉机器人已触发通讯录同步：部门 ${remote.depts.length} / 成员 ${remote.users.length} / 运行 ${outcome.runId}`,
   )

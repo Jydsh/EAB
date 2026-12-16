@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createRequire } from 'node:module'
 import type { Db } from '@eab/storage'
-import { chatSessionEvents, foldContextActivity, foldContextTimeline } from '../src/plugin-host.js'
+import { chatSessionEvents, foldContextActivity, foldContextTimeline } from '../src/plugin/plugin-host.js'
 
 const nodeRequire = createRequire(import.meta.url)
 const { DatabaseSync } = nodeRequire('node:sqlite') as typeof import('node:sqlite')

@@ -5,7 +5,7 @@ import {
   planChannelModelPicker,
   planChannelModelSelection,
   type ChannelModelOption,
-} from '../src/channel-model-command.js'
+} from '../src/channel/channel-model-command.js'
 
 const models: ChannelModelOption[] = [
   { id: 'plugin:mrrp:route', name: 'MRRP 智能路由' },

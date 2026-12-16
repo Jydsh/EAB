@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { oggOpusDurationMs } from '../src/voice-audio.js'
-import { speakableReply, voiceReplyTextOf } from '../src/voice-text.js'
+import { oggOpusDurationMs } from '../src/voice/voice-audio.js'
+import { speakableReply, voiceReplyTextOf } from '../src/voice/voice-text.js'
 
 describe('voice audio helpers', () => {
   it('从 OGG 末页 granule 换算出毫秒时长', () => {

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { executeChannelUnbind, previewChannelUnbind } from '../src/channel-unbind.js'
+import { executeChannelUnbind, previewChannelUnbind } from '../src/channel/channel-unbind.js'
 
 const NOW = 1_800_000_000_000
 const COMPANY = 'c1'

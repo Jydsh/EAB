@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase, withTransaction } from '@eab/storage'
-import type { ChatStore } from '../src/chat-store.js'
-import { ChatIntentFlusher } from '../src/chat-intent-flusher.js'
-import { ChatTxOutbox, enqueueChatWriteIntent } from '../src/chat-tx-outbox.js'
+import type { ChatStore } from '../src/chat/chat-store.js'
+import { ChatIntentFlusher } from '../src/chat/chat-intent-flusher.js'
+import { ChatTxOutbox, enqueueChatWriteIntent } from '../src/chat/chat-tx-outbox.js'
 import { SqliteChatStore } from '../src/backends/sqlite-chat-store.js'
 
 function memoryDb() {

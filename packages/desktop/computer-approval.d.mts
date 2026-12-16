@@ -1,14 +1,19 @@
+export interface ApprovalRecord {
+  expiresAt: number
+  mode: 'allow' | 'smart'
+}
+
 export declare function cleanApprovalExpiries(
   raw: unknown,
   now?: number,
-): Record<string, number>
+): Record<string, ApprovalRecord>
 
 export declare function resolveComputerApprovalOverride(input: {
   approvalMode?: string
-  approvals?: Record<string, number>
+  approvals?: Record<string, number | ApprovalRecord>
   sessionId?: string
   now?: number
-}): { override: boolean; expiresAt: number }
+}): { override: boolean; trust: string; expiresAt: number }
 
 export declare function resolveOneShotGrant(input: {
   grantId?: string

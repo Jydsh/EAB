@@ -7,7 +7,7 @@ import {
   isModelHealthy,
   markModelHealthy,
   markModelUnhealthy,
-} from '../src/model-health.js'
+} from '../src/model/model-health.js'
 
 const KEY = 'model-health:share-test'
 

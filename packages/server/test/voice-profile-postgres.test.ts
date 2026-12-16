@@ -6,7 +6,7 @@ import {
   listVoicePresets,
   resolveVoiceProfile,
   saveVoiceProfile,
-} from '../src/voice-profile.js'
+} from '../src/voice/voice-profile.js'
 import {
   PostgresRelationalStore,
   type PgTransactionalPool,

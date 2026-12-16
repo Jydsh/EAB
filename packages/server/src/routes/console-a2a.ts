@@ -10,7 +10,7 @@ import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { resolveActor } from '../session.js'
-import { isConsoleRequest } from '../console-auth.js'
+import { isConsoleRequest } from '../console/console-auth.js'
 import {
   createA2APeer,
   deleteA2APeer,
@@ -19,7 +19,7 @@ import {
   listA2ATasks,
   syncA2APeer,
   updateA2APeer,
-} from '../a2a-registry.js'
+} from '../a2a/a2a-registry.js'
 import {
   auditInboundConfig,
   deleteA2AInboundToken,
@@ -27,7 +27,7 @@ import {
   listInboundTasks,
   rotateA2AInboundToken,
   updateA2AInboundConfig,
-} from '../a2a-inbound.js'
+} from '../a2a/a2a-inbound.js'
 import { loadModelCatalogCached } from './chat.js'
 
 function consoleCompany(req: FastifyRequest, deps: ServerDeps): string {

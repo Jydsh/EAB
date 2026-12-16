@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { SC } from '@eab/domain'
 import { migrate, openDatabase } from '@eab/storage'
-import { listPluginModels, registerPluginAdapter } from '../src/plugin-models.js'
+import { listPluginModels, registerPluginAdapter } from '../src/plugin/plugin-models.js'
 import { runAgentTurn } from '../src/routes/chat.js'
 import { breakerKey, runtimeBreaker } from '../src/breaker-registry.js'
 

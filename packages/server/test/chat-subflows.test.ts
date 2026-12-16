@@ -4,7 +4,7 @@ import {
   serializeSubflows,
   settleSubflows,
   type ChatSubflowBranch,
-} from '../src/chat-subflows.js'
+} from '../src/chat/chat-subflows.js'
 
 function makeMap(): Map<string, ChatSubflowBranch> {
   return new Map()

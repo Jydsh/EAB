@@ -9,7 +9,7 @@ import {
   forgetDingTalkClarifyCard,
   isDingTalkClarifyCardConsumed,
   renderDingTalkProgressCard,
-} from '../src/dingtalk-card.js'
+} from '../src/dingtalk/dingtalk-card.js'
 
 function parsed(messages: string[]): Array<Record<string, any>> {
   return messages.map((message) => JSON.parse(message) as Record<string, any>)

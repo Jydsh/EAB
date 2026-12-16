@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { RequestActor } from '../src/session.js'
 import type { ChatToolSpec } from '../src/routes/tools.js'
 import { buildSystemPrompt, sanitizeSubAgentToolSearchPayload } from '../src/routes/chat.js'
-import { agentCardBrief } from '../src/agent-capability-registry.js'
+import { agentCardBrief } from '../src/agent/agent-capability-registry.js'
 
 const actor = {
   person: {

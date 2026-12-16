@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { buildNativeOfficePreview, nativeOfficeKindOf } from '../src/office-native-preview.js'
+import { buildNativeOfficePreview, nativeOfficeKindOf } from '../src/office/office-native-preview.js'
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'native-office')
 const load = (name: string) => readFileSync(join(fixtures, name))

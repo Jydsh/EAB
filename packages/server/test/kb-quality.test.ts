@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
 import type { RequestActor } from '../src/session.js'
 import { buildSystemPrompt } from '../src/routes/chat.js'
-import { kbFreshnessOf, retrieveKbCore, type KbFreshness } from '../src/kb-retrieval.js'
+import { kbFreshnessOf, retrieveKbCore, type KbFreshness } from '../src/kb/kb-retrieval.js'
 
 const DAY = 86_400_000
 const NOW = Date.parse('2026-11-24T00:00:00+08:00')

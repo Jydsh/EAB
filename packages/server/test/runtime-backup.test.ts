@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { openDatabase } from '@eab/storage'
 import type { ServerDeps } from '../src/deps.js'
-import { createRuntimeBackup, RUNTIME_BACKUP_EXCLUDES } from '../src/runtime-backup.js'
+import { createRuntimeBackup, RUNTIME_BACKUP_EXCLUDES } from '../src/runtime/runtime-backup.js'
 
 const roots: string[] = []
 

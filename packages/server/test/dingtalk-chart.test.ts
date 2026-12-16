@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseDingTalkChartPartials, parseDingTalkChartRenders } from '../src/dingtalk-chart.js'
+import { parseDingTalkChartPartials, parseDingTalkChartRenders } from '../src/dingtalk/dingtalk-chart.js'
 
 function render(value: unknown): ReturnType<typeof parseDingTalkChartRenders> {
   return parseDingTalkChartRenders(JSON.stringify(value))

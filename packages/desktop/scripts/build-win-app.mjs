@@ -6,6 +6,7 @@
  */
 import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { createRequire, isBuiltin } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -71,7 +72,14 @@ async function main() {
     throw new Error(`桌面应用缺少 main.mjs 导入的本地文件：${missingImports.join(', ')}`)
   }
 
-  // 2.1 随包自带的本机工具（ffmpeg 这类）：装完就能用，不需要用户再导入能力包。
+  // 2.1 桌面端本机渲染层：新窗口加载 app://eab/index.html，不再依赖远端 /chat。
+  const desktopUiDist = path.join(packageRoot, '..', 'desktop-ui', 'dist')
+  if (!existsSync(path.join(desktopUiDist, 'index.html'))) {
+    throw new Error('缺少桌面本机界面构建产物，请先执行 pnpm --filter @eab/desktop-ui build')
+  }
+  await cp(desktopUiDist, path.join(appResources, 'desktop-ui'), { recursive: true })
+
+  // 2.2 随包自带的本机工具（ffmpeg 这类）：装完就能用，不需要用户再导入能力包。
   // 走 resources/app/tools/<id>/<exe>，和开发态的 packages/desktop/tools 布局一致，
   // local-tools.mjs 两处都会找。缺文件直接失败，不要在包里留一个「看起来有其实没有」的清单。
   const toolsSource = path.join(packageRoot, 'tools')
@@ -202,6 +210,18 @@ async function main() {
     description: 'EAB 桌面宿主：原生 Chromium 网页标签',
   }
   await writeFile(path.join(appResources, 'package.json'), JSON.stringify(appPackage, null, 2), 'utf8')
+
+  // Windows 渲染进程运行在 AppContainer 沙箱里。构建目录如果放在非系统盘，
+  // 不会继承 Program Files 的 ACL，直接运行构建产物会以
+  // install_dir_access.cc FATAL 退出。补一条只读执行权限，让构建目录也能做启动验收；
+  // 安装到 Program Files 时仍由安装目录自身继承的 ACL 兜底。
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('icacls', [appDir, '/grant', '*S-1-15-2-1:(OI)(CI)(RX)'], { stdio: 'ignore' })
+    } catch (error) {
+      console.warn(`[build-win-app] 授予 AppContainer 读取权限失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
 
   console.log(`EAB Desktop app: ${appDir}`)
 }

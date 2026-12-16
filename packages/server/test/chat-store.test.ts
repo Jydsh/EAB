@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import { SqliteChatStore } from '../src/backends/sqlite-chat-store.js'
-import type { ChatMessageRecord, ChatSessionRecord } from '../src/chat-store.js'
+import type { ChatMessageRecord, ChatSessionRecord } from '../src/chat/chat-store.js'
 
 describe('SqliteChatStore', () => {
   let db: Db

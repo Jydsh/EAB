@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { KbBlock } from '../src/kb-splitter.js'
-import { cleanKbBlocks } from '../src/kb-cleaner.js'
+import type { KbBlock } from '../src/kb/kb-splitter.js'
+import { cleanKbBlocks } from '../src/kb/kb-cleaner.js'
 
 function block(text: string, type: KbBlock['type'], meta: Record<string, unknown> = {}): KbBlock {
   return { id: type, text, type, headingPath: [], meta }

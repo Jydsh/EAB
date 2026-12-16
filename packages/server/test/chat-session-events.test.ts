@@ -6,7 +6,7 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import { buildApp } from '../src/app.js'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { subscribeChatEvents, type ChatSessionEvent } from '../src/chat-events.js'
+import { subscribeChatEvents, type ChatSessionEvent } from '../src/chat/chat-events.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

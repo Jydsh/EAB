@@ -9,7 +9,7 @@ import {
   getProcessLogSink,
   installConsoleLogBridge,
   uninstallConsoleLogBridge,
-} from '../src/log-sink.js'
+} from '../src/log/log-sink.js'
 import type { ServerConfig } from '../src/config.js'
 
 const dirs: string[] = []

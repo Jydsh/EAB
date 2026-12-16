@@ -14,8 +14,8 @@ import {
   type ChatSessionPatch,
   type ChatSessionRecord,
   type ChatStore,
-} from '../chat-store.js'
-import type { ChatTxSessionScope, ChatTxStore } from '../chat-tx-store.js'
+} from '../chat/chat-store.js'
+import type { ChatTxSessionScope, ChatTxStore } from '../chat/chat-tx-store.js'
 
 const SESSION_COLUMNS = [
   'id',
@@ -40,6 +40,7 @@ const SESSION_COLUMNS = [
   'terminal_approval_mode',
   'active_task_id',
   'pinned_at',
+  'archived_at',
   'environment',
   'device_id',
 ] as const
@@ -80,6 +81,7 @@ export interface SqliteChatSessionRow {
   readonly terminal_approval_mode: string | null
   readonly active_task_id: string | null
   readonly pinned_at: number | null
+  readonly archived_at: number | null
   readonly environment: string | null
   readonly device_id: string | null
 }
@@ -121,6 +123,7 @@ export function chatSessionRecordOf(row: SqliteChatSessionRow): ChatSessionRecor
     terminalApprovalMode: row.terminal_approval_mode,
     activeTaskId: row.active_task_id,
     pinnedAt: row.pinned_at == null ? null : Number(row.pinned_at),
+    archivedAt: row.archived_at == null ? null : Number(row.archived_at),
     environment: row.environment,
     deviceId: row.device_id,
   }
@@ -151,7 +154,7 @@ export class SqliteChatStore implements ChatStore, ChatTxStore {
     return this.db
       .prepare(
         `SELECT id, title, source, space_kind, space_id, project_mode, environment, device_id, desktop_mode,
-                created_at, updated_at, last_message_at, last_read_at, pinned_at,
+                created_at, updated_at, last_message_at, last_read_at, pinned_at, archived_at,
                 EXISTS(
                   SELECT 1 FROM chat_messages m
                    WHERE m.session_id = chat_sessions.id

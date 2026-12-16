@@ -9,7 +9,7 @@ import {
   getBrowserSessionStatus,
   readBrowserSessionState,
   saveBrowserSession,
-} from '../src/browser-session-store.js'
+} from '../src/browser/browser-session-store.js'
 
 function dbPath(): string {
   return join(mkdtempSync(join(tmpdir(), 'eab-session-')), 'eab.db')

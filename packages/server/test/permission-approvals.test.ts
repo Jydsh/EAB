@@ -18,7 +18,7 @@ import {
   planPermissionUrge,
   previewWorkflowNodeApprovers,
   recordPermissionUrge,
-} from '../src/permission-approvals.js'
+} from '../src/permission/permission-approvals.js'
 
 const dbs: Db[] = []
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { renderUiSnapshotText } from '../src/desktop-observe.js'
+import { renderUiSnapshotText } from '../src/desktop/desktop-observe.js'
 
 describe('renderUiSnapshotText', () => {
   it('把可交互控件压成 ref + 类型 + 名称 + 中心坐标', () => {

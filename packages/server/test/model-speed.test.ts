@@ -8,7 +8,7 @@ import {
   rankModelsBySpeed,
   readModelSpeedStats,
   type ModelSpeedStat,
-} from '../src/model-speed.js'
+} from '../src/model/model-speed.js'
 
 const models = [
   { id: 'slow_priority', name: '高优先级但慢', priority: 100, endpointKind: 'chat' as const },

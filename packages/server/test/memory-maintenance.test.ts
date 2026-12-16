@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { runMemoryMaintenance, lastMemoryMaintenanceRun } from '../src/memory-maintenance.js'
-import { memoryStatus } from '../src/memory-os.js'
+import { runMemoryMaintenance, lastMemoryMaintenanceRun } from '../src/memory/memory-maintenance.js'
+import { memoryStatus } from '../src/memory/memory-os.js'
 
 const DAY = 24 * 60 * 60 * 1000
 const NOW = 1_760_000_000_000

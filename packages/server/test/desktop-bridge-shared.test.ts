@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { setBackendRuntimeForTest } from '../src/backends/runtime.js'
 import { resetCoordinationForTest } from '../src/backends/coordination.js'
 import { installSharedCache } from './helpers/shared-cache.js'
-import { createDesktopBridgeHub } from '../src/desktop-bridge.js'
+import { createDesktopBridgeHub } from '../src/desktop/desktop-bridge.js'
 
 afterEach(() => {
   setBackendRuntimeForTest(undefined)

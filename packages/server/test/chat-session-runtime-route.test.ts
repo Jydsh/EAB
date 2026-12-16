@@ -7,7 +7,7 @@ import { buildApp } from '../src/app.js'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { createLocalProject } from '../src/local-project.js'
-import { createWorkTask } from '../src/work-tasks.js'
+import { createWorkTask } from '../src/work/work-tasks.js'
 import { relationalStoreFor } from '../src/backends/relational-store.js'
 
 const dirs: string[] = []

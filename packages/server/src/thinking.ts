@@ -85,18 +85,12 @@ const LEVEL_MAP = new Map<string, ThinkingOption>(
   [...THINKING_LEVELS, ...Object.values(EXTRA_LEVELS)].map((level) => [level.id, level]),
 )
 
-export const DEFAULT_THINKING_LEVELS = THINKING_LEVELS.map((level) => level.id)
-
 export function thinkingLabel(id: string): string {
   return LEVEL_MAP.get(id)?.label ?? id
 }
 
 export function thinkingHint(id: string): string {
   return LEVEL_MAP.get(id)?.hint ?? '上游模型声明的思考档位。'
-}
-
-export function thinkingOption(id: string): ThinkingOption {
-  return builtInOption(id)
 }
 
 /**

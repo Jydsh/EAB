@@ -58,14 +58,25 @@
     }[char]))
   }
 
-  /** 没有上传图标时，用 Logo 文字生成一个同样可用的 favicon，避免标签页回到默认空白。 */
+  /**
+   * 没有上传图标时，用 Logo 文字生成一个同样可用的 favicon，避免标签页回到默认空白。
+   * 几何与配色对齐 assets/brand/eab-icon.svg（母版 1024，这里按 1/16 缩到 64）：
+   * 圆角 10.5、对角线渐变 #0b6e5d → #159a80、字标居中、textLength 锁宽，
+   * 于是网页标签页和手机桌面图标是同一张脸。
+   */
   function textIcon(text) {
-    const value = xmlEscape(String(text || 'EAB').slice(0, 8))
-    const fontSize = [...String(text || 'EAB')].length > 2 ? 20 : 28
+    const raw = String(text || 'EAB')
+    const value = xmlEscape(raw.slice(0, 8))
+    const fontSize = [...raw].length > 2 ? 22 : 30
+    const textLength = [...raw].length > 2 ? 46.5 : 34
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-      <rect width="64" height="64" rx="15" fill="#0f766e"/>
-      <text x="32" y="34" text-anchor="middle" dominant-baseline="middle" fill="#ffffff"
-        font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="${fontSize}" font-weight="700">${value}</text>
+      <defs><linearGradient id="t" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#0b6e5d"/><stop offset="1" stop-color="#159a80"/>
+      </linearGradient></defs>
+      <rect width="64" height="64" rx="10.5" fill="url(#t)"/>
+      <text x="31.6" y="30" text-anchor="middle" dominant-baseline="central" fill="#ffffff"
+        font-family="Segoe UI, Inter, Helvetica Neue, Arial, sans-serif" font-size="${fontSize}" font-weight="700"
+        textLength="${textLength}" lengthAdjust="spacing">${value}</text>
     </svg>`
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
   }

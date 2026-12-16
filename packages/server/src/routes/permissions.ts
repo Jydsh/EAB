@@ -17,12 +17,13 @@ import {
   planPermissionUrge,
   recordPermissionUrge,
   type PermissionRequestView,
-} from '../permission-approvals.js'
+} from '../permission/permission-approvals.js'
 import {
   refreshPermissionApprovalCards,
   sendPermissionApprovalCard,
   sendPermissionUrgeNotice,
-} from '../permission-approval-dingtalk.js'
+} from '../permission/permission-approval-dingtalk.js'
+import { orgCatalogChanged } from '../org/org-catalog.js'
 
 function canView(actor: RequestActor, view: PermissionRequestView): boolean {
   if (view.requesterUserId === actor.person.id) return true
@@ -258,6 +259,7 @@ export function registerPermissionRoutes(app: FastifyInstance, deps: ServerDeps)
     void refreshPermissionApprovalCards(deps, view.id).catch((error) => {
       console.warn('[eab] 权限审批决定后刷新卡片失败：', (error as Error).message)
     })
+    if (decision === 'approve') await orgCatalogChanged()
     return ok({ request: view })
   })
 

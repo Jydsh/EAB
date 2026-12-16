@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { KbBlock } from '../src/kb-splitter.js'
-import { splitKbBlocks } from '../src/kb-splitter.js'
+import type { KbBlock } from '../src/kb/kb-splitter.js'
+import { splitKbBlocks } from '../src/kb/kb-splitter.js'
 
 function tableBlock(): KbBlock {
   return {

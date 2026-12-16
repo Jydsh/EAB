@@ -9,9 +9,9 @@ import {
   reloadPluginHostInstance,
   reloadPluginHosts,
   stopPluginHosts,
-} from '../src/plugin-host.js'
-import { pluginToolCatalogFor } from '../src/plugin-tools.js'
-import { companyScope, pluginInstanceKey, userScope } from '../src/plugin-scope.js'
+} from '../src/plugin/plugin-host.js'
+import { pluginToolCatalogFor } from '../src/plugin/plugin-tools.js'
+import { companyScope, pluginInstanceKey, userScope } from '../src/plugin/plugin-scope.js'
 import { pluginRoot, setPluginRoot } from '../src/plugins.js'
 
 const originalRoot = pluginRoot()

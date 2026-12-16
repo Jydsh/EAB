@@ -6,7 +6,7 @@ import { migrate, openDatabase } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import type { RequestActor } from '../src/session.js'
-import { retrieveSpaceDocs, shouldRetrieveSpace, spaceDocsBlock, spaceRetrievalTokens } from '../src/space-retrieval.js'
+import { retrieveSpaceDocs, shouldRetrieveSpace, spaceDocsBlock, spaceRetrievalTokens } from '../src/space/space-retrieval.js'
 import { saveUserWorkspaceFile } from '../src/routes/workspace.js'
 
 const dirs: string[] = []

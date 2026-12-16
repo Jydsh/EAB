@@ -6,7 +6,7 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { readToolRoleAccess } from '../src/tool-role-access.js'
+import { readToolRoleAccess } from '../src/tool/tool-role-access.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

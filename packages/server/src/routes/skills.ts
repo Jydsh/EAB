@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { EC, EabError, SC } from '@eab/domain'
-import { isConsoleRequest } from '../console-auth.js'
+import { isConsoleRequest } from '../console/console-auth.js'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor } from '../session.js'
@@ -40,7 +40,7 @@ import {
   uninstallPersonalSkill,
   type SkillRecord,
 } from '../skills.js'
-import { stageSkillFromArchive, stageSkillFromGithub } from '../skill-network.js'
+import { stageSkillFromArchive, stageSkillFromGithub } from '../skill/skill-network.js'
 
 function ensureConsole(req: FastifyRequest, deps: ServerDeps): void {
   if (!isConsoleRequest(req, deps.config)) throw new EabError(EC.AUTH_REQUIRED, '需要控制台会话（请先在 /admin 登录）')
@@ -265,6 +265,37 @@ export function registerSkillRoutes(app: FastifyInstance, deps: ServerDeps): voi
       },
       hint: '这里只显示你本人安装的技能。技能不执行任意脚本；安装与每次加载都会做静态安全扫描和 checksum 校验，高风险包会被拦截并写入 .quarantine 记录。',
     })
+  })
+
+  /**
+   * 安装前预览：把来源拉下来扫一遍就删，只回清单与风险，不写 skills/。
+   * 手机端先看风险再决定装不装，靠的就是这一步。
+   */
+  app.post('/api/my/skills/preview', async (req) => {
+    const { subject } = resolveActor(deps.db, deps.config, req)
+    requireScope(subject, SC.SKILL_INSTALL)
+    const body = (req.body ?? {}) as SkillInstallBody
+    const staged = await stageSkillInstallSource(body, 'personal')
+    try {
+      const preview = previewSkillInstall(deps.db, staged.dir, {
+        companyId: subject.companyId,
+        installedBy: subject.userId,
+        scope: 'user' as const,
+        userId: subject.userId,
+        overwrite: body.overwrite === true,
+        source: staged.source,
+        sourceRef: staged.sourceRef,
+      })
+      const { sourcePath: _sourcePath, ...shown } = preview
+      return ok({
+        preview: shown,
+        fileCount: staged.fileCount ?? null,
+        bytes: staged.bytes ?? null,
+        approvalRequired: companySkillPolicy(deps.db, subject.companyId).requirePersonalInstallApproval,
+      })
+    } finally {
+      staged.cleanup()
+    }
   })
 
   app.post('/api/my/skills/install', async (req) => {

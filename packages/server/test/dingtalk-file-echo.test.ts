@@ -5,7 +5,7 @@ import {
   createRobotUserFileSend,
   markRobotUserFileSendFailed,
   markRobotUserFileSendSent,
-} from '../src/dingtalk-file-echo.js'
+} from '../src/dingtalk/dingtalk-file-echo.js'
 
 function testDb() {
   const db = openDatabase({ path: ':memory:' })

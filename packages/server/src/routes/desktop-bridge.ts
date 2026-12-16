@@ -9,8 +9,8 @@ import { EC, EabError, SC } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { resolveActor } from '../session.js'
-import { assertDesktopOrigin } from '../desktop-bridge.js'
-import { getRemoteExecState, setRemoteExecEnabled } from '../desktop-remote-exec.js'
+import { assertDesktopOrigin } from '../desktop/desktop-bridge.js'
+import { getRemoteExecState, setRemoteExecEnabled } from '../desktop/desktop-remote-exec.js'
 
 function ownerOf(deps: ServerDeps, req: FastifyRequest) {
   const actor = resolveActor(deps.db, deps.config, req, deps.companyId)

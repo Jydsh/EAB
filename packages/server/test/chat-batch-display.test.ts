@@ -3,6 +3,8 @@ import {
   buildBrowserToolView,
   buildComputerToolView,
   buildWorkspaceToolView,
+} from '../src/chat/chat-tool-views.js'
+import {
   summarizeBatchToolResult,
   summarizeWebToolResult,
   summarizeWorkspaceFileToolResult,

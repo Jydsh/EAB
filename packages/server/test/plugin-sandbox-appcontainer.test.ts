@@ -10,8 +10,8 @@ import {
   copyPluginTree,
   sweepWindowsAppContainerStaging,
   windowsAppContainerWrapperPath,
-} from '../src/plugin-sandbox-appcontainer.js'
-import { windowsPowerShellPath } from '../src/plugin-sandbox-job.js'
+} from '../src/plugin/plugin-sandbox-appcontainer.js'
+import { windowsPowerShellPath } from '../src/plugin/plugin-sandbox-job.js'
 
 const roots: string[] = []
 
