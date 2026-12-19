@@ -896,7 +896,7 @@
             <textarea
               id="input"
               rows="1"
-              placeholder="输入消息，Enter 发送，Shift + Enter 换行；/model 切换模型"
+              placeholder="输入消息，Enter 发送"
             ></textarea>
             <div class="composer-bar">
               <div class="composer-left">
@@ -2014,7 +2014,7 @@
             </div>
           </div>
 
-          <div class="login-qr-foot" id="login-qr-foot">二维码由 EAB 服务端生成，三端共用同一套企业身份；扫码只用于登录。</div>
+          <div class="login-qr-foot" id="login-qr-foot" hidden></div>
         </section>
 
         <section class="login-pane login-pane-password" id="login-pane-password" hidden>
@@ -2095,7 +2095,7 @@
       // 只动 placeholder / enterkeyhint 两个属性，不参与聊天逻辑。
       (function () {
         var input = document.getElementById('input')
-        var WIDE = '输入消息，Enter 发送，Shift + Enter 换行；/model 切换模型'
+        var WIDE = '输入消息，Enter 发送'
         var NARROW = '发消息…'
         var query = window.matchMedia('(max-width: 760px)')
         // 手机版把这几组芯片搬到输入胶囊外面、上方独立一行（对齐豆包手机版）

@@ -3,7 +3,7 @@ import { SC } from '@eab/domain'
 import { migrate, openDatabase } from '@eab/storage'
 import { listPluginModels, registerPluginAdapter } from '../src/plugin/plugin-models.js'
 import { runAgentTurn } from '../src/routes/chat.js'
-import { breakerKey, runtimeBreaker } from '../src/breaker-registry.js'
+import { breakerKey, runtimeBreaker } from '../src/runtime/breaker-registry.js'
 
 const COMPANY = 'runtime-budget-test-company'
 

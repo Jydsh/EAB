@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { EabError } from '@eab/domain'
-import { parseTabularBatchText, readBatchPage, saveTextBatch, saveToolResultBatch } from '../src/batch-results.js'
+import { parseTabularBatchText, readBatchPage, saveTextBatch, saveToolResultBatch } from '../src/tool/batch-results.js'
 
 const dirs: string[] = []
 

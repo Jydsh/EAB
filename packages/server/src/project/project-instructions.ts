@@ -9,7 +9,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { EC, EabError } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
-import type { LocalProject } from '../local-project.js'
+import type { LocalProject } from './local-project.js'
 import type { ActiveSpace } from '../space.js'
 import { readProjectText } from './project-files.js'
 

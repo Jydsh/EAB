@@ -7,9 +7,9 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { deriveClientVerifier, hashClientVerifier, verifyClientVerifier, verifyPassword } from '../src/password.js'
-import { issueEmailCode } from '../src/email-codes.js'
-import { maskAccount, maskEmail, maskNationalId, maskPhone } from '../src/national-id.js'
+import { deriveClientVerifier, hashClientVerifier, verifyClientVerifier, verifyPassword } from '../src/auth/password.js'
+import { issueEmailCode } from '../src/auth/email-codes.js'
+import { maskAccount, maskEmail, maskNationalId, maskPhone } from '../src/auth/national-id.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

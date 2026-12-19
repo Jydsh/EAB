@@ -8,7 +8,7 @@ import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { isConsoleRequest } from '../console/console-auth.js'
-import { cancelUpdateStart, checkForUpdate, getCachedUpdateStatus, markUpdateStartFailed, readLastUpdateResult, startUpdate, waitForUpdaterStarted } from '../update.js'
+import { cancelUpdateStart, checkForUpdate, getCachedUpdateStatus, markUpdateStartFailed, readLastUpdateResult, startUpdate, waitForUpdaterStarted } from '../runtime/update.js'
 
 function requireConsole(req: FastifyRequest, deps: ServerDeps): void {
   if (!isConsoleRequest(req, deps.config)) {

@@ -7,7 +7,7 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
 import { normalizeSessionReferences } from '../src/routes/chat.js'
-import type { RequestActor } from '../src/session.js'
+import type { RequestActor } from '../src/auth/session.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

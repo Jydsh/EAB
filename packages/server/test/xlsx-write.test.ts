@@ -9,8 +9,8 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { executeTool } from '../src/routes/tools.js'
 import { readXlsxOutline } from '../src/office/office-content.js'
-import { parseDelimitedRecords, parseTabularText } from '../src/delimited.js'
-import { buildXlsx } from '../src/xlsx-create.js'
+import { parseDelimitedRecords, parseTabularText } from '../src/tool/delimited.js'
+import { buildXlsx } from '../src/office/xlsx-create.js'
 
 function testDeps() {
   const dir = mkdtempSync(join(tmpdir(), 'eab-xlsx-write-'))

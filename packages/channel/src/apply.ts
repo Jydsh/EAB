@@ -330,7 +330,9 @@ export function applyOrgSync(db: Db, options: ApplyOrgSyncOptions): SyncOutcome 
     const updateUser = db.prepare(
       `UPDATE users
           SET dept_id = ?, dept_path = ?, name = ?, title = ?, employee_no = ?, mobile = ?, avatar = ?, status = ?,
-              missing_at = ?, missing_runs = ?, recycled_at = ?, deleted_at = NULL, updated_at = ?
+              missing_at = ?, missing_runs = ?, recycled_at = ?, deleted_at = NULL,
+              disabled_at = CASE WHEN ? = 'active' THEN NULL ELSE disabled_at END,
+              updated_at = ?
         WHERE id = ? AND company_id = ?`,
     )
     const insertIdentity = db.prepare(
@@ -470,6 +472,7 @@ export function applyOrgSync(db: Db, options: ApplyOrgSyncOptions): SyncOutcome 
         null,
         0,
         null,
+        targetStatus,
         now,
         existing.id,
         plan.companyId,
@@ -555,7 +558,9 @@ export function applyOrgSync(db: Db, options: ApplyOrgSyncOptions): SyncOutcome 
 
     const planUserChannels = new Set(plan.users.map((row) => row.channelUserId))
     const missUser = db.prepare(
-      `UPDATE users SET missing_at = ?, missing_runs = ?, status = ?, recycled_at = ?, updated_at = ?
+      `UPDATE users SET missing_at = ?, missing_runs = ?, status = ?, recycled_at = ?,
+            disabled_at = CASE WHEN ? = 'disabled' THEN COALESCE(disabled_at, ?) ELSE disabled_at END,
+            updated_at = ?
         WHERE id = ? AND company_id = ?`,
     )
     for (const [externalId, userId] of identityByExternal) {
@@ -570,6 +575,8 @@ export function applyOrgSync(db: Db, options: ApplyOrgSyncOptions): SyncOutcome 
         runs,
         disable ? 'disabled' : existing.status,
         disable ? now : existing.recycled_at,
+        disable ? 'disabled' : existing.status,
+        now,
         now,
         existing.id,
         plan.companyId,

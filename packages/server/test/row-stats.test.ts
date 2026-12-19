@@ -7,7 +7,7 @@ import {
   formatRowStatsTable,
   formatRowStatsTrendChart,
   summarizeRowStats,
-} from '../src/batch-results.js'
+} from '../src/tool/batch-results.js'
 
 describe('业务工具结果的逐字段统计 rowStats', () => {
   it('对 DSH 返回的加班记录按字段精确汇总', () => {

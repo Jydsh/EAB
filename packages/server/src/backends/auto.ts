@@ -9,7 +9,7 @@
  * - 状态只回显连接名与能力，不回显连接串。
  */
 import type { Db } from '@eab/storage'
-import { resolveSecret } from '../secrets.js'
+import { resolveSecret } from '../auth/secrets.js'
 
 export type AutoBackendKind = 'postgres' | 'redis'
 

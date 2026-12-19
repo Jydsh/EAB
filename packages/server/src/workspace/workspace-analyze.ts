@@ -1,6 +1,6 @@
 import { extname } from 'node:path'
-import { buildBatchOverview } from '../batch-results.js'
-import { parseDelimitedRecords } from '../delimited.js'
+import { buildBatchOverview } from '../tool/batch-results.js'
+import { parseDelimitedRecords } from '../tool/delimited.js'
 import { countTextLines } from './workspace-text.js'
 
 export interface WorkspaceFileAnalysis {

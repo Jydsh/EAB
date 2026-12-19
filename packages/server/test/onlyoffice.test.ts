@@ -9,7 +9,7 @@ import {
   officeScriptUrl,
   signOfficeJwt,
   verifyOfficeJwt,
-} from '../src/onlyoffice.js'
+} from '../src/onlyoffice/onlyoffice.js'
 
 const secret = 'test-onlyoffice-secret-0123456789abcdef'
 

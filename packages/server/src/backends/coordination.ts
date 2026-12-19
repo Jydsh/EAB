@@ -16,7 +16,7 @@ import type { Db } from '@eab/storage'
 import { MemoryCache, type CacheBackend } from './cache.js'
 import { getBackendRuntime } from './runtime.js'
 import type { BackendStatus } from './types.js'
-import { KeyedMutex, KeyedSemaphore, LockAbortedError, LockTimeoutError, SemaphoreQueueFullError, SemaphoreTimeoutError } from '../concurrency.js'
+import { KeyedMutex, KeyedSemaphore, LockAbortedError, LockTimeoutError, SemaphoreQueueFullError, SemaphoreTimeoutError } from '../runtime/concurrency.js'
 
 /** 本模块自带的兜底缓存：与 backends 层分开，避免测试里没有运行时也能工作。 */
 let fallbackCache: CacheBackend | undefined

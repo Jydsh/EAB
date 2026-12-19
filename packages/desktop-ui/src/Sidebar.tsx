@@ -34,6 +34,11 @@ interface SidebarProps {
   onOpenPlugins: () => void
   onOpenCloud: () => void
   onOpenApprovals: () => void
+  onOpenWorkspace?: () => void
+  workspaceEntryVisible?: boolean
+  canOpenConsole?: boolean
+  /** 管理后台走一次性入口票据，由主进程开后台窗口；没有这个回调时退回系统浏览器。 */
+  onOpenConsole?: () => void
   onOpenSettings: () => void
   onSelectSession: (id: string) => void
   onPinSession: (id: string, pinned: boolean) => void
@@ -240,11 +245,8 @@ export function Sidebar(props: SidebarProps) {
   const filteredAll = activeSessions
   // 项目会话归到「项目」分组，最近只留不属于任何项目的对话，避免同一行出现两次。
   const filtered = filteredAll.filter((session) => !belongsToProject(session))
-  // 网页版把「工作任务」单列一块（项目之下、最近之上），「最近」只放对话。
-  const taskSessions = filtered
-    .filter((session) => session.projectMode === 'task')
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-  const chatSessions = filtered.filter((session) => session.projectMode !== 'task')
+  // 抽屉只有「项目」和「最近」两块：工作任务不再单列，和对话一起进最近，按置顶+更新时间排。
+  const chatSessions = filtered
   const pinned = chatSessions.filter((session) => session.pinnedAt)
   const recent = chatSessions.filter((session) => !session.pinnedAt)
   /** 勾选模式下「全选」的范围：当前未归档的全部会话（含项目内的）。 */
@@ -410,13 +412,27 @@ export function Sidebar(props: SidebarProps) {
         {/* 顶部品牌行：产品名 + 搜索。后退/前进已上移到顶栏左段，这里不再重复。 */}
         <div className="side-brand-row">
           <button ref={brandRef} type="button" className="side-brand" title="打开工作台" onClick={props.onOpenWorkbench}>
-            <span className="side-brand-name">EAB</span>
+            <span className="side-brand-logo" aria-hidden="true">EAB</span>
+            <span className="side-brand-name">企业AI智能体基座</span>
             <span className="side-brand-chevron" aria-hidden="true">›</span>
           </button>
           <div className="side-brand-actions">
             <button type="button" className="icon-button" title="搜索对话" onClick={(event) => openPalette(event.currentTarget)}>
               <Icon name="search" />
             </button>
+          </div>
+        </div>
+
+        {/* 用户卡跟网页版一样贴在顶部品牌行下面：头像 + 姓名/角色 + 在线点，点进设置。 */}
+        <div className="side-user-top">
+          <div className="side-user-card" role="button" tabIndex={0} onClick={props.onOpenSettings}
+            onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') props.onOpenSettings() }}>
+            <UserAvatar className="avatar lg" name={props.person?.name} src={props.personAvatarUrl} />
+            <span className="side-user-meta">
+              <strong>{props.person?.name || '已登录'}</strong>
+              {props.person?.deptName && <small>{props.person.deptName}</small>}
+            </span>
+            <span className="side-user-status" title="当前在线" />
           </div>
         </div>
 
@@ -465,19 +481,27 @@ export function Sidebar(props: SidebarProps) {
                 <button type="button" role="menuitem" className={props.view === 'cloud' ? 'is-active' : ''} onClick={() => { closeMore(); props.onOpenCloud() }}>
                   <span><Icon name="cloud" /></span>打开云空间
                 </button>
+                {props.workspaceEntryVisible && (
+                  <button type="button" role="menuitem" title="在当前任务的工作台标签里打开项目目录" onClick={() => { closeMore(); props.onOpenWorkspace?.() }}>
+                    <span><Icon name="monitor" /></span>打开工作空间
+                  </button>
+                )}
                 <button type="button" role="menuitem" className={props.view === 'approvals' ? 'is-active' : ''} onClick={() => { closeMore(); props.onOpenApprovals() }}>
                   <span><Icon name="check" /></span>打开审批
                 </button>
-                <button type="button" role="menuitem" onClick={() => { closeMore(); props.onExternal('/admin') }}>
-                  <span><Icon name="grid" /></span>管理后台
+                {props.canOpenConsole && (
+                  <button type="button" role="menuitem" onClick={() => { closeMore(); props.onOpenConsole ? props.onOpenConsole() : props.onExternal('/admin') }}>
+                    <span><Icon name="grid" /></span>管理后台
+                  </button>
+                )}
+                <button type="button" role="menuitem" onClick={() => { closeMore(); props.onExternal('/observe.html') }}>
+                  <span><Icon name="share" /></span>共享画面
                 </button>
                 <i className="side-menu-sep" aria-hidden="true" />
                 <button type="button" role="menuitem" onClick={() => { setMoreOpen(false); props.onOpenSettings() }}>
                   <span><Icon name="gear" /></span>设置
                 </button>
-                <button type="button" role="menuitem" onClick={() => { setMoreOpen(false); props.onLogout() }}>
-                  <span><Icon name="exit" /></span>退出登录
-                </button>
+
               </div>
             )}
           </div>
@@ -526,6 +550,9 @@ export function Sidebar(props: SidebarProps) {
         )}
         {props.projects.length > 0 && (
           <div className="side-section side-projects-section">
+            <div className="side-section-title-row">
+              <span className="side-section-title">项目</span>
+            </div>
             {props.projects.map((project) => {
               const linked = projectSessions(project.id)
               const expanded = expandedProjects.has(project.id)
@@ -573,23 +600,6 @@ export function Sidebar(props: SidebarProps) {
             })}
           </div>
         )}
-
-        <div className="side-section side-tasks-section">
-          {taskSessions.length === 0 ? (
-            <div className="side-task-empty-row">
-              <span className="side-task-empty-text">暂无工作任务</span>
-              <button type="button" className="side-task-new" onClick={props.onNewTask}>新建</button>
-            </div>
-          ) : (
-            <>
-              <div className="side-section-title-row">
-                <span className="side-section-title">工作任务</span>
-                <button type="button" className="side-task-new" onClick={props.onNewTask}>新建</button>
-              </div>
-              {taskSessions.map((session) => renderSession(session, Boolean(session.pinnedAt)))}
-            </>
-          )}
-        </div>
 
         <div className="side-section">
           <div className="side-section-title-row">
@@ -824,18 +834,6 @@ export function Sidebar(props: SidebarProps) {
         </div>
       )}
 
-      {/* 底部只放用户卡；设置与退出登录仍留在「更多」菜单里。 */}
-      <div className="side-user-dock">
-        <div className="side-user-card" role="button" tabIndex={0} onClick={props.onOpenSettings}
-          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') props.onOpenSettings() }}>
-          <UserAvatar className="avatar lg" name={props.person?.name} src={props.personAvatarUrl} />
-          <span className="side-user-meta">
-            <strong>{props.person?.name || '已登录'}</strong>
-            {props.person?.deptName && <small>{props.person.deptName}</small>}
-          </span>
-          <span className="side-user-status" title="当前在线" />
-        </div>
-      </div>
     </aside>
   )
 
@@ -974,3 +972,5 @@ function SessionTitle({ title }: { title: string }) {
     </span>
   )
 }
+
+

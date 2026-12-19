@@ -10,7 +10,7 @@ import { EC, EabError, SC } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
 import { orgCatalogChanged } from '../org/org-catalog.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 
 interface RunRow {
   id: string

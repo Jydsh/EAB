@@ -6,14 +6,14 @@
  * 依赖的视图 / 批次 / 协议型均来自既有共享模块。
  */
 import type { ChatMessage as LlmMessage } from '../llm.js'
-import type { RowStats, SavedBatch } from '../batch-results.js'
+import type { RowStats, SavedBatch } from '../tool/batch-results.js'
 import type { AgentToolView } from './chat-tool-views.js'
 import type { AgentPlanView } from '../agent/agent-plan.js'
 import type { ClarifyRequest } from './chat-clarify.js'
 import type { AgentTimelineItem } from './chat-timeline.js'
 import type { WorkspaceEditDiff } from '../routes/workspace.js'
 import type { AgentArtifactRef, TaskBudget, TaskPhase } from '../agent/agent-protocol.js'
-import type { ExecutionStop } from '../execution-controller.js'
+import type { ExecutionStop } from '../runtime/execution-controller.js'
 import type { RuntimePolicy } from '../runtime/runtime-policy.js'
 import type { KbFreshness, KbHitLayout, KbRetrievalImage } from '../kb/kb-retrieval.js'
 

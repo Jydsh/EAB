@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
+import type { BackendRuntime } from '../src/backends/runtime.js'
 import { buildApp } from '../src/app.js'
+
+type SyncRow = { companyId: string; userId: string; sessionId: string; messageId?: string | null; kind?: 'session' | 'message' }
 
 const dirs: string[] = []
 const handles: Db[] = []
@@ -22,7 +25,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-function makeApp() {
+function makeApp(backends?: Partial<BackendRuntime>) {
   const dir = mkdtempSync(join(tmpdir(), 'eab-chat-message-feedback-'))
   dirs.push(dir)
   previousHomes.push(process.env.EAB_HOME)
@@ -56,7 +59,7 @@ function makeApp() {
     tmpDir: join(dir, 'tmp'),
     agentWorkerIdleMs: 60_000,
   } as ServerConfig
-  const deps = { db, config, companyId: 'c1', migrations: [], consoleToken: '' } as ServerDeps
+  const deps = { db, config, companyId: 'c1', migrations: [], consoleToken: '', backends } as ServerDeps
   const app = buildApp(deps, 'chat')
   apps.push(app)
   return { app, db }
@@ -123,6 +126,96 @@ describe('chat message feedback and report', () => {
       payload: { rating: 'up' },
     })
     expect(user.statusCode).toBe(400)
+  })
+
+  it('评价变化要进增量日志：手机端不用整份刷新也能把角标对上', async () => {
+    const { app, db } = makeApp()
+    await app.ready()
+    const sessionId = await createSession(app, '评价增量')
+    const now = Date.now()
+    db.prepare('INSERT INTO chat_messages (id, session_id, company_id, user_id, role, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('m-ai', sessionId, 'c1', 'u1', 'assistant', '测试回答', now)
+
+    // 先把游标停在"现在"：之后的变更才是这条要看的
+    const base = await app.inject({ method: 'GET', url: '/api/chat/sync?as=u1' })
+    expect(base.statusCode).toBe(200)
+    const since = (base.json() as { data: { cursor: number } }).data.cursor
+
+    const up = await app.inject({
+      method: 'PUT',
+      url: '/api/chat/messages/m-ai/feedback?as=u1',
+      payload: { rating: 'up' },
+    })
+    expect(up.statusCode).toBe(200)
+
+    const after = await app.inject({ method: 'GET', url: `/api/chat/sync?since=${since}&as=u1` })
+    expect(after.statusCode).toBe(200)
+    const sync = (after.json() as { data: { cursor: number; messages: string[]; sessions: string[] } }).data
+    expect(sync.messages).toContain(sessionId)
+    expect(sync.cursor).toBeGreaterThan(since)
+
+    // 取消评价同样是一条变更：角标要能自己消失
+    const base2 = await app.inject({ method: 'GET', url: '/api/chat/sync?as=u1' })
+    const since2 = (base2.json() as { data: { cursor: number } }).data.cursor
+    const clear = await app.inject({
+      method: 'PUT',
+      url: '/api/chat/messages/m-ai/feedback?as=u1',
+      payload: { rating: null },
+    })
+    expect(clear.statusCode).toBe(200)
+    const after2 = await app.inject({ method: 'GET', url: `/api/chat/sync?since=${since2}&as=u1` })
+    expect((after2.json() as { data: { messages: string[] } }).data.messages).toContain(sessionId)
+  })
+
+  it('PG 主读时评价变化经手动补记进 PG 日志（触发器不覆盖评价表）', async () => {
+    const appended: SyncRow[] = []
+    const { app, db } = makeApp({
+      chatRead: { id: 'postgres' } as never,
+      chatSync: { append: async (row: SyncRow) => { appended.push(row) } } as never,
+    })
+    await app.ready()
+    const sessionId = await createSession(app, 'PG评价补记')
+    const now = Date.now()
+    db.prepare('INSERT INTO chat_messages (id, session_id, company_id, user_id, role, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('m-ai', sessionId, 'c1', 'u1', 'assistant', '测试回答', now)
+
+    const up = await app.inject({
+      method: 'PUT',
+      url: '/api/chat/messages/m-ai/feedback?as=u1',
+      payload: { rating: 'up' },
+    })
+    expect(up.statusCode).toBe(200)
+    expect(appended).toEqual([{ companyId: 'c1', userId: 'u1', sessionId, messageId: 'm-ai' }])
+
+    appended.length = 0
+    const clear = await app.inject({
+      method: 'PUT',
+      url: '/api/chat/messages/m-ai/feedback?as=u1',
+      payload: { rating: null },
+    })
+    expect(clear.statusCode).toBe(200)
+    expect(appended).toEqual([{ companyId: 'c1', userId: 'u1', sessionId, messageId: 'm-ai' }])
+  })
+
+  it('SQLite 主读时不走 PG 补记，评价变更由本地触发器覆盖', async () => {
+    const appended: SyncRow[] = []
+    const { app, db } = makeApp({
+      chatRead: { id: 'sqlite' } as never,
+      chatSync: { append: async (row: SyncRow) => { appended.push(row) } } as never,
+    })
+    await app.ready()
+    const sessionId = await createSession(app, 'SQLite评价')
+    const now = Date.now()
+    db.prepare('INSERT INTO chat_messages (id, session_id, company_id, user_id, role, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('m-ai', sessionId, 'c1', 'u1', 'assistant', '测试回答', now)
+
+    const up = await app.inject({
+      method: 'PUT',
+      url: '/api/chat/messages/m-ai/feedback?as=u1',
+      payload: { rating: 'up' },
+    })
+    expect(up.statusCode).toBe(200)
+    expect(appended).toEqual([])
   })
 
   it('举报与评价分开保存，删除消息时一起清理', async () => {

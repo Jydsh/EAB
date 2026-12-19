@@ -8,7 +8,7 @@
  * - `model_routes` 允许管理员把一个用途显式绑到某个模型，未绑定则按能力和优先级自动挑。
  */
 import type { Db } from '@eab/storage'
-import { thinkingConfigOf, type ThinkingConfig } from '../thinking.js'
+import { thinkingConfigOf, type ThinkingConfig } from '../runtime/thinking.js'
 
 /**
  * 普通模型未填写上下文 / 输出上限时的默认值，与 DSH 的 32K / 4K 默认口径一致。

@@ -34,7 +34,10 @@ const S = {
   schedules: [],
   plugins: [],
   skills: [],
+  connectors: [],
   plugTab: 'plugins',
+  connTab: 'market',
+  connQuery: '',
   sessionId: null,
   sessionTitle: '',
   streaming: false,
@@ -52,11 +55,6 @@ const S = {
   pwConfigured: false,
   // 输入法正在组词（拼音未上屏）。发送键据此提前点亮，回车据此判断"选字"而非"发送"
   ime: false,
-  // 会话列表的搜索词（标题本地过滤）与正文命中的服务端结果
-  query: '',
-  searchHits: [],
-  searchHitsFor: '',
-  searchLoading: false,
   focus: null,
   // 待发送附件：{ id, name, size, type, previewUrl, uploading, workspaceFileId, relPath }
   attachments: [],
@@ -113,15 +111,46 @@ function withAs(path) {
 const TOKEN_KEY = 'eab.shell.token'
 const PERSON_KEY = 'eab.shell.person'
 
+/* B5（2026-12-17）：token 不再明文落盘。
+   壳里 window.eabNative 提供 Keystore 背书的保险箱（密钥在 TEE 里，磁盘只有密文），
+   页面只在内存里持有明文；浏览器里没有桥，照旧走 localStorage。
+   写不过去也不硬来：写入失败就保留原文明文，宁可"降级但能用"，不能让用户登不进来。 */
+const VAULT_KEY = 'token'
+const VAULT_ON = (() => {
+  try { return inShell() && typeof window.eabNative?.vaultGet === 'function' } catch { return false }
+})()
+const vault = {
+  get(key) { try { return String(window.eabNative.vaultGet(key) || '') } catch { return '' } },
+  set(key, value) { try { return window.eabNative.vaultSet(key, value) === true } catch { return false } },
+  del(key) { try { return window.eabNative.vaultDelete(key) === true } catch { return false } },
+}
+let memToken = ''
+if (VAULT_ON) {
+  memToken = vault.get(VAULT_KEY)
+  // 老包把 token 明文写在 WebView 的 localStorage 里：搬一次家，搬成功才删明文
+  let legacy = ''
+  try { legacy = localStorage.getItem(TOKEN_KEY) || '' } catch { /* ignore */ }
+  if (legacy) {
+    if (!memToken && vault.set(VAULT_KEY, legacy)) memToken = legacy
+    if (memToken) { try { localStorage.removeItem(TOKEN_KEY) } catch { /* ignore */ } }
+  }
+}
+
 function getToken() {
+  if (VAULT_ON) return memToken
   try { return localStorage.getItem(TOKEN_KEY) || '' } catch { return '' }
 }
 /** 记下"这份 token 是哪台服务签的、什么时候签的"：换服务或过期时能直接判断，
- *  不至于回到列表页才发现全是 401。 */
+ *  不至于回到列表页才发现全是 401。时间与服务地址不是凭据，照旧放本地。 */
 function setToken(value) {
+  if (VAULT_ON) {
+    memToken = String(value || '')
+    if (memToken) vault.set(VAULT_KEY, memToken)
+    else vault.del(VAULT_KEY)
+  }
   try {
     if (value) {
-      localStorage.setItem(TOKEN_KEY, value)
+      if (!VAULT_ON) localStorage.setItem(TOKEN_KEY, value)
       localStorage.setItem('eab.shell.tokenAt', String(Date.now()))
       localStorage.setItem('eab.shell.tokenBase', API_BASE)
     } else {
@@ -147,6 +176,34 @@ function setPerson(person) {
   try {
     person ? localStorage.setItem(PERSON_KEY, JSON.stringify(person)) : localStorage.removeItem(PERSON_KEY)
   } catch { /* ignore */ }
+}
+
+/* 界面偏好（抽屉展开、上次停在哪这类）：值不大，但用户明显在意"下次还是这样"。
+   双保险——localStorage 供同步读取，壳里再往 Keystore 保险箱落一份：
+   有些设备/系统会清 WebView 数据（或被安全软件顺带清掉），那时 localStorage 归零，
+   但保险箱里的值还在，打开页面就能把偏好恢复回来。浏览器里没有桥，只走 localStorage。 */
+const PREF_PREFIX = 'eab.pref.'
+const prefMem = new Map()
+function prefGet(key, fallback = '') {
+  if (prefMem.has(key)) return prefMem.get(key)
+  let value = ''
+  try { value = localStorage.getItem(PREF_PREFIX + key) || '' } catch { /* 私密模式 */ }
+  // 本地那份没了（被清过），从壳的保险箱捞回来并写回本地，下次照样是同步可读
+  if (!value && VAULT_ON) {
+    const saved = vault.get('pref:' + key)
+    if (saved !== '') {
+      value = saved
+      try { localStorage.setItem(PREF_PREFIX + key, saved) } catch { /* ignore */ }
+    }
+  }
+  if (value !== '') prefMem.set(key, value)
+  return value === '' ? fallback : value
+}
+function prefSet(key, value) {
+  const text = String(value)
+  prefMem.set(key, text)
+  try { localStorage.setItem(PREF_PREFIX + key, text) } catch { /* ignore */ }
+  if (VAULT_ON) vault.set('pref:' + key, text)
 }
 
 /** 这台设备的稳定标识：钉钉授权结果按设备补查时用它兜底 */
@@ -763,6 +820,36 @@ function bindContentActions(root) {
     }, { passive: true })
     card.addEventListener('click', () => { if (!moved) openChartViewer(card) })
   }
+  /* 宽表格、长代码行：真的横向放不下才值得进层，点一下摊开看（§239）。
+     手势判定和图表一样：手指移动超过 8px 算滑动，不算点。 */
+  for (const block of root.querySelectorAll('.tbl, .md-code')) {
+    if (block.dataset.boundTap) continue
+    block.dataset.boundTap = '1'
+    let sx = 0
+    let sy = 0
+    let moved = false
+    block.addEventListener('touchstart', (e) => {
+      const t = e.touches[0]
+      sx = t.clientX
+      sy = t.clientY
+      moved = false
+    }, { passive: true })
+    block.addEventListener('touchmove', (e) => {
+      const t = e.touches[0]
+      if (Math.abs(t.clientX - sx) > 8 || Math.abs(t.clientY - sy) > 8) moved = true
+    }, { passive: true })
+    block.addEventListener('click', (e) => {
+      if (moved) return
+      // 语言标签是"复制"，不是放大
+      if (e.target.closest && e.target.closest('button')) return
+      // 正在选字（长按选词、拖选）时别抢
+      const sel = window.getSelection && window.getSelection()
+      if (sel && String(sel).trim()) return
+      const scroller = block.classList.contains('tbl') ? block : block.querySelector('pre')
+      if (!scroller || scroller.scrollWidth <= scroller.clientWidth + 2) return
+      openWideViewer(block)
+    })
+  }
 }
 
 /** 渲染完正文后统一补：Bearer 图片、点击行为。 */
@@ -1083,7 +1170,8 @@ async function beginDingTalkLogin() {
     const started = await api('/api/auth/mobile/dingtalk/start', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ deviceId: deviceId() }),
+      // 把「我连的是哪个地址」一并报上去：服务端据此生成回调，端口不会掉
+      body: JSON.stringify({ deviceId: deviceId(), origin: API_BASE }),
     })
     if (!started?.url) throw new Error('服务端没有返回钉钉授权地址')
     setPendingTicket(started.ticket || '')
@@ -1443,12 +1531,14 @@ function showScreen(name) {
   if (name !== 'task') taskLiveStop()
   // 列表/对话页才需要盯任务状态；看别的页就先停
   if (name === 'list' || name === 'chat') sessWatchStart()
+  // §242：会话页把列表和搜索画在一屏上，进来先对一次两态
+  if (name === 'list') renderSearchPage()
   else sessWatchStop()
   for (const el of document.querySelectorAll('[data-screen]')) {
     el.hidden = el.dataset.screen !== name
   }
-  // 消息页、登录页、二级页都把 Tab 栏让出去；列表页保留
-  document.body.dataset.view = name === 'chat' ? 'chat' : (name === 'login' || name === 'pw' || name === 'space' || name === 'voice' || name === 'view' || name === 'notice' ? 'login' : 'list')
+  // 消息页、登录页、二级页都把 Tab 栏让出去；列表页保留（看电脑画面也是整屏，不留 Tab 栏）
+  document.body.dataset.view = name === 'chat' ? 'chat' : (name === 'login' || name === 'pw' || name === 'space' || name === 'voice' || name === 'view' || name === 'notice' || name === 'diag' || name === 'live' ? 'login' : 'list')
 }
 
 function go(tab) {
@@ -1468,9 +1558,8 @@ function openSessionList() {
   go('chat')
 }
 
-/* 对话页标题下那一行：有工作任务的会话显示任务状态，普通对话保持原来的提示文案。
-   只放状态，不放"你可以..."这类话——状态本身就能回答问题。 */
-const CHAT_SUB_DEFAULT = 'AI 生成可能有误'
+/* 页头下那行状态（§259 从页头里搬出来）：有工作任务的会话显示任务状态，
+   普通对话什么都不显示 —— 页头只有三件，状态单独占一行，没状态就连行都没有。 */
 function syncChatState() {
   const sub = $('chat-sub')
   if (!sub) return
@@ -1479,10 +1568,12 @@ function syncChatState() {
   sub.classList.remove('is-state', 'is-warn')
   if (SESSION_STATUS[st]) {
     sub.textContent = SESSION_STATUS[st]
+    sub.hidden = false
     sub.classList.add('is-state')
     if (st === 'waiting_approval') sub.classList.add('is-warn')
   } else {
-    sub.textContent = CHAT_SUB_DEFAULT
+    sub.textContent = ''
+    sub.hidden = true
   }
 }
 
@@ -1519,6 +1610,8 @@ function openChat(sessionId, title, opts = {}) {
   S.streaming = false
   resetStreamView()
   clearAttachments()
+  // §212：这个会话没发出去的附件接回来
+  void attachStripLoad(sessionId)
   clearInterval(S.pollTimer)
   S.pollTimer = 0
   S.view = 'chat'
@@ -1604,6 +1697,9 @@ function landOnChat(fallbackSessionId = '', preferHash = false) {
 
 const MIRROR_DB = 'eab-mirror'
 const MIRROR_KEEP = 24          // 最多留 24 个会话的消息，超了从最旧的开始删
+/** §216 字节预算：本机这份缓存最多占多少。手机存储紧，条数限制挡不住长会话 + 附件 */
+const MIRROR_BUDGET = 120 * 1024 * 1024
+const mirrorBudget = () => Number(localStorage.getItem('eab.mirror.budget') || 0) || MIRROR_BUDGET
 const mirrorStat = { sessionsHit: 0, sessionsMiss: 0, msgHit: 0, msgMiss: 0 }
 let mirrorHandles = null        // Promise<IDBDatabase|null>
 let mirrorOrder = null          // 消息缓存的淘汰顺序（按账号）
@@ -1613,13 +1709,15 @@ function mirrorOpen() {
   if (mirrorHandles) return mirrorHandles
   mirrorHandles = new Promise((resolve) => {
     let req = null
-    try { req = indexedDB.open(MIRROR_DB, 2) } catch { resolve(null); return }
+    try { req = indexedDB.open(MIRROR_DB, 3) } catch { resolve(null); return }
     req.onupgradeneeded = () => {
       const db = req.result
       if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv')
       if (!db.objectStoreNames.contains('msg')) db.createObjectStore('msg')
       // §200 M2：写队列。会话的删除/改名/置顶/归档先在本地生效，联网后按顺序推给服务端
       if (!db.objectStoreNames.contains('outbox')) db.createObjectStore('outbox', { keyPath: 'seq', autoIncrement: true })
+      // §211 附件离线：断网时选的图和文件先落在本机，补传成功后立刻删掉，不留垃圾
+      if (!db.objectStoreNames.contains('blob')) db.createObjectStore('blob')
     }
     req.onsuccess = () => resolve(req.result)
     req.onerror = () => resolve(null)
@@ -1634,19 +1732,82 @@ function mirrorMe() {
   return token ? token.length + ':' + token.slice(-16) : ''
 }
 
+/** 写满这一类错误：只有它值得"腾地方再写一遍"，别的错了就错了 */
+const isQuota = (e) => String(e?.name || '') === 'QuotaExceededError'
+
 // 拿不到库、拿不到事务，一律当"没有本地数据"：镜像永远不能挡住主流程
-async function mirrorDo(store, mode, run) {
+// retried：写满后的第二遍，只允许重试一次（否则库真满时会来回死循环）
+async function mirrorDo(store, mode, run, retried) {
   const db = await mirrorOpen()
   if (!db) return null
   return new Promise((resolve) => {
     let tx = null
     try { tx = db.transaction(store, mode) } catch { resolve(null); return }
     let req = null
-    try { req = run(tx.objectStore(store)) } catch { resolve(null); return }
+    try { req = run(tx.objectStore(store)) } catch (e) {
+      // 有的内核是同步抛出来的，跟异步那条走同一套自救
+      if (isQuota(e) && mode === 'readwrite' && !retried) {
+        void (async () => { await mirrorTrim(true); resolve(await mirrorDo(store, mode, run, true)) })()
+        return
+      }
+      resolve(null); return
+    }
     if (!req) { resolve(null); return }
     req.onsuccess = () => resolve(req.result == null ? null : req.result)
-    req.onerror = () => resolve(null)
+    // §216 写满了一次不是终点：先腾地方再写第二遍，第二遍还不行就当没写（镜像永远不挡主流程）
+    req.onerror = async (ev) => {
+      if (isQuota(ev?.target?.error) && mode === 'readwrite' && !retried) {
+        await mirrorTrim(true)
+        resolve(await mirrorDo(store, mode, run, true))
+        return
+      }
+      resolve(null)
+    }
   })
+}
+
+/** §216 请系统别在空间紧的时候清掉这份缓存：能拿到就持久化，拿不到就算了（不提示、不挡流程） */
+async function mirrorPersist() {
+  try { return (await navigator.storage?.persist?.()) === true } catch { return false }
+}
+
+/** 本机占了多少：浏览器给的估计值，O(1)，不去扫库 */
+async function mirrorUsage() {
+  try {
+    const est = await navigator.storage?.estimate?.()
+    return { usage: Number(est?.usage) || 0, quota: Number(est?.quota) || 0 }
+  } catch { return { usage: 0, quota: 0 } }
+}
+
+/**
+ * §216 超预算就从最旧的会话开始丢正文缓存：下次进来再拉一遍，也不要把库写满。
+ * 待发队列（outbox）、没发出去的那几条（pending）、附件条（strip）一律不碰；
+ * 丢完正文顺带回收没人引用的原件（被 pending/strip 引着的会留下）。
+ * force = 写满时的自救：不看预算，直接腾一半。
+ */
+async function mirrorTrim(force = false) {
+  const me = mirrorMe()
+  if (!me) return 0
+  if (!force && (await mirrorUsage()).usage <= mirrorBudget()) return 0
+  if (mirrorOrderOf !== me) { mirrorOrder = null; mirrorOrderOf = me }
+  if (!mirrorOrder) {
+    const saved = await mirrorDo('kv', 'readonly', (s) => s.get('order:' + me))
+    mirrorOrder = Array.isArray(saved) ? saved.slice() : []
+  }
+  // 留最近两个：正在看的那一屏不能被自己清掉；一次最多丢一半，别把整库清空
+  const maxDrop = Math.max(1, Math.ceil(mirrorOrder.length / 2))
+  let dropped = 0
+  while (mirrorOrder.length > 2 && dropped < maxDrop) {
+    const key = mirrorOrder.shift()
+    await mirrorDo('msg', 'readwrite', (s) => s.delete(key))
+    dropped += 1
+  }
+  if (dropped) {
+    await mirrorDo('kv', 'readwrite', (s) => s.put(mirrorOrder, 'order:' + me))
+    localIdx = null
+    await attachGc()
+  }
+  return dropped
 }
 
 async function mirrorSessions() {
@@ -1755,12 +1916,13 @@ async function mirrorClear() {
   mirrorOrder = null
   mirrorOrderOf = ''
   S.pending = {}
+  S.attachments = []
   // 库要清空了：搜索索引、增量记账、"这条会话变了"这类内存态一起作废，
   // 否则下一个人进来会拿到上一个人的命中，或者以为"服务端什么都没变"
   localIdx = null
   syncDirty = { sessions: new Set(), messages: new Set(), all: false }
   if (!db) return
-  for (const name of ['kv', 'msg', 'outbox']) {
+  for (const name of ['kv', 'msg', 'outbox', 'blob']) {
     try { db.transaction(name, 'readwrite').objectStore(name).clear() } catch { /* 库还没建 */ }
   }
 }
@@ -1774,6 +1936,8 @@ async function mirrorClear() {
 
 const OUTBOX_OPS = { del: 1, ren: 1, pin: 1, arc: 1, send: 1 }
 let outboxBusy = false
+// 正在往外推的那条消息：推一半时人点撤回，撤不了，如实告诉他
+let outboxSending = ''
 
 async function outboxAdd(op, sid, payload) {
   const me = mirrorMe()
@@ -1845,6 +2009,8 @@ async function pushQueuedTurn(t) {
   const sid = String(p.sessionId || t.sid || '')
   const cid = String(p.clientMessageId || '')
   if (!sid || !cid) throw Object.assign(new Error('queued turn malformed'), { status: 400 })
+  // 排进队列时没网，附件也没上服务端：补发前先传上去（传过的不重传）
+  if (Array.isArray(p.attachments) && p.attachments.length) await ensureAttachmentsUploaded(p.attachments)
   const seen = await api('/api/chat/sessions/' + encodeURIComponent(sid) + '/messages?limit=30')
   const rows = Array.isArray(seen?.messages) ? seen.messages : []
   if (rows.some((m) => m && m.id === cid)) return 'dup'
@@ -1861,6 +2027,7 @@ async function pushQueuedTurn(t) {
     throw Object.assign(new Error(message), { status: res.status })
   }
   await readSse(res, () => {})
+  if (Array.isArray(p.attachments) && p.attachments.length) void attachRelease(p.attachments)
 }
 
 async function outboxFlush() {
@@ -1874,7 +2041,10 @@ async function outboxFlush() {
   const sentSids = new Set()
   try {
     for (const t of ordered) {
+      outboxSending = t.op === 'send' ? String((t.payload || {}).clientMessageId || '') : ''
       try {
+        // 排队的这一会儿人可能已经把它撤了：队列里没了就别再发出去
+        if (t.op === 'send' && !(await outboxHasSeq(t.seq))) continue
         await outboxPush(t)
         await mirrorDo('outbox', 'readwrite', (st) => st.delete(t.seq))
         pushed += 1
@@ -1886,7 +2056,16 @@ async function outboxFlush() {
       } catch (err) {
         const status = Number(err && err.status) || 0
         // 这条会话在服务端已经不在了：动作的目的算达成，别堵住后面
-        if (status === 404 || status === 410) { await mirrorDo('outbox', 'readwrite', (st) => st.delete(t.seq)); continue }
+        if (status === 404 || status === 410) {
+          await mirrorDo('outbox', 'readwrite', (st) => st.delete(t.seq))
+          // 会话在服务端已经没了：这条发不出去，得让人当面看见，不能永远挂着「待发送」
+          if (t.op === 'send') {
+            const cidGone = String((t.payload || {}).clientMessageId || '')
+            await pendingMark(t.sid, cidGone, 'fail')
+            markPendingByCid(t.sid, cidGone, 'fail')
+          }
+          continue
+        }
         // 网络断了 / 服务端临时故障 / 删除推不上去：都原样留着，下次联网接着推
         if (!status || status >= 500 || status === 429 || t.op === 'del') break
         // 别的 4xx（没权限、参数不对）：这条推不动了，丢掉，别把整队卡死
@@ -1901,6 +2080,7 @@ async function outboxFlush() {
     }
   } finally {
     outboxBusy = false
+    outboxSending = ''
     await outboxLoad()
     // 推完再跟服务端对一次：顺序、别人改过的东西都以服务端为准（本地还没推的仍会盖回去）
     if (pushed) { try { await loadSessions({ quiet: true }) } catch { /* 校正失败不影响本地 */ } }
@@ -1942,7 +2122,7 @@ function reorderPinned() {
 }
 
 // 断网回来的第一件事就是把积压的动作推掉；人还在用，推完再静默对一次
-window.addEventListener('online', () => { void outboxFlush() })
+window.addEventListener('online', () => { void attachFlushOffline(); void outboxFlush() })
 // 这一屏到底是哪一份：id、时间、正文、动作状态都没动，就不值得再排一次版
 // （时间要算进去：服务端把时间改正了，正文一个字没变，那一屏的时间行也得跟着重排）
 function rowsKey(rows) {
@@ -1986,6 +2166,48 @@ async function syncCursorWrite(seq) {
   await mirrorDo('kv', 'readwrite', (st) => st.put({ seq: Math.max(0, Math.floor(seq || 0)), at: Date.now() }, syncKeyOf(me)))
 }
 
+/* §218：增量游标是落盘的，但"哪条会话变了"原来只在内存里。游标已经推过去、
+   还没把新消息拉进镜像就被杀进程/刷新，下次进来会看到一个"服务端说没变"的旧屏，
+   而且再也补不回来。记账跟着游标一起落盘，冷启动先接回来。 */
+const syncDirtyKey = (me) => 'dirty:' + me
+
+async function syncDirtySave() {
+  const me = mirrorMe()
+  if (!me) return
+  if (!syncDirty.all && !syncDirty.sessions.size && !syncDirty.messages.size) {
+    await mirrorDo('kv', 'readwrite', (st) => st.delete(syncDirtyKey(me)))
+    return
+  }
+  await mirrorDo('kv', 'readwrite', (st) => st.put({
+    sessions: [...syncDirty.sessions],
+    messages: [...syncDirty.messages],
+    all: syncDirty.all,
+    at: Date.now(),
+  }, syncDirtyKey(me)))
+}
+
+async function syncDirtyLoad() {
+  const me = mirrorMe()
+  if (!me) return
+  const row = await mirrorDo('kv', 'readonly', (st) => st.get(syncDirtyKey(me)))
+  if (!row) return
+  if (row.all) syncDirty.all = true
+  for (const sid of row.sessions || []) if (sid) syncDirty.sessions.add(String(sid))
+  for (const sid of row.messages || []) if (sid) syncDirty.messages.add(String(sid))
+}
+
+/** 变更都吃进镜像了：这时候才把游标推到服务端最新的位置 */
+/** 兜底：变更都消化完了就把攒着的位置坐实（正常情况下 syncTick 落盘时已经推过了） */
+async function syncSettle() {
+  if (syncDirty.all || syncDirty.sessions.size || syncDirty.messages.size) { await syncDirtySave(); return }
+  if (syncPendingCursor != null) {
+    const seq = syncPendingCursor
+    syncPendingCursor = null
+    await syncCursorWrite(seq)
+  }
+  await syncDirtySave()
+}
+
 // 整份重来：正文缓存全作废（游标断档时用，宁可多拉一次也不给一份"看起来没变"的假结论）
 async function mirrorResetMessages() {
   const db = await mirrorOpen()
@@ -1999,26 +2221,43 @@ async function mirrorResetMessages() {
 }
 
 /** 问一次"变了什么"。返回 true 表示问到了变更（调用方该重画） */
+/* 还没吃进镜像的服务端位置：问出来先攒着，谁把变更拉进镜像了谁负责推 */
+let syncPendingCursor = null
+
 async function syncTick() {
   if (!getToken() || syncBusy) return false
   syncBusy = true
   try {
     let got = false
+    let head = null
     // 最多翻 5 页：真欠了几千条，那是很久没开过 App，慢一点无妨
     for (let i = 0; i < 5; i += 1) {
-      const since = await syncCursorRead()
+      const since = i === 0 ? await syncCursorRead() : head
       let data = null
       try { data = await api('/api/chat/sync' + (since == null ? '' : '?since=' + since)) } catch { return got }
       if (data && data.reset) {
         syncDirty.all = true
         await mirrorResetMessages()
+        syncPendingCursor = null
         await syncCursorWrite(Number(data.cursor) || 0)
+        await syncDirtySave()
         return true
       }
       for (const sid of (data && data.sessions) || []) if (sid) { syncDirty.sessions.add(String(sid)); got = true }
       for (const sid of (data && data.messages) || []) if (sid) { syncDirty.messages.add(String(sid)); got = true }
-      await syncCursorWrite(Number(data && data.cursor) || 0)
+      head = Number(data && data.cursor) || 0
       if (!(data && data.hasMore)) break
+    }
+    if (got) {
+      // §218 的账现在会落盘（dirty:<账号>），所以顺序该是"先记账、再推游标"：
+      // 账在盘上，游标走到哪都不丢东西，下次冷启动 syncDirtyLoad 还会把欠的补回来。
+      // 反过来（只攒着不推）会让基线那一趟永远推不动游标——每次进列表都当成"全变了"，
+      // 列表白拉一遍，省下来的那趟网络又还回去了。
+      await syncDirtySave()
+      if (head != null) { await syncCursorWrite(head); syncPendingCursor = null }
+    } else if (head != null) {
+      await syncCursorWrite(head)
+      syncPendingCursor = null
     }
     return got
   } finally { syncBusy = false }
@@ -2049,8 +2288,14 @@ async function olderRestore(sid) {
   }
 }
 
+/** 这一页生命里是否已经拿到过服务端那份列表。
+    本地镜像铺得快，增量基线却是空的：不认这个标记，冷启动那一屏就永远是旧标题。 */
+let sessFresh = false
 async function loadSessions(opts = {}) {
   const quiet = opts.quiet === true
+  // force：绕开下面的增量短路，整份拉一次。任务状态推进不写会话行，
+  // 增量日志永远是「没变」，靠它判断就会一直显示「进行中」
+  const force = opts.force === true
   // 没凭据就不发请求：登录页、从钉钉刚回来的那一瞬都不该去打服务端
   if (!getToken()) return
   const list = $('session-list')
@@ -2083,7 +2328,7 @@ async function loadSessions(opts = {}) {
   await loadActiveRuns()
   // §206：先问一句"变了没"。没变就不拉列表 —— 手上这份就是最新的
   await syncTick()
-  if (S.sessions.length && !syncDirty.all && !syncDirty.sessions.size) {
+  if (!force && sessFresh && S.sessions.length && !syncDirty.all && !syncDirty.sessions.size) {
     if (!quiet) { S.sessionsLoading = false; drawerApi.refresh?.() }
     refreshCaps()
     return
@@ -2091,11 +2336,13 @@ async function loadSessions(opts = {}) {
   try {
     const data = await api('/api/chat/sessions')
     const all = Array.isArray(data?.sessions) ? data.sessions : []
+    sessFresh = true
     // 这一份记到本地：下次冷启动直接拿它铺屏，不用等网络
-    void mirrorSaveSessions(all)
+    await mirrorSaveSessions(all)
     // 列表已经对齐到最新：欠的会话变更记账清掉
     syncDirty.sessions.clear()
     syncDirty.all = false
+    void syncSettle()
     // 跟手上那份一模一样就一个字都不动，别为了"刷新"去重排一屏
     if (S.sessions.length && sessionFp(all) === S.sessFp) {
       // 内容没变，但胶囊（位置/项目）可能被别人在桌面端改过，单独对一遍
@@ -2212,7 +2459,8 @@ function sessWatchStart() {
 async function sessWatchTick() {
   if (document.hidden) return
   if (!sessWatchRunning()) { sessWatchStop(); return }
-  await loadSessions({ quiet: true })
+  // 强制整份拉：状态变化进不了增量日志，短路会让这一行永远停在「进行中」
+  await loadSessions({ quiet: true, force: true })
   if (!sessWatchRunning()) sessWatchStop()
 }
 
@@ -2295,11 +2543,9 @@ function updateSelBar() {
 
 function enterPick(id) {
   if (SEL.on) return
-  // 搜索框和多选头抢同一块位置，进来先把搜索收掉
-  if ($('list-bar').classList.contains('is-searching')) setSearchOpen(false)
   SEL.on = true
   SEL.ids = new Set(id ? [id] : [])
-  $('list-bar').classList.add('is-selecting')
+  $('screen-list').classList.add('is-selecting')
   $('sel-bar').hidden = false
   updateSelBar()
   renderSessions()
@@ -2310,7 +2556,7 @@ function exitPick() {
   if (!SEL.on) return
   SEL.on = false
   SEL.ids = new Set()
-  $('list-bar').classList.remove('is-selecting')
+  $('screen-list').classList.remove('is-selecting')
   $('sel-bar').hidden = true
   renderSessions()
 }
@@ -2877,6 +3123,9 @@ async function openArchived() {
     $('archived-list').innerHTML = skeletonSessions(3)
     $('archived-empty').hidden = true
   }
+  // §218：上次没消费掉的那份记账（游标已推、镜像还没跟上）冷启动先接回来
+  await syncDirtyLoad()
+
   await loadSessions()
   renderArchived()
 }
@@ -2887,8 +3136,6 @@ function renderArchived() {
   const items = S.archived
     .slice()
     .sort((a, b) => (Date.parse(b.archivedAt) || 0) - (Date.parse(a.archivedAt) || 0))
-  // 空的时候抬头那行留空：空态中间已经写了「没有归档的对话」，再写一遍是重复
-  $('archived-sub').textContent = items.length ? `${items.length} 个` : ''
   $('archived-empty').hidden = items.length > 0
   if (!items.length) return
 
@@ -3061,7 +3308,6 @@ function renderShares() {
   const box = $('shares-list')
   box.innerHTML = ''
   const items = S.shares
-  $('shares-sub').textContent = items.length ? `${items.length} 个` : ''
   $('shares-empty').hidden = items.length > 0
   if (!items.length) return
 
@@ -3105,17 +3351,7 @@ function renderShares() {
 }
 
 /** 抽屉「更多」：放不进五项里的入口，一次性摊开，不再往抽屉里堆行 */
-function drawerMore() {
-  openSheet([
-    { label: '项目', desc: '只读看项目与产物', onClick: () => void openProjects() },
-    { label: '已归档', desc: '归档过的对话', onClick: () => void openArchived() },
-    { label: '分享记录', desc: '我发出去的只读链接', onClick: () => void openShares() },
-    { label: '我的', onClick: () => go('me') },
-    { label: '取消', cancel: true, onClick: () => {} },
-  ])
-}
-
-/* ── 定时任务：看现状 + 暂停/继续/取消/编辑/删除；复杂规则仍交给对话 ── */
+/* ── 定时任务：看现状 + 暂停/继续/取消/编辑/删除；复杂规则仍交给对话 ── *//* ── 定时任务：看现状 + 暂停/继续/取消/编辑/删除；复杂规则仍交给对话 ── */
 const SCHEDULE_STATE = {
   active: { text: '待执行', tone: '' },
   paused: { text: '已暂停', tone: 'is-idle' },
@@ -3158,7 +3394,6 @@ function renderSchedules() {
   const box = $('schedules-list')
   box.innerHTML = ''
   const items = S.schedules
-  $('schedules-sub').textContent = items.length ? `${items.length} 个` : ''
   $('schedules-empty').hidden = items.length > 0
   if (!items.length) return
 
@@ -3408,25 +3643,66 @@ async function loadPlugins() {
   return S.plugins
 }
 
+/** 读取并清理回调 302 带回的连接器授权标记；非标记路径返回 null，避免刷新重复触发 */
+function consumeConnectorReturnQuery() {
+  const params = new URLSearchParams(location.search)
+  const status = params.get('connector-oauth')
+  if (status !== 'connected' && status !== 'error') return null
+  const result = { status, provider: params.get('provider') || '', msg: params.get('msg') || '' }
+  params.delete('connector-oauth')
+  params.delete('provider')
+  params.delete('msg')
+  const qs = params.toString()
+  history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : ''))
+  return result
+}
+
+async function loadConnectors() {
+  try {
+    const data = await api('/api/connectors')
+    S.connectors = Array.isArray(data?.connectors) ? data.connectors : []
+  } catch {
+    S.connectors = []
+  }
+  return S.connectors
+}
+
 async function openPlugins() {
   showScreen('plugins')
-  const tab = S.plugTab === 'skills' ? 'skills' : 'plugins'
+  const tab = S.plugTab === 'skills' ? 'skills' : S.plugTab === 'connectors' ? 'connectors' : 'plugins'
   $('plugins-tabs').querySelectorAll('button[data-tab]').forEach((b) => b.classList.toggle('is-on', b.dataset.tab === tab))
-  // 页头那个按钮跟着页签换字：插件页签装插件、技能页签装技能
   const addAny = $('btn-add-any')
   if (addAny) {
-    addAny.textContent = tab === 'skills' ? '安装技能' : '安装插件'
-    addAny.setAttribute('aria-label', addAny.textContent)
-    addAny.dataset.kind = tab === 'skills' ? 'skill' : 'plugin'
+    if (tab === 'connectors') {
+      addAny.hidden = true
+    } else {
+      addAny.hidden = false
+      // §259 页头只放图标：文案写进 aria-label，别覆盖掉里面的 svg
+      addAny.setAttribute('aria-label', tab === 'skills' ? '安装技能' : '安装插件')
+      addAny.dataset.kind = tab === 'skills' ? 'skill' : 'plugin'
+    }
   }
   $('plugins-pane').hidden = tab !== 'plugins'
   $('skills-pane').hidden = tab !== 'skills'
+  $('connectors-pane').hidden = tab !== 'connectors'
   if (tab === 'skills') {
     if (!S.skills.length) $('skills-list').innerHTML = skeletonSessions(3)
     $('skills-empty').hidden = true
     bindEmptyAdd('skills-empty-add', 'skill')
     await loadSkills()
     renderSkills()
+    return
+  }
+  if (tab === 'connectors') {
+    if (!S.connectors.length) $('connectors-list').innerHTML = skeletonSessions(3)
+    $('connectors-empty').hidden = true
+    S.connQuery = ''
+    const connSearch = $('conn-search')
+    if (connSearch) connSearch.value = ''
+    const connTabs = $('conn-tabs')
+    if (connTabs) connTabs.querySelectorAll('button[data-conn-tab]').forEach((x) => x.classList.toggle('is-on', x.dataset.connTab === S.connTab))
+    await loadConnectors()
+    renderConnectors()
     return
   }
   if (!S.plugins.length) {
@@ -3450,8 +3726,6 @@ function renderPlugins() {
   const box = $('plugins-list')
   box.innerHTML = ''
   const items = S.plugins
-  const on = items.filter((p) => p.enabled && p.valid).length
-  $('plugins-sub').textContent = items.length ? `${on}/${items.length} 在用` : ''
   $('plugins-empty').hidden = items.length > 0
   if (!items.length) return
 
@@ -3488,6 +3762,268 @@ function renderPlugins() {
     }
     wrap.append(row)
   }
+}
+
+const CONNECTOR_TYPE_MOBILE_LABEL = { mcp: 'MCP 工具服务', bot: '远程专家', im: 'IM 渠道', rest: 'REST 服务', oauth: 'OAuth 授权', context: '企业上下文' }
+const CONNECTOR_TYPE_MOBILE_ICON = {
+  mcp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="12" cy="12" r="2.4"/></svg>',
+  bot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6.5h16A1.5 1.5 0 0 1 21.5 8v6A1.5 1.5 0 0 1 20 15.5H9l-4.5 3.5V15.5H4A1.5 1.5 0 0 1 2.5 14V8A1.5 1.5 0 0 1 4 6.5Z"/><path d="M8.5 10.5h.01M12 10.5h.01M15.5 10.5h.01"/></svg>',
+  im: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 20l1.1-5.6A8.5 8.5 0 1 1 21 11.5Z"/></svg>',
+  rest: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7.3l3-3a4 4 0 0 0-5.7-5.7l-1.5 1.5"/><path d="M14 10a4 4 0 0 0-5.7-.3l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5"/></svg>',
+  oauth: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="3"/><path d="M10.5 12.5 19 4"/><path d="m15 8 3 3"/></svg>',
+  context: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5Z"/><path d="M8 9h8M8 13h5"/></svg>',
+}
+const CONNECTOR_TYPE_ORDER = ['mcp', 'bot', 'im', 'rest', 'oauth', 'context']
+const CONNECTOR_VIEW = { item: null }
+
+/** 目录里的状态：没连上的先说「未连接」，连上了才轮到健康度 */
+function connectorStateMobile(item) {
+  if (item?.connected !== true) return { text: '未连接', tone: 'is-idle' }
+  switch (item.health) {
+    case 'healthy':
+    case 'online':
+      return { text: '在线', tone: 'is-ok' }
+    case 'degraded':
+      return { text: '降级', tone: 'is-warn' }
+    case 'offline':
+      return { text: '离线', tone: 'is-bad' }
+    default:
+      return { text: '未知', tone: 'is-idle' }
+  }
+}
+
+/** 行内第二行：有分类用分类，没有就用接入方式（MCP/Bot 现在没填分类） */
+function connectorMeta(item) {
+  const tools = Array.isArray(item.tools) ? item.tools.length : 0
+  return [item.category || item.transport || '', tools ? `${tools} 个工具` : ''].filter(Boolean).join(' · ')
+}
+
+function connectorRow(item) {
+  const row = document.createElement('div')
+  row.className = 'arch-row'
+  row.dataset.id = item.id
+  row.dataset.type = item.type || ''
+
+  const icon = document.createElement('span')
+  icon.className = 'conn-icon'
+  icon.innerHTML = CONNECTOR_TYPE_MOBILE_ICON[item.type] || CONNECTOR_TYPE_MOBILE_ICON.mcp
+
+  const main = document.createElement('button')
+  main.type = 'button'
+  main.className = 'arch-main'
+  main.addEventListener('click', () => openConnector(item))
+  const t = document.createElement('span')
+  t.className = 'arch-title'
+  t.textContent = item.name || item.id
+  const desc = String(item.description || '').trim()
+  if (desc) {
+    const d = document.createElement('span')
+    d.className = 'arch-desc'
+    d.textContent = desc
+    main.append(d)
+  }
+  const m = document.createElement('span')
+  m.className = 'arch-meta'
+  m.textContent = connectorMeta(item)
+  main.append(t, m)
+  row.append(icon, main)
+
+  const state = connectorStateMobile(item)
+  const tag = document.createElement('span')
+  tag.className = `arch-tag ${state.tone}`
+  tag.textContent = state.text
+  row.append(tag)
+
+  const chev = document.createElement('span')
+  chev.className = 'row-chev'
+  chev.textContent = '›'
+  row.append(chev)
+  return row
+}
+
+/** 目录按分类分段：优先后端 category，空则回退类型标签；市场/已安装双 Tab 过滤 */
+function renderConnectors() {
+  const box = $('connectors-list')
+  box.innerHTML = ''
+  const installed = S.connectors.filter((item) => item.connected === true)
+  const q = String(S.connQuery || '').trim().toLowerCase()
+  const matches = (item) => {
+    if (!q) return true
+    return [item.name, item.description, item.category, item.transport, item.id]
+      .some((f) => String(f || '').toLowerCase().includes(q))
+  }
+  const list = (S.connTab === 'installed' ? installed : S.connectors).filter(matches)
+  const empty = $('connectors-empty')
+  const emptyText = $('connectors-empty-t')
+  if (emptyText) {
+    emptyText.textContent = q ? '没有匹配的连接器' : S.connTab === 'installed' ? '还没有已连接的连接器' : '还没有接入的连接器'
+  }
+  empty.hidden = list.length > 0
+  if (!list.length) return
+
+  const groups = new Map()
+  for (const item of list) {
+    const key = item.category || CONNECTOR_TYPE_MOBILE_LABEL[item.type] || item.type
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(item)
+  }
+  const rank = (key) => {
+    const first = groups.get(key)?.[0]
+    const i = first ? CONNECTOR_TYPE_ORDER.indexOf(first.type) : -1
+    return i === -1 ? CONNECTOR_TYPE_ORDER.length : i
+  }
+  for (const key of [...groups.keys()].sort((a, b) => rank(a) - rank(b))) {
+    const head = document.createElement('h3')
+    head.className = 'grp-title'
+    head.textContent = key
+    const rows = document.createElement('div')
+    rows.className = 'rows'
+    const group = groups.get(key).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh'))
+    for (const item of group) rows.append(connectorRow(item))
+    box.append(head, rows)
+  }
+}
+
+function openConnector(item) {
+  CONNECTOR_VIEW.item = item
+  showScreen('connector')
+  renderConnector()
+}
+
+/** 连接器详情：桌面对应的是右栏 ConnectorDetail，这里只放接口真给回来的字段 */
+function renderConnector() {
+  const item = CONNECTOR_VIEW.item
+  if (!item) return
+  const tools = Array.isArray(item.tools) ? item.tools : []
+  const state = connectorStateMobile(item)
+  const typeLabel = CONNECTOR_TYPE_MOBILE_LABEL[item.type] || item.type
+  $('connector-title').textContent = item.name || item.id
+  $('connector-sub').textContent = [typeLabel, state.text, tools.length ? `${tools.length} 个工具` : ''].filter(Boolean).join(' · ')
+
+  const intro = $('connector-intro')
+  const desc = String(item.description || '').trim()
+  intro.hidden = !desc
+  intro.textContent = desc
+
+  const box = $('connector-tools')
+  box.innerHTML = ''
+  $('connector-tools-title').hidden = tools.length === 0
+  for (const tool of tools) {
+    const row = document.createElement('div')
+    row.className = 'tool-row'
+    const name = document.createElement('div')
+    name.className = 'tool-name'
+    name.textContent = tool.name || tool.toolId || ''
+    row.append(name)
+    const desc = String(tool.description || '').trim()
+    if (desc) {
+      const d = document.createElement('div')
+      d.className = 'tool-desc'
+      d.textContent = desc
+      row.append(d)
+    }
+    box.append(row)
+  }
+
+  const info = $('connector-info')
+  info.innerHTML = ''
+  for (const [k, v] of [['标识', item.id], ['类型', typeLabel], ['接入方式', item.transport || '—'], ['状态', state.text]]) {
+    const line = document.createElement('div')
+    line.className = 'kv-row'
+    const kk = document.createElement('span')
+    kk.className = 'kv-k'
+    kk.textContent = k
+    const vv = document.createElement('span')
+    vv.className = 'kv-v'
+    vv.textContent = String(v)
+    line.append(kk, vv)
+    info.append(line)
+  }
+
+  const accounts = Array.isArray(item.accounts) ? item.accounts : []
+  const accountsBox = $('connector-accounts')
+  const accountsTitle = $('connector-accounts-title')
+  accountsBox.innerHTML = ''
+  accountsTitle.hidden = accounts.length === 0
+  for (const account of accounts) {
+    const row = document.createElement('div')
+    row.className = 'conn-account'
+    const main = document.createElement('div')
+    main.className = 'conn-account-main'
+    const name = document.createElement('span')
+    name.className = 'conn-account-name'
+    name.textContent = account.externalAccountName || account.externalAccountId
+    const pill = document.createElement('span')
+    pill.className = `conn-health ${account.status === 'active' ? 'is-ok' : 'is-warn'}`
+    pill.textContent = account.status === 'active' ? '已连接' : '已过期'
+    main.append(name, pill)
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'conn-action'
+    btn.textContent = '解绑'
+    btn.addEventListener('click', () => revokeConnector(item, account.id))
+    row.append(main, btn)
+    accountsBox.append(row)
+  }
+
+  const actions = $('connector-actions')
+  actions.innerHTML = ''
+  const canConnect = item.type === 'oauth' && item.connected !== true && accounts.length === 0
+  const canRevoke = item.type === 'oauth' && item.connected === true && accounts.length > 0
+  if (canConnect) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'conn-action is-primary'
+    btn.textContent = '连接'
+    btn.addEventListener('click', () => connectConnector(item))
+    actions.append(btn)
+  }
+  if (canRevoke && accounts.length === 1) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'conn-action'
+    btn.textContent = '解绑连接'
+    btn.addEventListener('click', () => {
+      const first = accounts[0]
+      if (first) void revokeConnector(item, first.id)
+    })
+    actions.append(btn)
+  }
+}
+
+/** 发起 OAuth 授权：取授权页地址后走宿主外链打开，回调 302 回到 app.html 由 boot 检测刷新目录 */
+async function connectConnector(item) {
+  try {
+    const data = await api(`/api/connector-connections/oauth/authorize?connectorId=${encodeURIComponent(item.id)}&returnTo=${encodeURIComponent('/app.html')}`)
+    const url = data?.authorizeUrl
+    if (!url) { toast('未取得授权地址', { top: true }); return }
+    if (!openExternal(url)) location.href = url
+    toast('请在授权页完成连接')
+  } catch (err) {
+    toast(err?.message || '发起连接失败', { top: true })
+  }
+}
+
+/** 解绑当前员工名下的一条 OAuth 连接；成功后重拉目录并刷新详情，失败内部消化 */
+async function revokeConnector(item, accountId) {
+  if (!accountId) return
+  openSheet([
+    {
+      label: '解绑连接',
+      danger: true,
+      onClick: async () => {
+        try {
+          await api(`/api/connector-connections/${encodeURIComponent(accountId)}`, { method: 'DELETE' })
+          toast('已解绑')
+          await loadConnectors()
+          renderConnector()
+        } catch (err) {
+          toast(err?.message || '解绑失败', { top: true })
+        }
+      },
+    },
+    { label: '取消', cancel: true, onClick: () => {} },
+  ], { head: { title: item.name || item.id } })
 }
 
 /** 启停走 POST /api/my/plugins/:id/state，返回后重拉一次，让「1/2 在用」与行尾牌子一起变 */
@@ -4044,8 +4580,6 @@ function renderSkills() {
   const box = $('skills-list')
   box.innerHTML = ''
   const items = S.skills
-  const on = items.filter((s) => s.enabled && s.valid).length
-  $('plugins-sub').textContent = items.length ? `${on}/${items.length} 在用` : ''
   $('skills-empty').hidden = items.length > 0
   if (!items.length) return
 
@@ -4342,9 +4876,29 @@ function plugTabsBind() {
   $('plugins-tabs').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-tab]')
     if (!b) return
-    S.plugTab = b.dataset.tab === 'skills' ? 'skills' : 'plugins'
+    S.plugTab = b.dataset.tab
     void openPlugins()
   })
+}
+
+/** 连接器内部市场/已安装双 Tab：只过滤当前目录，不重新拉数据 */
+function connTabsBind() {
+  const tabs = $('conn-tabs')
+  if (!tabs) return
+  tabs.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-conn-tab]')
+    if (!b) return
+    S.connTab = b.dataset.connTab
+    tabs.querySelectorAll('button[data-conn-tab]').forEach((x) => x.classList.toggle('is-on', x === b))
+    renderConnectors()
+  })
+  const search = $('conn-search')
+  if (search) {
+    search.addEventListener('input', (e) => {
+      S.connQuery = String(e.target.value || '')
+      renderConnectors()
+    })
+  }
 }
 
 async function copyTextWith(text, okText) {
@@ -4426,39 +4980,15 @@ const SESSION_STATUS = {
 function renderSessions() {
   const list = $('session-list')
   list.innerHTML = ''
-  const q = S.query.trim().toLowerCase()
-  const items = q
-    ? S.sessions.filter((s) => String(s.title || '未命名对话').toLowerCase().includes(q))
-    : S.sessions.slice()
-  // 服务端搜到的"正文命中、标题不含关键词"的会话：排在标题命中后面，副行给片段
-  // 记住结果是哪个词搜出来的：换了词但新结果还没到，旧结果不能再混进来
-  const known = new Set(items.map((s) => s.id))
-  const hits = S.searchHitsFor === q ? (S.searchHits || []) : []
-  // 服务端按"消息"给命中，同一个会话提过三次就会返回三条：列表里只留一条，
-  // 用最新那条的片段（点进去停在它上面），否则一屏全是同一个对话。
-  const seenHit = new Set()
-  const extra = q
-    ? hits.filter((h) => {
-      if (h.matchedIn !== 'message' || known.has(h.sessionId) || seenHit.has(h.sessionId)) return false
-      seenHit.add(h.sessionId)
-      return true
-    })
-    : []
-  const empty = items.length === 0 && extra.length === 0
+  // §242：会话页只负责把会话铺出来（搜索历史、结果在另一块里画），
+  // 列表页自己不再留一份就地过滤 —— 两处都能搜，用户不知道该在哪个框里打字。
+  const items = S.sessions.slice()
+  const empty = items.length === 0
   $('list-empty').hidden = !empty
-  $('list-empty-t').textContent = q ? (S.searchLoading ? '正在检索正文…' : '没有找到相关对话') : '还没有对话'
-  $('list-empty-s').textContent = q ? `换个词试试，或者新建一个` : '问点什么，或者让它帮你跑一个任务'
-  // 检索中只留一句提示：别同时在下面催"换个词"或"新建对话"
-  const searching = Boolean(q) && S.searchLoading
-  $('list-empty-s').hidden = searching
-  $('btn-new-empty').hidden = searching
-  // 正文检索要走服务端：本地一条都没有时先铺骨架，别先闪一句"没有找到"。
-  // 本地已有标题命中就照常列出来——那时候列表不是空的，再盖一层骨架只是把能看的东西藏起来。
-  if (searching && empty) {
-    list.innerHTML = skeletonSessions(4)
-    $('list-empty').hidden = true
-    return
-  }
+  $('list-empty-t').textContent = '还没有对话'
+  $('list-empty-s').textContent = '问点什么，或者让它帮你跑一个任务'
+  $('list-empty-s').hidden = false
+  $('btn-new-empty').hidden = false
   // 一屏一个列表，不再切"今天/昨天/更早"：段头把连续的视线打断，找东西反而慢。
   // 置顶的恒在最上（置顶时间倒序），其余按最后活动时间倒序。
   const ordered = items.slice().sort((a, b) => {
@@ -4543,73 +5073,10 @@ function renderSessions() {
     list.append(li)
   }
 
-  // 正文命中：标题里没有关键词，靠副行的片段说明"为什么这条会出现"
-  if (extra.length) {
-    const head = document.createElement('li')
-    head.className = 'grp-title'
-    head.textContent = '正文命中'
-    list.append(head)
-    for (const hit of extra) {
-      const li = document.createElement('li')
-      const btn = document.createElement('button')
-      btn.type = 'button'
-      btn.className = 'session is-hit'
-      const main = document.createElement('span')
-      main.className = 'session-main'
-      const title = document.createElement('span')
-      title.className = 'session-title'
-      title.textContent = hit.title || '未命名对话'
-      const sub = document.createElement('span')
-      sub.className = 'session-sub is-snippet'
-      appendHighlighted(sub, hit.snippet || '', q)
-      main.append(title, sub)
-      const when = document.createElement('span')
-      when.className = 'session-time'
-      when.textContent = relTime(hit.at) || ''
-      // 命中行也带类型图标，跟上面的会话行对齐，不然一组有图标一组没有
-      const hitSrc = S.sessions.find((x) => x.id === hit.sessionId)
-      const hitIco = document.createElement('span')
-      hitIco.className = 'session-ico' + (isWorkSession(hitSrc) ? ' is-work' : '')
-      hitIco.setAttribute('aria-hidden', 'true')
-      hitIco.innerHTML = hitIco.classList.contains('is-work') ? ICON_SESSION_WORK : ICON_SESSION_CHAT
-      const hitLead = document.createElement('span')
-      hitLead.className = 'session-lead'
-      hitLead.append(hitIco, main)
-      btn.append(hitLead, when)
-      btn.addEventListener('click', () => {
-        // 正文命中的那条：进去要停在它上面，不能把人扔到会话末尾
-        openChat(hit.sessionId, hit.title, { focusMessageId: hit.matchedIn === 'message' ? hit.messageId : '' })
-      })
-      li.append(btn)
-      list.append(li)
-    }
-  }
   updateChatEmpty()
   // 列表刷新往往意味着任务状态变了：顺手把对话页那行状态对一遍
   syncChatState()
   drawerApi.refresh?.()
-}
-
-/** 片段里把命中词加深一点：用 DOM 拼，不拼 HTML 字符串 */
-function appendHighlighted(host, text, query) {
-  const q = String(query || '')
-  const flat = String(text || '')
-  if (!q || !flat) { host.textContent = flat; return }
-  const lower = flat.toLowerCase()
-  const needle = q.toLowerCase()
-  let from = 0
-  for (;;) {
-    const at = lower.indexOf(needle, from)
-    if (at < 0) {
-      if (from < flat.length) host.append(document.createTextNode(flat.slice(from)))
-      return
-    }
-    if (at > from) host.append(document.createTextNode(flat.slice(from, at)))
-    const mark = document.createElement('mark')
-    mark.textContent = flat.slice(at, at + needle.length)
-    host.append(mark)
-    from = at + needle.length
-  }
 }
 
 /* ══════════════════════════════ 空态与引导 */
@@ -4715,6 +5182,18 @@ const TOOL_LABELS = {
   'office.read_outline': '读取 Office 文档结构',
   'agent.publish_artifact': '登记任务产物',
   'computer': '电脑接管',
+  // 服务端工具 id 常落成英文原名（read_file / grep…），手机上换成中文动作
+  'read_file': '读文件',
+  'write_file': '写文件',
+  'list_dir': '看目录',
+  'grep': '全仓搜索',
+  'glob': '找文件',
+  'run_command': '执行命令',
+  'terminal': '执行命令',
+  'web_search': '联网搜索',
+  'fetch_url': '打开网页',
+  'open': '打开页面',
+  'plugin_sync': '同步插件',
 }
 
 /** 摘要为空时的一句说明，避免工具行只剩一个名字 */
@@ -4734,9 +5213,10 @@ const TOOL_HINTS = {
 }
 
 function toolLabel(item) {
-  if (item.name) return item.name
   const id = String(item.toolId || '')
-  return TOOL_LABELS[id] || id || '工具调用'
+  if (TOOL_LABELS[id]) return TOOL_LABELS[id]
+  if (item.name) return item.name
+  return id || '工具调用'
 }
 
 function toolHint(item) {
@@ -4750,6 +5230,36 @@ function cleanSummary(raw) {
   if (!s) return ''
   if (/^[[{]/.test(s)) return ''
   return s.length > 56 ? `${s.slice(0, 56)}…` : s
+}
+
+/** 工具参数 / 返回值的可读文本：能解析的 JSON 摊成多行，其余原样，超长截断 */
+const PAYLOAD_MAX = 4000
+function payloadText(value) {
+  if (value === null || value === undefined) return ''
+  let text = ''
+  if (typeof value === 'string') {
+    text = value.trim()
+    if (!text || text === '{}' || text === '[]') return ''
+    if (/^[[{]/.test(text)) {
+      try {
+        return JSON.stringify(JSON.parse(text), null, 2)
+      } catch {
+        return text
+      }
+    }
+    return text
+  }
+  try {
+    const json = JSON.stringify(value, null, 2)
+    return json && json !== '{}' && json !== '[]' ? json : ''
+  } catch {
+    return String(value)
+  }
+}
+
+function payloadCut(text) {
+  const s = String(text || '')
+  return s.length > PAYLOAD_MAX ? `${s.slice(0, PAYLOAD_MAX)}\n…（共 ${s.length} 字，后面省略）` : s
 }
 
 /** 相对本轮开始的时刻：+4.8s / +2m11s */
@@ -4770,26 +5280,51 @@ function fmtWall(ms) {
   return rest ? `${m} 分 ${rest} 秒` : `${m} 分`
 }
 
-/** meta.timeline + meta.toolCalls → 统一条目；工具结果按 id 合并进对应项 */
+/** meta.timeline + meta.toolCalls → 统一条目；工具结果按 id 合并进对应项。
+    工具行带上 args / summary，点开那一步才看得到参数与返回（§255）。 */
 function normTimeline(meta) {
   const raw = Array.isArray(meta?.timeline) ? meta.timeline : []
   const calls = Array.isArray(meta?.toolCalls) ? meta.toolCalls : []
   const byId = new Map()
   for (const call of calls) if (call && call.id) byId.set(call.id, call)
   const rows = []
+  const seen = new Set()
   for (const item of raw) {
     if (!item || !item.kind) continue
     const call = item.kind === 'tool' ? byId.get(item.id) : null
+    if (item.kind === 'tool' && item.id) seen.add(String(item.id))
     rows.push({
       kind: item.kind,
       at: Number(item.atMs) || 0,
       text: String(item.text || ''),
       name: String(item.name || ''),
       toolId: String(item.toolId || ''),
+      id: String(item.id || ''),
+      args: call && call.args && typeof call.args === 'object' ? call.args : null,
       status: String(call?.status || (item.kind === 'tool' ? 'done' : '')),
       summary: String(call?.summary || ''),
       durationMs: Number(call?.durationMs) || 0,
     })
+  }
+  // 早期落库的消息只有 toolCalls 没有 timeline：别让这几步整段消失
+  const orphans = calls.filter((call) => call && call.id && !seen.has(String(call.id)))
+  if (orphans.length) {
+    let at = rows.reduce((max, r) => Math.max(max, r.at), 0)
+    for (const call of orphans) {
+      at += 1
+      rows.push({
+        kind: 'tool',
+        at,
+        text: '',
+        name: String(call.name || ''),
+        toolId: String(call.toolId || ''),
+        id: String(call.id),
+        args: call.args && typeof call.args === 'object' ? call.args : null,
+        status: String(call.status || 'done'),
+        summary: String(call.summary || ''),
+        durationMs: Number(call.durationMs) || 0,
+      })
+    }
   }
   return rows
 }
@@ -4825,16 +5360,59 @@ function lastTextOf(branch) {
   return ''
 }
 
-/** 折叠条标题：单一步思考就写「思考」，多条写「执行过程 · N 步 · 时长」 */
+/** 预览只留能读的字：剥掉代码块和 markdown 记号，压成一行 */
+function procCleanText(text) {
+  return String(text || '')
+    .replace(/```[\s\S]*/g, ' ')
+    .replace(/\*\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** 收起条上的一句话：跑着取最新一段（尾巴），收尾取首句 —— 和网页端 livePreview / firstLinePreview 一致 */
+function procPreviewText(text, running, max = 46) {
+  const all = procCleanText(text)
+  if (!all) return ''
+  if (running) return all.length > max ? `…${all.slice(-max).trimStart()}` : all
+  const first = all.split(/(?<=[。！？!?；;])/)[0] || all
+  const one = first.length <= 2 && all.length > first.length ? all : first
+  return one.length > max ? `${one.slice(0, max).trimEnd()}…` : one
+}
+
+/** 最新一步的可读结果：思考给句子，工具给「工具 · 结果」，别把调试字段搬上来 */
+function procPreviewOf(steps, running) {
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const r = steps[i]
+    if (r.kind === 'reasoning' || r.kind === 'progress') {
+      const t = procPreviewText(r.text, running)
+      if (t) return t
+      continue
+    }
+    if (r.kind === 'tool') {
+      const name = toolLabel(r)
+      const sum = cleanSummary(r.summary)
+      if (r.status === 'running') return `${name} · 进行中`
+      if (r.status === 'error') return `${name} · 失败`
+      return sum ? `${name} · ${sum}` : name
+    }
+  }
+  return ''
+}
+
+/** 折叠条标题：一条思考写「思考中 / 已思考 · 时长」，多步写「执行中 / 执行过程 · N 步 · 时长」，
+    后面统一跟一句最新预览 —— 收起时也能看见进度 */
 function procTitle(rows, running) {
   const steps = rows.filter((r) => r.kind !== 'clarify')
   const last = steps.reduce((max, r) => Math.max(max, r.at), 0)
   const thinkOnly = steps.length === 1 && steps[0].kind === 'reasoning'
-  const head = thinkOnly ? '思考' : '执行过程'
-  const bits = [`${steps.length} 步`]
-  if (last > 0) bits.push(fmtWall(last))
-  if (running) bits.unshift('进行中')
-  return { head, tail: bits.join(' · ') }
+  const head = thinkOnly
+    ? (running ? '思考中' : '已思考')
+    : (running ? '执行中' : '执行过程')
+  const bits = []
+  if (!thinkOnly) bits.push(`${steps.length} 步`)
+  // 跑着的时候不计时（网页端也是收了尾才给时长），避免一直挂着 0.0s
+  if (last > 0 && !running) bits.push(fmtWall(last))
+  return { head, tail: bits.join(' · '), preview: procPreviewOf(steps, running) }
 }
 
 /** 构造折叠条 + 时间轴。opts.open 决定初始展开 */
@@ -4865,6 +5443,24 @@ function buildProc(rows, opts = {}) {
     if (open) paintProc(box, box._rows || [], box._running)
   })
 
+  // 步骤点一下展开全文、再点收起。展开的是"这一条"，不是整个块
+  box._full = new Set()
+  body.addEventListener('click', (e) => {
+    const row = e.target.closest('.pi[data-i]')
+    if (!row) return
+    const i = Number(row.dataset.i)
+    if (!Number.isFinite(i)) return
+    if (row.dataset.full === '1') {
+      row.dataset.full = '0'
+      box._full.delete(i)
+    } else {
+      row.dataset.full = '1'
+      box._full.add(i)
+    }
+    // 工具那一步的明细是现铺的（参数/返回），思考与进度靠 CSS 放开行数就够
+    if (row.classList.contains('is-tool') && row.querySelector('.pi-chev')) paintProc(box, box._rows || [], box._running)
+  })
+
   box.append(bar, body)
   paintProc(box, items, Boolean(opts.running))
   return box
@@ -4877,30 +5473,34 @@ function paintProc(box, rows, running) {
   box._rows = rows
   box._running = Boolean(running)
   const items = rows.filter((r) => r && r.kind !== 'clarify')
-  const { head, tail } = procTitle(items, running)
+  box.classList.toggle('is-run', Boolean(running))
+  const { head, tail, preview } = procTitle(items, running)
   const t = box.querySelector('.proc-bar .t')
-  if (t) t.innerHTML = `${esc(head)}<em>${esc(tail)}</em>`
+  if (t) {
+    t.innerHTML = `<b>${esc(head)}</b>${tail ? `<em>${esc(tail)}</em>` : ''}${preview ? `<span class="pv">${esc(preview)}</span>` : ''}`
+  }
   const body = box.querySelector('.proc-body')
   if (!body || body.hidden) return
   const cut = items.length > 12 ? items.length - 12 : 0
   const shown = cut ? items.slice(cut) : items
   const html = []
   if (cut) html.push(`<div class="pi is-think"><div class="row"><div class="txt">还有 ${cut} 步在前面的记录里</div></div></div>`)
-  for (const item of shown) html.push(procItemHtml(item))
+  for (let i = 0; i < shown.length; i += 1) html.push(procItemHtml(shown[i], cut + i, Boolean(box._full?.has(cut + i))))
   body.innerHTML = html.join('')
   // 正在跑就跟到最后，历史回看从头开始，别一展开就被切掉第一项
   body.scrollTop = running ? body.scrollHeight : 0
 }
 
-function procItemHtml(item) {
+function procItemHtml(item, idx = -1, full = false) {
   const at = item.at > 0 ? `<span class="pi-at">${esc(fmtAt(item.at))}</span>` : ''
+  const who = idx >= 0 ? ` data-i="${idx}"${full ? ' data-full="1"' : ''}` : ''
   if (item.kind === 'reasoning') {
     const tip = `思考 · ${String(item.text || '').length} 字`
-    return `<div class="pi is-think" data-tip="${esc(tip)}"><div class="pi-r"><div class="pi-t">${esc(item.text)}</div>${at}</div></div>`
+    return `<div class="pi is-think"${who} data-tip="${esc(tip)}"><div class="pi-r"><div class="pi-t">${esc(item.text)}</div>${at}</div></div>`
   }
   if (item.kind === 'progress') {
     const tip = `进度 · ${String(item.text || '').length} 字`
-    return `<div class="pi is-say" data-tip="${esc(tip)}"><div class="pi-r"><div class="pi-t">${esc(item.text)}</div>${at}</div></div>`
+    return `<div class="pi is-say"${who} data-tip="${esc(tip)}"><div class="pi-r"><div class="pi-t">${esc(item.text)}</div>${at}</div></div>`
   }
   const name = esc(toolLabel(item))
   const bits = []
@@ -4918,6 +5518,21 @@ function procItemHtml(item) {
   if (item.durationMs >= 100) tipBits.push(fmtWall(item.durationMs))
   if (Array.isArray(item.subs) && item.subs.length) tipBits.push(`${item.subs.length} 个子 Agent`)
   const tip = `data-tip="${esc(tipBits.join(' · '))}"`
+  // §255 工具这行点开是「参数 + 返回」，和网页端 toolDetailHtml 同一个意思
+  const argsText = payloadText(item.args)
+  const outText = payloadText(item.summary)
+  const hasDetail = Boolean(argsText || outText)
+  const chev = hasDetail ? `<span class="pi-chev">${ICO_CHEV_MINI}</span>` : ''
+  let det = ''
+  if (full && hasDetail) {
+    const outLabel = item.status === 'error' ? '错误' : '返回'
+    const outBlock = outText
+      ? `<div class="pi-kv"><span class="pi-k">${outLabel}</span><pre>${esc(payloadCut(outText))}</pre></div>`
+      : `<div class="pi-kv"><span class="pi-k">${outLabel}</span><pre>${item.status === 'running' ? '这一步还在跑，返回后补上' : '没有返回内容'}</pre></div>`
+    det = `<div class="pi-det">${
+      argsText ? `<div class="pi-kv"><span class="pi-k">参数</span><pre>${esc(payloadCut(argsText))}</pre></div>` : ''
+    }${outBlock}</div>`
+  }
   let sub = ''
   if (Array.isArray(item.subs) && item.subs.length) {
     sub = item.subs.map((s) => {
@@ -4928,7 +5543,7 @@ function procItemHtml(item) {
       return `<div class="pi-sub"><div class="pi-hd"><span class="pi-dot${dot}"></span><span>${esc(s.title)}</span><span class="pi-meta">${esc(meta)}</span></div>${s.line ? `<div class="pi-ln">${esc(s.line)}</div>` : ''}</div>`
     }).join('')
   }
-  return `<div class="${cls.join(' ')}" ${tip}><div class="pi-r"><div class="pi-t"><span class="pi-n">${name}</span>${res}</div>${at}</div>${sub}</div>`
+  return `<div class="${cls.join(' ')}"${who} ${tip}><div class="pi-r"><div class="pi-t"><span class="pi-n">${name}</span>${res}</div>${chev}${at}</div>${det}${sub}</div>`
 }
 
 /** 编排进度（「全部子 Agent 已完成」）不是回答，收成一行状态 */
@@ -5025,7 +5640,7 @@ function rowToNode(row, opts = {}) {
   if (clean.tools.length) {
     const at = timeline.reduce((max, r) => Math.max(max, r.at), 0)
     for (const name of clean.tools) {
-      timeline.push({ kind: 'tool', at, text: '', name: '', toolId: name, status: 'done', summary: '', durationMs: 0 })
+      timeline.push({ kind: 'tool', at, text: '', name: '', toolId: name, id: '', args: null, status: 'done', summary: '', durationMs: 0 })
     }
   }
   if (row.role === 'assistant') timeline = attachSubflows(timeline, meta.subflows)
@@ -5072,8 +5687,17 @@ function paintMessageRows(rows, sessionId) {
   attachLastActions()
 }
 
+/**
+ * §222 同一会话的两趟正文可能同时在飞：发消息前那一趟先发出、server 还没落库，回来得又晚，
+ * 就会把"已经带上新消息"的那份盖回去，还顺手把"这条变了"的账销掉——于是游标说最新、
+ * 屏上少一条，而且再也不补。只认最后一趟：后发的赢，回来的旧结果直接丢。
+ */
+const msgGen = new Map()
+
 async function loadMessages(sessionId, opts = {}) {
   const box = $('msgs')
+  const gen = (msgGen.get(sessionId) || 0) + 1
+  msgGen.set(sessionId, gen)
   // §170：屏幕上还没有真内容，就先问本地要一份顶上去（弱网、断网、地铁里都能看）
   const blank = !box.querySelector('.msg')
   const cached = blank ? await mirrorMessages(sessionId) : null
@@ -5084,6 +5708,7 @@ async function loadMessages(sessionId, opts = {}) {
   if (cached && !opts.force) {
     await syncTick()
     if (!syncDirty.all && !syncDirty.messages.has(sessionId)) {
+      mirrorStat.msgHit += 1
       paintMessageRows(cached.concat(waiting), sessionId)
       markSessionRead(sessionId)
       updateChatEmpty()
@@ -5110,6 +5735,8 @@ async function loadMessages(sessionId, opts = {}) {
   updateChatEmpty()
   try {
     const data = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages?limit=30`)
+    // 回来晚的那一趟：屏上一份更新的已经画过了，这份连账都不能动
+    if (msgGen.get(sessionId) !== gen) return
     const served = Array.isArray(data?.messages) ? data.messages : []
     // 服务端已经有的（补发成功）就别再画本地那份；还没有的接在最后
     const seen = new Set(served.map((r) => r && r.id))
@@ -5126,9 +5753,11 @@ async function loadMessages(sessionId, opts = {}) {
     const same = drewAlready && Boolean(S.painted) && S.painted.sessionId === sessionId && S.painted.key === rowsKey(rows)
     if (!same) paintMessageRows(rows, sessionId)
     else box.classList.remove('is-loading')
-    void mirrorSaveMessages(sessionId, rows)
+    updateChatEmpty()
+    await mirrorSaveMessages(sessionId, rows)
     // 这一屏已经是服务端最新：这条会话的"变了"记账销掉，下次进来不再问网络
     syncDirty.messages.delete(sessionId)
+    void syncSettle()
     // 这一页翻完了还有更早的：记下游标，往上滑时去取
     S.older = { hasMore: Boolean(data?.hasMore), nextBefore: data?.nextBefore || null, loading: false, empty: false, sessionId }
     void olderSave(sessionId, S.older)
@@ -5148,6 +5777,18 @@ async function loadMessages(sessionId, opts = {}) {
     } catch { /* 续跑失败就退化成静态历史，下次进页面再来 */ }
     // 待审批按服务端现状重画：刷新、换设备、点通知回来都不会把卡弄丢
     void restoreApprovals(sessionId)
+    /* §218：这一趟拉取期间服务端又落了几条（回复常比我们的拉取晚一两百毫秒）——
+       屏上就会永远少那一对，用户得退出去再进来才补上。再问一次变更，还变就等一拍补拉，
+       最多补两回：多了说明对面一直在写，交给下次进页面。 */
+    if ((opts.settle || 0) < 3) {
+      await new Promise((r) => setTimeout(r, 800))
+      if (sessionId !== S.sessionId) return
+      await syncTick()
+      // 对面还没写完就再等：这条会话只要还在变，就把屏补到最新
+      if (syncDirty.all || syncDirty.messages.has(sessionId)) {
+        return loadMessages(sessionId, { ...opts, settle: (opts.settle || 0) + 1 })
+      }
+    }
   } catch (err) {
     box.classList.remove('is-loading')
     if (box.querySelector('.msg')) return
@@ -5163,6 +5804,7 @@ const ICON_COPY = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9"
 const ICON_SPEAK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L12 5.4v13.2L7.2 14.5H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M16 9.2a4 4 0 0 1 0 5.6M18.6 6.8a7.6 7.6 0 0 1 0 10.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>'
 const ICON_SPEAK_OFF = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L12 5.4v13.2L7.2 14.5H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M16.5 9.5l5 5m0-5l-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>'
 const ICON_REGEN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 12a7.4 7.4 0 1 1-2.2-5.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M19.6 4.6v4.2h-4.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+const ICON_UNDO = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.4 5.6 4.6 9.4l3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.6 9.4h9.6a4.7 4.7 0 0 1 0 9.4H9.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 const ICON_SHARE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5V4.4m0 0L8.3 8.1M12 4.4l3.7 3.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.2 13.4v5.2a1.4 1.4 0 0 0 1.4 1.4h10.8a1.4 1.4 0 0 0 1.4-1.4v-5.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>'
 const ICON_TRASH = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 6.6h14.8M9.4 6.6V4.9a1.2 1.2 0 0 1 1.2-1.2h2.8a1.2 1.2 0 0 1 1.2 1.2v1.7M6.6 6.6l.9 12.3a1.4 1.4 0 0 0 1.4 1.3h6.2a1.4 1.4 0 0 0 1.4-1.3l.9-12.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 const ICON_UP = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10.4v9.2M7 19.6h8.9a2 2 0 0 0 2-1.6l1.3-6a2 2 0 0 0-2-2.4h-4.1l.7-3.4a1.9 1.9 0 0 0-3.6-1.1L7 10.4H4.4v9.2H7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
@@ -5694,8 +6336,8 @@ function questionOf(node) {
 /** 服务端没有"重算这一条"的接口，所以这是真的再问一次：同一句话重新发一轮 */
 function askAgain(node) {
   if (S.streaming) { toast('还在生成，先停一下'); return }
-  if (V.startedAt || V.busy) { toast('语音还在处理，稍等'); return }
-  if ((S.attachments || []).some((a) => !a.workspaceFileId)) { toast('附件还在上传，稍等一下'); return }
+  if (V.rec || V.busy) { toast('语音还在处理，稍等'); return }
+  if ((S.attachments || []).some((a) => a.uploading && !a.offline)) { toast('附件还在上传，稍等一下'); return }
   const ask = questionOf(node)
   if (!ask) { toast('找不到这一轮的问题'); return }
   sendTurn(ask)
@@ -6273,7 +6915,6 @@ function renderSavedPage() {
   const box = $('saved-list')
   if (!box) return
   box.innerHTML = ''
-  $('saved-sub').textContent = list.length ? `${list.length} 条` : ''
   $('btn-saved-clear').hidden = !list.length
   $('saved-empty').hidden = list.length > 0
   if (!list.length) return
@@ -6475,6 +7116,9 @@ function openMessageActions(node, at) {
   const text = messageTextOf(node)
   if (!text.trim()) return
   const isAi = node.classList.contains('ai')
+  // 还没送到服务端的那条：能撤回、能重发，动作跟着它的状态走
+  const pend = node.dataset.pending || ''
+  const cid = node.dataset.cid || ''
   const menu = $('mmenu')
   if (!menu) return
   menu.innerHTML = ''
@@ -6489,6 +7133,12 @@ function openMessageActions(node, at) {
 
   // 第一排：主操作，图标在上、字在下
   const tiles = [['copy', '复制', ICON_COPY, () => void copyMessageText(text)]]
+  if (pend) tiles.push(['withdraw', '撤回', ICON_UNDO, () => void withdrawPending(S.sessionId, cid)])
+  if (pend === 'fail') tiles.push(['retry', '重发', ICON_REGEN, () => void retryPending(S.sessionId, cid)])
+  // 附件原件没了：只有重发是发不出去的，得先让人把文件补上
+  if (pend && cid && node.querySelector('.attach-miss')) {
+    tiles.push(['repick', '重选', ICON_MENU_PICK, () => void repickPendingAttach(S.sessionId, cid, node)])
+  }
   if (isAi && speechReady()) {
     const on = TTS.playing && TTS.owner === node
     tiles.push(['speak', on ? '停止' : '朗读', ICON_SPEAK, () => {
@@ -6531,6 +7181,8 @@ function openMessageActions(node, at) {
   if (isAi && isLastAnswer(node)) extra.append(mmenuRow('regen', '重新生成', ICON_REGEN, () => askAgain(node)))
   if (!isAi) {
     extra.append(mmenuRow('edit', '重新编辑', ICON_MENU_RENAME, () => {
+      // 待发的这条走"收回来再改"：队列里那条得先撤掉，不然改完发出去会多一条
+      if (pend) { void editPending(S.sessionId, cid, node); return }
       composerWrite(text, text.length)
       $('input').focus()
     }))
@@ -6538,7 +7190,8 @@ function openMessageActions(node, at) {
   if (isAi) {
     extra.append(mmenuRow('report', node.dataset.reported === '1' ? '改举报原因' : '举报', ICON_MENU_TASK, () => openReportReasons(node)))
   }
-  extra.append(mmenuRow('del', '删除', ICON_TRASH, () => openDeleteOptions(node), { danger: true }))
+  // 待发的这条在服务端没有 id：删除就等于撤回，别再给一个删不掉的入口
+  if (!pend) extra.append(mmenuRow('del', '删除', ICON_TRASH, () => openDeleteOptions(node), { danger: true }))
   const more = mmenuRow('more', '更多', ICON_MENU_MORE, () => {
     extra.hidden = !extra.hidden
     more.classList.toggle('is-open', !extra.hidden)
@@ -6756,6 +7409,13 @@ function addMessage(role, text, opts = {}) {
   return wrap
 }
 
+/** §231 这一屏是不是正贴着底：跟着长 / 不跟着长，全看改之前这一下 */
+function atBottom(px = 160) {
+  const box = $('msgs')
+  if (!box) return false
+  return box.scrollHeight - box.scrollTop - box.clientHeight < px
+}
+
 function scrollBottom(force) {
   const box = $('msgs')
   const near = box.scrollHeight - box.scrollTop - box.clientHeight < 160
@@ -6764,6 +7424,9 @@ function scrollBottom(force) {
   // §166 把 #msgs 的 overflow-anchor 关了，底部这段从估高变真排是一批一批发生的，
   // 浏览器不会再替我们把视图带着走。这里追到收敛为止：高度不再长、或连追 4 帧
   // 没变化、或撞到 40 帧上限就收手。用户一碰屏幕立即放弃——位置归他自己。
+  // §231 不按「差多少」设门槛：一条长回复从 140px 估高摊成两三千像素，一帧就能差出一千多，
+  // 原来 gap < 900 的条件会让它第 4 帧（约 64ms）就认输，落地停在用户那句话上、回复底部在屏幕外。
+  // 现在只认「连着几帧贴底没变化」，预算放到 120 帧，仍然一碰屏幕就撒手。
   let frames = 0
   let quiet = 0
   let touched = false
@@ -6771,13 +7434,13 @@ function scrollBottom(force) {
   const onTouch = () => { touched = true }
   box.addEventListener('pointerdown', onTouch, { once: true, passive: true })
   const follow = () => {
-    if (touched || frames >= 40 || quiet >= 4) return
+    if (touched || frames >= 120 || quiet >= 6) return
     // 别人动过滚动条（定位到命中消息、点回到底部、手指滑走）就不追了：
     // 追底只负责把"自己刚贴的那一下"补齐，不负责跟别人抢位置（§167 搜索定位被拽回底部 1563px）
     if (Math.abs(box.scrollTop - mine) > 1) return
     frames += 1
     const gap = box.scrollHeight - box.scrollTop - box.clientHeight
-    if (gap > 2 && gap < 900) {
+    if (gap > 2) {
       box.scrollTop = box.scrollHeight
       mine = box.scrollTop
       quiet = 0
@@ -6872,10 +7535,12 @@ function settlePin() {
   }
 }
 
-function keepViewAnchor(box, mutate) {
+function keepViewAnchor(box, mutate, seen) {
   if (typeof mutate !== 'function') return
   if (!box) { mutate(); return }
-  const pin = pinAnchor(box)
+  // seen 是"用户按下那一刻"量到的锚点：请求在路上时页面自己可能又落了一版，
+  // 等响应回来再量，钉住的就是新的那一版，回来一补等于把那次跳动写成了结果。
+  const pin = seen || pinAnchor(box)
   // 一屏里没有任何消息（刚打开、或者全在视口之外）：没有可保的锚点，照常改
   if (!pin) {
     const back = box.style.overflowAnchor
@@ -6927,6 +7592,8 @@ async function loadOlder() {
   if (!box.firstElementChild) return
   o.loading = true
   olderTip('正在加载更早的消息', true)
+  // 提示已经进流（常驻、高度不变），此刻的锚点就是用户眼里的锚点
+  const seen = pinAnchor(box)
   try {
     const data = await api(
       `/api/chat/sessions/${encodeURIComponent(o.sessionId)}/messages?limit=30&before=${encodeURIComponent(o.nextBefore)}`,
@@ -6966,7 +7633,7 @@ async function loadOlder() {
       const sep = timeSepNode(anchorTs)
       if (sep) box.insertBefore(sep, anchor)
     }
-    })
+    }, seen)
     o.hasMore = Boolean(data?.hasMore) && added > 0
     o.nextBefore = data?.nextBefore || null
     if (o.hasMore) dropOlderTip(0)
@@ -6990,7 +7657,7 @@ function setCompact(on) {
 
 /** 内容往下滚就把副标题收掉，把一行高度还给列表；回到顶部再展开 */
 function setupScrollCompaction() {
-  $('list-scroll').addEventListener('scroll', (e) => {
+  $('spage-body').addEventListener('scroll', (e) => {
     setCompact(e.target.scrollTop > 6)
   }, { passive: true })
 
@@ -7031,10 +7698,27 @@ let INSETS = { top: 0, ime: 0, bottom: 0 }
 /** 键盘收起时的窗口高度：用来识别"系统已经把窗口压小了"，那种机型不能再减一次 ime */
 let BASE_H = 0
 
+/** §232 消息区被键盘或输入区挤矮一截时，本来贴着底的人要跟到底。
+    门槛按"这次矮了多少"放宽：矮 320 就把门槛放到 480，否则原来正贴底的人也会被算成"翻上去了"。 */
+function keepBottomAfterResize(delta = 0) {
+  if (S.view !== 'chat') return
+  const box = $('msgs')
+  if (!box) return
+  const gap = box.scrollHeight - box.scrollTop - box.clientHeight
+  if (gap < 160 + Math.max(0, delta)) scrollBottom(true)
+}
+
 function applyInsets(next) {
   const raw = next && typeof next === 'object' ? next : {}
   const toPx = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.round(Number(v))) : 0)
   const before = INSETS.ime
+  // §232 就在这儿量：下面一改 --app-h，可见高度立刻矮一截，等改完再量，
+  // 差值里混着"窗口缩了多少"，原来贴着底的人会被判成"已经往上翻了"，
+  // 于是键盘一起来正文卡在原地、被输入区切掉半行——真机上就是这么露出来的。
+  const nearBefore = (() => {
+    const box = $('msgs')
+    return box ? box.scrollHeight - box.scrollTop - box.clientHeight < 160 : true
+  })()
   INSETS = { top: toPx(raw.top), ime: toPx(raw.ime), bottom: toPx(raw.bottom) }
 
   const root = document.documentElement
@@ -7054,9 +7738,7 @@ function applyInsets(next) {
 
   if (S.view === 'chat') {
     // 只有人本来就贴着底部时才跟着键盘走；正在往上翻旧消息就别把他拽回底
-    const box = $('msgs')
-    const wasNear = box ? box.scrollHeight - box.scrollTop - box.clientHeight < 160 : true
-    if (!wasNear) return
+    if (!nearBefore) return
     if (INSETS.ime > before) scrollBottom(true)
     else if (INSETS.ime < before) setTimeout(() => scrollBottom(true), 80)
   }
@@ -7131,15 +7813,16 @@ function setupDrawer() {
 
   function paint(p, animate) {
     lastP = p
-    /* 进度同时交给 CSS：对话页靠 --dp 缩小 + 模糊，抽屉滑到哪页面就退到哪 */
+    /* 进度同时交给 CSS：页面按 --dp 被推走，抽屉滑到哪页面就退到哪 */
     document.documentElement.style.setProperty('--dp', p.toFixed(3))
     document.body.classList.toggle('drawer-pull', p > 0.002)
     document.body.classList.toggle('drawer-anim', Boolean(animate))
-    drawer.style.transition = animate ? '' : 'none'
+    /* §226：抽屉自己不位移，命名的两个量交给 CSS ——
+       --dp 是进度（页面推走多少），--dw 是抽屉宽（推走的像素上限）。
+       打开状态下才让遮罩接管点击：拖动过程中不接，免得把页面自己的手势吃掉。 */
+    document.documentElement.style.setProperty('--dw', drawerWidth() + 'px')
     mask.style.transition = animate ? '' : 'none'
-    drawer.style.transform = `translate3d(${((p - 1) * 100).toFixed(2)}%, 0, 0)`
-    mask.style.opacity = p.toFixed(3)
-    mask.style.pointerEvents = p > 0.02 ? 'auto' : 'none'
+    mask.style.pointerEvents = p > 0.98 ? 'auto' : 'none'
     drawer.style.pointerEvents = p > 0.02 ? 'auto' : 'none'
   }
 
@@ -7153,11 +7836,12 @@ function setupDrawer() {
     clearTimeout(hideTimer)
     const wasHidden = layer.hidden
     layer.hidden = false
+    syncSecOpen()
     renderDrawerList()
     syncBody(true)
     if (wasHidden) {
       paint(0, false)
-      // 先落一帧，再放开过渡，否则浏览器会把 0→1 合成一次跳变
+      // 先落一帧 0，再放开过渡，否则浏览器会把 0→1 合成一次跳变
       void drawer.offsetWidth
     }
     requestAnimationFrame(() => paint(1, animate))
@@ -7169,96 +7853,25 @@ function setupDrawer() {
     hideTimer = setTimeout(() => {
       if (opened) return
       layer.hidden = true
-      // 归位之后把这两颗类摘掉：filter/transition 一直挂着会白占一层合成
+      // 归位之后把这两颗类摘掉：transform/transition 一直挂着会白占一层合成
       document.body.classList.remove('drawer-pull')
       document.body.classList.remove('drawer-anim')
     }, 380)
   }
 
   function closeDrawer(animate = true) {
-    if (findOn) findOpen(false)
     if (!opened && layer.hidden) return
     paint(0, animate)
     settleClose()
   }
 
-  /* 抽屉内的即时搜索：不跳页、不起网，输入一个字就过滤下面那份列表 */
-  let findOn = false
-  let findWord = ''
-  let findHits = []
-  let findSeq = 0
-
-  /** 模糊匹配：词里的字按顺序都能在标题里找到就算命中（跳字也算） */
-  function fuzzyHit(text, low) {
-    if (!low) return true
-    let i = 0
-    for (let k = 0; k < text.length && i < low.length; k += 1) {
-      if (text[k] === low[i]) i += 1
-    }
-    return i === low.length
-  }
-
-  /** 标题先比一遍，命中立刻上屏；正文交给本地索引，回来再补在后面 */
-  function findApply() {
-    const el = $('drawer-find')
-    const word = String(el?.value || '').trim()
-    if (word === findWord) return
-    findWord = word
-    findHits = []
-    findSeq += 1
-    const seq = findSeq
-    if (opened) renderDrawerList()
-    if (!word) return
-    void searchLocal(word).then((hits) => {
-      if (seq !== findSeq) return
-      const ids = []
-      for (const h of hits || []) {
-        if (h && h.sessionId && !ids.includes(h.sessionId)) ids.push(h.sessionId)
-      }
-      findHits = ids
-      if (opened && findWord === word) renderDrawerList()
-    })
-  }
-
-  function findOpen(on) {
-    findOn = Boolean(on)
-    const el = $('drawer-find')
-    if (el) {
-      el.hidden = !findOn
-      if (findOn) setTimeout(() => el.focus({ preventScroll: true }), 20)
-      else el.value = ''
-    }
-    findWord = ''
-    findHits = []
-    findSeq += 1
-    if (opened) renderDrawerList()
-  }
-
   function renderDrawerList() {
     const box = $('drawer-list')
     const sec = $('drawer-sec')
-    const word = findOn ? findWord : ''
     let items = S.sessions.slice(0, 12)
-    if (word) {
-      const low = word.toLowerCase()
-      const picked = []
-      const seen = new Set()
-      for (const s of S.sessions) {
-        if (!fuzzyHit(String(s.title || '未命名对话').toLowerCase(), low)) continue
-        picked.push(s)
-        seen.add(s.id)
-      }
-      // 正文命中的会话接在标题命中后面：这条的标题里没有那几个字，但它确实聊过
-      for (const id of findHits) {
-        if (seen.has(id)) continue
-        const s = S.sessions.find((x) => x.id === id)
-        if (s) { picked.push(s); seen.add(id) }
-      }
-      items = picked.slice(0, 30)
-    }
-    const loading = !word && S.sessionsLoading && items.length === 0
+    const loading = S.sessionsLoading && items.length === 0
     // 「最近」在拉数据时先铺三行同尺寸骨架：空一块比慢半秒更难受
-    sec.hidden = !loading && (!word && items.length === 0)
+    sec.hidden = !loading && !items.length
     box.innerHTML = loading ? skeletonDrawerRows(3) : ''
 
     const person = getPerson() || {}
@@ -7267,7 +7880,7 @@ function setupDrawer() {
     void paintAvatar($('drawer-avatar'), name)
 
     if (loading) return
-    if (!items.length && !word) {
+    if (!items.length) {
       const p = document.createElement('p')
       p.className = 'drawer-empty'
       p.textContent = '还没有对话'
@@ -7295,54 +7908,88 @@ function setupDrawer() {
     }
   }
 
-  for (const item of DRAWER_NAV) {
+  /* 二级项挂在「收起/更多」这一行下面：豆包抽屉就是这个分法，
+     默认收起只留干活的那几项，翻过一次就记住。 */
+  const DRAWER_SECOND = [
+    { key: 'projects', label: '项目', icon: 'M4.6 7.4h4.9l1.6 1.9h8.3v9.3H4.6z' },
+    { key: 'archived', label: '已归档', icon: 'M4.6 7.4h14.8v3.1H4.6zM6.3 10.5v8.7h11.4v-8.7M9.6 14h4.8' },
+    { key: 'shares', label: '分享记录', icon: 'M12 16.4V4.4M8.4 8 12 4.4l3.6 3.6M5.4 14v4.6h13.2V14' },
+    { key: 'space', label: '资料库', icon: 'M6.4 4.6h7.6l3.6 3.6v11.2H6.4zM13.6 4.8v3.6h3.6' },
+  ]
+  let secOpen = prefGet('drawerSec', '0') === '1'
+  /** 每次拉开抽屉都对一次：别的页面改过、或本地被清过，都以存下来的为准 */
+  function syncSecOpen() {
+    const want = prefGet('drawerSec', '0') === '1'
+    if (want === secOpen) return
+    secOpen = want
+    renderDrawerNav()
+  }
+
+  function drawerItem(item) {
     const b = document.createElement('button')
     b.type = 'button'
     b.className = 'drawer-item'
     b.dataset.key = item.key
     const tail = item.tail
-      ? '<svg class="drawer-item-tail" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+      ? `<svg class="drawer-item-tail" viewBox="0 0 24 24" aria-hidden="true"><path d="${item.tail === 'up' ? 'M6.5 14.5 12 9l5.5 5.5' : 'M9.5 6l6 6-6 6'}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`
       : ''
     b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${item.icon}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>${item.label}</span>${tail}`
-    b.addEventListener('click', () => {
-      closeDrawer(false)
-      if (item.key === 'new') {
-        openChat(null)
-      } else if (item.key === 'work') {
-        openChat(null)
-        const input = $('input')
-        composerWrite('帮我跑一个任务：')
-        requestAnimationFrame(() => input.focus({ preventScroll: true }))
-      } else if (item.key === 'schedules') {
-        void openSchedules()
-      } else if (item.key === 'plugins') {
-        void openPlugins()
-      } else if (item.key === 'more') {
-        drawerMore()
-      }
-    })
-    nav.append(b)
+    b.addEventListener('click', () => onDrawerItem(item))
+    return b
   }
+
+  function onDrawerItem(item) {
+    if (item.key === 'toggle') {
+      secOpen = !secOpen
+      prefSet('drawerSec', secOpen ? '1' : '0')
+      renderDrawerNav()
+      return
+    }
+    closeDrawer(false)
+    if (item.key === 'new') {
+      openChat(null)
+    } else if (item.key === 'work') {
+      openChat(null)
+      composerWrite('帮我跑一个任务：')
+      requestAnimationFrame(() => $('input').focus({ preventScroll: true }))
+    } else if (item.key === 'schedules') {
+      void openSchedules()
+    } else if (item.key === 'plugins') {
+      void openPlugins()
+    } else if (item.key === 'projects') {
+      void openProjects()
+    } else if (item.key === 'archived') {
+      void openArchived()
+    } else if (item.key === 'shares') {
+      void openShares()
+    } else if (item.key === 'space') {
+      void openSpace()
+    }
+  }
+
+  function renderDrawerNav() {
+    nav.innerHTML = ''
+    for (const item of DRAWER_NAV) {
+      if (item.key === 'more') continue
+      nav.append(drawerItem(item))
+    }
+    nav.append(drawerItem({
+      key: 'toggle',
+      label: secOpen ? '收起' : '更多',
+      icon: 'M6 12h.01M12 12h.01M18 12h.01',
+      tail: secOpen ? 'up' : true,
+    }))
+    if (secOpen) for (const item of DRAWER_SECOND) nav.append(drawerItem(item))
+  }
+  renderDrawerNav()
 
   $('drawer-me').addEventListener('click', () => {
     closeDrawer(false)
     go('me')
   })
   /* 放大镜就地开搜索：展开输入框、光标到位，输入一个字下面那份就跟着变 */
-  $('drawer-search').addEventListener('click', () => findOpen(!findOn))
-  $('drawer-find').addEventListener('input', (e) => { if (!e.isComposing) findApply() })
-  /* 安卓 WebView 常只给 compositionend 不给 input：上屏后再对两次值 */
-  $('drawer-find').addEventListener('compositionend', () => {
-    requestAnimationFrame(findApply)
-    setTimeout(findApply, 60)
-  })
-  $('drawer-find').addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { findOpen(false); return }
-    if (e.key !== 'Enter' || e.isComposing || Number(e.keyCode) === 229) return
-    e.preventDefault()
-    findApply()
-    try { $('drawer-find').blur() } catch { /* ignore */ }
-  })
+  /* §240：放大镜开整页搜索（豆包那样），抽屉自己不再就地过滤 */
+  $('drawer-search').addEventListener('click', () => openSearchPage('', 'drawer'))
   mask.addEventListener('click', () => closeDrawer())
   for (const b of btns) b.addEventListener('click', () => (opened ? closeDrawer() : openDrawer()))
   // 「最近」右边那一格：进全部对话（搜索、多选、置顶都在那一页）
@@ -7368,8 +8015,18 @@ function setupDrawer() {
   let mouseDrag = false
 
   function beginAt(x, y, target, mouse) {
-    // 登录前没有抽屉；进了壳之后任意一页（对话 / 全部对话 / 任务 / 我的）都能右滑拉出
-    if (document.body.dataset.view === 'login' && !opened) return
+    // 登录前没有抽屉；进了壳之后任意一页都能右滑拉出。
+    // §242：以前按 body.dataset.view === 'login' 一刀切，而云空间 / 朗读 / 预览 / 通知 /
+    // 诊断 / 密码这些二级页也被归进 login，于是它们右滑永远拉不出抽屉。改成只看真态：
+    // 登录页在、启动解锁没开、安全提示没确认，这三种情况才不给。
+    if ($('screen-login')?.hidden === false && !opened) return
+    if ($('lock')?.hidden === false) return
+    if ($('safety-mask')?.hidden === false) return
+    // §240：搜索页在最上层，右滑不该把抽屉拉到它上面
+    if (SPAGE.on) return
+    /* §252：看电脑画面是整屏远程画面，手在这里是要操作那台电脑的；
+       右滑拉抽屉会让远程画面被推走，拖到一半操作就断了。这一屏一律不让路。 */
+    if (LIVE.on) return
     if (opened) {
       mode = 'close'
     } else {
@@ -7502,6 +8159,454 @@ function setupDrawer() {
  *  真正的开合逻辑在 setupDrawer 里，这里只转一手，别在别处再写一份。 */
 function openDrawerMenu() { drawerApi.open?.() }
 
+/* ══════════════════════════════ §240 全局搜索页
+   抽屉右上那枚放大镜进来：搜索框 + 取消、范围胶囊（全部/消息/对话/资料库）、搜索历史、最近访问。
+   数据全走已有通道 —— 会话与正文用本地索引 + /api/chat/search，资料库用 /api/workspace/files。
+   历史存 localStorage：同词同范围只留一条，最多 8 条。 */
+const SPAGE = { on: false, from: 'drawer', scope: 'all', q: '', edit: false, hist: [], hits: [], loading: false, seq: 0, hitsFor: '', compAt: 0 }
+const SPAGE_HIST_KEY = 'eab.m.searchHist'
+const SPAGE_TABS = [
+  { key: 'all', label: '全部' },
+  { key: 'msg', label: '消息' },
+  { key: 'chat', label: '对话' },
+  { key: 'space', label: '资料库' },
+]
+const SPAGE_SUFFIX = { msg: '消息', chat: '对话', space: '资料库' }
+const ICON_SPAGE_FILE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.4 4.6h7.6l3.6 3.6v11.2H6.4zM13.6 4.8v3.6h3.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+
+function spageHistLoad() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SPAGE_HIST_KEY) || '[]')
+    SPAGE.hist = (Array.isArray(raw) ? raw : [])
+      .filter((h) => h && String(h.q || '').trim())
+      .map((h) => ({ q: String(h.q).slice(0, 40), scope: SPAGE_SUFFIX[h.scope] ? h.scope : 'all' }))
+      .slice(0, 8)
+  } catch {
+    SPAGE.hist = []
+  }
+  return SPAGE.hist
+}
+
+function spageHistSave() {
+  try {
+    localStorage.setItem(SPAGE_HIST_KEY, JSON.stringify(SPAGE.hist.slice(0, 8)))
+  } catch { /* 存不下也不影响这次搜索 */ }
+}
+
+/** 记一条历史：同词同范围只保留最新那一条，超出 8 条把最旧的挤掉 */
+function spageHistPush(q, scope) {
+  const word = String(q || '').trim()
+  if (!word) return
+  const keep = SPAGE_SUFFIX[scope] ? scope : 'all'
+  SPAGE.hist = [{ q: word, scope: keep }]
+    .concat(SPAGE.hist.filter((h) => !(h.q === word && h.scope === keep)))
+    .slice(0, 8)
+  spageHistSave()
+}
+
+function spagePaintTabs() {
+  const box = $('spage-tabs')
+  if (!box) return
+  box.innerHTML = ''
+  for (const tab of SPAGE_TABS) {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'spage-tab' + (tab.key === SPAGE.scope ? ' is-on' : '')
+    b.dataset.scope = tab.key
+    b.setAttribute('role', 'tab')
+    b.setAttribute('aria-selected', tab.key === SPAGE.scope ? 'true' : 'false')
+    b.textContent = tab.label
+    b.addEventListener('click', () => {
+      if (SPAGE.scope === tab.key) return
+      SPAGE.scope = tab.key
+      spagePaintTabs()
+      if (SPAGE.q) spageSearch(true)
+      else renderSearchPage()
+    })
+    box.append(b)
+  }
+}
+
+/* §242：搜索不再是另开的一层，它就在会话页（#screen-list）上。
+   进页 = 把这一屏摆出来 + 按来源填入关键词 + 把光标放进输入框。 */
+function openSearchPage(prefill, from) {
+  SPAGE.from = from === 'drawer' ? 'drawer' : 'list'
+  SPAGE.edit = false
+  SPAGE.q = String(prefill || '').trim()
+  SPAGE.hits = []
+  SPAGE.hitsFor = ''
+  SPAGE.loading = false
+  SPAGE.seq += 1
+  const input = $('spage-input')
+  // 输入框先跟上，再切屏：renderSearchPage 以输入框里的字为准，顺序反了预填词会被冲掉
+  if (input) input.value = SPAGE.q
+  drawerApi.close(false)
+  openSessionList()
+  spageHistLoad()
+  spagePaintTabs()
+  if (SPAGE.q) spageSearch(true)
+  else renderSearchPage()
+  // 资料库那份列表可能还没拉过：进页时顺手取一次，回来补渲染
+  if (!SPACE.items.length) void loadSpace().then(() => { if (SPAGE.q) renderSearchPage() })
+  setTimeout(() => {
+    try { input.focus({ preventScroll: true }) } catch { /* 键盘不弹也不影响用 */ }
+  }, 60)
+  return true
+}
+
+/** back=true 表示是「取消 / 返回键」退的：清掉搜索退回对话页；点结果走人就不动导航 */
+function closeSearchPage(back) {
+  SPAGE.on = false
+  SPAGE.edit = false
+  SPAGE.seq += 1
+  SPAGE.q = ''
+  SPAGE.hits = []
+  SPAGE.hitsFor = ''
+  const input = $('spage-input')
+  if (input) {
+    input.value = ''
+    try { input.blur() } catch { /* ignore */ }
+  }
+  if (back) {
+    if (S.sessionId) { S.view = 'chat'; go('chat') }
+    else landOnChat()
+  }
+  return true
+}
+
+let spageTimer = 0
+
+/** 先问本地（缓存里有就立刻出），再问服务端补正文命中 */
+function spageSearch(immediate) {
+  const word = String($('spage-input')?.value || '').trim()
+  SPAGE.q = word
+  SPAGE.seq += 1
+  const seq = SPAGE.seq
+  const lower = word.toLowerCase()
+  clearTimeout(spageTimer)
+  if (!word) {
+    SPAGE.hits = []
+    SPAGE.hitsFor = ''
+    SPAGE.loading = false
+    renderSearchPage()
+    return
+  }
+  if (SPAGE.hitsFor !== lower) SPAGE.hits = []
+  SPAGE.loading = true
+  renderSearchPage()
+  void searchLocal(word).then((hits) => {
+    if (seq !== SPAGE.seq) return
+    SPAGE.hits = mergeHits(hits, SPAGE.hitsFor === lower ? SPAGE.hits : [])
+    SPAGE.hitsFor = lower
+    // 本地那份先铺出来给人看，但远端还没回就不收等待态：
+    // 否则本地一条没命中时会先闪一句「没有找到」，过一会儿又冒出结果。
+    renderSearchPage()
+  })
+  spageTimer = setTimeout(async () => {
+    try {
+      const data = await api(`/api/chat/search?q=${encodeURIComponent(word)}&limit=20`)
+      if (seq !== SPAGE.seq) return
+      SPAGE.hits = mergeHits(Array.isArray(data?.items) ? data.items : [], SPAGE.hits)
+      SPAGE.hitsFor = lower
+    } catch {
+      // 断网：本地那份就是全部答案，不清已有结果
+      if (seq !== SPAGE.seq) return
+    }
+    SPAGE.loading = false
+    renderSearchPage()
+  }, immediate ? 0 : 240)
+}
+
+function spageEl(tag, cls, text) {
+  const el = document.createElement(tag)
+  if (cls) el.className = cls
+  if (text != null) el.textContent = text
+  return el
+}
+
+function spageSection(title, right) {
+  const head = spageEl('div', 'spage-sec')
+  head.append(spageEl('span', 'spage-sec-t', title))
+  if (right) head.append(right)
+  return head
+}
+
+function spageChip(item) {
+  const b = spageEl('button', 'spage-chip')
+  b.type = 'button'
+  b.append(spageEl('span', 'spage-chip-t', item.q + (SPAGE_SUFFIX[item.scope] ? '·' + SPAGE_SUFFIX[item.scope] : '')))
+  if (SPAGE.edit) {
+    const x = spageEl('span', 'spage-chip-x', '×')
+    x.setAttribute('role', 'button')
+    x.setAttribute('aria-label', '删除这条记录')
+    x.addEventListener('click', (e) => {
+      e.stopPropagation()
+      SPAGE.hist = SPAGE.hist.filter((h) => h !== item)
+      spageHistSave()
+      renderSearchPage()
+    })
+    b.append(x)
+    return b
+  }
+  b.addEventListener('click', () => {
+    $('spage-input').value = item.q
+    SPAGE.scope = item.scope
+    SPAGE.edit = false
+    spagePaintTabs()
+    spageSearch(true)
+  })
+  return b
+}
+
+function spageHistBlock() {
+  const box = spageEl('div', 'spage-block')
+  const acts = spageEl('span', 'spage-acts')
+  if (SPAGE.edit) {
+    const clear = spageEl('button', 'spage-act', '全部删除')
+    clear.type = 'button'
+    clear.addEventListener('click', () => {
+      SPAGE.hist = []
+      spageHistSave()
+      SPAGE.edit = false
+      renderSearchPage()
+    })
+    const done = spageEl('button', 'spage-act is-main', '完成')
+    done.type = 'button'
+    done.addEventListener('click', () => {
+      SPAGE.edit = false
+      renderSearchPage()
+    })
+    acts.append(clear, done)
+  } else {
+    const manage = spageEl('button', 'spage-act', '管理')
+    manage.type = 'button'
+    manage.addEventListener('click', () => {
+      SPAGE.edit = true
+      renderSearchPage()
+    })
+    acts.append(manage)
+  }
+  box.append(spageSection('搜索历史', acts))
+  const chips = spageEl('div', 'spage-chips')
+  for (const item of SPAGE.hist) chips.append(spageChip(item))
+  box.append(chips)
+  return box
+}
+
+/** 时间只剩"多久以前"这一种说法：今天给相对时间，更早给月/日 */
+function spageTime(value) {
+  const t = typeof value === 'number' ? value : Date.parse(value || '')
+  if (!Number.isFinite(t) || !t) return ''
+  const diff = Date.now() - t
+  const min = Math.floor(diff / 60000)
+  if (min < 1) return '刚刚'
+  if (min < 60) return `${min} 分钟前`
+  const hr = Math.floor(min / 60)
+  if (hr < 24) return `${hr} 小时前`
+  const d = new Date(t)
+  return `${d.getMonth() + 1}/${d.getDate()}`
+}
+
+function spageRow(opts) {
+  const b = spageEl('button', 'spage-row' + (opts.cls ? ' ' + opts.cls : ''))
+  b.type = 'button'
+  const ico = spageEl('span', 'spage-row-ico')
+  ico.innerHTML = opts.icon
+  const main = spageEl('span', 'spage-row-main')
+  main.append(spageEl('span', 'spage-row-t', opts.title))
+  if (opts.sub) main.append(spageEl('span', 'spage-row-sub', opts.sub))
+  b.append(ico, main)
+  // 没有时间就不占位：留个空格子比不写更难看
+  if (opts.time) b.append(spageEl('span', 'spage-row-time', opts.time))
+  if (opts.onClick) b.addEventListener('click', opts.onClick)
+  return b
+}
+
+function spageFuzzy(text, low) {
+  if (!low) return true
+  let i = 0
+  for (let k = 0; k < text.length && i < low.length; k += 1) {
+    if (text[k] === low[i]) i += 1
+  }
+  return i === low.length
+}
+
+/** 一次算齐三路：对话（标题 + 正文命中的会话）、消息（正文片段）、资料库（文件名） */
+function spageResults() {
+  const low = SPAGE.q.toLowerCase()
+  const chats = []
+  const seen = new Set()
+  for (const s of S.sessions) {
+    if (!spageFuzzy(String(s.title || '未命名对话').toLowerCase(), low)) continue
+    chats.push(s)
+    seen.add(s.id)
+  }
+  for (const h of SPAGE.hits) {
+    if (seen.has(h.sessionId)) continue
+    const s = S.sessions.find((x) => x.id === h.sessionId)
+    if (s) {
+      chats.push(s)
+      seen.add(h.sessionId)
+    }
+  }
+  const msgs = SPAGE.hits.filter((h) => h.matchedIn !== 'title').slice(0, 20)
+  const files = SPACE.items
+    .filter((f) => !String(f.relPath || '').endsWith('/.gitkeep'))
+    .filter((f) => String(f.name || f.relPath || '').toLowerCase().includes(low))
+    .slice(0, 20)
+  return { chats, msgs, files }
+}
+
+function renderSearchPage() {
+  const hist = $('spage-hist')
+  const all = $('spage-all')
+  const results = $('spage-results')
+  if (!hist || !all || !results) return
+  // 框里的字才是事实：安卓 WebView 的输入法可能只发 isComposing=true 的 input、
+  // 只发 compositionend，或者一个都不发。只要框里有字，下面就必须是搜索结果。
+  const typed = String($('spage-input')?.value || '').trim()
+  if (typed !== SPAGE.q) SPAGE.q = typed
+  hist.innerHTML = ''
+  results.innerHTML = ''
+  const searching = Boolean(SPAGE.q)
+  SPAGE.on = searching
+  hist.hidden = searching
+  all.hidden = searching
+  results.hidden = !searching
+  // 范围胶囊只在搜的时候有用，列表态不占位置
+  const tabs = $('spage-tabs')
+  if (tabs) tabs.hidden = !searching
+  if (searching) {
+    if (tabs && !tabs.children.length) spagePaintTabs()
+  } else {
+    // 这一屏同时也是首页，不经过 openSearchPage 的时候历史还没读进来
+    if (!SPAGE.hist.length) spageHistLoad()
+    if (SPAGE.hist.length || SPAGE.edit) hist.append(spageHistBlock())
+    renderSessions()
+    return
+  }
+  const body = results
+  const word = SPAGE.q
+  const { chats, msgs, files } = spageResults()
+  const want = (k) => SPAGE.scope === 'all' || SPAGE.scope === k
+  let shown = 0
+  const addBlock = (title, nodes) => {
+    if (!nodes.length) return
+    shown += nodes.length
+    const box = spageEl('div', 'spage-block')
+    box.append(spageSection(title))
+    const list = spageEl('div', 'spage-rows')
+    for (const n of nodes) list.append(n)
+    box.append(list)
+    body.append(box)
+  }
+  const remember = () => spageHistPush(word, SPAGE.scope)
+  if (want('chat')) {
+    addBlock('对话', chats.map((s) => spageRow({
+      icon: sessionGlyph(isWorkSession(s)),
+      title: s.title || '未命名对话',
+      sub: s.projectName || '',
+      time: spageTime(s.updatedAt || s.createdAt),
+      onClick: () => {
+        remember()
+        closeSearchPage(false)
+        openChat(s.id, s.title)
+      },
+    })))
+  }
+  if (want('msg')) {
+    addBlock('消息', msgs.map((h) => {
+      const owner = S.sessions.find((x) => x.id === h.sessionId)
+      return spageRow({
+        cls: 'is-msg',
+        icon: ICON_SESSION_CHAT,
+        title: owner?.title || h.title || '对话',
+        sub: h.snippet || '',
+        time: spageTime(Number(h.at) || null),
+        onClick: () => {
+          remember()
+          closeSearchPage(false)
+          openChat(h.sessionId, owner?.title || h.title)
+        },
+      })
+    }))
+  }
+  if (want('space')) {
+    addBlock('资料库', files.map((f) => spageRow({
+      icon: ICON_SPAGE_FILE,
+      title: f.name || f.relPath || '文件',
+      time: spageTime(f.updatedAt),
+      onClick: () => {
+        remember()
+        closeSearchPage(false)
+        void openSpace()
+      },
+    })))
+  }
+  if (!shown) body.append(spageEl('p', 'spage-empty', SPAGE.loading ? '正在检索…' : `没有找到“${word}”`))
+  else if (SPAGE.loading) body.append(spageEl('p', 'spage-hint', '正在补搜正文…'))
+}
+
+$('spage-cancel').addEventListener('click', () => closeSearchPage(true))
+/* 安卓 WebView 的输入法有三种表现：正常给 input、只给 isComposing=true 的 input（不给
+   compositionend）、以及上屏后什么事件都不给。只挂事件会让"框里有字、下面还是全量列表"
+   同时出现，所以这里三层收口：事件到了立刻搜；合成期用"静默 620ms 就当上屏"兜底；
+   聚焦期间每 400ms 对一次框里的值，事件全丢也跑不掉。 */
+let spageCompTimer = 0
+let spageWatchTimer = 0
+function spageCompAlive() {
+  return SPAGE.compAt > 0 && Date.now() - SPAGE.compAt < 620
+}
+function spageArmCompWatch() {
+  clearTimeout(spageCompTimer)
+  spageCompTimer = setTimeout(() => {
+    spageCompTimer = 0
+    SPAGE.compAt = 0
+    spageResync(false)
+  }, 620)
+}
+function spageResync(immediate) {
+  const input = $('spage-input')
+  if (!input) return
+  if (String(input.value || '').trim() === SPAGE.q) return
+  spageSearch(immediate)
+}
+$('spage-input').addEventListener('input', (e) => {
+  if (e.isComposing) { SPAGE.compAt = Date.now(); spageArmCompWatch(); return }
+  SPAGE.compAt = 0
+  clearTimeout(spageCompTimer)
+  spageSearch(false)
+})
+$('spage-input').addEventListener('compositionstart', () => { SPAGE.compAt = Date.now(); spageArmCompWatch() })
+$('spage-input').addEventListener('compositionupdate', () => { SPAGE.compAt = Date.now(); spageArmCompWatch() })
+$('spage-input').addEventListener('compositionend', () => {
+  SPAGE.compAt = 0
+  clearTimeout(spageCompTimer)
+  spageResync(true)
+  requestAnimationFrame(() => spageResync(true))
+})
+$('spage-input').addEventListener('focus', () => {
+  clearInterval(spageWatchTimer)
+  spageWatchTimer = setInterval(() => {
+    const input = $('spage-input')
+    if (!input || document.activeElement !== input) return
+    if (spageCompAlive()) return
+    spageResync(false)
+  }, 400)
+})
+$('spage-input').addEventListener('blur', () => {
+  clearInterval(spageWatchTimer)
+  spageWatchTimer = 0
+})
+$('spage-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { closeSearchPage(true); return }
+  if (e.key !== 'Enter' || e.isComposing || Number(e.keyCode) === 229) return
+  e.preventDefault()
+  spageHistPush($('spage-input').value, SPAGE.scope)
+  try { $('spage-input').blur() } catch { /* ignore */ }
+  spageSearch(true)
+})
+
 /* 右滑返回已经撤掉：对话页现在就是首页，右边没有"列表"这一层可以退回去。
    要看全部对话、任务、我的，走左侧抽屉；要换会话，抽屉里「最近」直接点。
    抽屉自己的左缘右滑手势在 setupDrawer() 里，跟这条无关。 */
@@ -7562,7 +8667,9 @@ function ensureLiveProc() {
   if (!liveBubble) startLiveBubble()
   const wrap = liveBubble?.parentElement
   if (!wrap) return null
-  liveProc = buildProc(liveRows, { open: true, running: true })
+  // 默认收起：铺开的话正文会被顶到半屏以下，收尾一折叠又弹回来。
+  // 想看过程点一下标题栏（bar 自己会展开），正文位置不动。
+  liveProc = buildProc(liveRows, { open: false, running: true })
   if (liveProc) wrap.insertBefore(liveProc, liveBubble)
   return liveProc
 }
@@ -7580,8 +8687,13 @@ function pushReasoning(text) {
   const piece = String(text || '')
   if (!piece) return
   const last = liveRows[liveRows.length - 1]
-  if (last && last.kind === 'reasoning') last.text += piece
-  else liveRows.push({ kind: 'reasoning', at: Date.now() - liveStartedAt, text: piece, name: '', toolId: '', status: '', summary: '', durationMs: 0 })
+  const at = Math.max(1, Date.now() - liveStartedAt)
+  if (last && last.kind === 'reasoning') {
+    last.text += piece
+    last.at = at
+  } else {
+    liveRows.push({ kind: 'reasoning', at, text: piece, name: '', toolId: '', status: '', summary: '', durationMs: 0 })
+  }
   ensureLiveProc()
   scheduleProc()
 }
@@ -7597,6 +8709,8 @@ function pushTool(data) {
     summary: '',
     durationMs: 0,
     id: String(data?.id || ''),
+    // 流式里也把入参带上：工具还没返回时点开就能先看它要干什么
+    args: data?.args && typeof data.args === 'object' ? data.args : null,
   })
   ensureLiveProc()
   scheduleProc()
@@ -7663,8 +8777,11 @@ function schedulePaintLiveText() {
     const now = cleanAnswer(liveText).text
     if (now === livePaintLast) return
     livePaintLast = now
+    // §231 一次增量可能就是几屏（长段落、代码块、表格）：先看改之前贴不贴底，
+    // 贴过就强制追到底，别再拿"改完差了多少"当门槛——那等于一掉队就永远不跟了
+    const was = atBottom(240)
     paintLiveText()
-    scrollBottom()
+    scrollBottom(was)
   }, LIVE_PAINT_MS)
 }
 
@@ -7675,8 +8792,9 @@ function flushLivePaint() {
     livePaintTimer = 0
   }
   livePaintLast = cleanAnswer(liveText).text
+  const was = atBottom(240)
   paintLiveText()
-  scrollBottom()
+  scrollBottom(was)
 }
 
 function pushDelta(text) {
@@ -7698,6 +8816,11 @@ function setLiveMeta(text) {
 /** 一轮结束：过程条停在「执行过程 · N 步 · 时长」，不再有脉冲 */
 function finishLiveProc() {
   if (!liveProc) return
+  const tail = liveRows[liveRows.length - 1]
+  if (tail && tail.kind === 'reasoning') {
+    const elapsed = Date.now() - liveStartedAt
+    if (elapsed > tail.at) tail.at = elapsed
+  }
   paintProc(liveProc, liveRows, false)
   // 结束时空正文且没有过程，气泡就不留一块空白
   if (!cleanAnswer(liveText).text && !liveRows.length) {
@@ -7746,31 +8869,42 @@ function newCid() {
 function isNetError(err) {
   if (!err) return false
   if (err.name === 'TypeError') return true
-  return /Failed to fetch|NetworkError|network error|Load failed|fetch failed/i.test(String(err.message || ''))
+  // 附件走的是 XHR：断网时它抛的是「网络中断」，和 fetch 的 TypeError 是一回事
+  return /Failed to fetch|NetworkError|network error|Load failed|fetch failed|网络中断|网络异常/i.test(String(err.message || ''))
+}
+
+/** 已经确定没网时，任何一次传失败都按网络错误处理：否则整条消息既发不出去也排不进队列 */
+function asNetError(err) {
+  if (err && !isNetError(err) && navigator.onLine === false) return new TypeError('Failed to fetch')
+  return err
 }
 
 async function sendTurn(text, attachments = []) {
-  const ready = attachments.filter((a) => a && a.workspaceFileId)
+  const ready = attachments.filter((a) => a && (a.workspaceFileId || a.localId))
   const payload = { text, stream: true, clientMessageId: newCid() }
   if (S.sessionId) payload.sessionId = S.sessionId
   // 思考档位属于本轮：模型存在会话上，这里只把档位带过去
   const picked = activePick()
   if (picked.effort) payload.reasoningEffort = picked.effort
   if (ready.length) {
-    payload.attachments = ready.map((a) => ({
-      name: a.name,
-      size: a.size,
-      type: a.type,
-      workspaceFileId: a.workspaceFileId,
-      workspaceRelPath: a.relPath,
-    }))
+    payload.attachments = ready.map((a) => {
+      const one = { name: a.name, size: a.size, type: a.type }
+      if (a.workspaceFileId) {
+        one.workspaceFileId = a.workspaceFileId
+        one.workspaceRelPath = a.relPath
+      } else {
+        one.localId = a.localId
+      }
+      return one
+    })
   }
   /* 三颗胶囊也要随这一轮带过去：新会话靠它把执行位置、项目、技能模式落在首条消息上；
      已有会话服务端以库内为准，重复传同样的值无害。 */
   const caps = S.caps || EMPTY_CAPS
   payload.environment = caps.target === 'local' ? 'local' : caps.target === 'cloud' ? 'cloud' : 'none'
   if (caps.target === 'local' && caps.deviceId) payload.deviceId = caps.deviceId
-  if (caps.projectId) {
+  // 纯对话那一档不落文件：就算状态里还留着项目，也不往这一条上带
+  if (caps.projectId && caps.target !== 'chat') {
     payload.spaceKind = caps.projectOrigin === 'cloud' ? 'cloud' : 'local'
     payload.spaceId = caps.projectId
     payload.projectMode = 'task'
@@ -7788,6 +8922,8 @@ async function sendTurn(text, attachments = []) {
   const { meta } = startLiveBubble()
 
   try {
+    // 附件还没上服务端就在这儿补传：真没网会抛网络错误，落到下面整条进队列
+    if (payload.attachments) await ensureAttachmentsUploaded(payload.attachments)
     const res = await fetch(withAs('/api/chat/messages'), {
       method: 'POST',
       credentials: 'include',
@@ -7841,6 +8977,8 @@ async function sendTurn(text, attachments = []) {
         return
       }
       if (name === 'done') {
+        // 这一轮确实上屏了：本机留的附件原件可以清
+        void attachRelease(ready)
         if (data.text) liveText = data.text
         paintLiveText()
         finishLiveProc()
@@ -7951,7 +9089,9 @@ async function queueTurn(payload, text, ready, node) {
     text,
     createdAt: new Date(at).toISOString(),
     pending: 'wait',
-    meta: ready.length ? { attachments: ready } : null,
+    // 原始请求原样留一份：重发要连附件、模型、思考档一起带上
+    payload: { ...payload },
+    meta: ready.length ? { attachments: ready.map(attachSlim) } : null,
   })
   await outboxAdd('send', sid, { ...payload, sessionId: sid, queuedAt: at })
   syncToBottom()
@@ -7965,6 +9105,134 @@ function markPendingByCid(sid, cid, state) {
   node.dataset.pending = state || ''
   const meta = node.querySelector('.msg-meta')
   if (meta) meta.textContent = state === 'fail' ? '发送失败' : '待发送'
+}
+
+/* ══════════════════════════════ §210 待发消息：撤回 / 改完再发 / 重发
+   队列里那几条是用户真要说的话。发不出去只在气泡下写一行「待发送」，等于把问题留给用户：
+   要么收回来改，要么重发。三个动作都只动本机，不碰服务端 —— 没发出去的东西，服务端本来就没有。 */
+
+function pendingNodeOf(cid) {
+  return document.querySelector('#msgs .msg[data-cid="' + cid + '"]')
+}
+
+async function outboxHasSeq(seq) {
+  return Boolean(await mirrorDo('outbox', 'readonly', (st) => st.get(seq)))
+}
+
+async function outboxDropSend(cid) {
+  let n = 0
+  for (const r of await outboxRows()) {
+    if (!r || r.op !== 'send') continue
+    if (String((r.payload || {}).clientMessageId || '') !== cid) continue
+    await mirrorDo('outbox', 'readwrite', (st) => st.delete(r.seq))
+    n += 1
+  }
+  return n
+}
+
+/** 撤回：队列删掉、本地待发删掉、屏上拿走。正在外推的那条撤不了（撤了会变成"发出去但没人知道"） */
+async function withdrawPending(sid, cid) {
+  if (!sid || !cid) return false
+  if (cid === outboxSending) return false
+  await outboxDropSend(cid)
+  await pendingDrop(sid, cid)
+  const node = pendingNodeOf(cid)
+  if (node) {
+    node.remove()
+    repaintTimes()
+    updateChatEmpty()
+    syncToBottom()
+  }
+  return true
+}
+
+/** 重发：把那条请求原样再排一次队；没有原始请求的老数据，用正文和幂等键重拼 */
+async function retryPending(sid, cid) {
+  if (!sid || !cid) return false
+  const row = (await pendingRows(sid)).find((r) => r && r.cid === cid)
+  if (!row) return false
+  const base = row.payload && typeof row.payload === 'object' ? row.payload : {}
+  const payload = { ...base, sessionId: sid, clientMessageId: cid, text: base.text ?? row.text ?? '', stream: true }
+  await pendingMark(sid, cid, 'wait')
+  markPendingByCid(sid, cid, 'wait')
+  await outboxAdd('send', sid, { ...payload, queuedAt: Date.now() })
+  void outboxFlush()
+  return true
+}
+
+/** 选一次文件就走（点取消也不会留下节点） */
+function pickFilesTemp() {
+  return new Promise((resolve) => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.multiple = true
+    input.hidden = true
+    input.addEventListener('change', () => {
+      const files = Array.from(input.files || [])
+      input.remove()
+      resolve(files)
+    })
+    document.body.append(input)
+    input.click()
+  })
+}
+
+/** 气泡里的附件块整体重画：新补的那格要立刻变成缩略图，不用等重新拉消息 */
+function repaintAttachBlock(node, list) {
+  const old = node.querySelector('.msg-attach')
+  if (!old) return
+  old.replaceWith(buildAttachBlock(list))
+}
+
+/**
+ * 附件原件丢了：用新选的这批文件把缺的几格补上，改的是待发那条的 payload 与 meta
+ * 两处 —— 气泡照着 meta 画，补发照着 payload 传，少改一处就会出现"看着有图、发出去没图"。
+ */
+async function repickPendingAttach(sid, cid, node) {
+  const files = await pickFilesTemp()
+  if (!files.length) return false
+  const rows = await pendingRows(sid)
+  const row = rows.find((r) => r && r.cid === cid)
+  if (!row) return false
+  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {}
+  const list = Array.isArray(payload.attachments) ? payload.attachments : []
+  let next = 0
+  for (const a of list) {
+    if (!a || a.workspaceFileId) continue
+    if (await attachBlobOf(a)) continue
+    const file = files[next++]
+    if (!file) break
+    a.localId = attachLocalId()
+    a.name = file.name || 'file'
+    a.size = Number(file.size) || 0
+    a.type = file.type || 'application/octet-stream'
+    a.isImage = /^image\//i.test(a.type)
+    a.fingerprint = fingerprintOf(file)
+    a.offline = true
+    await attachBlobPut(a.localId, file)
+  }
+  if (!next) {
+    toast('这次选的文件没用上：缺的那几格已经补好了')
+    return false
+  }
+  row.payload = { ...payload, attachments: list }
+  row.meta = { ...(row.meta && typeof row.meta === 'object' ? row.meta : {}), attachments: list.map(attachSlim) }
+  await pendingSave(sid, rows)
+  repaintAttachBlock(node, list.map((a) => ({ ...a, previewUrl: '' })))
+  toast('补上了，接着发')
+  await retryPending(sid, cid)
+  return true
+}
+
+/** 改完再发：收回来，原文回填输入框，光标落末尾 */
+async function editPending(sid, cid, node) {
+  if (!sid || !cid) return false
+  const row = (await pendingRows(sid)).find((r) => r && r.cid === cid)
+  const text = String(row?.text ?? (node ? messageTextOf(node) : '') ?? '')
+  if (!(await withdrawPending(sid, cid))) return false
+  composerWrite(text, text.length)
+  $('input').focus()
+  return true
 }
 
 /* ══════════════════════════════ 审批卡（B3：手机上直接批）
@@ -8136,10 +9404,14 @@ async function resumeIfRunning(sessionId, opts = {}) {
   }
   // 本轮跑在服务端，不在当前页面的 POST 流里：停止键要取消 runId，而不是 abort 本地 fetch。
   S.remoteRunId = mine.runId || null
+  // §231 快照是整段搬过来的：接之前贴底，接完就把视图带到底，
+  // 否则一进会话看到的是自己那句"今天那些人班"，回复在屏幕外（§231 起因）
+  const stick = atBottom(240)
   setLiveText(mine.text || '')
   setLiveMeta(mine.modelName || '')
   // 快照里带着这条时间线的完整副本：切回 App 也能看到思考与工具
   syncLiveTimeline(mine.timeline, mine.toolCalls)
+  if (stick) scrollBottom(true)
   S.streaming = true
   syncSend()
   clearInterval(S.pollTimer)
@@ -8157,9 +9429,11 @@ async function resumeIfRunning(sessionId, opts = {}) {
       return
     }
     S.remoteRunId = cur.runId || null
+    const stick = atBottom(240)
     setLiveText(cur.text || '')
     setLiveMeta(cur.modelName || '')
     syncLiveTimeline(cur.timeline, cur.toolCalls)
+    if (stick) scrollBottom(true)
   }, 1200)
 }
 
@@ -8338,21 +9612,15 @@ function renderMe() {
   })
   // 「输入诊断」「光标修补」是调试期用来分辨问题出在哪个包上的，不进正式版：
   // 光标修补从 2026-12 起就是常开行为（见 loadImeFix），不再提供关闭入口。
-  add(work, '连接诊断', '', async () => {
-    try {
-      const res = await fetch(withAs('/healthz'), { cache: 'no-store', headers: authHeaders() })
-      const body = await res.json().catch(() => null)
-      toast(body?.version ? `服务正常 · ${body.version}` : `服务正常 · ${res.status}`)
-    } catch {
-      toast('连不上服务，检查网络或服务地址')
-    }
-  })
+  // 真机排障看现场，不靠猜：一页列全本机现状，右上角一次复制带走
+  add(work, '本机诊断', '', () => { void openDiag() })
 
   // 进「我的」顺手问一下文件数，云空间那行给个实数，不写"查看"这种废话
   void (async () => {
     try {
       const list = await api('/api/workspace/files')
-      const items = (list?.items || []).filter((f) => f && f.exists !== false && String(f.relPath || '').startsWith(CHAT_ATTACH_DIR))
+      // 整块工作区都算云空间，.gitkeep 只是空目录占位不算文件
+      const items = (list?.items || []).filter((f) => f && f.exists !== false && f.relPath && !String(f.relPath).endsWith('/.gitkeep'))
       if (spaceRow.value) spaceRow.value.textContent = items.length ? `${items.length} 个` : '空'
     } catch { /* 拿不到就不显示数量 */ if (spaceRow.value) spaceRow.value.textContent = '' }
   })()
@@ -8397,6 +9665,8 @@ function renderMe() {
   if (inShell()) {
     const device = group('这台手机')
     uptRowEl = add(device, '检查更新', uptValueText(), () => { checkAppUpdate({ silent: false }) }).btn
+    // B5：这台手机能守门才给开关（没设锁屏就没有可验的东西，给了也是假的）
+    if (lockSupported()) add(device, '启动需解锁', lockPref() ? '开' : '关', () => lockSheet())
   } else {
     uptRowEl = null
   }
@@ -8404,9 +9674,13 @@ function renderMe() {
   loadVersion()
 }
 
-/* ══════════════════════════════ 云空间（对话附件） */
+/* ══════════════════════════════ 云空间（工作区目录）
 
-const SPACE = { items: [], loading: false, loadedAt: 0 }
+   云空间直接映射工作区真实目录：SPACE.path 是当前所在目录（'' 为根），
+   列表把这一层的 relPath 拆成「子文件夹 + 直属文件」，口径与桌面端
+   CloudPage 的目录派生一致：.gitkeep 只用来让空目录露头，不计入文件数。 */
+
+const SPACE = { items: [], loading: false, loadedAt: 0, path: '', percent: 0, usedBytes: 0, totalBytes: 0 }
 
 function spaceSizeText(bytes) {
   return humanSize(Number(bytes) || 0)
@@ -8416,13 +9690,91 @@ function spaceTitleOf(item) {
   return prettyName(item.name || String(item.relPath || '').split('/').pop() || '文件')
 }
 
+/** 服务端给毫秒时间戳、Mock 给 ISO 串，两种都归一到毫秒 */
+function spaceTimeOf(value) {
+  const n = typeof value === 'number' ? value : Date.parse(String(value || ''))
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
+/** 行里那一小段时间：MM-DD HH:mm，取不到就留空 */
+function spaceWhen(value) {
+  const ms = spaceTimeOf(value)
+  if (!ms) return ''
+  const d = new Date(ms)
+  const p = (v) => String(v).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+/** 配额要按 GB 说话：2 GB 写成「2048.0 MB」没法看 */
+function spaceQuotaSize(bytes) {
+  const v = Number(bytes) || 0
+  if (v >= 1024 * 1024 * 1024) return `${(v / 1024 / 1024 / 1024).toFixed(1)} GB`
+  return humanSize(v)
+}
+
+/** 配额行：细进度条 + 「已用 / 总量」，90% 以上转警示色 */
+function renderSpaceQuota() {
+  const box = $('space-quota')
+  if (!box) return
+  const used = Number(SPACE.usedBytes) || 0
+  const total = Number(SPACE.totalBytes) || 0
+  if (!total) { box.hidden = true; return }
+  const ratio = Math.max(0, Math.min(1, used / total))
+  const percent = Math.round(ratio * 1000) / 10
+  $('space-quota-fill').style.width = `${used > 0 ? Math.max(percent, 1) : 0}%`
+  $('space-quota-text').textContent = `${spaceQuotaSize(used)} / ${spaceQuotaSize(total)}`
+  box.classList.toggle('is-warn', percent >= 90)
+  $('space-quota-track').setAttribute('aria-valuenow', String(percent))
+  box.hidden = false
+}
+
+function spaceParentOf(path) {
+  const at = String(path || '').lastIndexOf('/')
+  return at < 0 ? '' : String(path).slice(0, at)
+}
+
+/* 当前层要显示的东西：按前缀聚合子文件夹，剩下的才是直属文件 */
+function spaceEntries() {
+  const prefix = SPACE.path ? `${SPACE.path}/` : ''
+  const folders = new Map()
+  const files = []
+  for (const item of SPACE.items) {
+    const rel = String(item.relPath || '')
+    if (!rel.startsWith(prefix)) continue
+    const rest = rel.slice(prefix.length)
+    if (!rest) continue
+    const cut = rest.indexOf('/')
+    if (cut < 0) {
+      if (rest === '.gitkeep') continue
+      files.push(item)
+      continue
+    }
+    const name = rest.slice(0, cut)
+    const path = prefix + name
+    let node = folders.get(path)
+    if (!node) {
+      node = { name, path, count: 0, updatedAt: 0, shared: true }
+      folders.set(path, node)
+    }
+    if (!rest.endsWith('/.gitkeep')) node.count += 1
+    const when = spaceTimeOf(item.updatedAt)
+    if (when > node.updatedAt) node.updatedAt = when
+    node.shared = node.shared && Boolean(item.shared)
+  }
+  const list = [...folders.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+  files.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+  return { folders: list, files }
+}
+
 async function openSpace() {
+  // 从「我的」进来永远落在根目录，不把上次停留的深层路径当入口
+  SPACE.path = ''
   showScreen('space')
-  $('space-sub').textContent = '加载中'
   // 第一次进来没有旧数据：先铺骨架占住版式，别先闪一下"还没有文件"
   if (!SPACE.items.length) {
     $('space-list').innerHTML = skeletonSpaceRows(5)
     $('space-empty').hidden = true
+    $('space-crumb').hidden = true
   }
   await loadSpace()
 }
@@ -8432,24 +9784,19 @@ async function loadSpace() {
   SPACE.loading = true
   try {
     const list = await api('/api/workspace/files')
-    const items = (list?.items || [])
-      .filter((f) => f && f.exists !== false && String(f.relPath || '').startsWith(CHAT_ATTACH_DIR))
-      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
-    SPACE.items = items
+    SPACE.items = (list?.items || []).filter((f) => f && f.exists !== false && f.relPath)
     SPACE.loadedAt = Date.now()
-    let used = 0
-    for (const item of items) used += Number(item.size) || 0
-    let sub = items.length ? `${items.length} 个文件 · ${spaceSizeText(used)}` : '还没有文件'
+    SPACE.percent = 0
     try {
       const quota = await api('/api/workspace/quota')
-      const percent = Number(quota?.percent) || 0
-      // 1% 以下写出来只是噪音，用满了才有意义
-      if (items.length && percent >= 1) sub += ` · 已用 ${percent}%`
+      const mine = quota?.user || quota || {}
+      SPACE.usedBytes = Number(mine.used ?? mine.usedBytes ?? 0) || 0
+      SPACE.totalBytes = Number(mine.limitBytes ?? mine.limit ?? 0) || 0
+      SPACE.percent = Number(quota?.percent ?? mine.percent) || 0
     } catch { /* 配额拿不到不影响列表 */ }
-    $('space-sub').textContent = sub
     renderSpace()
+    renderSpaceQuota()
   } catch (err) {
-    $('space-sub').textContent = '没加载出来'
     // 骨架不能留着骗人：取失败就退回空版式，刷新键还在头上
     if (!SPACE.items.length) $('space-list').innerHTML = ''
     toast(err.message || '云空间加载失败')
@@ -8458,22 +9805,114 @@ async function loadSpace() {
   }
 }
 
+/* 进/出文件夹只换当前层，不重新拉接口：目录树都在同一次 items 里 */
+function openSpaceFolder(path) {
+  SPACE.path = String(path || '')
+  const scroller = $('space-scroll')
+  if (scroller) scroller.scrollTop = 0
+  renderSpace()
+}
+
+function spaceOpenUp() {
+  if (!SPACE.path) return false
+  openSpaceFolder(spaceParentOf(SPACE.path))
+  return true
+}
+
+function renderSpaceCrumb() {
+  const nav = $('space-crumb')
+  const track = $('space-crumb-track')
+  track.innerHTML = ''
+  const segs = SPACE.path ? SPACE.path.split('/').filter(Boolean) : []
+  nav.hidden = !segs.length
+  if (!segs.length) return
+  const jumps = [{ label: '云空间', path: '' }]
+  let acc = ''
+  for (const seg of segs) {
+    acc = acc ? `${acc}/${seg}` : seg
+    jumps.push({ label: seg, path: acc })
+  }
+  jumps.forEach((node, index) => {
+    if (index) {
+      const sep = document.createElement('span')
+      sep.className = 'sp-crumb-sep'
+      sep.textContent = '/'
+      track.append(sep)
+    }
+    const last = index === jumps.length - 1
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'sp-crumb-node' + (last ? ' is-now' : '')
+    btn.textContent = node.label
+    btn.dataset.path = node.path
+    if (last) {
+      btn.setAttribute('aria-current', 'page')
+    } else {
+      btn.addEventListener('click', () => openSpaceFolder(node.path))
+    }
+    track.append(btn)
+  })
+  // 路径比屏宽时停在最末一级
+  track.scrollLeft = track.scrollWidth
+}
+
 function renderSpace() {
   const box = $('space-list')
   box.innerHTML = ''
-  $('space-empty').hidden = SPACE.items.length > 0
-  if (!SPACE.items.length) return
+  const { folders, files } = spaceEntries()
 
-  const cap = document.createElement('p')
-  cap.className = 'grp-cap'
-  cap.textContent = '对话附件'
-  box.append(cap)
+  renderSpaceCrumb()
+
+  const empty = !folders.length && !files.length
+  $('space-empty').hidden = !empty
+  if (empty) {
+    const deep = Boolean(SPACE.path)
+    $('space-empty-t').textContent = deep ? '这个文件夹是空的' : '还没有文件'
+    // 手机端不写引导话术：空文件夹只留结论，根目录那句是原有的入口提示
+    $('space-empty-s').hidden = deep
+    if (!deep) $('space-empty-s').textContent = '在对话里发一张图或一个文件，就会存到这里'
+    return
+  }
 
   const wrap = document.createElement('div')
   wrap.className = 'rows'
   box.append(wrap)
 
-  for (const item of SPACE.items) {
+  for (const folder of folders) {
+    const row = document.createElement('div')
+    row.className = 'sp-row is-dir'
+    row.dataset.path = folder.path
+
+    const ico = document.createElement('span')
+    ico.className = 'sp-ico is-dir'
+    ico.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5A1.5 1.5 0 0 1 5.5 6h4l2 2.5h7A1.5 1.5 0 0 1 20 10v7a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17V7.5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>'
+    row.append(ico)
+
+    const main = document.createElement('span')
+    main.className = 'sp-main'
+    const t = document.createElement('span')
+    t.className = 'sp-name'
+    t.textContent = folder.name
+    const s = document.createElement('span')
+    s.className = 'sp-meta'
+    const when = spaceWhen(folder.updatedAt)
+    s.textContent = [`${folder.count} 个文件`, when, folder.shared ? '共享' : ''].filter(Boolean).join(' · ')
+    main.append(t, s)
+    row.append(main)
+
+    const go = document.createElement('span')
+    go.className = 'sp-go'
+    go.setAttribute('aria-hidden', 'true')
+    go.innerHTML = '<svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    row.append(go)
+
+    row.addEventListener('click', () => openSpaceFolder(folder.path))
+    // 点行是进目录；重命名/删除放长按，行上不再多一颗「⋯」
+    bindLongPress(row, () => openSpaceFolderActions(folder))
+    wrap.append(row)
+  }
+
+  for (const item of files) {
     const row = document.createElement('div')
     row.className = 'sp-row'
     row.dataset.id = item.id
@@ -8490,7 +9929,7 @@ function renderSpace() {
     t.textContent = spaceTitleOf(item)
     const s = document.createElement('span')
     s.className = 'sp-meta'
-    const when = String(item.updatedAt || '').slice(5, 16).replace('T', ' ')
+    const when = spaceWhen(item.updatedAt)
     s.textContent = [spaceSizeText(item.size), when, item.shared ? '共享' : ''].filter(Boolean).join(' · ')
     main.append(t, s)
     row.append(main)
@@ -8507,6 +9946,42 @@ function renderSpace() {
     row.addEventListener('click', () => openView(item))
     wrap.append(row)
   }
+}
+
+/** 文件夹只有两件事：改名、整个删掉（连带里面的文件） */
+function openSpaceFolderActions(folder) {
+  openSheet([
+    { label: '重命名', onClick: () => openRename({ kind: 'folder', name: folder.name, path: folder.path }) },
+    { label: '删除', danger: true, onClick: () => confirmDeleteSpaceFolder(folder) },
+    { label: '取消', cancel: true, onClick: () => {} },
+  ])
+}
+
+function confirmDeleteSpaceFolder(folder) {
+  const count = Number(folder.count) || 0
+  openSheet([
+    {
+      label: count ? `删除文件夹和里面 ${count} 个文件` : '删除文件夹',
+      danger: true,
+      onClick: async () => {
+        try {
+          await api('/api/workspace/folders', {
+            method: 'DELETE',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ path: folder.path }),
+          })
+          // 本地直接摘掉整棵子树，不必等下一次刷新
+          const prefix = `${folder.path}/`
+          SPACE.items = SPACE.items.filter((f) => String(f.relPath || '') !== folder.path && !String(f.relPath || '').startsWith(prefix))
+          renderSpace()
+          toast('已删除文件夹')
+        } catch (err) {
+          toast(err.message || '删除失败')
+        }
+      },
+    },
+    { label: '取消', cancel: true, onClick: () => {} },
+  ])
 }
 
 function openSpaceActions(item) {
@@ -8573,7 +10048,6 @@ const PROJ = { list: [], loaded: false, loading: false, cur: null, path: '', fil
 async function openProjects() {
   showScreen('project')
   if (!PROJ.loaded) {
-    $('project-sub').textContent = '加载中'
     $('project-list').innerHTML = skeletonSpaceRows(3)
     $('project-empty').hidden = true
   }
@@ -8589,12 +10063,8 @@ async function loadProjects() {
     PROJ.list = list
     PROJ.loaded = true
     S.projects.cloud = list
-    let used = 0
-    for (const p of list) used += Number(p.fileBytes) || 0
-    $('project-sub').textContent = list.length ? `${list.length} 个项目 · ${humanSize(used)}` : '还没有项目'
     renderProjects()
   } catch (err) {
-    $('project-sub').textContent = '没加载出来'
     if (!PROJ.list.length) $('project-list').innerHTML = ''
     toast(err.message || '项目没取到')
   } finally {
@@ -8645,7 +10115,7 @@ async function openProject(p) {
   PROJ.path = ''
   PROJ.files = []
   $('proj-title').textContent = p.name || '项目'
-  $('proj-sub').textContent = '加载中'
+  $('proj-sub').textContent = ''
   $('proj-list').innerHTML = skeletonSpaceRows(4)
   showScreen('proj')
   await loadProjectFiles('')
@@ -8661,11 +10131,11 @@ async function loadProjectFiles(path) {
     if (seq !== PROJ.seq) return
     PROJ.path = dir
     PROJ.files = (data?.entries || []).filter((e) => e && e.name && (e.type === 'dir' || e.type === 'file'))
-    $('proj-sub').textContent = [dir || '根目录', `${PROJ.files.length} 项`].join(' · ')
+    $('proj-sub').textContent = dir || '根目录'
     renderProjFiles()
   } catch (err) {
     if (seq !== PROJ.seq) return
-    $('proj-sub').textContent = '没加载出来'
+    $('proj-sub').textContent = ''
     if (!PROJ.files.length) $('proj-list').innerHTML = ''
     toast(err.message || '文件列表没取到')
   }
@@ -8798,6 +10268,7 @@ async function loadView(seq) {
       img.className = 'pv-img'
       img.alt = spaceTitleOf(item)
       img.src = url
+      img.addEventListener('click', () => openImageViewer(img.src))
       box.replaceChildren(img)
       return
     }
@@ -9010,10 +10481,21 @@ function openRename(item) {
   renaming = item
   const input = $('rn-input')
   const isSession = item?.kind === 'session'
-  input.value = isSession ? (item.title || '') : spaceTitleOf(item)
-  $('rn-title').textContent = isSession ? '重命名对话' : '重命名'
+  const isFolder = item?.kind === 'folder'
+  input.value = isSession ? (item.title || '') : isFolder ? item.name : spaceTitleOf(item)
+  $('rn-title').textContent = isSession ? '重命名对话' : isFolder ? '重命名文件夹' : '重命名'
   $('rn-mask').hidden = false
   setTimeout(() => { input.focus(); input.select() }, 40)
+}
+
+/** 新建文件夹：同一个弹层换标题，建完停在当前层，不跳进新目录 */
+function openNewSpaceFolder() {
+  renaming = { kind: 'folder-new' }
+  const input = $('rn-input')
+  input.value = ''
+  $('rn-title').textContent = '新建文件夹'
+  $('rn-mask').hidden = false
+  setTimeout(() => input.focus(), 40)
 }
 
 function closeRename() {
@@ -9038,6 +10520,41 @@ async function submitRename() {
     await outboxAdd('ren', item.id, { title })
     toast('已重命名')
     void outboxFlush()
+    return
+  }
+  // 新建文件夹：path 是完整路径，服务端按最后一段建目录，重名会被挡回来
+  if (item.kind === 'folder-new') {
+    if (!next) { closeRename(); return }
+    const path = SPACE.path ? `${SPACE.path}/${next}` : next
+    try {
+      await api('/api/workspace/folders', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path }),
+      })
+      closeRename()
+      await loadSpace()
+      toast('已新建文件夹')
+    } catch (err) {
+      toast(err.message || '没建成')
+    }
+    return
+  }
+  // 文件夹改名只换最后一段：整棵目录由服务端搬，前端只要重新拉一次
+  if (item.kind === 'folder') {
+    if (!next || next === item.name) { closeRename(); return }
+    try {
+      await api('/api/workspace/folders', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: item.path, newName: next }),
+      })
+      closeRename()
+      await loadSpace()
+      toast('已重命名')
+    } catch (err) {
+      toast(err.message || '改名没成功')
+    }
     return
   }
   const current = spaceTitleOf(item)
@@ -9069,9 +10586,8 @@ function confirmDeleteSpace(item, after) {
         try {
           await api(`/api/workspace/files/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
           SPACE.items = SPACE.items.filter((f) => f.id !== item.id)
+          // 副标题由 renderSpace 按当前目录重算，这里不再按总数覆盖
           renderSpace()
-          const left = SPACE.items.length
-          $('space-sub').textContent = left ? `${left} 个文件` : '还没有文件'
           toast('已移到回收站')
           // 从预览页删掉的话，这一页已经没有东西可看了，退回云空间
           if (typeof after === 'function') after()
@@ -9102,7 +10618,7 @@ function voiceSend(path, method, body) {
 
 async function openVoice() {
   showScreen('voice')
-  $('voice-sub').textContent = '加载中'
+  $('voice-sub').textContent = ''
   // 音色方案也要等网络：先铺四行骨架，形状与 vp-row 一致
   if (!VOICE.voices.length) $('voice-list').innerHTML = skeletonSpaceRows(4)
   await loadVoice()
@@ -9114,7 +10630,7 @@ async function loadVoice() {
   try {
     applyVoiceView(await api('/api/me/voice'))
   } catch (err) {
-    $('voice-sub').textContent = '没加载出来'
+    $('voice-sub').textContent = ''
     if (!VOICE.voices.length) $('voice-list').innerHTML = ''
     toast(err.message || '声音方案加载失败')
   } finally {
@@ -9127,7 +10643,7 @@ function applyVoiceView(data) {
   VOICE.voices = Array.isArray(data?.voices) ? data.voices : []
   VOICE.available = data?.speechAvailable !== false
   const active = VOICE.voices.find((v) => v.active)
-  $('voice-sub').textContent = active ? `当前：${active.name}` : '回答用哪个声音读出来'
+  $('voice-sub').textContent = active ? `当前：${active.name}` : ''
   $('voice-tip').hidden = VOICE.available
   renderVoice()
 }
@@ -9594,7 +11110,6 @@ function syncPwSubmit() {
 
 /** 钉钉登录进来的员工先在这里补一个 App 密码，之后就能用账号密码登录 */
 function openPasswordScreen() {
-  $('pw-sub').textContent = S.pwConfigured ? '修改密码，其它设备需重新登录' : '首次设置，之后可账号密码登录'
   $('pw-old-line').hidden = !S.pwConfigured
   $('pw-hint').textContent = S.pwConfigured
     ? '改完密码，其它设备上的登录会失效，需要重新登录'
@@ -9766,6 +11281,10 @@ function renderCaps() {
   computerT.textContent = c.target === 'local' ? (dev?.name || meta.label) : meta.label
   // 不是「对话」就把胶囊点亮：这一轮真的派给电脑了，不能看起来和默认一样
   $('cap-computer').classList.toggle('is-away', c.target !== 'chat')
+  /* §248：项目只在派了电脑时才有意义——纯对话不落文件，没有项目可绑，
+     这时候把胶囊收起来，别让人点开一张只能选「不使用项目」的表。 */
+  const onComputer = c.target === 'local' || c.target === 'cloud'
+  $('cap-project').hidden = !onComputer
   $('cap-project-ico').innerHTML = ICON_CAP_PROJECT
   $('cap-project-t').textContent = c.projectName || '项目'
   $('cap-project').classList.toggle('is-away', Boolean(c.projectId))
@@ -9818,6 +11337,13 @@ async function ensureSessionMode(sessionId) {
 /** 选完立刻写回：胶囊自己的文字就是回执，不再另弹提示；失败才说话。 */
 async function applyCaps(patch) {
   const next = { ...S.caps, ...patch }
+  // 回到「对话」就没有工作区：项目一并解绑，避免这条会话留着一个看不见的绑定
+  if (next.target === 'chat') {
+    next.deviceId = ''
+    next.projectId = ''
+    next.projectName = ''
+    next.projectOrigin = ''
+  }
   // 执行位置换了，项目跟不过去的那种直接解除：本地项目只能跟着它那台电脑，云项目只能跟云电脑
   if (next.projectOrigin) {
     const fits = next.projectOrigin === 'cloud'
@@ -9838,7 +11364,7 @@ async function applyCaps(patch) {
   renderCaps()
   try {
     const data = await api(`/api/chat/sessions/${encodeURIComponent(S.sessionId)}/runtime`, {
-      method: 'POST',
+      method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         target: next.target,
@@ -9868,7 +11394,9 @@ async function applyCaps(patch) {
       renderSessions()
     }
   } catch (err) {
-    toast(err.message || '切换没成功')
+    // 服务端版本落后时别把「接口不存在: PATCH /api/chat/…」这种内部路径糊到用户脸上
+    const msg = err && err.status === 404 ? '这台服务端还不支持切换执行位置' : (err.message || '切换没成功')
+    toast(msg)
     refreshCaps()
   }
 }
@@ -9909,7 +11437,8 @@ async function openComputerSheet() {
   ]
   // 设备清单要走网络：弹层先开出来、底下挂两行骨架，别让指尖点空了等
   openSheet(items, { skeleton: 2 })
-  const devices = await ensureDevices(true)
+  // §251 共享会话和设备清单一起来：只在真有共享时才多一条入口，没有就一条都不多
+  const [devices, shares] = await Promise.all([ensureDevices(true), observeSessions()])
   for (const d of devices) {
     items.push({
       label: d.name || '这台电脑',
@@ -9917,9 +11446,416 @@ async function openComputerSheet() {
       on: S.caps.target === 'local' && S.caps.deviceId === d.deviceId,
       onClick: () => applyCaps({ target: 'local', deviceId: d.deviceId }),
     })
+    const share = shares.find((s) => s.deviceId === d.deviceId)
+    if (share) {
+      items.push({
+        label: '看电脑画面',
+        desc: '这台电脑正在共享桌面',
+        onClick: () => openLive({ ...share, desktopName: d.name || share.desktopName }),
+      })
+    }
   }
   openSheet(items, { keep: true })
 }
+
+/* ══════════════════════════════ §251 看电脑画面
+   桌面端开共享后，帧走 /api/desktop/observe/sessions/:id/stream（SSE，只推 JPEG/PNG 帧）。
+   手机这边只带 Bearer、不带 Cookie，EventSource 加不了请求头，所以用 fetch 读流自己拆帧：
+   每帧是一张图的 base64，直接换 <img src>，不解码到 canvas，也就不需要管帧率与缩放。 */
+const LIVE = {
+  on: false, id: '', name: '', ctl: null, paused: false, got: 0, seq: 0, ended: false,
+  control: false, ctlToken: '', renewTimer: null, note: '', noteUntil: 0,
+}
+
+const LIVE_SAY = { wait: '连接中', live: '实时', hold: '已暂停', down: '连接中断', ended: '共享已结束' }
+
+/** 当前账号正在共享的会话（只留还活着的） */
+async function observeSessions() {
+  try {
+    const d = await api('/api/desktop/observe/sessions')
+    const list = Array.isArray(d?.sessions) ? d.sessions : []
+    return list.filter((s) => s && s.id && s.status === 'active')
+  } catch {
+    return []
+  }
+}
+
+function liveSay(state) {
+  const sub = $('live-sub')
+  if (sub) {
+    // 每来一帧都会把状态写回「实时」，临时提示靠 note 顶住，别被下一帧冲掉
+    const hold = state === 'live' && LIVE.note && Date.now() < LIVE.noteUntil
+    sub.textContent = hold ? LIVE.note : (LIVE_SAY[state] || '')
+    sub.classList.toggle('is-warn', state === 'down' || hold)
+  }
+  const stage = $('live-stage')
+  if (stage) stage.dataset.state = state
+}
+
+function livePaint(frame) {
+  if (!frame || !frame.data || LIVE.paused) return
+  const img = $('live-img')
+  if (!img) return
+  const mime = frame.mime === 'image/png' ? 'image/png' : 'image/jpeg'
+  LIVE.seq = Number(frame.seq || LIVE.seq) || LIVE.seq
+  img.src = `data:${mime};base64,${frame.data}`
+  LIVE.got += 1
+  liveSay('live')
+}
+
+async function openLive(session) {
+  if (!session || !session.id) return
+  liveStop()
+  liveControlOff()
+  LIVE.on = true
+  LIVE.id = String(session.id)
+  LIVE.name = session.desktopName || '这台电脑'
+  LIVE.paused = false
+  LIVE.ended = false
+  LIVE.got = 0
+  LIVE.note = ''
+  LIVE.noteUntil = 0
+  LIVE_KEY.mod = ''
+  LIVE_KEY.composing = false
+  const title = $('live-title')
+  if (title) title.textContent = LIVE.name
+  $('btn-live-pause')?.setAttribute('aria-pressed', 'false')
+  $('btn-live-pause')?.setAttribute('aria-label', '暂停画面')
+  $('btn-live-control')?.setAttribute('aria-pressed', 'false')
+  $('live-img')?.removeAttribute('src')
+  syncLiveControl()
+  liveSay('wait')
+  showScreen('live')
+  void liveStream()
+}
+
+function liveStop() {
+  try { LIVE.ctl?.abort() } catch { /* ignore */ }
+  LIVE.ctl = null
+}
+
+function closeLive() {
+  LIVE.on = false
+  liveStop()
+  liveControlOff()
+  $('live-img')?.removeAttribute('src')
+  showScreen(S.sessionId ? 'chat' : 'list')
+}
+
+function toggleLivePause() {
+  if (!LIVE.on) return
+  LIVE.paused = !LIVE.paused
+  const btn = $('btn-live-pause')
+  btn?.setAttribute('aria-pressed', LIVE.paused ? 'true' : 'false')
+  btn?.setAttribute('aria-label', LIVE.paused ? '继续画面' : '暂停画面')
+  liveSay(LIVE.paused ? 'hold' : 'live')
+}
+
+/** 读 SSE：ready 里可能带一张最新帧（刚进来就有画面），之后每来一帧换一次 src */
+async function liveStream() {
+  liveStop()
+  if (needsInsecureAck()) { showInsecureWarn(); liveSay('down'); return }
+  const ctl = new AbortController()
+  LIVE.ctl = ctl
+  try {
+    const res = await fetch(withAs(`/api/desktop/observe/sessions/${encodeURIComponent(LIVE.id)}/stream`), {
+      headers: authHeaders(),
+      cache: 'no-store',
+      signal: ctl.signal,
+    })
+    if (!res.ok || !res.body) throw new Error(`stream ${res.status}`)
+    const reader = res.body.getReader()
+    const dec = new TextDecoder()
+    let buf = ''
+    while (LIVE.on && !ctl.signal.aborted) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += dec.decode(value, { stream: true })
+      let cut = buf.indexOf('\n\n')
+      while (cut >= 0) {
+        const block = buf.slice(0, cut)
+        buf = buf.slice(cut + 2)
+        cut = buf.indexOf('\n\n')
+        const line = block.split('\n').find((l) => l.startsWith('data:'))
+        if (!line) continue
+        let ev = null
+        try { ev = JSON.parse(line.slice(5).trim()) } catch { continue }
+        if (ev && ev.type === 'ready') { if (ev.frame) livePaint(ev.frame); continue }
+        if (ev && ev.type === 'frame') { livePaint(ev.frame); continue }
+        if (ev && ev.type === 'closed') { LIVE.ended = true; liveSay('ended'); liveStop(); return }
+      }
+    }
+    if (LIVE.on && !LIVE.ended) liveSay('ended')
+  } catch {
+    // 主动返回时 abort 会走到这里，不算断线
+    if (LIVE.on && !LIVE.ended) liveSay('down')
+  }
+}
+
+$('btn-live-back')?.addEventListener('click', () => closeLive())
+$('btn-live-pause')?.addEventListener('click', () => toggleLivePause())
+
+/* ══════════════════════════════ §252 手机反控这台电脑
+   服务端只发资格（/control 租约）和排队（/input），真正落到系统上是桌面端自己拉取执行。
+   这一节做指针：点、拖、双击；键盘见下面的 §253。 */
+const LIVE_INPUT = { queue: [], busy: false, pressed: false, downAt: 0, downX: 0, downY: 0, moved: false, detail: 1, tapAt: 0, tapX: 0, tapY: 0, moveAt: 0 }
+
+const LIVE_LEASE_MS = 120000
+
+function liveNote(text, ms = 2500) {
+  LIVE.note = text
+  LIVE.noteUntil = Date.now() + ms
+  liveSay('live')
+}
+
+/** 把屏幕坐标换成画面里的比例：桌面那边只认 0~1，不认像素 */
+function liveRatio(ev) {
+  const r = $('live-img')?.getBoundingClientRect()
+  if (!r || !r.width || !r.height) return null
+  return {
+    x: Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)),
+    y: Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height)),
+  }
+}
+
+async function liveFetch(path, body) {
+  const headers = { ...authHeaders(), 'content-type': 'application/json' }
+  if (LIVE.ctlToken) headers['x-eab-observe-control'] = LIVE.ctlToken
+  const res = await fetch(withAs(`/api/desktop/observe/sessions/${encodeURIComponent(LIVE.id)}${path}`), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body || {}),
+    cache: 'no-store',
+  })
+  const data = await res.json().catch(() => null)
+  if (!res.ok || !data || data.ok === false) throw new Error(`live ${path} ${res.status}`)
+  return data.data || {}
+}
+
+function syncLiveControl() {
+  const btn = $('btn-live-control')
+  btn?.setAttribute('aria-pressed', LIVE.control ? 'true' : 'false')
+  btn?.setAttribute('aria-label', LIVE.control ? '停止操作这台电脑' : '操作这台电脑')
+  const stage = $('live-stage')
+  if (stage) stage.dataset.ctl = LIVE.control ? '1' : '0'
+  liveKeysSync()
+}
+
+function liveControlOff() {
+  if (LIVE.ctlToken) void liveFetch('/control', { action: 'release', token: LIVE.ctlToken }).catch(() => {})
+  if (LIVE.renewTimer) clearInterval(LIVE.renewTimer)
+  LIVE.renewTimer = null
+  LIVE.control = false
+  LIVE.ctlToken = ''
+  LIVE_INPUT.queue.length = 0
+  LIVE_INPUT.pressed = false
+  LIVE_KEY.mod = ''
+  LIVE_KEY.composing = false
+  $('live-type')?.blur()
+  syncLiveControl()
+}
+
+async function toggleLiveControl() {
+  if (!LIVE.on) return
+  if (LIVE.control) { liveControlOff(); return }
+  if (needsInsecureAck()) { showInsecureWarn(); return }
+  try {
+    const d = await liveFetch('/control', { action: 'acquire', leaseMs: LIVE_LEASE_MS })
+    if (!d?.token) throw new Error('no token')
+    LIVE.ctlToken = String(d.token)
+    LIVE.control = true
+    LIVE.renewTimer = setInterval(() => { void liveControlRenew() }, Math.round(LIVE_LEASE_MS / 3))
+    syncLiveControl()
+  } catch {
+    liveControlOff()
+    liveNote('操作被占用')
+  }
+}
+
+async function liveControlRenew() {
+  if (!LIVE.control) return
+  try {
+    await liveFetch('/control', { action: 'renew', leaseMs: LIVE_LEASE_MS })
+  } catch {
+    LIVE.renewTimer && clearInterval(LIVE.renewTimer)
+    LIVE.renewTimer = null
+    LIVE.control = false
+    LIVE.ctlToken = ''
+    LIVE_INPUT.queue.length = 0
+    syncLiveControl()
+    liveNote('操作已收回')
+  }
+}
+
+/** 输入串行发：一次只飞一条，指针位移滚得比网络快，挤在一起就只留最新的 */
+async function liveInputPump() {
+  if (LIVE_INPUT.busy) return
+  LIVE_INPUT.busy = true
+  try {
+    while (LIVE_INPUT.queue.length) {
+      if (!LIVE.on || !LIVE.control || !LIVE.ctlToken) { LIVE_INPUT.queue.length = 0; break }
+      const next = LIVE_INPUT.queue.shift()
+      try {
+        await liveFetch('/input', next)
+      } catch {
+        LIVE_INPUT.queue.length = 0
+        LIVE.control = false
+        LIVE.ctlToken = ''
+        if (LIVE.renewTimer) clearInterval(LIVE.renewTimer)
+        LIVE.renewTimer = null
+        syncLiveControl()
+        liveNote('操作已收回')
+        break
+      }
+    }
+  } finally {
+    LIVE_INPUT.busy = false
+  }
+}
+
+function liveInputPush(payload) {
+  if (!LIVE.control || !LIVE.ctlToken) return
+  LIVE_INPUT.queue.push(payload)
+  if (LIVE_INPUT.queue.length > 32) LIVE_INPUT.queue.splice(0, LIVE_INPUT.queue.length - 32)
+  void liveInputPump()
+}
+
+function livePointerDown(ev) {
+  if (!LIVE.control || !LIVE.on) return
+  const p = liveRatio(ev)
+  if (!p) return
+  ev.preventDefault()
+  const now = Date.now()
+  const near = Math.abs(ev.clientX - LIVE_INPUT.tapX) < 40 && Math.abs(ev.clientY - LIVE_INPUT.tapY) < 40
+  LIVE_INPUT.detail = now - LIVE_INPUT.tapAt < 320 && near ? 2 : 1
+  LIVE_INPUT.downAt = now
+  LIVE_INPUT.downX = ev.clientX
+  LIVE_INPUT.downY = ev.clientY
+  LIVE_INPUT.moved = false
+  LIVE_INPUT.pressed = true
+  LIVE_INPUT.moveAt = 0
+  try { ev.target.setPointerCapture?.(ev.pointerId) } catch { /* ignore */ }
+  liveInputPush({ kind: 'pointer', action: 'down', xRatio: p.x, yRatio: p.y, buttons: 1, detail: LIVE_INPUT.detail })
+}
+
+function livePointerMove(ev) {
+  if (!LIVE.control || !LIVE.on || !LIVE_INPUT.pressed) return
+  const p = liveRatio(ev)
+  if (!p) return
+  if (!LIVE_INPUT.moved) {
+    if (Math.abs(ev.clientX - LIVE_INPUT.downX) < 6 && Math.abs(ev.clientY - LIVE_INPUT.downY) < 6) return
+    LIVE_INPUT.moved = true
+  }
+  ev.preventDefault()
+  const now = Date.now()
+  if (now - LIVE_INPUT.moveAt < 50) return
+  LIVE_INPUT.moveAt = now
+  liveInputPush({ kind: 'pointer', action: 'move', xRatio: p.x, yRatio: p.y, buttons: 1, detail: 1 })
+}
+
+function livePointerUp(ev) {
+  if (!LIVE.control || !LIVE.on || !LIVE_INPUT.pressed) return
+  const p = liveRatio(ev)
+  if (!p) return
+  ev.preventDefault()
+  LIVE_INPUT.pressed = false
+  liveInputPush({ kind: 'pointer', action: 'up', xRatio: p.x, yRatio: p.y, buttons: 0, detail: LIVE_INPUT.detail })
+  if (!LIVE_INPUT.moved && Date.now() - LIVE_INPUT.downAt < 400) {
+    LIVE_INPUT.tapAt = Date.now()
+    LIVE_INPUT.tapX = ev.clientX
+    LIVE_INPUT.tapY = ev.clientY
+  } else {
+    LIVE_INPUT.tapAt = 0
+  }
+}
+
+$('btn-live-control')?.addEventListener('click', () => void toggleLiveControl())
+$('live-stage')?.addEventListener('pointerdown', livePointerDown, { passive: false })
+$('live-stage')?.addEventListener('pointermove', livePointerMove, { passive: false })
+$('live-stage')?.addEventListener('pointerup', livePointerUp, { passive: false })
+$('live-stage')?.addEventListener('pointercancel', livePointerUp, { passive: false })
+
+/* ══════════════════════════════ §253 反控键盘
+   服务端只排队，真正上屏靠桌面端把 key / text / modifiers 换成 PostKey 与 PostChar。
+   中文必须过输入法：另放一个看不见的 textarea 收字，组合结束才发，
+   免得把拼音中间态打进对面的窗口；功能键直接发 key，Ctrl 按一次只算一次。 */
+const LIVE_KEY = { mod: '', composing: false }
+
+const LIVE_KEY_SPECIAL = ['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown']
+
+function liveKeysSync() {
+  const bar = $('live-keys')
+  if (bar) bar.hidden = !(LIVE.on && LIVE.control && !LIVE.ended)
+  const ctrl = $('btn-live-ctrl')
+  ctrl?.setAttribute('aria-pressed', LIVE_KEY.mod === 'ctrl' ? 'true' : 'false')
+}
+
+function liveTypeOpen() {
+  const el = $('live-type')
+  if (!el) return
+  if (!LIVE.control) { liveNote('先打开操作'); return }
+  el.value = ''
+  el.focus()
+}
+
+/** 换行不能当普通字符发：按段拆开，段与段之间补一个 Enter；长段再切片，别顶到服务端 4000 字上限 */
+function liveTypeSend(text) {
+  const raw = String(text || '').replace(/\r/g, '')
+  if (!raw) return
+  const parts = raw.split('\n')
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) liveInputPush({ kind: 'key', key: 'Enter', text: '', modifiers: [] })
+    for (let at = 0; at < parts[i].length; at += 800) {
+      liveInputPush({ kind: 'key', key: '', text: parts[i].slice(at, at + 800), modifiers: [] })
+    }
+  }
+}
+
+function liveKeyTap(key) {
+  const k = String(key || '')
+  if (!k) return
+  if (!LIVE.control || !LIVE.ctlToken) { liveNote('先打开操作'); return }
+  const mods = LIVE_KEY.mod ? [LIVE_KEY.mod] : []
+  liveInputPush({ kind: 'key', key: k, text: '', modifiers: mods })
+  if (mods.length) { LIVE_KEY.mod = ''; liveKeysSync() }
+}
+
+/** 输入法写完整词再发：组合中的拼音不上屏 */
+function liveTypeFlush() {
+  const el = $('live-type')
+  if (!el) return
+  const v = el.value
+  if (!v) return
+  el.value = ''
+  liveTypeSend(v)
+}
+
+$('btn-live-type')?.addEventListener('click', () => liveTypeOpen())
+$('btn-live-ctrl')?.addEventListener('click', () => {
+  LIVE_KEY.mod = LIVE_KEY.mod === 'ctrl' ? '' : 'ctrl'
+  liveKeysSync()
+})
+$('live-keys')?.querySelectorAll('[data-live-key]').forEach((btn) => {
+  btn.addEventListener('click', () => liveKeyTap(btn.dataset.liveKey))
+})
+$('live-type')?.addEventListener('compositionstart', () => { LIVE_KEY.composing = true })
+$('live-type')?.addEventListener('compositionend', () => {
+  LIVE_KEY.composing = false
+  liveTypeFlush()
+})
+$('live-type')?.addEventListener('input', (ev) => {
+  if (LIVE_KEY.composing || ev.isComposing) return
+  liveTypeFlush()
+})
+$('live-type')?.addEventListener('keydown', (ev) => {
+  if (LIVE_KEY.composing) return
+  const el = $('live-type')
+  // 本地还有没发出去的字时，退格先删本地
+  if (ev.key === 'Backspace' && el && el.value) return
+  if (!LIVE_KEY_SPECIAL.includes(ev.key)) return
+  ev.preventDefault()
+  liveKeyTap(ev.key)
+})
 
 async function openProjectSheet() {
   const origin = S.caps.target === 'local' ? 'local' : 'cloud'
@@ -10206,7 +12142,7 @@ function syncSend() {
     btn.classList.toggle('is-stop', stop)
     btn.innerHTML = stop ? ICON_STOP : ICON_SEND
   }
-  const hasAttach = (S.attachments || []).some((a) => a.workspaceFileId)
+  const hasAttach = (S.attachments || []).some((a) => a.workspaceFileId || a.localId)
   // 组词中也算"有内容"：否则打拼音时键一直是灰的，看着像没反应
   const off = !stop && !$('input').value.trim() && !hasAttach && !S.ime
   if (SEND_DOM.off !== off) {
@@ -10249,7 +12185,7 @@ function stopTurn() {
    安卓 WebView 里只要在打字过程中写了这两个属性之一，输入法连接就会重建，
    插入点被扔回内容末尾 ——「光标在中间，字却跑到最后」就是这么来的。 */
 
-const GROW = { value: null, hasText: null, tall: null }
+const GROW = { value: null, hasText: null, tall: null, fh: 0 }
 
 function editorText(el = $('input')) { return el ? String(el.value ?? '') : '' }
 
@@ -10600,13 +12536,13 @@ function imeDiagText() {
   return out.join('\n')
 }
 
-async function copyImeDiag() {
-  const text = imeDiagText()
+/** 复制一段文本：老 WebView 没有 clipboard API，退到隐藏 textarea */
+async function copyText(text, okMsg) {
   try {
     await navigator.clipboard.writeText(text)
-    toast('诊断信息已复制')
+    toast(okMsg)
     return
-  } catch { /* 老 WebView 没有 clipboard API，退到隐藏 textarea */ }
+  } catch { /* 往下走兜底 */ }
   try {
     const ta = document.createElement('textarea')
     ta.value = text
@@ -10616,8 +12552,12 @@ async function copyImeDiag() {
     ta.select()
     document.execCommand('copy')
     ta.remove()
-    toast('诊断信息已复制')
+    toast(okMsg)
   } catch { toast('复制失败，用数据线取日志') }
+}
+
+async function copyImeDiag() {
+  await copyText(imeDiagText(), '诊断信息已复制')
 }
 
 /* 点按落点之后补一次选区通知：浏览器自己把光标放好了，但输入法那边可能还拿着
@@ -10797,6 +12737,13 @@ function autoGrow() {
     GROW.hasText = hasText
     $('field').classList.toggle('has-text', hasText)
   }
+  // §232 输入区折到第二行（或收回一行）会把消息区挤矮：贴着底的人跟着往下走一步
+  const fh = $('field')?.offsetHeight || 0
+  if (GROW.fh !== fh) {
+    const grew = Math.max(0, fh - (GROW.fh || 0))
+    GROW.fh = fh
+    if (grew > 0) keepBottomAfterResize(grew)
+  }
   // 写到第二行才露「放大」入口；只切类改不透明度，宽度高度都不动
   const tall = !S.ime && (el?.offsetHeight || 0) > 44
   if (GROW.tall !== tall) {
@@ -10863,16 +12810,29 @@ function efSend() {
   sendNow()
 }
 
-/* ── 语音输入：真录音 + 服务端转写 ──
-   旧实现靠 window.webkitSpeechRecognition：那是 Chrome 的云识别，Android WebView 里没有这个对象，
-   所以按钮在真机上要么不出现、要么点了没反应 —— 属于假功能。现在改成 MediaRecorder 录一段，
-   上传到 /api/chat/transcribe 让「语音转写」绑定的 asr 模型出文字；没配模型时按钮直接不出现。 */
+/* ── 语音输入：边说边转 ──
+   录音走 AudioContext 取 PCM（48k → 16k、单声道、16bit WAV），边说边切段送
+   /api/chat/transcribe，结果按序插进输入框——说话的时候字就往上走，说完直接点发送。
+   为什么不用 MediaRecorder：webm/opus 只有第一片带头，后面的分片单独解不出来，
+   只能等整段录完才有可识别的音频，那就还是"说完才开始转"。
+   段的长度：第一段 1.2s（先出声）、之后 2.4s（够长才认得准）。
+   取消：已经落进输入框的字是用户自己的字，留着；还在队列里和在路上的段一律丢掉。 */
 const VOICE_MIN_MS = 600
 const VOICE_MAX_MS = 60_000
-const V = { stream: null, mr: null, chunks: [], startedAt: 0, timer: 0, busy: false, discard: false }
+const VOICE_SEG_FIRST_MS = 1200
+const VOICE_SEG_MS = 2400
+const VOICE_TAIL_MS = 500
+const VOICE_RATE = 16000
+const V = {
+  stream: null, ctx: null, src: null, node: null, mute: null,
+  buf: [], bufLen: 0, segLen: 0, rate: 48000,
+  q: [], sending: false, got: 0, errs: 0, last: '',
+  rec: false, clickAt: 0, startedAt: 0, timer: 0, busy: false, discard: false, stopping: false, autoSend: false,
+}
 
 function voiceSupported() {
-  return Boolean(window.MediaRecorder) && Boolean(navigator.mediaDevices?.getUserMedia)
+  const AC = window.AudioContext || window.webkitAudioContext
+  return Boolean(AC) && Boolean(navigator.mediaDevices?.getUserMedia)
 }
 
 /** 录音能力 + 服务端转写模型都在，才亮麦克风。目录没取到时也先不亮，免得给个点了报错的按钮 */
@@ -10914,23 +12874,27 @@ function setVoiceBar(state) {
   bar.classList.remove('is-busy')
   field.classList.remove('is-rec')
   $('btn-mic').classList.remove('is-live')
+  $('voice-state').textContent = ''
   $('voice-t').textContent = '0:00'
 }
 
-function stopVoiceTracks() {
+/** 收麦克风：断节点、停音轨、关 AudioContext（不关的话状态栏的录音指示灯一直亮着） */
+function voiceStopNodes() {
+  try { V.node?.disconnect() } catch { /* ignore */ }
+  try { V.mute?.disconnect() } catch { /* ignore */ }
+  try { V.src?.disconnect() } catch { /* ignore */ }
   for (const track of V.stream?.getTracks?.() || []) {
     try { track.stop() } catch { /* ignore */ }
   }
+  const ctx = V.ctx
   V.stream = null
-}
-
-/** 安卓 WebView 认 webm/opus；个别机型只给 mp4/aac，按支持列表挑第一个 */
-function pickAudioMime() {
-  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg']
-  for (const mime of candidates) {
-    try { if (MediaRecorder.isTypeSupported(mime)) return mime } catch { /* ignore */ }
+  V.ctx = null
+  V.src = null
+  V.node = null
+  V.mute = null
+  if (ctx && ctx.state !== 'closed') {
+    try { void ctx.close() } catch { /* ignore */ }
   }
-  return ''
 }
 
 async function transcribeVoice(blob) {
@@ -10943,42 +12907,129 @@ async function transcribeVoice(blob) {
   return String(out?.text || '').trim()
 }
 
-function finishVoice() {
-  const chunks = V.chunks
-  V.chunks = []
-  const type = V.mr?.mimeType || 'audio/webm'
-  const elapsed = V.startedAt ? Date.now() - V.startedAt : 0
-  V.startedAt = 0
-  stopVoiceTracks()
-  clearInterval(V.timer)
-  V.timer = 0
-  if (V.discard) {
-    V.discard = false
-    V.busy = false
-    setVoiceBar(null)
-    return
+/** Float32 任意采样率 → 16k 单声道 16bit WAV。降采样用盒式平均，不做插值——语音识别够用 */
+function voiceWav(samples, rate) {
+  let mono = samples
+  if (rate !== VOICE_RATE) {
+    const ratio = rate / VOICE_RATE
+    const n = Math.max(1, Math.floor(samples.length / ratio))
+    mono = new Float32Array(n)
+    for (let i = 0; i < n; i += 1) {
+      const from = Math.floor(i * ratio)
+      const to = Math.min(samples.length, Math.floor((i + 1) * ratio))
+      let sum = 0
+      for (let j = from; j < to; j += 1) sum += samples[j]
+      mono[i] = sum / Math.max(1, to - from)
+    }
   }
-  if (!chunks.length || elapsed < VOICE_MIN_MS) {
-    V.busy = false
-    setVoiceBar(null)
-    toast('太短了，按住说完整一句')
-    return
+  const bytes = 44 + mono.length * 2
+  const ab = new ArrayBuffer(bytes)
+  const dv = new DataView(ab)
+  const ascii = (at, s) => { for (let i = 0; i < s.length; i += 1) dv.setUint8(at + i, s.charCodeAt(i)) }
+  ascii(0, 'RIFF')
+  dv.setUint32(4, bytes - 8, true)
+  ascii(8, 'WAVE')
+  ascii(12, 'fmt ')
+  dv.setUint32(16, 16, true)
+  dv.setUint16(20, 1, true)
+  dv.setUint16(22, 1, true)
+  dv.setUint32(24, VOICE_RATE, true)
+  dv.setUint32(28, VOICE_RATE * 2, true)
+  dv.setUint16(32, 2, true)
+  dv.setUint16(34, 16, true)
+  ascii(36, 'data')
+  dv.setUint32(40, mono.length * 2, true)
+  let at = 44
+  for (let i = 0; i < mono.length; i += 1) {
+    const v = Math.max(-1, Math.min(1, mono[i]))
+    dv.setInt16(at, v < 0 ? v * 0x8000 : v * 0x7fff, true)
+    at += 2
   }
-  const blob = new Blob(chunks, { type })
-  V.busy = true
-  setVoiceBar('busy')
-  transcribeVoice(blob)
-    .then((text) => {
-      setVoiceBar(null)
-      if (!text) { toast('没听清，再说一次'); return }
-      // 插在光标处，不糊到末尾：用户在中间改字时转写结果不该跑到句尾
+  return new Blob([ab], { type: 'audio/wav' })
+}
+
+/** 从缓冲头部取走 n 个样本 */
+function voiceTake(n) {
+  const out = new Float32Array(n)
+  let at = 0
+  while (at < n && V.buf.length) {
+    const head = V.buf[0]
+    const need = n - at
+    if (head.length <= need) {
+      out.set(head, at)
+      at += head.length
+      V.bufLen -= head.length
+      V.buf.shift()
+    } else {
+      out.set(head.subarray(0, need), at)
+      V.buf[0] = head.subarray(need)
+      V.bufLen -= need
+      at += need
+    }
+  }
+  return out
+}
+
+/** 切出 ms 毫秒的音频（不够就这么长），没有内容时返回 null */
+function voiceCut(ms) {
+  const want = Math.round(V.rate * (ms / 1000))
+  const n = Math.min(V.bufLen, want)
+  if (n <= 0) return null
+  const blob = voiceWav(voiceTake(n), V.rate)
+  // 第一段出完就换成正常长度：开头要快，后面要准
+  V.segLen = Math.round(V.rate * (VOICE_SEG_MS / 1000))
+  return blob
+}
+
+function enqueueVoice(blob) {
+  if (!blob) return
+  V.q.push(blob)
+  void drainVoice()
+}
+
+/** 队列串行发：并发发虽然快，但回来是乱序的，字就会接错位置 */
+async function drainVoice() {
+  if (V.sending) return
+  V.sending = true
+  try {
+    while (V.q.length) {
+      if (V.discard) { V.q.length = 0; break }
+      const blob = V.q.shift()
+      let text = ''
+      try {
+        text = await transcribeVoice(blob)
+      } catch (err) {
+        V.errs += 1
+        // 连挂三段就别再堆请求了：网络真断了，继续说只会更乱
+        if (V.errs >= 3) {
+          toast(err?.message || '转写失败')
+          V.discard = true
+          V.q.length = 0
+          break
+        }
+        continue
+      }
+      if (V.discard) break
+      if (!text) continue
+      // 段与段之间没说话时，模型会把上一句再吐一遍，别插第二遍
+      if (text === V.last) continue
+      V.last = text
+      V.got += 1
       composerInsert(text)
-    })
-    .catch((err) => {
-      setVoiceBar(null)
-      toast(err?.message || '转写失败')
-    })
-    .finally(() => { V.busy = false })
+    }
+  } finally {
+    V.sending = false
+    if (V.stopping && !V.q.length) endVoice()
+  }
+}
+
+function voiceTick() {
+  if (!V.rec) return
+  const from = V.startedAt || V.clickAt
+  if (from) $('voice-t').textContent = voiceClock(Date.now() - from)
+  if (V.bufLen >= V.segLen) enqueueVoice(voiceCut(V.segLen / V.rate * 1000))
+  // 到上限自动收口，避免用户忘了停、一直录下去
+  if (V.startedAt && Date.now() - V.startedAt >= VOICE_MAX_MS) stopVoice(false)
 }
 
 /**
@@ -11015,12 +13066,13 @@ function openMicGuide(state) {
 }
 
 async function startVoice() {
-  if (V.busy || V.startedAt) return
+  if (V.busy || V.rec) return
   // 壳里先问原生：被永久拒绝时系统不会再弹窗，直接点下去只会静默失败，不如直接给出口
   if (micState() === 'denied') {
     openMicGuide('denied')
     return
   }
+  const AC = window.AudioContext || window.webkitAudioContext
   let stream
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -11039,43 +13091,100 @@ async function startVoice() {
     }
     return
   }
-  V.stream = stream
-  const mime = pickAudioMime()
-  let mr
   try {
-    mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
+    const ctx = new AC()
+    // 安卓 WebView 里新建的 AudioContext 常常是 suspended，必须在这条点击手势里唤醒
+    if (ctx.state === 'suspended') await ctx.resume()
+    const src = ctx.createMediaStreamSource(stream)
+    const node = ctx.createScriptProcessor(4096, 1, 1)
+    const mute = ctx.createGain()
+    mute.gain.value = 0 // 只为了让节点被驱动，不出声（否则就是对讲机自激）
+    node.onaudioprocess = (event) => {
+      if (!V.rec) return
+      // 计时从"真收到第一块音频"开始：设备预热要一两百毫秒，拿点击那一刻计时会把尾巴算长
+      if (!V.startedAt) V.startedAt = Date.now()
+      const data = event.inputBuffer.getChannelData(0)
+      V.buf.push(new Float32Array(data))
+      V.bufLen += data.length
+    }
+    src.connect(node)
+    node.connect(mute)
+    mute.connect(ctx.destination)
+    V.stream = stream
+    V.ctx = ctx
+    V.src = src
+    V.node = node
+    V.mute = mute
+    V.rate = ctx.sampleRate || 48000
   } catch {
-    stopVoiceTracks()
+    try { stream.getTracks().forEach((t) => t.stop()) } catch { /* ignore */ }
     toast('这台设备录不了音')
     return
   }
-  V.mr = mr
-  V.chunks = []
+  V.rec = true
+  V.clickAt = Date.now()
+  V.startedAt = 0
+  V.segLen = Math.round(V.rate * (VOICE_SEG_FIRST_MS / 1000))
+  V.buf = []
+  V.bufLen = 0
+  V.q = []
+  V.got = 0
+  V.errs = 0
+  V.last = ''
   V.discard = false
-  mr.ondataavailable = (event) => { if (event.data && event.data.size) V.chunks.push(event.data) }
-  mr.onstop = finishVoice
-  try { mr.start(200) } catch { stopVoiceTracks(); toast('录音没启动，再试一次'); return }
-  V.startedAt = Date.now()
+  V.stopping = false
+  V.autoSend = false
   setVoiceBar('rec')
   $('voice-t').textContent = '0:00'
   clearInterval(V.timer)
-  V.timer = setInterval(() => {
-    if (!V.startedAt) return
-    const ms = Date.now() - V.startedAt
-    $('voice-t').textContent = voiceClock(ms)
-    // 到上限自动收口，避免用户忘了停、一次传十几 MB
-    if (ms >= VOICE_MAX_MS && V.mr?.state === 'recording') stopVoice(false)
-  }, 200)
+  V.timer = setInterval(voiceTick, 200)
+}
+
+function endVoice() {
+  const got = V.got
+  const discard = V.discard
+  const auto = V.autoSend
+  V.busy = false
+  V.stopping = false
+  V.discard = false
+  V.autoSend = false
+  V.q.length = 0
+  V.buf = []
+  V.bufLen = 0
+  setVoiceBar(null)
+  if (!discard && !got) toast('没听清，再说一次')
+  // 录音/转写途中点了发送：收完这段就直接发出去，不用再点一次
+  if (auto) sendNow()
 }
 
 function stopVoice(discard) {
-  if (discard) V.discard = true
-  const mr = V.mr
-  if (mr && mr.state !== 'inactive') {
-    try { mr.stop() } catch { finishVoice() }
+  if (discard) { V.discard = true; V.q.length = 0 }
+  if (!V.rec) return
+  const elapsed = V.startedAt ? Date.now() - V.startedAt : 0
+  V.rec = false
+  V.startedAt = 0
+  clearInterval(V.timer)
+  V.timer = 0
+  voiceStopNodes()
+  // 尾巴：够长就单独转一段；短到半句气声就不往模型身上递
+  if (!discard && elapsed >= VOICE_TAIL_MS) {
+    const tail = voiceCut(elapsed)
+    if (tail) V.q.push(tail)
+  }
+  V.buf = []
+  V.bufLen = 0
+  if (elapsed < VOICE_MIN_MS && !discard) {
+    V.discard = true
+    V.q.length = 0
+    setVoiceBar(null)
+    toast('太短了，按住说完整一句')
     return
   }
-  if (V.startedAt) finishVoice()
+  if (V.discard || (!V.q.length && !V.sending)) { endVoice(); return }
+  V.busy = true
+  V.stopping = true
+  setVoiceBar('busy')
+  void drainVoice()
 }
 
 function setupVoice() {
@@ -11083,7 +13192,7 @@ function setupVoice() {
   if (!mic) return
   mic.hidden = true
   mic.addEventListener('click', () => {
-    if (V.startedAt) { stopVoice(false); return }
+    if (V.rec) { stopVoice(false); return }
     startVoice()
   })
   $('btn-voice-cancel').addEventListener('click', () => stopVoice(true))
@@ -11183,6 +13292,237 @@ function compressImage(file) {
   })
 }
 
+/* ══════════════════════════════ §211 附件离线
+
+   断网时选的图和文件不该白选：原文件先落本机（IndexedDB 的 blob 区），条里标「待上传」，
+   这段时间照样能连文字一起发出去 —— 消息进写队列，真正上屏前再把附件补传上去。
+   upl:<localId> 记着"这一份传成的服务端 id"，补发重试不会重传第二遍。 */
+
+function attachLocalId() {
+  return 'att_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
+}
+
+function attachBlobPut(localId, blob) {
+  if (!localId || !blob) return Promise.resolve()
+  return mirrorDo('blob', 'readwrite', (s) => s.put(blob, localId))
+}
+
+function attachBlobGet(localId) {
+  if (!localId) return Promise.resolve(null)
+  return mirrorDo('blob', 'readonly', (s) => s.get(localId))
+}
+
+function attachBlobDel(localId) {
+  if (!localId) return Promise.resolve()
+  return mirrorDo('blob', 'readwrite', (s) => s.delete(localId))
+}
+
+function attachUploadedGet(localId) {
+  if (!localId) return Promise.resolve(null)
+  return mirrorDo('kv', 'readonly', (s) => s.get('upl:' + localId))
+}
+
+function attachUploadedPut(localId, val) {
+  if (!localId || !val?.id) return Promise.resolve()
+  return mirrorDo('kv', 'readwrite', (s) => s.put({ id: val.id, relPath: val.relPath || '', at: Date.now() }, 'upl:' + localId))
+}
+
+/** 存进本地的一条附件摘要：不带 File、不带 blob URL（存进去也用不了） */
+function attachSlim(a) {
+  return {
+    name: a?.name || '',
+    size: Number(a?.size) || 0,
+    type: a?.type || '',
+    isImage: a?.isImage === true,
+    workspaceFileId: a?.workspaceFileId || '',
+    relPath: a?.relPath || '',
+    localId: a?.localId || '',
+    fingerprint: a?.fingerprint || '',
+  }
+}
+
+/** 这条附件在本机的原始文件：内存里那份优先，其次回库里取 */
+async function attachBlobOf(a) {
+  if (!a) return null
+  if (a.blob) return a.blob
+  return await attachBlobGet(a.localId)
+}
+
+/** 发之前把还没上服务端的附件补传上去：真没网就抛网络错误，交给上一层整条进队列 */
+async function ensureAttachmentsUploaded(list) {
+  for (const a of Array.isArray(list) ? list : []) {
+    if (!a || a.workspaceFileId) continue
+    const cached = await attachUploadedGet(a.localId)
+    if (cached?.id) {
+      a.workspaceFileId = cached.id
+      a.relPath = a.relPath || cached.relPath || ""
+      a.workspaceRelPath = a.relPath
+      continue
+    }
+    let blob = await attachBlobOf(a)
+    if (!blob) throw Object.assign(new Error('附件已不在这台手机上，重选一次'), { status: 409 })
+    let name = a.name || 'file'
+    let type = a.type || 'application/octet-stream'
+    if (a.isImage || /^image\//i.test(type)) {
+      const out = await compressImage(new File([blob], name, { type }))
+      if (out) { blob = out.blob; name = out.name; type = out.type }
+    }
+    const relPath = CHAT_ATTACH_DIR + attachStamp() + '-' + Math.random().toString(36).slice(2, 6) + '-' + safeName(name)
+    const stub = { id: a.localId || a.id || '', chunked: false, progress: 0 }
+    let saved = null
+    try {
+      saved = blob.size >= UPLOAD_CHUNK_THRESHOLD
+        ? await uploadChunked(stub, blob, relPath, type, a.localId || name)
+        : await uploadSmall(stub, blob, relPath, type)
+    } catch (err) {
+      throw asNetError(err)
+    }
+    if (!saved?.id) throw Object.assign(new Error('附件没传完'), { status: 0 })
+    a.workspaceFileId = saved.id
+    a.relPath = saved.relPath || relPath
+    a.workspaceRelPath = a.relPath
+    a.size = Number(saved.size) || blob.size
+    await attachUploadedPut(a.localId, { id: saved.id, relPath: a.relPath })
+  }
+}
+
+/** 一有网就把条里挂着的「待上传」自己传上去 */
+let attachFlushing = false
+async function attachFlushOffline() {
+  if (attachFlushing || !getToken()) return
+  const list = (S.attachments || []).filter((a) => a && a.offline && !a.workspaceFileId)
+  if (!list.length) return
+  attachFlushing = true
+  try {
+    for (const item of list) {
+      if (!S.attachments.includes(item)) continue
+      let blob = null
+      try { blob = await attachBlobOf(item) } catch { blob = null }
+      if (!blob) continue
+      item.offline = false
+      item.uploading = true
+      item.progress = 0
+      renderPending()
+      await uploadOne(item, new File([blob], item.name || 'file', { type: item.type || '' }))
+    }
+  } finally {
+    attachFlushing = false
+  }
+}
+
+/** 这条已经上屏了：本机那份原件与上传映射一起清掉 */
+async function attachRelease(list) {
+  for (const a of Array.isArray(list) ? list : []) {
+    if (!a?.localId) continue
+    await attachBlobDel(a.localId)
+    await mirrorDo('kv', 'readwrite', (s) => s.delete('upl:' + a.localId))
+  }
+}
+
+
+/* ══════════════════════════════ §212 待发附件跨重启
+
+   附件条原来只在内存里：断网选好图、还没发，App 被杀一次就没了，原件还占着库。
+   这里把条里每格存成摘要（key `strip:<me>`），冷启动按 localId 从 blob 区把图取回来；
+   顺手把没人引用的 blob 清掉——兜住"选了没发就退出""消息被撤回"这些留下的垃圾。 */
+
+// 条里的东西属于"哪个会话"：切会话先存回原会话，再载入新会话那份。
+// 载入完成前不放行落盘（attachStripOn），否则开机那次空重绘会把摘要冲掉。
+let attachStripOn = false
+let attachStripSid = null
+
+function attachStripKey(sid) {
+  const me = mirrorMe()
+  return me ? 'strip:' + me + ':' + (sid || 'new') : ''
+}
+
+function attachStripSave() {
+  if (!attachStripOn) return
+  const key = attachStripKey(attachStripSid)
+  if (!key) return
+  const rows = (S.attachments || []).map((a) => ({ ...attachSlim(a), offline: a.offline === true, progress: 0 }))
+  void mirrorDo('kv', 'readwrite', (s) => (rows.length ? s.put(rows, key) : s.delete(key)))
+}
+
+/** 载入某个会话没发出去的那几格：图从 blob 区重放，已有服务端 id 的算传完了 */
+async function attachStripLoad(sid) {
+  const key = attachStripKey(sid)
+  if (!key) return
+  attachStripOn = false
+  attachStripSid = sid || null
+  const rows = await mirrorDo('kv', 'readonly', (s) => s.get(key))
+  attachStripOn = true
+  if (Array.isArray(rows) && rows.length && !(S.attachments || []).length) {
+    const list = []
+    for (const r of rows) {
+      if (!r || !r.localId) continue
+      let previewUrl = ''
+      if (r.isImage) {
+        const blob = await attachBlobGet(r.localId)
+        if (blob) previewUrl = URL.createObjectURL(blob)
+      }
+      list.push({
+        id: r.localId,
+        localId: r.localId,
+        fingerprint: r.fingerprint || '',
+        name: r.name || "文件",
+        size: Number(r.size) || 0,
+        type: r.type || "application/octet-stream",
+        isImage: r.isImage === true,
+        previewUrl,
+        uploading: false,
+        offline: !r.workspaceFileId,
+        workspaceFileId: r.workspaceFileId || '',
+        relPath: r.relPath || '',
+        progress: 0,
+        phase: '',
+        abort: null,
+      })
+    }
+    if (list.length) {
+      S.attachments = list
+      renderPending()
+      syncSend()
+      // 这次打开就是联网的：挂着的「待上传」自己传上去
+      if (navigator.onLine !== false) void attachFlushOffline()
+    }
+  }
+}
+
+/** 没人引用的原件删掉：条里没了、待发消息里也没有，就只剩占地方 */
+async function attachGc() {
+  const me = mirrorMe()
+  if (!me) return 0
+  const keep = new Set()
+  const keys = (await mirrorDo('kv', 'readonly', (s) => s.getAllKeys())) || []
+  for (const k of keys) {
+    const name = String(k)
+    if (name.startsWith('strip:' + me + ':')) {
+      const rows = await mirrorDo('kv', 'readonly', (s) => s.get(k))
+      for (const r of Array.isArray(rows) ? rows : []) if (r && r.localId) keep.add(String(r.localId))
+      continue
+    }
+    if (!name.startsWith('pending:' + me + ':')) continue
+    const rows = await mirrorDo('kv', 'readonly', (s) => s.get(k))
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const lists = [row?.meta?.attachments, row?.payload?.attachments]
+      for (const list of lists) {
+        for (const a of Array.isArray(list) ? list : []) if (a && a.localId) keep.add(String(a.localId))
+      }
+    }
+  }
+  const blobs = (await mirrorDo('blob', 'readonly', (s) => s.getAllKeys())) || []
+  let dropped = 0
+  for (const id of blobs) {
+    // §217 预览缓存自己按 wf:order 淘汰，不算孤儿
+    if (String(id).startsWith('wf:')) continue
+    if (keep.has(String(id))) continue
+    await attachBlobDel(String(id))
+    dropped += 1
+  }
+  return dropped
+}
+
 /** 待发送区：缩略图条 + 进度 + 移除 */
 function renderPending() {
   const box = $('attach-strip')
@@ -11209,6 +13549,13 @@ function renderPending() {
     }
     cell.append(cover)
 
+    if (item.offline) {
+      const wait = document.createElement('span')
+      wait.className = 'thumb-pct'
+      wait.textContent = '待上传'
+      cell.append(wait)
+    }
+
     if (item.uploading) {
       const pct = document.createElement('span')
       pct.className = 'thumb-pct'
@@ -11232,6 +13579,7 @@ function renderPending() {
       item.cancelled = true
       if (item.abort) item.abort()
       dropUploadSession(item)
+      if (item.localId) void attachRelease([item])
       S.attachments = S.attachments.filter((a) => a.id !== item.id)
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
       renderPending()
@@ -11240,6 +13588,7 @@ function renderPending() {
     cell.append(x)
     box.append(cell)
   }
+  attachStripSave()
 }
 
 function attachPercentText(item) {
@@ -11497,10 +13846,11 @@ async function uploadChunked(item, blob, relPath, type, fp) {
 }
 
 async function uploadOne(item, file) {
-  item.fingerprint = fingerprintOf(file)
+  item.fingerprint = item.fingerprint || fingerprintOf(file)
+  attachStripSave()
   try {
     let blob = file
-    let name = file.name || 'file'
+    let name = file.name || item.name || 'file'
     let type = file.type || 'application/octet-stream'
     if (item.isImage) {
       setAttachProgress(item, 0, 'prepare')
@@ -11520,12 +13870,27 @@ async function uploadOne(item, file) {
     item.progress = 1
     item.phase = ''
     item.abort = null
+    item.offline = false
+    if (item.localId) void attachUploadedPut(item.localId, { id: item.workspaceFileId, relPath: item.relPath })
     renderPending()
     syncSend()
+    attachStripSave()
   } catch (err) {
     // 传不上去就别留在条里：发出去一半的附件比没有更难解释
     const cancelled = item.cancelled || /已取消/.test(err?.message || '')
     if (cancelled) dropUploadSession(item)
+    // 只是没网：附件留在条里标「待上传」，联网自己补传，别让人重选一遍
+    if (!cancelled && isNetError(asNetError(err)) && item.localId) {
+      item.uploading = false
+      item.offline = true
+      item.progress = 0
+      item.phase = ''
+      item.abort = null
+      renderPending()
+      syncSend()
+      toast(item.name + ' 先留在本机，联网后自动传')
+      return
+    }
     const uploaded = Math.round(Math.min(0.98, item.progress || 0) * 100)
     const keep = !cancelled && item.chunked === true && uploaded >= 5
     S.attachments = S.attachments.filter((a) => a.id !== item.id)
@@ -11571,19 +13936,34 @@ function addLocalFiles(files) {
       phase: '',
       abort: null,
       workspaceFileId: '',
+      // §211：原件在本机留一份，断网也能连文字一起发
+      localId: attachLocalId(),
+      blob: file,
+      offline: false,
     }
+    attachStripSid = (S.attachments || []).length ? attachStripSid : S.sessionId || null
+    attachStripOn = true
     S.attachments.push(item)
+    void attachBlobPut(item.localId, file)
+    // 已经没网了就别让进度条空转：直接标「待上传」，等联网自己传
+    if (navigator.onLine === false) {
+      item.uploading = false
+      item.offline = true
+    }
     renderPending()
     syncSend()
-    void uploadOne(item, file)
+    if (!item.offline) void uploadOne(item, file)
   }
 }
 
 function clearAttachments() {
+  // 换会话：这一格一格先存回它所属的会话，原件留着，等回来接着发
+  if ((S.attachments || []).length) attachStripSave()
   for (const item of S.attachments) {
     if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
   }
   S.attachments = []
+  attachStripOn = false
   renderPending()
 }
 
@@ -11596,27 +13976,248 @@ function openAttachSheet() {
   ])
 }
 
+/** §217 看过的图留在本机：下一屏、断网、地铁里都不用再要一次 */
+const PREVIEW_CACHE_MAX = 512 * 1024   // 单张上限，超过就别占地方
+const PREVIEW_KEEP = 120               // 最多留这么多张，按看过的时间淘汰
+const previewKey = (id) => 'wf:' + id
+
+/**
+ * 大图先压小再存。
+ *
+ * §217 的上限是"整张超过 512KB 就不存"——手机相册里随手一张就是 2~4MB，等于最常见的图
+ * 从来没有进过缓存，断网时还是空一格。缓存要的是"看得见"，不是"原样"：缩到 1280 长边、
+ * JPEG 分三档质量试，能压进上限就存，压不下来才放弃（缓存是加成，不该拖慢看图和上传）。
+ */
+const PREVIEW_CACHE_SIDE = 1280
+
+async function previewShrink(blob) {
+  try {
+    const bmp = await createImageBitmap(blob)
+    let side = PREVIEW_CACHE_SIDE
+    for (let round = 0; round < 3; round += 1) {
+      const scale = Math.min(1, side / Math.max(bmp.width, bmp.height, 1))
+      const w = Math.max(1, Math.round(bmp.width * scale))
+      const h = Math.max(1, Math.round(bmp.height * scale))
+      const cv = document.createElement('canvas')
+      cv.width = w
+      cv.height = h
+      const ctx = cv.getContext('2d')
+      if (!ctx) return null
+      ctx.drawImage(bmp, 0, 0, w, h)
+      for (const q of [0.82, 0.66, 0.5]) {
+        const out = await new Promise((r) => cv.toBlob(r, 'image/jpeg', q))
+        if (out && out.size && out.size <= PREVIEW_CACHE_MAX) return out
+      }
+      side = Math.round(side * 0.72)
+    }
+    return null
+  } catch { return null }
+}
+
+async function previewCachePut(fileId, blob) {
+  const me = mirrorMe()
+  if (!me || !(blob instanceof Blob) || !blob.size) return
+  if (blob.size > PREVIEW_CACHE_MAX) {
+    const small = await previewShrink(blob)
+    if (!small) return
+    blob = small
+  }
+  await mirrorDo('blob', 'readwrite', (s) => s.put(blob, previewKey(fileId)))
+  const orderKey = 'wf:order:' + me
+  const saved = await mirrorDo('kv', 'readonly', (s) => s.get(orderKey))
+  const list = (Array.isArray(saved) ? saved : []).filter((x) => x !== fileId)
+  list.push(fileId)
+  while (list.length > PREVIEW_KEEP) {
+    await mirrorDo('blob', 'readwrite', (s) => s.delete(previewKey(list.shift())))
+  }
+  await mirrorDo('kv', 'readwrite', (s) => s.put(list, orderKey))
+}
+
 /** 历史消息里的图片要带 Bearer 取，<img src> 发不了自定义头，只能先取成 blob */
 async function previewUrlOf(fileId) {
   const key = String(fileId)
   if (previewUrls.has(key)) return previewUrls.get(key)
+  const hit = await mirrorDo('blob', 'readonly', (s) => s.get(previewKey(key)))
+  if (hit instanceof Blob) {
+    const url = URL.createObjectURL(hit)
+    previewUrls.set(key, url)
+    return url
+  }
   const res = await fetch(withAs(`/api/workspace/files/${encodeURIComponent(key)}/preview`), {
     headers: authHeaders(),
     cache: 'no-store',
   })
-  if (!res.ok) throw new Error(`预览取不到（${res.status}）`)
-  const url = URL.createObjectURL(await res.blob())
+  if (!res.ok) {
+    // 服务端明确说没有，和"根本连不上"是两件事：一个没救了，一个等会儿还能看
+    throw Object.assign(new Error(`预览取不到（${res.status}）`), {
+      code: res.status === 404 || res.status === 410 ? 'GONE' : 'UNAVAILABLE',
+    })
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
   previewUrls.set(key, url)
+  void previewCachePut(key, blob)
   return url
+}
+
+/* ══════════════════════════════ §236 看图：捏合、点放大、放大后拖着看
+
+   以前整张图塞进一屏：1440 宽的截图压到 358，字就是一片灰点。
+   这里给查看器装一套手势，三个入口（对话图片、云空间产物、任务产物）共用一个查看器。 */
+const ZOOM_MAX = 4
+const ZOOM_POINT = 2.5
+const ZOOM_TAP_MS = 320
+const ZOOM_SLOP = 8
+let ZV = null
+let CV = null
+
+function zoomMake(el, box) {
+  const st = {
+    el, box,
+    s: 1, x: 0, y: 0,
+    bw: 0, bh: 0, vw: 0, vh: 0,
+    mode: '', d0: 1, s0: 1, x0: 0, y0: 0,
+    ax: 0, ay: 0, t0: 0, moved: false, onImage: false,
+  }
+
+  const paint = (anim) => {
+    el.classList.toggle('is-zoom-anim', !!anim)
+    el.style.transform = `translate3d(${st.x}px, ${st.y}px, 0) scale(${st.s})`
+    box.classList.toggle('is-zoomed', st.s > 1.02)
+  }
+
+  // 尺寸只在没变形时量，量一次记住；换图后由 reset() 作废
+  const base = () => {
+    if (st.bw > 0 && st.bh > 0) return
+    const prev = el.style.transform
+    el.style.transform = 'none'
+    const r = el.getBoundingClientRect()
+    st.bw = Math.max(1, r.width)
+    st.bh = Math.max(1, r.height)
+    el.style.transform = prev
+    const rb = box.getBoundingClientRect()
+    st.vw = rb.width
+    st.vh = rb.height
+  }
+
+  // 拖到边就停：小图不许拖出黑边，大图不许拖出画面
+  const clamp = () => {
+    base()
+    const mx = Math.max(0, (st.bw * st.s - st.vw) / 2)
+    const my = Math.max(0, (st.bh * st.s - st.vh) / 2)
+    st.x = Math.min(mx, Math.max(-mx, st.x))
+    st.y = Math.min(my, Math.max(-my, st.y))
+  }
+
+  // 以 (cx, cy) 为不动点缩放：手指下面那一点不会跑
+  const toPoint = (s2, cx, cy) => {
+    base()
+    const b = box.getBoundingClientRect()
+    const ox = cx - (b.left + b.width / 2)
+    const oy = cy - (b.top + b.height / 2)
+    const k = s2 / st.s
+    st.x = ox - (ox - st.x) * k
+    st.y = oy - (oy - st.y) * k
+    st.s = s2
+    if (st.s <= 1.02) { st.s = 1; st.x = 0; st.y = 0 }
+    clamp()
+  }
+
+  const reset = () => {
+    st.s = 1; st.x = 0; st.y = 0; st.bw = 0; st.bh = 0; st.vw = 0; st.vh = 0; st.mode = ''
+    paint(false)
+  }
+
+  const spread = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY)
+  const middle = (t) => ({ x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2 })
+
+  box.addEventListener('touchstart', (e) => {
+    el.classList.remove('is-zoom-anim')
+    const ts = Array.from(e.touches)
+    st.onImage = ts.length > 0 && ts.every((t) => t.target === el || el.contains(t.target))
+    if (ts.length >= 2) {
+      st.mode = 'pinch'
+      st.d0 = Math.max(1, spread(ts))
+      st.s0 = st.s; st.x0 = st.x; st.y0 = st.y
+      st.moved = true
+      return
+    }
+    if (!ts.length) return
+    st.mode = 'drag'
+    st.ax = ts[0].clientX; st.ay = ts[0].clientY
+    st.x0 = st.x; st.y0 = st.y
+    st.t0 = Date.now(); st.moved = false
+  }, { passive: false })
+
+  box.addEventListener('touchmove', (e) => {
+    const ts = Array.from(e.touches)
+    if (st.mode === 'pinch' && ts.length >= 2) {
+      e.preventDefault()
+      const m = middle(ts)
+      const s2 = Math.min(ZOOM_MAX, Math.max(1, st.s0 * spread(ts) / st.d0))
+      st.s = st.s0; st.x = st.x0; st.y = st.y0
+      toPoint(s2, m.x, m.y)
+      paint(false)
+      return
+    }
+    if (st.mode !== 'drag' || ts.length !== 1) return
+    const dx = ts[0].clientX - st.ax
+    const dy = ts[0].clientY - st.ay
+    if (Math.abs(dx) + Math.abs(dy) > ZOOM_SLOP) st.moved = true
+    // 图一屏装得下就不用拖；宽图（图表按 viewBox 写宽）在 1 倍就已经超出画面
+    base()
+    if (st.bw * st.s <= st.vw + 1 && st.bh * st.s <= st.vh + 1) return
+    e.preventDefault()
+    st.x = st.x0 + dx
+    st.y = st.y0 + dy
+    clamp()
+    paint(false)
+  }, { passive: false })
+
+  box.addEventListener('touchend', (e) => {
+    const ts = Array.from(e.touches)
+    if (st.mode === 'pinch') {
+      if (ts.length === 1) {
+        st.mode = 'drag'
+        st.ax = ts[0].clientX; st.ay = ts[0].clientY
+        st.x0 = st.x; st.y0 = st.y
+        st.t0 = Date.now(); st.moved = true
+        return
+      }
+      st.mode = ''
+      if (st.s < 1.02) { st.s = 1; st.x = 0; st.y = 0; clamp() }
+      paint(true)
+      return
+    }
+    if (st.mode !== 'drag') return
+    const tap = !st.moved && Date.now() - st.t0 < ZOOM_TAP_MS && st.onImage
+    st.mode = ''
+    if (!tap) { if (!ts.length) paint(true); return }
+    if (st.s > 1.02) { st.s = 1; st.x = 0; st.y = 0; clamp(); paint(true); return }
+    toPoint(ZOOM_POINT, st.ax, st.ay)
+    paint(true)
+  })
+  return { st, reset, paint, base }
+}
+
+function zoomAttach() {
+  const el = $('img-viewer-img')
+  const box = $('img-viewer')
+  if (!el || !box) return null
+  ZV = zoomMake(el, box)
+  return ZV
 }
 
 function openImageViewer(src) {
   if (!src) return
+  if (!ZV) zoomAttach()
+  if (ZV) ZV.reset()
   $('img-viewer-img').src = src
   $('img-viewer').hidden = false
 }
 
 function closeImageViewer() {
+  if (ZV) ZV.reset()
   $('img-viewer').hidden = true
   $('img-viewer-img').removeAttribute('src')
 }
@@ -11633,23 +14234,106 @@ function openChartViewer(card) {
   const svg = copy.querySelector('svg')
   if (svg) {
     const box = (svg.getAttribute('viewBox') || '').trim().split(/\s+/).map(Number)
-    const width = Number.isFinite(box[2]) && box[2] > 0 ? box[2] : 640
+    const natural = Number.isFinite(box[2]) && box[2] > 0 ? box[2] : 640
+    // 铺满可用宽、但不缩：饼图 220 太窄，宽图 640 缩到屏宽就看不清字了
+    const avail = Math.max(240, (viewerBox().clientWidth || 390) - 32)
+    const width = Math.max(natural, avail)
     svg.style.width = `${width}px`
     svg.style.height = 'auto'
     svg.style.maxWidth = 'none'
+    // 整块宽度也按它定：饼图的图例这时才会换行，而不是把卡片撑到 500 宽
+    slot.style.width = `${width + 16}px`
   }
   slot.append(copy)
   $('chart-viewer').hidden = false
+  // 捏合、点一下放大、放大后拖着看 —— 和看图共用一套手势，只是这里量的是整块图表
+  CV = zoomMake(slot, viewerBox())
+  CV.reset()
+  // 宽图从最左边开始看（和以前的横滑一致），而不是从中间裁一刀
+  CV.base()
+  const wide = CV.st.bw - CV.st.vw
+  if (wide > 1) {
+    CV.st.x = wide / 2
+    CV.paint(false)
+  }
+}
+
+function viewerBox() {
+  return document.querySelector('.chart-viewer-scroll') || $('chart-viewer')
+}
+
+/** 宽表 / 长代码行放大：390 宽的屏上八列表每列被压到 56，长代码行只能一行行蹭。
+ *  这一层按原来的自然宽度摊开（表格每列至少 96、代码按最长那行），
+ *  捏合、点一下、拖着看、点黑边关 —— 和看图、看图表共用一套手势。 */
+function openWideViewer(block) {
+  const slot = $('chart-viewer-slot')
+  if (!slot || !block) return
+  const isTable = block.classList.contains('tbl')
+  const inner = isTable ? block.querySelector('table') : block.querySelector('pre')
+  if (!inner) return
+  slot.innerHTML = ''
+  const copy = block.cloneNode(true)
+  delete copy.dataset.boundTap
+  const avail = Math.max(240, (viewerBox().clientWidth || 390) - 32)
+  // 表格的列宽下限是按容器宽度算的，所以先给一个"桌面宽"再按真实排版补一次；
+  // 代码块直接量最长那行，量出来就是它需要的宽度。
+  const cols = Number(block.dataset.cols) || 4
+  let width = isTable ? Math.max(avail, cols * 96) : Math.max(avail, inner.scrollWidth + 24)
+  slot.style.width = width + 'px'
+  slot.append(copy)
+  if (isTable) {
+    const real = Math.ceil(copy.querySelector('table').getBoundingClientRect().width)
+    if (real > width + 1) {
+      width = real
+      slot.style.width = real + 'px'
+    }
+  }
+  $('chart-viewer').hidden = false
+  CV = zoomMake(slot, viewerBox())
+  CV.reset()
+  // 从左边开始看：表格先看第一列（行标题），代码先看行首
+  CV.base()
+  const wide = CV.st.bw - CV.st.vw
+  if (wide > 1) {
+    CV.st.x = wide / 2
+    CV.paint(false)
+  }
 }
 
 function closeChartViewer() {
   const viewer = $('chart-viewer')
   if (!viewer || viewer.hidden) return
+  if (CV) { CV.reset(); CV = null }
   viewer.hidden = true
-  $('chart-viewer-slot').innerHTML = ''
+  const slot = $('chart-viewer-slot')
+  slot.innerHTML = ''
+  // 宽度是按内容写进去的，不清掉会把下一次（图片/图表/表格）挤在上一块的宽度里
+  slot.style.width = ''
 }
 
 /** 气泡顶上的附件块：图片可点开大图，文档是一枚带大小的小卡片 */
+/** 原件已经不在这台手机上了（系统清了存储、换了机器）：留一枚能认出来的占位，别让气泡变空框 */
+function attachMissNode(a, label = '原件不在了') {
+  const chip = document.createElement('div')
+  chip.className = 'file-chip attach-miss'
+  const name = prettyName(a?.name || '') || '附件'
+  chip.innerHTML = `<i>${esc(extOf(name))}</i>`
+  const col = document.createElement('div')
+  const title = document.createElement('b')
+  title.textContent = name
+  const sub = document.createElement('span')
+  sub.textContent = label
+  col.append(title, sub)
+  chip.append(col)
+  return chip
+}
+
+/** 图没画出来时该说什么：服务端说没有才是"没了"，连不上/出错都只是"等会儿再看" */
+function previewMissLabel(e) {
+  if (String(e?.code || '') === 'GONE') return '原件不在了'
+  return '稍后再看'
+}
+
 function buildAttachBlock(list) {
   const box = document.createElement('div')
   box.className = 'msg-attach'
@@ -11668,7 +14352,14 @@ function buildAttachBlock(list) {
         previewUrlOf(a.workspaceFileId).then((url) => {
           img.src = url
           img.style.opacity = ''
-        }).catch(() => { img.remove() })
+        }).catch((e) => { img.replaceWith(attachMissNode(a, previewMissLabel(e))) })
+      } else if (a.localId) {
+        img.style.opacity = '0.4'
+        attachBlobGet(a.localId).then((blob) => {
+          if (!blob) { img.replaceWith(attachMissNode(a)); return }
+          img.src = URL.createObjectURL(blob)
+          img.style.opacity = ''
+        }).catch(() => { img.replaceWith(attachMissNode(a)) })
       } else if (a.dataUrl) {
         img.src = a.dataUrl
       } else {
@@ -11691,6 +14382,14 @@ function buildAttachBlock(list) {
     bodyCol.append(title, sub)
     chip.append(bodyCol)
     box.append(chip)
+    // 还没上服务端的那份要原件才传得出去：原件不在就当场标出来，别等发送才失败
+    if (a.localId && !a.workspaceFileId) {
+      attachBlobGet(a.localId).then((blob) => {
+        if (blob) return
+        chip.classList.add('attach-miss')
+        sub.textContent = '原件不在了'
+      }).catch(() => { /* 取不到就按正常样子留着 */ })
+    }
   }
   return box
 }
@@ -11784,113 +14483,7 @@ function mergeHits(a, b) {
 $('btn-new').addEventListener('click', () => openChat(null, ''))
 $('btn-new-empty').addEventListener('click', () => openChat(null, ''))
 
-// 列表搜索：标题本地立即过滤，正文交给服务端（手机上一次能拉到的会话有限，
-// 但每条会话的消息在服务端是全的，所以"我说过的某句话"只可能从那边找到）
-let searchTimer = 0
-let searchSeq = 0
-
-function scheduleRemoteSearch(q, immediate) {
-  clearTimeout(searchTimer)
-  const word = String(q || '').trim()
-  searchSeq += 1
-  const seq = searchSeq
-  if (word.length < 2) {
-    S.searchHits = []
-    S.searchHitsFor = ''
-    S.searchLoading = false
-    renderSessions()
-    return
-  }
-  const lower = word.toLowerCase()
-  // §205 先问本地：缓存里有就直接出结果，不等网络
-  void searchLocal(word).then((hits) => {
-    if (seq !== searchSeq || !hits.length) return
-    S.searchHits = mergeHits(hits, S.searchHitsFor === lower ? S.searchHits : [])
-    S.searchHitsFor = lower
-    S.searchLoading = false
-    if (String($('list-search')?.value || '').trim() === word) renderSessions()
-  })
-  if (S.searchHitsFor !== lower) {
-    S.searchLoading = true
-    // 立刻重画一次：让空列表先显示"正在检索正文…"，而不是先闪一句"没有找到"
-    renderSessions()
-  }
-  searchTimer = setTimeout(async () => {
-    try {
-      const data = await api(`/api/chat/search?q=${encodeURIComponent(word)}&limit=20`)
-      // 慢响应回来时输入框可能已经改了，晚到的结果不能覆盖新的
-      if (seq !== searchSeq) return
-      S.searchHits = mergeHits(Array.isArray(data?.items) ? data.items : [], S.searchHitsFor === lower ? S.searchHits : [])
-      S.searchHitsFor = lower
-    } catch {
-      if (seq !== searchSeq) return
-      // 断网：本地那份就是全部答案，不弹红条、也不把已有结果清掉
-      S.searchHits = S.searchHitsFor === lower ? S.searchHits : []
-      S.searchHitsFor = lower
-    }
-    S.searchLoading = false
-    if (String($('list-search')?.value || '').trim() === word) renderSessions()
-  }, immediate ? 0 : 260)
-}
-
-/** 只有缓存里的词和框里的不一致时才重排：compositionend 与退格、上屏都会来，重复调不该抖 */
-function syncSearchValue() {
-  const v = $('list-search').value || ''
-  if (v === S.query) return false
-  S.query = v
-  renderSessions()
-  scheduleRemoteSearch(v)
-  return true
-}
-
-$('list-search').addEventListener('input', (e) => {
-  S.query = e.target.value || ''
-  renderSessions()
-  // 组词中（拼音还没上屏）先不拿那串拼音去搜正文，等上屏
-  if (!e.isComposing) scheduleRemoteSearch(S.query)
-})
-
-/* 输入法上屏这一下，部分安卓 WebView 只给 compositionend、不给 input：
-   于是字打完了列表还是旧的，非退一个字才刷新。这里补两次取值——
-   compositionend 当下 value 常常还没落地，一帧后 + 60ms 各兜一次。 */
-$('list-search').addEventListener('compositionend', () => {
-  requestAnimationFrame(syncSearchValue)
-  setTimeout(syncSearchValue, 60)
-})
-$('list-search').addEventListener('focus', () => setCompact(true))
-$('list-search').addEventListener('blur', () => { if (!S.query) setCompact(false) })
-
-// 搜索不再常驻占一行：点右上角放大镜才展开，和豆包 / DeepSeek 的顶栏一样安静
-function setSearchOpen(open) {
-  const bar = $('list-bar')
-  if (!bar) return
-  bar.classList.toggle('is-searching', !!open)
-  const btn = $('btn-search')
-  if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false')
-  if (open) setTimeout(() => $('list-search')?.focus(), 30)
-  else {
-    const box = $('list-search')
-    if (box) box.value = ''
-    if (S.query || (S.searchHits || []).length) {
-      S.query = ''
-      S.searchHits = []
-      S.searchHitsFor = ''
-      S.searchLoading = false
-      renderSessions()
-    }
-  }
-}
-$('btn-search').addEventListener('click', () => setSearchOpen(!$('list-bar').classList.contains('is-searching')))
-$('list-search').addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { setSearchOpen(false); return }
-  // 回车：立刻搜，不再等 260ms；同时收键盘，结果才看得全
-  if (e.key !== 'Enter' || e.isComposing || Number(e.keyCode) === 229) return
-  e.preventDefault()
-  S.query = $('list-search').value || ''
-  renderSessions()
-  scheduleRemoteSearch(S.query, true)
-  try { $('list-search').blur() } catch { /* ignore */ }
-})
+/* §242：会话页自带搜索框，不再有第二枚放大镜入口 */
 
 /* ── 多选 ── */
 $('sel-cancel').addEventListener('click', exitPick)
@@ -11899,8 +14492,9 @@ $('sel-del').addEventListener('click', askDeletePicked)
 /* 任务状态不再有独立入口：进行中/待审批都写在「最近」列表那条会话的副行上 */
 
 /* ── 云空间 ── */
-$('btn-space-back').addEventListener('click', () => go('me'))
+$('btn-space-back').addEventListener('click', () => { if (!spaceOpenUp()) go('me') })
 $('btn-space-refresh').addEventListener('click', () => { void loadSpace().then(() => toast('已刷新')) })
+$('btn-space-new').addEventListener('click', () => openNewSpaceFolder())
 
 /* ── 文件预览页 ── */
 $('btn-view-back').addEventListener('click', () => {
@@ -11925,9 +14519,10 @@ $('btn-archived-back').addEventListener('click', () => go('me'))
   nsBind()
   $('btn-plugins-back').addEventListener('click', () => go('chat'))
 plugTabsBind()
+connTabsBind()
 $('btn-add-any').addEventListener('click', () => {
-  if ((S.plugTab || 'plugins') === 'skills') openSkillAdd()
-  else openPluginAdd()
+  if (S.plugTab === 'skills') openSkillAdd()
+  else if (S.plugTab !== 'connectors') openPluginAdd()
 })
 $('btn-plugin-back').addEventListener('click', () => { void openPlugins() })
 $('plugin-toggle').addEventListener('click', () => { if (PLUGIN_VIEW.item) void pluginToggle(PLUGIN_VIEW.item, !PLUGIN_VIEW.item.enabled) })
@@ -11945,6 +14540,7 @@ $('pp-retry').addEventListener('click', () => {
 $('pp-back-detail').addEventListener('click', () => closePluginPage())
 $('btn-skill-add-back').addEventListener('click', () => { void openPlugins() })
 $('btn-skill-back').addEventListener('click', () => { void openPlugins() })
+$('btn-connector-back').addEventListener('click', () => { void openPlugins() })
 $('skill-toggle').addEventListener('click', () => { if (SKILL_VIEW.item) void skillToggle(SKILL_VIEW.item, !SKILL_VIEW.item.enabled) })
 $('sk-submit').addEventListener('click', () => { void submitSkillAdd() })
 $('skp-confirm').addEventListener('click', () => { void confirmSkillInstall() })
@@ -11961,6 +14557,10 @@ $('view-open').addEventListener('click', () => nativeFileAction('open'))
 
 /* ── 通知 ── */
 $('btn-notice-back').addEventListener('click', () => go('me'))
+
+/* ── 本机诊断 ── */
+$('btn-diag-back').addEventListener('click', () => go('me'))
+$('btn-diag-copy').addEventListener('click', () => { void copyDiag() })
 
 /* ── 朗读与声音 ── */
 $('btn-voice-back').addEventListener('click', () => go('me'))
@@ -12125,14 +14725,17 @@ function draftTake(sessionId) {
 function sendNow() {
   // 生成中再按一次就是停止，跟输入框右侧那颗键同一个意思
   if (S.streaming) { stopTurn(); return }
-  // 录音/转写没结束就发，等于把上一条消息丢在半路
-  if (V.startedAt || V.busy) { toast('语音还在处理，稍等'); return }
+  // 录音/转写没结束就发：先让它收口，收完这段自己再发一次（用户不用等一个来回）
+  if (V.rec || V.busy) {
+    if (!V.autoSend) { V.autoSend = true; stopVoice(false) }
+    return
+  }
   const input = $('input')
   // 发之前先把缓冲对齐一次：末尾可能还挂着输入法写错的一截（§135 之后屏幕上看不到它，但不能发出去）
   reconcileSplice(input, EDIT)
   const text = String(EDIT.v || '').trim()
   const pending = S.attachments || []
-  if (pending.some((a) => !a.workspaceFileId)) { toast('附件还在上传，稍等一下'); return }
+  if (pending.some((a) => a.uploading && !a.offline)) { toast('附件还在上传，稍等一下'); return }
   if (!text && pending.length === 0) return
   const attachments = pending.slice()
   // 这里不能 revoke：刚发出去的气泡还在用这些本地缩略图
@@ -12192,8 +14795,15 @@ for (const id of ['pick-camera', 'pick-gallery', 'pick-file']) {
     e.target.value = ''
   })
 }
-$('img-viewer').addEventListener('click', closeImageViewer)
-$('chart-viewer').addEventListener('click', closeChartViewer)
+$('img-viewer').addEventListener('click', (e) => {
+    if (e.target === $('img-viewer-img')) return
+    closeImageViewer()
+  })
+$('chart-viewer').addEventListener('click', (e) => {
+  // 图表本体要吃点击（放大/还原）和拖动，只有点黑边才关
+  if (e.target.closest && e.target.closest('.md-chart')) return
+  closeChartViewer()
+})
 $('chart-viewer-x').addEventListener('click', closeChartViewer)
 
 $('input').addEventListener('focus', () => {
@@ -12401,6 +15011,13 @@ window.addEventListener('popstate', (e) => {
 
 /* Android 返回键：先关弹层，再回列表，最后交给系统 */
 window.eabNativeBack = function eabNativeBack() {
+  // §251 看电脑画面是整屏覆盖层：先退它，别让返回键把用户从共享画面直接弹到桌面
+  // §253 键盘弹着时，返回先收键盘，别一按就退出画面
+  if (LIVE.on && document.activeElement === $('live-type')) { $('live-type')?.blur(); return true }
+  if (LIVE.on) { closeLive(); return true }
+  // §240：搜索页在最上层：先退它，再退抽屉
+  // 会话页上的搜索：先清掉关键词回到列表，再按一次才退出去
+  if (SPAGE.on) { closeSearchPage(false); renderSearchPage(); return true }
   // 全屏编辑在最上层：先收它，写的东西照样回填
   if (EF.open) { closeExpand(true); return true }
   // 抽屉在最上层：先收抽屉，再管弹层与返回
@@ -12418,7 +15035,8 @@ window.eabNativeBack = function eabNativeBack() {
   // 二级页（登录密码 / 云空间 / 朗读与声音）先退回「我的」
   const current = document.querySelector('[data-screen]:not([hidden])')
   if (current?.dataset.screen === 'pw') { go('me'); return true }
-  if (current?.dataset.screen === 'space') { go('me'); return true }
+  // 云空间里有层级：先进文件夹逐级退回，根目录才跳出二级页
+  if (current?.dataset.screen === 'space') { if (!spaceOpenUp()) go('me'); return true }
   // 收藏页也是从「我的」点进来的二级页
   if (current?.dataset.screen === 'saved') { go('me'); return true }
   // 预览是从云空间点进去的，退回云空间而不是直接跳出二级页
@@ -12431,8 +15049,10 @@ window.eabNativeBack = function eabNativeBack() {
   }
   if (current?.dataset.screen === 'voice') { go('me'); return true }
   if (current?.dataset.screen === 'notice') { go('me'); return true }
+  if (current?.dataset.screen === 'diag') { go('me'); return true }
   // 技能详情与安装都是从「插件·技能」进去的，退回那一页（页签保持原样）
   if (current?.dataset.screen === 'skill') { void openPlugins(); return true }
+  if (current?.dataset.screen === 'connector') { void openPlugins(); return true }
   if (current?.dataset.screen === 'plugin') { void openPlugins(); return true }
   if (current?.dataset.screen === 'skill-add') { void openPlugins(); return true }
   if (current?.dataset.screen === 'skill-preview') { showScreen('skill-add'); return true }
@@ -12472,7 +15092,8 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') { taskLiveStop(); sessWatchStop(); return }
   if (!getToken() || document.body.dataset.view === 'login') return
   openEvents()
-  loadSessions()
+  // 强制一份：任务状态推进不写会话行，增量日志永远说「没变」，短路会让这一行停在「进行中」
+  loadSessions({ force: true })
   // 回到前台顺手问一句「我还登录着吗」：服务端会给会话续期，手机上不会在第 7 天突然被踢
   void sessionKeepAlive()
   if (S.view === 'chat' && S.sessionId && !S.streaming) resumeIfRunning(S.sessionId)
@@ -12517,8 +15138,11 @@ async function openEvents() {
         }
         clearTimeout(openEvents._t)
         // 任务状态、改标题这类改动走安静刷新：指纹没变就一个字都不动，
-        // 免得每一次事件都把整屏列表重排一遍（§94）
-        openEvents._t = setTimeout(() => { void loadSessions({ quiet: data.action !== 'deleted' }) }, 400)
+        // 免得每一次事件都把整屏列表重排一遍（§94）。事件本身已是权威信号，
+        // 要 force —— 任务状态不进增量日志，靠它判断会白跑一趟。
+        openEvents._t = setTimeout(() => {
+          void loadSessions({ quiet: data.action !== 'deleted', force: true })
+        }, 400)
         return
       }
       if (data.type !== 'message' && data.type !== 'delta') return
@@ -12696,18 +15320,10 @@ async function openNotice() {
   void syncNoticePerm()
 }
 
-function noticeSubText(state) {
-  if (state && state !== 'granted') return '系统里还没允许通知'
-  if (!NOTICE.on) return '已关闭'
-  return NOTICE.dnd ? `开 · ${noticeSlotLabel()} 静默` : '开'
-}
-
 function renderNotice() {
   const box = $('notice-list')
   if (!box) return
   box.innerHTML = ''
-  const sub = $('notice-sub')
-  if (sub) sub.textContent = noticeSubText()
 
   const perm = document.createElement('button')
   perm.type = 'button'
@@ -12793,8 +15409,6 @@ async function syncNoticePerm() {
   const bridge = window.eabNative
   if (!bridge || typeof bridge.notifyState !== 'function') { NOTICE_PERM = 'granted'; return NOTICE_PERM }
   try { NOTICE_PERM = String(bridge.notifyState() || 'granted') } catch { NOTICE_PERM = 'granted' }
-  const sub = $('notice-sub')
-  if (sub) sub.textContent = noticeSubText(NOTICE_PERM)
   const perm = $('notice-perm')
   if (perm) perm.hidden = NOTICE_PERM === 'granted'
   return NOTICE_PERM
@@ -12886,6 +15500,235 @@ function themeSheet() {
   openSheet(items)
 }
 
+/* ═════════════════════ 本机诊断 ═════════════════════
+
+   真机出问题没法接电脑看：唯一的路是让人把现场抄回来。以前这一行只弹一句 toast，
+   版本、壳、token 落在哪、锁开没开都得来回问。现在一页列全，右上角一次复制带走。 */
+
+const DIAG = { text: '', busy: false }
+
+/** 问一句服务：连不连得上、多久、哪一版。
+ *  「连上了但 404」和「压根连不上」是两码事，前者地址没错、后者要先查网络，别混成一句。 */
+async function diagProbe() {
+  const t0 = performance.now()
+  try {
+    const res = await fetch(withAs('/healthz'), { cache: 'no-store', headers: authHeaders() })
+    const body = await res.json().catch(() => null)
+    return { reachable: true, ok: res.ok, status: res.status, ms: Math.round(performance.now() - t0), version: body?.version || '' }
+  } catch {
+    return { reachable: false, ok: false, status: 0, ms: Math.round(performance.now() - t0), version: '' }
+  }
+}
+
+/** 登录时间写成 12-17 21:32：毫秒没人看得懂 */
+function tokenTimeText() {
+  let at = 0
+  try { at = Number(localStorage.getItem('eab.shell.tokenAt') || 0) } catch { at = 0 }
+  if (!at) return '—'
+  const d = new Date(at)
+  const two = (n) => String(n).padStart(2, '0')
+  return `${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`
+}
+
+function diagRows(probe) {
+  const app = appInfo()
+  const person = getPerson()
+  const info = lockInfo()
+  return [
+    ['工作区', [
+      ['客户端', app?.versionName ? `v${app.versionName}` : (inShell() ? '壳内' : '浏览器')],
+      ['前端资源', assetVer()],
+      ['服务地址', API_BASE],
+      ['服务连接', !probe.reachable ? `连不上 · ${probe.ms}ms` : (probe.ok ? `${probe.ms}ms${probe.version ? ' · ' + probe.version : ''}` : `HTTP ${probe.status} · ${probe.ms}ms`)],
+      ['设备号', deviceId() || '—'],
+    ]],
+    ['账号', [
+      ['姓名', person?.name || '未登录'],
+      ['身份', person?.companyName || '—'],
+      ['登录凭据', getToken() ? (VAULT_ON ? '系统保险箱' : '本机存储') : '无'],
+      ['登录时间', tokenTimeText()],
+    ]],
+    ['这台手机', [
+      ['系统锁屏', VAULT_ON ? (info.deviceSecure ? '已设' : '未设') : '—'],
+      ['生物识别', VAULT_ON ? (info.biometric ? '可用' : '无') : '—'],
+      ['启动解锁', lockSupported() ? (lockPref() ? '开' : '关') : '不支持'],
+    ]],
+  ]
+}
+
+async function openDiag() {
+  showScreen('diag')
+  $('diag-sub').textContent = '检测中'
+  DIAG.busy = true
+  DIAG.text = ''
+  const probe = await diagProbe()
+  const rows = diagRows(probe)
+  const box = $('diag-groups')
+  box.innerHTML = ''
+  for (const [cap, list] of rows) {
+    const h = document.createElement('p')
+    h.className = 'grp-cap'
+    h.textContent = cap
+    const wrap = document.createElement('div')
+    wrap.className = 'rows'
+    for (const [label, value] of list) {
+      const row = document.createElement('div')
+      row.className = 'row'
+      const l = document.createElement('span')
+      l.className = 'row-label'
+      l.textContent = label
+      const v = document.createElement('span')
+      v.className = 'row-value' + (label === '服务连接' && !probe.ok ? ' is-bad' : '')
+      v.textContent = value
+      row.append(l, v)
+      wrap.append(row)
+    }
+    box.append(h, wrap)
+  }
+  $('diag-sub').textContent = probe.ok ? '服务正常' : (probe.reachable ? `服务异常 ${probe.status}` : '服务连不上')
+  const lines = [`EAB 本机诊断 ${new Date().toISOString()}`]
+  for (const [cap, list] of rows) {
+    lines.push(`[${cap}]`)
+    for (const [k, v] of list) lines.push(`${k} ${v}`)
+  }
+  // UA 太长，只进复制文本，不占页面
+  lines.push(`UA ${navigator.userAgent}`)
+  DIAG.text = lines.join('\n')
+  DIAG.busy = false
+}
+
+async function copyDiag() {
+  if (DIAG.busy || !DIAG.text) return
+  await copyText(DIAG.text, '诊断信息已复制')
+}
+
+/* ═════════════════════ B5：启动解锁（指纹 / 面容 / 设备密码） ═════════════════════
+
+   锁的判据只有三条：壳里有保险箱、手机设了锁屏、用户没关掉开关。
+   默认值跟人走：手机有指纹/面容就默认开，没有就不开——没设锁屏的机器上开这道门，
+   开门的人永远进不来，那是把自己关在外面，不是安全。 */
+
+const LOCK_PREF_KEY = 'eab.shell.lock'
+const LOCK_IDLE_MS = 60 * 1000
+const LOCK = { on: false, busy: false, done: null, awayAt: 0, info: null }
+
+/** 原生报的本机情况，问一次记住：{vault, deviceSecure, biometric} */
+function lockInfo() {
+  if (LOCK.info) return LOCK.info
+  let info = { vault: VAULT_ON, deviceSecure: false, biometric: false }
+  if (VAULT_ON) {
+    try { info = Object.assign(info, JSON.parse(window.eabNative.lockInfo() || '{}')) } catch { /* 老壳只有保险箱 */ }
+  }
+  LOCK.info = info
+  return info
+}
+
+/** 能不能守门：壳里有保险箱，且这台手机设了锁屏（没锁屏就没有可验的东西） */
+function lockSupported() {
+  return Boolean(VAULT_ON && lockInfo().deviceSecure)
+}
+
+function lockPref() {
+  let raw = ''
+  try { raw = localStorage.getItem(LOCK_PREF_KEY) || '' } catch { raw = '' }
+  if (raw === '1') return true
+  if (raw === '0') return false
+  const info = lockInfo()
+  return Boolean(VAULT_ON && info.deviceSecure && info.biometric)
+}
+
+function setLockPref(on) {
+  try { localStorage.setItem(LOCK_PREF_KEY, on ? '1' : '0') } catch { /* ignore */ }
+}
+
+function lockWanted() {
+  return lockSupported() && lockPref() && Boolean(getToken())
+}
+
+/** 掀锁层：只掀一次，重复回调（指纹成功又弹错误）不重复 resolve */
+function lockRelease() {
+  if (!LOCK.on) return
+  LOCK.on = false
+  const el = $('lock')
+  if (el) el.hidden = true
+  const fn = LOCK.done
+  LOCK.done = null
+  if (fn) fn()
+}
+
+function askUnlock() {
+  if (LOCK.busy) return
+  LOCK.busy = true
+  setTimeout(() => { LOCK.busy = false }, 1200)
+  try {
+    if (window.eabNative?.requestUnlock) window.eabNative.requestUnlock('解锁 EAB', '验证指纹或设备密码')
+    else lockRelease() // 没有桥（网页版调试）就没有锁屏，别把人关在外面
+  } catch { lockRelease() }
+}
+
+/** 挡住整页，直到解锁成功。返回 null 表示不用锁 */
+function lockGate() {
+  if (!lockWanted()) return Promise.resolve()
+  const el = $('lock')
+  if (!el) return Promise.resolve()
+  const name = getPerson()?.name || ''
+  const nameEl = $('lock-name')
+  if (nameEl) nameEl.textContent = name || 'EAB 工作台'
+  LOCK.on = true
+  el.hidden = false
+  return new Promise((resolve) => {
+    LOCK.done = resolve
+    // 上来就弹系统框：锁层自己在，弹窗被划掉也还是锁着
+    setTimeout(askUnlock, 260)
+  })
+}
+
+/** 锁着的时候唯一的出口：退到登录页，重新走授权（防止指纹坏了自锁死） */
+function lockSignOut() {
+  try {
+    setToken('')
+    setPerson(null)
+  } catch { /* ignore */ }
+  try { localStorage.setItem('eab.shell.dtSkip', String(Date.now() + 10 * 60 * 1000)) } catch { /* ignore */ }
+  location.reload()
+}
+
+/** 原生解锁结果：ok 放行；cancel/fail 留在锁层；none = 这台机器守不住门，放开并关掉开关 */
+window.eabUnlockResult = function eabUnlockResult(result) {
+  if (result === 'ok') { lockRelease(); return }
+  if (result !== 'none') return
+  setLockPref(false)
+  toast('这台手机还没录指纹或没设锁屏，启动解锁已关闭')
+  lockRelease()
+}
+
+// 切到后台超过一分钟，回来重新锁：手机借人看一眼、装兜里被点开，都算换了人
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { LOCK.awayAt = Date.now(); return }
+  const away = LOCK.awayAt ? Date.now() - LOCK.awayAt : 0
+  LOCK.awayAt = 0
+  if (away < LOCK_IDLE_MS || LOCK.on || !lockWanted()) return
+  void lockGate()
+})
+
+// 锁层上的两颗按钮：解锁、退出登录（指纹坏了总得有条活路）
+try {
+  const lockBtn = $('lock-btn')
+  if (lockBtn) lockBtn.onclick = () => askUnlock()
+  const lockOut = $('lock-out')
+  if (lockOut) lockOut.onclick = () => lockSignOut()
+} catch { /* 拿不到节点就等下一次进入 */ }
+
+/** 我的页那一行的选择器：开 / 关 */
+function lockSheet() {
+  const on = lockPref()
+  openSheet([
+    { label: on ? '开 · 当前' : '开', onClick: () => { setLockPref(true); renderMe() } },
+    { label: on ? '关' : '关 · 当前', onClick: () => { setLockPref(false); renderMe() } },
+    { label: '取消', cancel: true, onClick: () => {} },
+  ])
+}
+
 async function boot() {
   applyTheme()
   // 只有「跟随系统」才理会系统切换；选了浅/深就锁住，别被系统设置推翻
@@ -12919,6 +15762,9 @@ async function boot() {
   autoGrow()
   updateChatEmpty()
 
+  // B5：设了锁屏就有这道门，解锁前后面什么都不画
+  await lockGate()
+
   // 没授权就先停在登录页：跨源没有 Cookie，身份只能靠一次登录换来的 Bearer
   if (!getToken()) {
     showScreen('login')
@@ -12941,11 +15787,30 @@ async function boot() {
     return
   }
 
+  // OAuth 回调 302 回 app.html：连上则重拉连接器目录，失败则提示原因，随后清掉标记
+  const returned = consumeConnectorReturnQuery()
+  if (returned) {
+    if (returned.status === 'connected') {
+      await loadConnectors()
+      toast(returned.provider ? `已连接 ${returned.provider}` : '已连接')
+    } else {
+      toast(returned.msg || '连接失败', { top: true })
+    }
+  }
+
   await syncPerson()
   // §200：先把上次没推完的动作恢复出来（首屏就带着本地的改动），顺手推一次
   await outboxLoad()
   void outboxFlush()
+  // §212：没人引用的原件顺手清掉（各会话没发出去的由 openChat 载入）
+  void attachGc()
+  // §216：先请系统别清这份缓存，再看要不要腾地方（都排在首屏之后，不挡开屏）
+  void mirrorPersist()
+  void mirrorTrim()
 
+  // 冷启动第一件事：把上次没消费完的"哪条变了"接回来，再问列表。
+  // 顺序不能反——loadSessions 里的 syncTick 会按游标问"变了什么"，账没接回来就等于没变。
+  await syncDirtyLoad()
   await loadSessions()
 
   // 深链 #c=<sessionId> 优先；否则回到上次那一屏；都没有就开一个新对话。

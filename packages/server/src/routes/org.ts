@@ -2,8 +2,8 @@ import type { FastifyInstance } from 'fastify'
 import { SC } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor } from '../session.js'
-import { hotReadVersioned } from '../hot-cache.js'
+import { resolveActor } from '../auth/session.js'
+import { hotReadVersioned } from '../runtime/hot-cache.js'
 
 interface DeptRow {
   id: string

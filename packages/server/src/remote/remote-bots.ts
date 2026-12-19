@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto'
 import { EC, EabError, SC, ulid } from '@eab/domain'
 import { appendAudit, type Db } from '@eab/storage'
 import type { ToolParameterSchema } from '../llm.js'
-import { deleteSecret, resolveSecret, secretConfigured, storeSecret } from '../secrets.js'
+import { deleteSecret, resolveSecret, secretConfigured, storeSecret } from '../auth/secrets.js'
 import {
   buildBotRequestBody,
   callRemoteBot,

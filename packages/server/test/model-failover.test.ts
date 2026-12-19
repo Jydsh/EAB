@@ -4,7 +4,7 @@ import { migrate, openDatabase } from '@eab/storage'
 import { isModelHealthy, preferredModelId, sortModelsForChat } from '../src/model/model-health.js'
 import { listPluginModels, registerPluginAdapter } from '../src/plugin/plugin-models.js'
 import { modelFailoverNotice, runAgentTurn, shouldPersistFailoverModel } from '../src/routes/chat.js'
-import { breakerKey, runtimeBreaker } from '../src/breaker-registry.js'
+import { breakerKey, runtimeBreaker } from '../src/runtime/breaker-registry.js'
 
 const COMPANY = 'failover-test-company'
 

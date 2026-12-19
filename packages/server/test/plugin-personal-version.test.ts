@@ -13,7 +13,7 @@ import {
   readPluginForInstance,
   setPluginRoot,
   uninstallUserPlugin,
-} from '../src/plugins.js'
+} from '../src/plugin/plugins.js'
 
 const originalRoot = pluginRoot()
 const temps: string[] = []

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createExecutionController, executionStopNotice } from '../src/execution-controller.js'
+import { createExecutionController, executionStopNotice } from '../src/runtime/execution-controller.js'
 
 function clock(start = 1000) {
   let value = start

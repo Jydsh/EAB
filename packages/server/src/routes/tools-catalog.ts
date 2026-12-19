@@ -4,7 +4,7 @@
  */
 import type { ToolDef } from './tools.js'
 import type { ServerDeps } from '../deps.js'
-import type { RequestActor } from '../session.js'
+import type { RequestActor } from '../auth/session.js'
 import { SC } from '@eab/domain'
 import { describeOfficeTemplates } from '../office/office-template.js'
 import { PLUGIN_DEV_DIR } from '../plugin/plugin-dev.js'

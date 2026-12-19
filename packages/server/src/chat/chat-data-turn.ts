@@ -8,7 +8,7 @@
 import { chartCatalogPrompt, type ChartChannel } from '@eab/domain'
 import { stripBusinessDataLines } from './chat-summary.js'
 import { promptRelevance } from '../plugin/plugin-tools.js'
-import { type RowStats } from '../batch-results.js'
+import { type RowStats } from '../tool/batch-results.js'
 import type { ChatMessage as LlmMessage } from '../llm.js'
 
 /**

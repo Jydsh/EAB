@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { ScheduleDraft, ScheduleStatus, ScheduleView, SessionSummary } from './api'
 import { createClient } from './api'
 import { Icon } from './Icons'
@@ -17,42 +17,48 @@ interface SchedulesPageProps {
   activeSessionId?: string
 }
 
+// 与网页版一致：四张统计卡——全部任务 / 进行中 / 已暂停 / 已结束（已结束含完成、异常、取消）。
 const FILTERS = [
-  { id: 'all', label: '全部' },
-  { id: 'active', label: '运行中' },
+  { id: 'all', label: '全部任务' },
+  { id: 'active', label: '进行中' },
   { id: 'paused', label: '已暂停' },
-  { id: 'done', label: '已完成' },
-  { id: 'error', label: '异常' },
+  { id: 'ended', label: '已结束' },
 ]
 
+/**
+ * 定时任务页照网页版分区：左边一列是 hero + 统计筛选 + 任务卡片，
+ * 右边一列是常驻的「新建定时任务」表单——不是弹窗，也不是详情面板。
+ * 任务卡上的「编辑 / 复制」只是把字段填进右边表单。
+ */
 export function SchedulesPage(props: SchedulesPageProps) {
   const [schedules, setSchedules] = useState<ScheduleView[]>([])
-  const [selectedId, setSelectedId] = useState('')
   const [filter, setFilter] = useState('all')
   const [loading, setLoading] = useState(true)
   const showSkeleton = useDelayedLoading(loading)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [dialogOpen, setDialogOpen] = useState(false)
-  const [editing, setEditing] = useState<ScheduleView | null>(null)
+  const [compose, setCompose] = useState<{ mode: 'create' | 'edit' | 'copy'; target: ScheduleView | null }>({
+    mode: 'create',
+    target: null,
+  })
+  /** 表单重挂计数器：新建提交完 / 取消编辑后要把字段清空，靠换 key 让表单重新初始化。 */
+  const [composeSeq, setComposeSeq] = useState(0)
   const [formError, setFormError] = useState('')
-  const [cancelTarget, setCancelTarget] = useState<ScheduleView | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<ScheduleView | null>(null)
-  const createRef = useRef<HTMLButtonElement | null>(null)
-  const listRef = useRef<HTMLDivElement | null>(null)
-  const detailActionsRef = useRef<HTMLDivElement | null>(null)
 
-  // 确认层关闭 / 动作完成后，把焦点交回一个仍然存在的落点：
-  // 先按动作名找详情里的同名按钮（Esc 取消时它还在），再退到列表当前项，最后退到「新建定时任务」。
+  function composePrompt() {
+    window.setTimeout(() => {
+      document.querySelector<HTMLTextAreaElement>('.schedules-compose textarea')?.focus({ preventScroll: true })
+    }, 0)
+  }
+
+  // 确认层关闭 / 动作完成后把焦点交回一个仍然存在的落点：先找同名行内动作，再退回第一枚动作，最后落到表单正文。
   function restoreFocus(labels: string[]) {
     window.setTimeout(() => {
-      const buttons = detailActionsRef.current
-        ? Array.from(detailActionsRef.current.querySelectorAll<HTMLButtonElement>('button'))
-        : []
-      const byLabel = buttons.find((button) => labels.includes(button.textContent?.trim() || ''))
-      const activeItem = listRef.current?.querySelector<HTMLButtonElement>('.schedule-item.is-active')
-      const target = byLabel || activeItem || createRef.current
+      const actions = Array.from(document.querySelectorAll<HTMLButtonElement>('.schedule-action'))
+      const byLabel = actions.find((button) => labels.includes(button.textContent?.trim() || ''))
+      const target = byLabel || actions[0] || document.querySelector<HTMLTextAreaElement>('.schedules-compose textarea')
       if (target && target.isConnected && !target.disabled) target.focus()
     }, 0)
   }
@@ -62,11 +68,10 @@ export function SchedulesPage(props: SchedulesPageProps) {
       const data = await props.client.listSchedules()
       setSchedules(data.schedules || [])
       setError('')
-      setSelectedId((current) => {
-        if (preferredId) return preferredId
-        if (current && data.schedules?.some((item) => item.id === current)) return current
-        return data.schedules?.[0]?.id || ''
-      })
+      if (preferredId) {
+        const found = (data.schedules || []).find((item) => item.id === preferredId)
+        if (found) setCompose((current) => (current.target ? { ...current, target: found } : current))
+      }
     } catch (failed) {
       setError((failed as Error).message || '加载定时任务失败')
     } finally {
@@ -84,49 +89,21 @@ export function SchedulesPage(props: SchedulesPageProps) {
   const visible = useMemo(() => {
     if (filter === 'all') return schedules
     if (filter === 'active') return schedules.filter((item) => item.status === 'active' || item.status === 'running')
+    if (filter === 'ended') return schedules.filter((item) => item.status === 'done' || item.status === 'error' || item.status === 'cancelled')
     return schedules.filter((item) => item.status === filter)
   }, [schedules, filter])
 
-  // 详情只跟随当前筛选口径：切换筛选后，已选任务若不在可见列表里就退回第一条可见任务，
-  // 避免列表只显示 1 条、右侧却还挂着另一条不在列表里的任务。
-  const selected = visible.find((item) => item.id === selectedId) || visible[0] || null
+  const listTitle = FILTERS.find((item) => item.id === filter)?.label || '全部任务'
 
-  // 兜底选中同样要回写到 selectedId，否则切回上一个筛选时会跳回更早点过的那条，
-  // 而不是用户刚刚看到的这一条。
-  useEffect(() => {
-    if (visible.length > 0 && !visible.some((item) => item.id === selectedId)) {
-      setSelectedId(visible[0].id)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, selectedId])
-
-  async function act(kind: 'pause' | 'resume') {
-    if (!selected || busy) return
+  async function act(item: ScheduleView, kind: 'pause' | 'resume') {
+    if (busy) return
     setBusy(kind)
     setNotice('')
     try {
-      if (kind === 'pause') await props.client.pauseSchedule(selected.id)
-      else await props.client.resumeSchedule(selected.id)
-      await load(selected.id)
-      setNotice(kind === 'pause' ? '已暂停' : '已恢复')
-    } catch (failed) {
-      setError((failed as Error).message || '操作失败')
-    } finally {
-      setBusy('')
-    }
-  }
-
-  async function confirmCancel() {
-    const target = cancelTarget
-    if (!target || busy) return
-    setBusy('cancel')
-    setNotice('')
-    try {
-      await props.client.cancelSchedule(target.id)
-      setCancelTarget(null)
-      await load(target.id)
-      setNotice('已取消')
-      restoreFocus(['取消', '删除'])
+      if (kind === 'pause') await props.client.pauseSchedule(item.id)
+      else await props.client.resumeSchedule(item.id)
+      await load(item.id)
+      setNotice(kind === 'pause' ? '已暂停' : '已启用')
     } catch (failed) {
       setError((failed as Error).message || '操作失败')
     } finally {
@@ -142,6 +119,10 @@ export function SchedulesPage(props: SchedulesPageProps) {
     try {
       await props.client.deleteSchedule(target.id)
       setDeleteTarget(null)
+      if (compose.target?.id === target.id) {
+        setCompose({ mode: 'create', target: null })
+        setComposeSeq((value) => value + 1)
+      }
       await load('')
       setNotice('已删除')
       restoreFocus([])
@@ -152,36 +133,38 @@ export function SchedulesPage(props: SchedulesPageProps) {
     }
   }
 
-  function openCreate() {
-    setEditing(null)
-    setFormError('')
-    setDialogOpen(true)
-  }
-
-  function openEdit(schedule: ScheduleView) {
-    setEditing(schedule)
-    setFormError('')
-    setDialogOpen(true)
-  }
-
   async function saveSchedule(draft: ScheduleDraft) {
     if (busy) return
     setBusy('save')
     setFormError('')
     try {
-      const result = editing
-        ? await props.client.updateSchedule(editing.id, draft)
+      const editingId = compose.mode === 'edit' ? compose.target?.id || '' : ''
+      const result = editingId
+        ? await props.client.updateSchedule(editingId, draft)
         : await props.client.createSchedule(draft)
       await load(result.schedule.id)
-      setDialogOpen(false)
-      setEditing(null)
-      setNotice(editing ? '已保存修改' : '定时任务已创建')
-      restoreFocus(['编辑', '编辑执行规则'])
+      if (editingId) {
+        setCompose({ mode: 'edit', target: result.schedule })
+        setNotice('已保存修改')
+        restoreFocus(['编辑'])
+      } else {
+        setCompose({ mode: 'create', target: null })
+        setComposeSeq((value) => value + 1)
+        setNotice('定时任务已创建')
+        restoreFocus([])
+      }
     } catch (failed) {
       setFormError((failed as Error).message || '保存失败')
     } finally {
       setBusy('')
     }
+  }
+
+  function closeCompose() {
+    if (busy === 'save') return
+    setCompose({ mode: 'create', target: null })
+    setComposeSeq((value) => value + 1)
+    setFormError('')
   }
 
   if (loading) {
@@ -190,228 +173,154 @@ export function SchedulesPage(props: SchedulesPageProps) {
       : <section className="workbench-page page-hold" aria-busy="true" aria-label="正在加载定时任务" />
   }
 
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+
   return (
     <section className="workbench-page schedule-page" aria-label="定时任务">
-      <header className="wb-head">
-        <div className="wb-head-left">
-          <button type="button" className="icon-button" title="返回对话" onClick={props.onClose}>
-            <Icon name="back" />
-          </button>
-          <div>
-            <h1>定时任务</h1>
-          </div>
+      <header className="page-stage-head">
+        <button type="button" className="page-stage-back" onClick={props.onClose}>
+          <Icon name="back" />返回
+        </button>
+        <div className="page-stage-copy">
+          <span className="page-stage-title">定时任务</span>
         </div>
-        <div className="wb-head-right">
-          {(error || notice) && (
-            <span className={`wb-banner${error ? ' is-error' : ''}`} role={error ? 'alert' : 'status'}>
-              {error || notice}
-            </span>
-          )}
-          <button type="button" className="wb-text-button" onClick={() => void load(selected?.id || '')}>
-            <Icon name="refresh" />刷新
-          </button>
-          <button type="button" className="wb-text-button is-primary" ref={createRef} onClick={openCreate}>
-            <Icon name="plus" />新建定时任务
-          </button>
-        </div>
+        <span className="page-stage-spacer" />
+        {(error || notice) && (
+          <span className={`wb-banner${error ? ' is-error' : ''}`} role={error ? 'alert' : 'status'}>
+            {error || notice}
+          </span>
+        )}
+        <button type="button" className="page-stage-refresh" onClick={() => void load(compose.target?.id || '')}>
+          <Icon name="refresh" />刷新
+        </button>
       </header>
 
-      <div className={`wb-body${visible.length === 0 ? ' is-empty' : ''}`}>
-        <aside className={`wb-list${visible.length === 0 ? ' is-empty' : ''}`} aria-label="定时任务列表">
-          {schedules.length > 0 && (
-            <div className="wb-filters schedule-filters">
-              {FILTERS.map((item) => (
-                <button
-                  type="button"
-                  key={item.id}
-                  className={filter === item.id ? 'is-active' : ''}
-                  aria-pressed={filter === item.id}
-                  onClick={() => setFilter(item.id)}
-                >
-                  {item.label}
-                  {item.id !== 'all' && <em>{countStatus(item.id, schedules)}</em>}
-                </button>
-              ))}
-            </div>
-          )}
-          {visible.length === 0 ? (
-            <div className="wb-empty">
-              <Icon name="clock" />
-              <strong>{schedules.length ? '没有匹配的定时任务' : '还没有定时任务'}</strong>
-            </div>
-          ) : (
-            <div className="wb-task-list" ref={listRef}>
-              {visible.map((item) => (
-                <button
-                  type="button"
-                  key={item.id}
-                  className={`wb-task schedule-item${item.id === selected?.id ? ' is-active' : ''}`}
-                  aria-current={item.id === selected?.id ? 'true' : undefined}
-                  onClick={() => setSelectedId(item.id)}
-                >
-                  <span className={`wb-status-dot is-${scheduleTone(item.status)}`} />
-                  <span className="wb-task-main">
-                    <span className="wb-task-title">{item.title || '未命名任务'}</span>
-                    <span className="wb-task-goal">{describeRule(item)}</span>
-                    <span className="wb-task-meta">
-                      <span className={`wb-status is-${scheduleTone(item.status)}`}>{scheduleLabel(item.status)}</span>
-                      <span>{item.nextRunLocal || item.nextRunAt || '无下次执行'}</span>
-                    </span>
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-        </aside>
+      <div className="schedules-main">
+        <section className="schedules-left" aria-label="我的定时任务">
+          <div className="schedule-stats" role="group" aria-label="按状态筛选定时任务">
+            {FILTERS.map((item) => (
+              <button
+                type="button"
+                key={item.id}
+                className={`schedule-stat${filter === item.id ? ' is-active' : ''}`}
+                aria-pressed={filter === item.id}
+                onClick={() => setFilter(item.id)}
+              >
+                <span>{item.label}</span>
+                <strong>{item.id === 'all' ? schedules.length : countStatus(item.id, schedules)}</strong>
+              </button>
+            ))}
+          </div>
 
-        {visible.length > 0 && (
-          <section className="wb-detail schedule-detail" aria-label="定时任务详情">
-          {!selected ? (
-            <div className="wb-empty wb-empty-detail">
-              <Icon name="clock" />
-              <strong>选择左侧任务</strong>
-            </div>
-          ) : (
-            <>
-              <header className="wb-detail-head">
-                <div className="wb-detail-title">
-                  <span className={`wb-status is-${scheduleTone(selected.status)}`}>{scheduleLabel(selected.status)}</span>
-                  <h2>{selected.title || '未命名任务'}</h2>
-                  <p>{selected.prompt || '没有填写执行内容'}</p>
-                  <div className="wb-detail-facts">
-                    <span><Icon name="clock" />{describeRule(selected)}</span>
-                    <span><Icon name="layers" />{selected.channel === 'dingtalk' ? '钉钉回推' : '网页会话'}</span>
-                    <span>
-                      {selected.channel === 'dingtalk'
-                        ? <><Icon name="share" />钉钉</>
-                        : <><Icon name="chat" />{selected.sessionId ? sessionTitle(selected.sessionId, props.sessions) : '每次新建对话'}</>}
-                    </span>
-                  </div>
-                </div>
-                <div className="wb-detail-actions" ref={detailActionsRef}>
-                  {selected.channel === 'web' && (
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() => (selected.sessionId ? props.onOpenSession(selected.sessionId) : props.onNewChat())}
-                    >
-                      <Icon name="chat" />{selected.sessionId ? '打开来源会话' : '新建对话'}
-                    </button>
-                  )}
-                  <button type="button" disabled={Boolean(busy) || selected.status === 'running'} onClick={() => openEdit(selected)}>
-                    <Icon name="compose" />编辑
-                  </button>
-                  {(selected.status === 'active' || selected.status === 'running') && (
-                    <button type="button" disabled={Boolean(busy)} onClick={() => void act('pause')}>暂停</button>
-                  )}
-                  {selected.status === 'paused' && (
-                    <button type="button" disabled={Boolean(busy)} onClick={() => void act('resume')}>继续</button>
-                  )}
-                  {!['done', 'cancelled'].includes(selected.status) && (
-                    <button type="button" className="danger-ghost" disabled={Boolean(busy)} onClick={() => setCancelTarget(selected)}>取消</button>
-                  )}
-                  {!['running', 'active'].includes(selected.status) && (
-                    <button type="button" className="is-danger" disabled={Boolean(busy)} onClick={() => setDeleteTarget(selected)}>
-                      <Icon name="trash" />删除
-                    </button>
-                  )}
-                </div>
-              </header>
+          <div className="schedules-list-head">
+            <span className="schedules-list-title">{listTitle}</span>
+            <span className="schedules-list-tz">{timezone}</span>
+          </div>
 
-              <div className="wb-progress-row schedule-kpis">
-                <div>
-                  <strong>{selected.nextRunLocal ? formatShort(selected.nextRunLocal) : '—'}</strong>
-                  <span>下次执行</span>
-                </div>
-                <div>
-                  <strong>{selected.lastRunAt ? formatShort(selected.lastRunAt) : '—'}</strong>
-                  <span>最近执行</span>
-                </div>
-                <div>
-                  <strong>{selected.attempts || 0}</strong>
-                  <span>执行次数</span>
-                </div>
-                <div>
-                  <strong>{selected.timezone || 'Asia/Shanghai'}</strong>
-                  <span>时区</span>
-                </div>
+          <div className="schedule-list">
+            {visible.length === 0 ? (
+              <div className="schedule-list-empty">
+                <strong>{schedules.length ? '没有匹配的定时任务' : '还没有定时任务'}</strong>
               </div>
-
-              <div className="wb-tabs schedule-tabs">
-                <span className="schedule-tab-label">执行规则</span>
-              </div>
-
-              <div className="wb-tab-body">
-                <div className="schedule-fact-grid">
-                  <div><span>模式</span><strong>{modeLabel(selected.mode)}</strong></div>
-                  <div><span>规则</span><strong>{describeRule(selected)}</strong></div>
-                  <div><span>下次执行</span><strong>{selected.nextRunLocal || selected.nextRunAt || '—'}</strong></div>
-                  <div><span>投递位置</span><strong>{describeTarget(selected, props.sessions)}</strong></div>
-                  <div><span>绑定会话</span><strong>{selected.channel === 'dingtalk' ? '不绑定网页会话' : selected.sessionId ? sessionTitle(selected.sessionId, props.sessions) : '每次新建对话'}</strong></div>
-                </div>
-
-                <div className="schedule-prompt">
-                  <div className="schedule-block-head">
-                    <strong>执行内容</strong>
-                    <span>{selected.prompt.length} 字</span>
-                  </div>
-                  <p>{selected.prompt || '没有填写执行内容'}</p>
-                </div>
-
-                {(selected.lastError || selected.status === 'error') && (
-                  <div className="schedule-alert">
-                    <Icon name="alert" />
-                    <div>
-                      <strong>上次执行异常</strong>
-                      <p>{selected.lastError || '调度器没有记录具体错误。'}</p>
+            ) : (
+              visible.map((item) => {
+                const isEditing = compose.mode !== 'create' && compose.target?.id === item.id
+                const canToggle = item.status === 'active' || item.status === 'paused'
+                const canManage = item.status !== 'running'
+                return (
+                  <article
+                    key={item.id}
+                    className={`schedule-task-card${isEditing ? ' is-editing' : ''}`}
+                    data-status={item.status}
+                    data-schedule-id={item.id}
+                  >
+                    <div className="schedule-task-top">
+                      <div className="schedule-task-heading">
+                        <strong title={item.title || item.prompt}>{item.title || '未命名任务'}</strong>
+                        <span className={`schedule-status is-${scheduleTone(item.status)}`}>{scheduleLabel(item.status)}</span>
+                      </div>
+                      <span className="schedule-channel" title={describeTarget(item, props.sessions)}>
+                        {describeTarget(item, props.sessions)}
+                      </span>
                     </div>
-                  </div>
-                )}
 
-                <div className="schedule-actions-foot">
-                  <button type="button" disabled={Boolean(busy) || selected.status === 'running'} onClick={() => openEdit(selected)}>
-                    <Icon name="compose" />编辑执行规则
-                  </button>
-                </div>
-              </div>
-            </>
-          )}
+                    <p className="schedule-task-prompt" title={item.prompt}>{item.prompt || '没有填写执行内容'}</p>
+
+                    <div className="schedule-task-rule">
+                      <span className="is-rule">{describeRule(item)}</span>
+                      <span className="is-next">{item.nextRunLocal || '无下次执行'}</span>
+                    </div>
+
+                    {item.lastError && (
+                      <div className="schedule-task-error">
+                        <Icon name="alert" />
+                        <span>{item.lastError}</span>
+                      </div>
+                    )}
+
+                    <div className="schedule-task-bottom">
+                      <span className="schedule-task-time">创建于 {formatShort(item.createdAt)}</span>
+                      <div className="schedule-task-actions">
+                        {canToggle && (
+                          <button
+                            type="button"
+                            className="schedule-action"
+                            disabled={Boolean(busy)}
+                            onClick={() => void act(item, item.status === 'active' ? 'pause' : 'resume')}
+                          >
+                            {item.status === 'active' ? '暂停' : '启用'}
+                          </button>
+                        )}
+                        {canManage && (
+                          <button
+                            type="button"
+                            className="schedule-action"
+                            disabled={Boolean(busy)}
+                            onClick={() => { setCompose({ mode: 'edit', target: item }); setFormError(''); composePrompt() }}
+                          >
+                            编辑
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="schedule-action"
+                          disabled={Boolean(busy)}
+                          onClick={() => { setCompose({ mode: 'copy', target: item }); setFormError(''); composePrompt() }}
+                        >
+                          复制
+                        </button>
+                        {canManage && (
+                          <button
+                            type="button"
+                            className="schedule-action is-danger"
+                            disabled={Boolean(busy)}
+                            onClick={() => setDeleteTarget(item)}
+                          >
+                            删除
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                )
+              })
+            )}
+          </div>
         </section>
-        )}
-      </div>
 
-      {dialogOpen && (
         <ScheduleDialog
-          schedule={editing}
+          key={`${compose.mode}:${compose.target?.id || ''}:${composeSeq}`}
+          variant="inline"
+          mode={compose.mode}
+          schedule={compose.target}
           sessions={props.sessions}
           activeSessionId={props.activeSessionId}
           busy={busy === 'save'}
           error={formError}
-          onClose={() => {
-            if (busy === 'save') return
-            setDialogOpen(false)
-            setEditing(null)
-            restoreFocus(['编辑', '编辑执行规则', '新建定时任务'])
-          }}
+          onClose={closeCompose}
           onSubmit={(draft) => void saveSchedule(draft)}
         />
-      )}
-
-      <ConfirmLayer
-        open={Boolean(cancelTarget)}
-        tone="danger"
-        title="取消这个定时任务？"
-        message={cancelTarget ? `「${cancelTarget.title || '未命名任务'}」将停止后续调度，已产生的会话和消息仍会保留。` : ''}
-        confirmLabel="取消任务"
-        cancelLabel="保留"
-        busy={busy === 'cancel'}
-        onCancel={() => {
-          if (busy === 'cancel') return
-          setCancelTarget(null)
-          restoreFocus(['取消'])
-        }}
-        onConfirm={() => void confirmCancel()}
-      />
+      </div>
 
       <ConfirmLayer
         open={Boolean(deleteTarget)}
@@ -452,10 +361,6 @@ function describeRule(item: ScheduleView) {
   return item.nextRunLocal || '按规则执行'
 }
 
-function modeLabel(mode: string) {
-  return { once: '单次', daily: '每天', weekly: '每周', interval: '固定间隔' }[mode] || mode
-}
-
 function describeTarget(schedule: ScheduleView, sessions: SessionSummary[]) {
   if (schedule.channel === 'dingtalk') return '钉钉'
   if (!schedule.sessionId) return '网页会话 · 每次新建'
@@ -475,9 +380,9 @@ function unitLabel(unit: string) {
 function scheduleTone(status: ScheduleStatus) {
   if (status === 'active' || status === 'running') return 'running'
   if (status === 'done') return 'done'
-  if (status === 'error') return 'bad'
-  if (status === 'cancelled') return 'bad'
-  return 'warn'
+  if (status === 'error') return 'error'
+  if (status === 'cancelled') return 'cancelled'
+  return 'paused'
 }
 
 function scheduleLabel(status: ScheduleStatus) {
@@ -486,14 +391,15 @@ function scheduleLabel(status: ScheduleStatus) {
 
 function countStatus(id: string, schedules: ScheduleView[]) {
   if (id === 'active') return schedules.filter((item) => item.status === 'active' || item.status === 'running').length
+  if (id === 'ended') return schedules.filter((item) => item.status === 'done' || item.status === 'error' || item.status === 'cancelled').length
   return schedules.filter((item) => item.status === id).length
 }
 
-function formatShort(value: string) {
+function formatShort(value?: string) {
   if (!value) return '—'
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
-  return `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`
 }
 
 function formatDateTimeText(value: string) {

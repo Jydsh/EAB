@@ -71,6 +71,16 @@ function requestTitle(request: PermissionRequestView, scopes?: PermissionConfigV
   return labels.join('、')
 }
 
+function requestStageText(request: PermissionRequestView) {
+  if (request.status === 'approved') return '流程已完成'
+  if (request.status === 'rejected') return '流程已拒绝'
+  if (request.status === 'cancelled') return '流程已撤回'
+  if (request.status === 'expired') return '流程已超时'
+  const nodeTitle = request.steps.find((step) => step.stepNo === request.currentStep)?.nodeTitle
+  if (request.status === 'pending') return `当前：${nodeTitle || `第 ${request.currentStep} 级`}`
+  return '流程已结束'
+}
+
 export function ApprovalsPage(props: ApprovalsPageProps) {
   const [mode, setMode] = useState<Mode>('mine')
   const [config, setConfig] = useState<PermissionConfigView | null>(null)
@@ -127,8 +137,8 @@ export function ApprovalsPage(props: ApprovalsPageProps) {
 
   const list = mode === 'todo' ? todo : mode === 'apply' ? [] : mine
   const selected = useMemo(() => {
-    return [...mine, ...todo].find((item) => item.id === selectedId) || list[0] || null
-  }, [mine, todo, selectedId, list])
+    return selectedId ? [...mine, ...todo].find((item) => item.id === selectedId) || null : null
+  }, [mine, todo, selectedId])
 
   const myCurrentStep = selected?.steps.find((step) => step.stepNo === selected.currentStep && step.approverUserId === props.selfId && step.status === 'active')
   const isRequester = Boolean(selected && selected.requesterUserId === props.selfId)
@@ -148,8 +158,7 @@ export function ApprovalsPage(props: ApprovalsPageProps) {
     setMode(next)
     setNotice('')
     setComment('')
-    if (next === 'todo') setSelectedId(todo[0]?.id || '')
-    else if (next === 'mine') setSelectedId(mine[0]?.id || '')
+    setSelectedId('')
   }
 
   function toggleScope(code: string) {
@@ -259,229 +268,196 @@ export function ApprovalsPage(props: ApprovalsPageProps) {
 
   return (
     <section className={`workbench-page approvals-page${props.embedded ? ' is-embedded' : ''}`} aria-label="审批中心">
-      <header className="wb-head">
-        {props.embedded ? (
-          <div className="approval-embed-sum">待我审批 {todo.length} · 我的申请 {mine.length}</div>
-        ) : (
-          <div className="wb-head-left">
-            <button type="button" className="icon-button" title="返回对话" onClick={props.onClose}>
-              <Icon name="back" />
-            </button>
-            <div>
-              <h1>审批中心</h1>
-            </div>
-          </div>
+      <header className="perm-pane-head tab-page-bar">
+        {!props.embedded && (
+          <button type="button" className="page-stage-back" onClick={props.onClose} aria-label="返回">
+            <Icon name="back" />
+          </button>
         )}
-        <div className="wb-head-right">
-          {(error || notice) && <span className={`wb-banner${error ? ' is-error' : ''}`} role={error ? 'alert' : 'status'}>{error || notice}</span>}
-          <button type="button" className="wb-text-button" onClick={() => void load()}>
-            <Icon name="refresh" />刷新
+        <div className="perm-page-title">
+          <span className="perm-page-icon" aria-hidden="true"><Icon name="shield" /></span>
+          <strong>权限审批</strong>
+        </div>
+        <div className="perm-switch" role="tablist" aria-label="权限审批视图" ref={modeTabsRef} onKeyDown={(event) => tablistKeyDown(event, modeTabsRef.current)}>
+          <button type="button" role="tab" aria-selected={mode === 'apply'} tabIndex={mode === 'apply' ? 0 : -1} className={`perm-switch-btn${mode === 'apply' ? ' is-active' : ''}`} onClick={() => switchMode('apply')}>
+            申请权限
+          </button>
+          <button type="button" role="tab" aria-selected={mode === 'mine'} tabIndex={mode === 'mine' ? 0 : -1} className={`perm-switch-btn${mode === 'mine' ? ' is-active' : ''}`} onClick={() => switchMode('mine')}>
+            我的申请
+          </button>
+          <button type="button" role="tab" aria-selected={mode === 'todo'} tabIndex={mode === 'todo' ? 0 : -1} className={`perm-switch-btn${mode === 'todo' ? ' is-active' : ''}`} onClick={() => switchMode('todo')}>
+            待我审批{todo.length > 0 && <span className="perm-switch-count">{todo.length}</span>}
           </button>
         </div>
+        {(error || notice) && <span className={`wb-banner${error ? ' is-error' : ''}`} role={error ? 'alert' : 'status'}>{error || notice}</span>}
+        <button type="button" className="wb-text-button perm-refresh" onClick={() => void load()}>
+          <Icon name="refresh" />刷新
+        </button>
       </header>
 
-      <div className="approval-tabs" role="tablist" aria-label="审批分类" ref={modeTabsRef} onKeyDown={(event) => tablistKeyDown(event, modeTabsRef.current)}>
-        <button type="button" role="tab" aria-selected={mode === 'mine'} tabIndex={mode === 'mine' ? 0 : -1} className={mode === 'mine' ? 'is-active' : ''} onClick={() => switchMode('mine')}>
-          我的申请<em>{mine.length}</em>
-        </button>
-        <button type="button" role="tab" aria-selected={mode === 'todo'} tabIndex={mode === 'todo' ? 0 : -1} className={mode === 'todo' ? 'is-active' : ''} onClick={() => switchMode('todo')}>
-          待我审批<em>{todo.length}</em>
-        </button>
-        <button type="button" role="tab" aria-selected={mode === 'apply'} tabIndex={mode === 'apply' ? 0 : -1} className={mode === 'apply' ? 'is-active' : ''} onClick={() => switchMode('apply')}>
-          申请权限
-        </button>
+      <div className="perm-body" aria-live="polite">
+        {mode === 'apply' ? (
+          <div className="approval-apply">
+            <header>
+              <h2>申请权限</h2>
+            </header>
+            <div className="approval-apply-meta">
+              <label>
+                <span>申请角色</span>
+                <select value={roleCode} onChange={(event) => setRoleCode(event.target.value)}>
+                  {!config?.currentRoles?.length && <option value="">当前账号没有可申请角色</option>}
+                  {(config?.currentRoles || []).map((role) => <option key={role.code} value={role.code}>{role.name}（{role.code}）</option>)}
+                </select>
+              </label>
+              <label>
+                <span>有效期（小时）</span>
+                <input type="number" min={1} max={720} value={durationHours} onChange={(event) => setDurationHours(event.target.value)} />
+              </label>
+            </div>
+            <div className="approval-scope-groups">
+              {groupedScopes.map(([group, scopes]) => (
+                <section key={group}>
+                  <h3>{group}</h3>
+                  <div className="approval-scope-grid">
+                    {scopes.map((scope) => (
+                      <label key={scope.code} className={`approval-scope${scope.dangerous ? ' is-danger' : ''}${scopeCodes.includes(scope.code) ? ' is-selected' : ''}`}>
+                        <input type="checkbox" checked={scopeCodes.includes(scope.code)} onChange={() => toggleScope(scope.code)} />
+                        <strong>{scope.label}</strong>
+                        <span>{scope.code}</span>
+                        {scope.dangerous && <small>高风险</small>}
+                      </label>
+                    ))}
+                  </div>
+                </section>
+              ))}
+              {!groupedScopes.length && <div className="perm-empty">当前没有可申请的权限点。</div>}
+            </div>
+            <label className="approval-reason">
+              <span>申请理由</span>
+              <textarea value={reason} maxLength={500} placeholder="说明要做什么、为什么需要这些权限。" onChange={(event) => setReason(event.target.value)} />
+            </label>
+            <div className="approval-apply-foot">
+              <span>已选 {scopeCodes.length} 个权限点</span>
+              <button type="button" className="primary" disabled={busy === 'apply' || !scopeCodes.length} onClick={() => void submitApply()}>
+                {busy === 'apply' ? '提交中…' : '提交申请'}
+              </button>
+            </div>
+          </div>
+        ) : selected ? (
+          <div className="perm-detail">
+            <div className="perm-detail-head">
+              <div className="perm-detail-title">
+                <strong>{requestTitle(selected, config?.scopes)}</strong>
+                <span className={`wb-status is-${statusTone(selected.status)}`}>{STATUS_LABEL[selected.status] || selected.status}</span>
+                <button type="button" className="icon-button" title="返回列表" aria-label="返回列表" onClick={() => { setSelectedId(''); setComment('') }}>
+                  <Icon name="back" />
+                </button>
+              </div>
+              <dl className="perm-detail-facts">
+                <dt>申请人</dt><dd>{selected.requesterName}</dd>
+                <dt>申请类型</dt><dd>{selected.requestType === 'role' ? '角色' : '权限点（通过后只授予所选权限，不新增角色）'}</dd>
+                <dt>申请权限</dt><dd>{selected.scopes.length ? selected.scopes.map((code) => config?.scopes.find((item) => item.code === code)?.label || code).join('、') : '—'}</dd>
+                <dt>当前节点</dt><dd>{selected.steps.find((step) => step.stepNo === selected.currentStep)?.nodeTitle ? `第 ${selected.currentStep} / ${selected.totalSteps} 节点 · ${selected.steps.find((step) => step.stepNo === selected.currentStep)?.nodeTitle}` : '流程已结束'}</dd>
+                <dt>当前处理人</dt><dd>{selected.steps.filter((step) => step.stepNo === selected.currentStep && step.status === 'active').map((step) => step.approverName).join('、') || (selected.status === 'pending' ? '—' : '已处理')}</dd>
+                <dt>处理时限</dt><dd>{formatTime(selected.requestDeadline)}</dd>
+                <dt>有效期</dt><dd>{selected.durationHours / 24 || 1} 天</dd>
+                <dt>申请原因</dt><dd>{selected.reason || '未填写'}</dd>
+                <dt>提交时间</dt><dd>{formatTime(selected.createdAt)}</dd>
+              </dl>
+            </div>
+
+            <section className="perm-flow">
+              <div className="perm-flow-head">
+                <div>
+                  <span className="perm-flow-kicker">审批链</span>
+                  <strong>{requestTitle(selected, config?.scopes)}</strong>
+                </div>
+                <span className="perm-flow-fraction">{selected.steps.filter((step) => step.status === 'approved').length}/{selected.steps.length || selected.totalSteps}</span>
+              </div>
+              <div className="approval-steps">
+                {selected.steps.map((step) => (
+                  <div key={step.id} className={`approval-step is-${step.status}`}>
+                    <span className="approval-step-index">{step.stepNo}</span>
+                    <div>
+                      <strong>{step.nodeTitle || `第 ${step.stepNo} 级审批`}</strong>
+                      <p>{step.approverName}{step.approverRoleName ? ` · ${step.approverRoleName}` : ''}</p>
+                      {step.comment && <small>意见：{step.comment}</small>}
+                    </div>
+                    <span className={`wb-status is-${stepStatusTone(step.status)}`}>{stepStatusLabel(step.status)}</span>
+                  </div>
+                ))}
+                {!selected.steps.length && <p className="lib-muted">还没有生成审批步骤。</p>}
+              </div>
+            </section>
+
+            {mode === 'todo' && myCurrentStep && (
+              <div className="approval-block">
+                <h3>审批意见</h3>
+                <textarea className="approval-comment" value={comment} maxLength={500} placeholder="可以留空；拒绝时建议写明原因。" onChange={(event) => setComment(event.target.value)} />
+                {myCurrentStep.cardStatus !== 'sent' && (
+                  <div className="approval-resend">
+                    <span>钉钉卡状态：{CARD_STATUS_LABEL[myCurrentStep.cardStatus] || myCurrentStep.cardStatus || '未发送'}{myCurrentStep.cardError ? ` · ${myCurrentStep.cardError}` : ''}</span>
+                    <button type="button" className="wb-text-button" disabled={Boolean(busy)} onClick={() => void resendCard()}>{busy === 'resend' ? '重发中…' : '重发钉钉卡'}</button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {((mode === 'todo' && myCurrentStep) || (isRequester && selected.status === 'pending')) && (
+              <div className="perm-detail-actions">
+                {mode === 'todo' && myCurrentStep && (
+                  <>
+                    <button type="button" className="primary" disabled={Boolean(busy)} onClick={() => void decide('approve')}>
+                      {busy === 'approve' ? '处理中…' : '通过'}
+                    </button>
+                    <button type="button" className="is-danger" disabled={Boolean(busy)} onClick={() => void decide('reject')}>
+                      {busy === 'reject' ? '处理中…' : '拒绝'}
+                    </button>
+                  </>
+                )}
+                {isRequester && selected.status === 'pending' && (
+                  <>
+                    <button type="button" disabled={Boolean(busy)} onClick={() => void urgeRequest()}>{busy === 'urge' ? '催办中…' : '催办当前审批人'}</button>
+                    <button type="button" className="is-danger" disabled={Boolean(busy)} onClick={() => { cancelTriggerRef.current = captureOverlayTrigger(); setCancelTarget(selected) }}>撤回申请</button>
+                  </>
+                )}
+              </div>
+            )}
+
+            {selected.urge?.count > 0 && (
+              <div className="perm-urge-note">已催办 {selected.urge.count} 次，最近 {formatTime(selected.urge.lastAt)}，下次可催 {formatTime(selected.urge.nextAt)}。</div>
+            )}
+          </div>
+        ) : list.length === 0 ? (
+          <div className="perm-empty">
+            <span className="perm-empty-title">{mode === 'todo' ? '没有待你审批的申请' : '还没有发起过申请'}</span>
+            {mode === 'todo' ? '当前步骤轮到你时，钉钉会收到审批卡，也会出现在这里。' : '切到「申请权限」，勾选当前缺少的权限点提交即可。'}
+          </div>
+        ) : (
+          <div className="perm-list">
+            {list.map((request) => {
+              const total = Math.max(1, request.steps.length || request.totalSteps || 1)
+              const done = request.steps.filter((step) => step.status === 'approved').length
+              const width = request.status === 'approved' ? 100 : Math.min(100, Math.round((done / total) * 100))
+              return (
+                <button type="button" key={request.id} className="perm-card" onClick={() => { setSelectedId(request.id); setComment('') }}>
+                  <span className="perm-card-top">
+                    <span className="perm-card-role">{requestTitle(request, config?.scopes)}</span>
+                    <span className={`wb-status is-${statusTone(request.status)}`}>{STATUS_LABEL[request.status] || request.status}</span>
+                  </span>
+                  <span className="perm-card-meta">{request.requesterName} · {formatTime(request.createdAt)} · {request.durationHours / 24 || 1} 天</span>
+                  <span className="perm-card-stage">{requestStageText(request)}</span>
+                  <span className="perm-card-progress">
+                    <span className="perm-progress-track"><span className="perm-progress-fill" style={{ width: `${width}%` }} /></span>
+                    <span>{done}/{total} 节点</span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        )}
       </div>
 
-      {mode === 'apply' ? (
-        <div className="approval-apply">
-          <header>
-            <h2>申请权限</h2>
-          </header>
-          <div className="approval-apply-meta">
-            <label>
-              <span>申请角色</span>
-              <select value={roleCode} onChange={(event) => setRoleCode(event.target.value)}>
-                {!config?.currentRoles?.length && <option value="">当前账号没有可申请角色</option>}
-                {(config?.currentRoles || []).map((role) => <option key={role.code} value={role.code}>{role.name}（{role.code}）</option>)}
-              </select>
-            </label>
-            <label>
-              <span>有效期（小时）</span>
-              <input type="number" min={1} max={720} value={durationHours} onChange={(event) => setDurationHours(event.target.value)} />
-            </label>
-          </div>
-          <div className="approval-scope-groups">
-            {groupedScopes.map(([group, scopes]) => (
-              <section key={group}>
-                <h3>{group}</h3>
-                <div className="approval-scope-grid">
-                  {scopes.map((scope) => (
-                    <label key={scope.code} className={`approval-scope${scope.dangerous ? ' is-danger' : ''}${scopeCodes.includes(scope.code) ? ' is-selected' : ''}`}>
-                      <input type="checkbox" checked={scopeCodes.includes(scope.code)} onChange={() => toggleScope(scope.code)} />
-                      <strong>{scope.label}</strong>
-                      <span>{scope.code}</span>
-                      {scope.dangerous && <small>高风险</small>}
-                    </label>
-                  ))}
-                </div>
-              </section>
-            ))}
-            {!groupedScopes.length && <div className="perm-empty">当前没有可申请的权限点。</div>}
-          </div>
-          <label className="approval-reason">
-            <span>申请理由</span>
-            <textarea value={reason} maxLength={500} placeholder="说明要做什么、为什么需要这些权限。" onChange={(event) => setReason(event.target.value)} />
-          </label>
-          <div className="approval-apply-foot">
-            <span>已选 {scopeCodes.length} 个权限点</span>
-            <button type="button" className="primary" disabled={busy === 'apply' || !scopeCodes.length} onClick={() => void submitApply()}>
-              {busy === 'apply' ? '提交中…' : '提交申请'}
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className={`wb-body approval-body${list.length === 0 ? ' is-empty' : ''}`}>
-          <aside className={`wb-list approval-list${list.length === 0 ? ' is-empty' : ''}`} aria-label="审批申请列表">
-            {list.length > 0 && (
-              <div className="approval-list-head">
-                <strong>{mode === 'todo' ? '轮到我处理的申请' : '我发起的申请'}</strong>
-                <span>{list.length} 条</span>
-              </div>
-            )}
-            {list.length === 0 ? (
-              <div className="wb-empty">
-                <Icon name={mode === 'todo' ? 'check' : 'clock'} />
-                <strong>{mode === 'todo' ? '没有待你审批的申请' : '还没有发起过申请'}</strong>
-              </div>
-            ) : (
-              <div className="wb-task-list">
-                {list.map((request) => (
-                  <button
-                    type="button"
-                    key={request.id}
-                    className={`wb-task approval-item${selected?.id === request.id ? ' is-active' : ''}`}
-                    onClick={() => { setSelectedId(request.id); setComment('') }}
-                  >
-                    <span className={`wb-status-dot is-${statusTone(request.status)}`} />
-                    <span className="wb-task-main">
-                      <span className="lib-item-title">
-                        <span className="wb-task-title">{requestTitle(request, config?.scopes)}</span>
-                        <span className={`wb-status is-${statusTone(request.status)}`}>{STATUS_LABEL[request.status] || request.status}</span>
-                      </span>
-                      <span className="wb-task-goal">{request.reason || '没有填写申请理由'}</span>
-                      <span className="wb-task-meta">
-                        <span>{request.requesterName}</span>
-                        <span>{formatTime(request.createdAt)}</span>
-                        <span>第 {request.currentStep}/{request.totalSteps} 步</span>
-                      </span>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </aside>
-
-          {list.length > 0 && (
-            <section className="wb-detail approval-detail" aria-label="审批详情">
-            {!selected ? (
-              <div className="wb-empty wb-empty-detail">
-                <Icon name="clock" />
-                <strong>选择左侧申请</strong>
-              </div>
-            ) : (
-              <>
-                <header className="wb-detail-head">
-                  <div className="wb-detail-title">
-                    <span className={`wb-status is-${statusTone(selected.status)}`}>{STATUS_LABEL[selected.status] || selected.status}</span>
-                    <h2>{requestTitle(selected, config?.scopes)}</h2>
-                    <p>{selected.reason || '没有填写申请理由'}</p>
-                    <div className="wb-detail-facts">
-                      <span><Icon name="clock" />{formatTime(selected.createdAt)}</span>
-                      <span><Icon name="layers" />{selected.roleName || selected.roleCode || '个人权限'}</span>
-                      <span><Icon name="check" />第 {selected.currentStep}/{selected.totalSteps} 步</span>
-                    </div>
-                  </div>
-                  <div className="wb-detail-actions">
-                    {mode === 'todo' && myCurrentStep && (
-                      <>
-                        <button type="button" className="primary" disabled={Boolean(busy)} onClick={() => void decide('approve')}>
-                          {busy === 'approve' ? '处理中…' : '通过'}
-                        </button>
-                        <button type="button" className="is-danger" disabled={Boolean(busy)} onClick={() => void decide('reject')}>
-                          {busy === 'reject' ? '处理中…' : '拒绝'}
-                        </button>
-                      </>
-                    )}
-                    {isRequester && selected.status === 'pending' && mode === 'mine' && (
-                      <>
-                        <button type="button" disabled={Boolean(busy)} onClick={() => void urgeRequest()}>{busy === 'urge' ? '催办中…' : '催办'}</button>
-                        <button type="button" className="is-danger" disabled={Boolean(busy)} onClick={() => { cancelTriggerRef.current = captureOverlayTrigger(); setCancelTarget(selected) }}>撤回</button>
-                      </>
-                    )}
-                  </div>
-                </header>
-
-                <div className="wb-tab-body approval-detail-body">
-                  <div className="lib-fact-grid">
-                    <div><span>申请人</span><strong>{selected.requesterName}</strong></div>
-                    <div><span>申请类型</span><strong>{selected.requestType === 'role' ? '角色' : '权限点'}</strong></div>
-                    <div><span>有效期</span><strong>{selected.durationHours} 小时</strong></div>
-                    <div><span>截止时间</span><strong>{formatTime(selected.requestDeadline)}</strong></div>
-                  </div>
-
-                  <section className="approval-block">
-                    <h3>申请范围<em>{selected.scopes.length}</em></h3>
-                    {selected.scopes.length ? <div className="lib-tags">{selected.scopes.map((scope) => <span key={scope}>{config?.scopes.find((item) => item.code === scope)?.label || scope}</span>)}</div> : <p className="lib-muted">按角色授予。</p>}
-                  </section>
-
-                  <section className="approval-block">
-                    <h3>审批链<em>{selected.steps.length}</em></h3>
-                    <div className="approval-steps">
-                      {selected.steps.map((step) => (
-                        <div key={step.id} className={`approval-step is-${step.status}`}>
-                          <span className="approval-step-index">{step.stepNo}</span>
-                          <div>
-                            <strong>{step.nodeTitle || `第 ${step.stepNo} 级审批`}</strong>
-                            <p>{step.approverName}{step.approverRoleName ? ` · ${step.approverRoleName}` : ''}</p>
-                            {step.comment && <small>意见：{step.comment}</small>}
-                          </div>
-                          <span className={`wb-status is-${stepStatusTone(step.status)}`}>
-                            {stepStatusLabel(step.status)}
-                          </span>
-                        </div>
-                      ))}
-                      {!selected.steps.length && <p className="lib-muted">还没有生成审批步骤。</p>}
-                    </div>
-                  </section>
-
-                  {mode === 'todo' && myCurrentStep && (
-                    <section className="approval-block">
-                      <h3>审批意见</h3>
-                      <textarea className="approval-comment" value={comment} maxLength={500} placeholder="可以留空；拒绝时建议写明原因。" onChange={(event) => setComment(event.target.value)} />
-                      {myCurrentStep.cardStatus !== 'sent' && (
-                        <div className="approval-resend">
-                          <span>钉钉卡状态：{CARD_STATUS_LABEL[myCurrentStep.cardStatus] || myCurrentStep.cardStatus || '未发送'}{myCurrentStep.cardError ? ` · ${myCurrentStep.cardError}` : ''}</span>
-                          <button type="button" className="wb-text-button" disabled={Boolean(busy)} onClick={() => void resendCard()}>{busy === 'resend' ? '重发中…' : '重发钉钉卡'}</button>
-                        </div>
-                      )}
-                    </section>
-                  )}
-
-                  {selected.urge?.count > 0 && (
-                    <section className="approval-block">
-                      <h3>催办记录</h3>
-                      <p className="lib-muted">已催办 {selected.urge.count} 次，最近 {formatTime(selected.urge.lastAt)}，下次可催 {formatTime(selected.urge.nextAt)}。</p>
-                    </section>
-                  )}
-
-                  {(error || notice) && <div className={`approval-inline${error ? ' is-error' : ''}`} role={error ? 'alert' : 'status'}>{error || notice}</div>}
-                </div>
-              </>
-            )}
-          </section>
-          )}
-        </div>
-      )}
 
       {cancelTarget && (
         <div className="eab-dialog-layer" role="dialog" aria-modal="true" aria-labelledby="approval-cancel-title" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) closeCancelTarget() }} onKeyDown={(event) => { if (!busy && closeOverlayOnEscape(event, closeCancelTarget, cancelTriggerRef.current)) return; trapOverlayTab(event, event.currentTarget) }}>

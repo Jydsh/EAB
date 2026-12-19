@@ -12,7 +12,7 @@ import {
 } from '../src/plugin/plugin-host.js'
 import { pluginToolCatalogFor } from '../src/plugin/plugin-tools.js'
 import { companyScope, pluginInstanceKey, userScope } from '../src/plugin/plugin-scope.js'
-import { pluginRoot, setPluginRoot } from '../src/plugins.js'
+import { pluginRoot, setPluginRoot } from '../src/plugin/plugins.js'
 
 const originalRoot = pluginRoot()
 const temps: string[] = []

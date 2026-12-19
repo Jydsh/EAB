@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { createAttachmentObjectStore } from '../src/object-storage.js'
+import { createAttachmentObjectStore } from '../src/backends/object-storage.js'
 import type { ObjectStorageConfig } from '../src/config.js'
 
 const servers: Server[] = []

@@ -5,7 +5,7 @@
  * 提供的 URL / 内部回访地址 / JWT 密钥。JWT 明文始终从 secrets.json 或环境变量取。
  */
 import type { ServerConfig } from '../config.js'
-import { resolveSecret } from '../secrets.js'
+import { resolveSecret } from '../auth/secrets.js'
 import { readConsoleSettings } from '../settings.js'
 
 export interface OnlyOfficeRuntime {

@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify'
 import { EC, EabError, SC, scopeAllows } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import { clearDraft, draftOf, listDrafts, NEW_CHAT_KEY, saveDraft } from '../chat/chat-draft.js'
 
 function keyOf(raw: unknown): string {

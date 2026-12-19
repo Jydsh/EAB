@@ -7,7 +7,7 @@
  */
 import type { Db } from '@eab/storage'
 import { join } from 'node:path'
-import type { DshImOptions } from '../dsh-im-compat.js'
+import type { DshImOptions } from '../channel/dsh-im-compat.js'
 
 export type PluginScope =
   | { readonly kind: 'company' }

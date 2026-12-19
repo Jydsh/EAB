@@ -24,6 +24,7 @@ import {
 import { runDoctor, formatDoctorReport } from './doctor.mjs'
 import { createVirtualDesktopManager, reapStaleVirtualDesktopHosts, DEFAULT_VIRTUAL_DESKTOP_NAME } from './virtual-desktop-manager.mjs'
 import { createLocalHiddenProvider, normalizeDesktopSessionKind } from './desktop-session-provider.mjs'
+import { parseDesktopDeepLink } from './desktop-deep-link.mjs'
 import {
   cleanApprovalExpiries,
   resolveComputerApprovalOverride,
@@ -36,6 +37,7 @@ import {
   asrModelDir,
   asrModelStatus,
   ensureAsrModel,
+  importAsrModel,
   removeAsrModel,
 } from './asr-model.mjs'
 // D14：本地能力包沙箱（安装层 + 运行层）
@@ -347,6 +349,7 @@ function installLeaseIpcGuard() {
 installLeaseIpcGuard()
 let shortcutRegistered = false
 let pendingNotificationOpen = null
+let pendingConnectorOauth = null
 let desktopTargetReady = false
 const activeNotifications = new Set()
 let trayUnreadCount = 0
@@ -361,21 +364,6 @@ function desktopLinkArgs(argv = []) {
   return argv.find((arg) => /^eab:\/\//i.test(String(arg || '').trim())) || ''
 }
 
-function parseDesktopDeepLink(raw) {
-  const text = String(raw || '').trim()
-  if (!/^eab:\/\//i.test(text)) return null
-  try {
-    const parsed = new URL(text)
-    if (parsed.protocol !== 'eab:') return null
-    const sessionId = String(parsed.searchParams.get('session') || parsed.searchParams.get('sessionId') || '').trim().slice(0, 200)
-    const messageId = String(parsed.searchParams.get('message') || parsed.searchParams.get('messageId') || '').trim().slice(0, 200)
-    if (!sessionId && !messageId) return null
-    return { sessionId, messageId }
-  } catch {
-    return null
-  }
-}
-
 function handleDesktopDeepLink(raw) {
   const target = parseDesktopDeepLink(raw)
   if (!target) {
@@ -383,6 +371,7 @@ function handleDesktopDeepLink(raw) {
     return false
   }
   console.log('[eab-desktop] deep link open', target)
+  if (target.kind === 'oauth') return openDesktopOauth(target.oauth)
   return openDesktopTarget(target)
 }
 
@@ -416,7 +405,21 @@ function writeLocalConfig(patch) {
   const previous = readLocalConfig()
   const next = { ...previous, ...patch, updatedAt: new Date().toISOString() }
   mkdirSync(path.dirname(file), { recursive: true })
-  writeFileSync(file, JSON.stringify(next, null, 2), 'utf8')
+  // 先写临时文件再原子替换：电脑接管的闸门会在动作到来时读这份配置，
+  // 直接 writeFileSync 是「先截断再写」，恰好读在中间的回合会把空文件当成“没授权”，
+  // 动作被误拒成「电脑接管未开启」（D287 真机实测到过一次）。
+  const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`
+  try {
+    writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+    renameSync(tmp, file)
+  } catch (error) {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {
+      /* 临时文件清不掉不影响本次写入结果 */
+    }
+    throw error
+  }
   return next
 }
 
@@ -683,6 +686,9 @@ function desktopPreferenceConfig() {
     terminalInheritEnv: value.terminalInheritEnv === true,
     // D15：跨应用语音输入默认开启，热键固定 Ctrl+Alt+M（避开 Office 的 Ctrl+Alt+V 选择性粘贴、Ctrl+Alt+E 是唤回）。
     voiceInput: value.voiceInput !== false,
+    // D278：语音唤醒默认关闭——开着就会常驻占用麦克风，必须用户自己点头。
+    voiceWake: value.voiceWake === true,
+    wakeName: typeof value.wakeName === 'string' ? value.wakeName : '',
     notificationCategories: notificationCategoryConfig(value.notificationCategories),
     quietHours: quietHoursConfig(value.quietHours),
   }
@@ -707,6 +713,9 @@ function desktopPreferences() {
     // D15：设置页要显示语音热键的开启状态与占用情况
     voiceHotkey: VOICE_HOTKEY_LABEL,
     voiceHotkeyRegistered: voiceHotkeyRegistered,
+    // D278：语音唤醒是否真的在听（麦克风打开失败时 active=false + error）
+    wakeActive: wakeStarted,
+    wakeError: wakeLastError,
   }
 }
 
@@ -760,6 +769,8 @@ function setDesktopPreferences(patch = {}) {
     // 关掉时要顺手收掉正在录音的悬浮窗，否则麦克风指示灯还亮着
     applyVoiceHotkey(patch.voiceInput)
   }
+  if (typeof patch.voiceWake === 'boolean') next.voiceWake = patch.voiceWake
+  if (typeof patch.wakeName === 'string') next.wakeName = patch.wakeName.trim().slice(0, 24)
   if (typeof patch.taskNotifications === 'boolean') next.taskNotifications = patch.taskNotifications
   if (typeof patch.notificationSound === 'boolean') next.notificationSound = patch.notificationSound
   if (typeof patch.terminalInheritEnv === 'boolean') {
@@ -780,6 +791,16 @@ function setDesktopPreferences(patch = {}) {
   writeLocalConfig({ desktopPrefs: next })
   applyLaunchAtLogin(next.launchAtLogin)
   applyGlobalShortcut(next.globalShortcut)
+  if (typeof patch.voiceWake === 'boolean' || typeof patch.wakeName === 'string') {
+    // 唤醒词是起监听时下发给采集窗的，名字变了要重开监听才会生效。
+    const wakeRenamed = next.wakeName !== previous.wakeName
+    if (wakeRenamed && next.voiceWake) {
+      stopWakeListener('wake-name-change')
+      void startWakeListener()
+    } else {
+      void applyWakePreference(next.voiceWake === true)
+    }
+  }
   refreshTrayStatus()
   return desktopPreferences()
 }
@@ -799,6 +820,21 @@ function flushPendingNotificationOpen(force = false) {
   }
 }
 
+function flushPendingConnectorOauth(force = false) {
+  if (!pendingConnectorOauth || !mainWindow || mainWindow.isDestroyed()) return false
+  if (!desktopTargetReady) return false
+  if (!force && mainWindow.webContents.isLoading()) return false
+  const payload = pendingConnectorOauth
+  pendingConnectorOauth = null
+  try {
+    mainWindow.webContents.send('eab:connector-oauth', payload)
+    return true
+  } catch (error) {
+    console.warn('[eab-desktop] deliver connector oauth callback failed', error)
+    return false
+  }
+}
+
 function openDesktopTarget(payload) {
   const sessionId = String(payload?.sessionId || '')
   const messageId = String(payload?.messageId || '')
@@ -807,6 +843,15 @@ function openDesktopTarget(payload) {
   if (!app.isReady()) return true
   showMainWindow()
   flushPendingNotificationOpen()
+  return true
+}
+
+function openDesktopOauth(oauth) {
+  if (!oauth) return false
+  pendingConnectorOauth = oauth
+  if (!app.isReady()) return true
+  showMainWindow()
+  flushPendingConnectorOauth()
   return true
 }
 
@@ -1065,7 +1110,7 @@ function normalizeConsoleEntryUrl(raw) {
   const base = new URL(home)
   const target = new URL(text, base)
   if (!['http:', 'https:'].includes(target.protocol)) throw new Error('管理后台地址协议不受支持')
-  if (!/^\/admin(?:\/|$)/.test(target.pathname)) throw new Error('管理后台地址路径无效')
+  if (!/^\/(?:admin(?:\/|$)|api\/console\/entry$)/.test(target.pathname)) throw new Error('管理后台地址路径无效')
   if (target.hostname !== base.hostname) {
     throw new Error(`管理后台地址不属于当前服务（${target.hostname}）`)
   }
@@ -1243,6 +1288,9 @@ function consoleEntryCandidates(target) {
     const text = String(url || '')
     if (text && !list.includes(text)) list.push(text)
   }
+  // 服务端给的一次性入口票据是唯一能换到成员会话的地址，必须排第一；
+  // 同源 /admin 只作为协议/端口不一致时的兜底。
+  push(target.toString())
   const home = workbenchOrigin()
   if (home) {
     try {
@@ -1253,7 +1301,6 @@ function consoleEntryCandidates(target) {
       /* 工作台地址异常时只用服务端给的那个 */
     }
   }
-  push(target.toString())
   return list
 }
 
@@ -2671,6 +2718,8 @@ function setComputerApproval(payload = {}) {
   if (allow) next.approvals[sessionId] = { expiresAt: Date.now() + COMPUTER_SESSION_TTL_MS, mode: mode === 'smart' ? 'smart' : 'allow' }
   else delete next.approvals[sessionId]
   writeLocalConfig({ computerControl: next })
+  // 授权档位变更也进审计日志：排查「界面显示完全访问、本机登记却是指按需确认」时能直接看写入顺序。
+  logComputerAction(sessionId, { action: allow ? 'grant-approval' : 'revoke-approval', approvalMode: mode }, { ok: true })
   if (allow) syncComputerAwake(true)
   try {
     mainWindow?.webContents?.send('eab:computer-control-changed')
@@ -2766,6 +2815,10 @@ function logComputerAction(sessionId, args, outcome) {
       displayId: args?.displayId ?? null,
       observe: args?.observe === true,
       textChars: typeof args?.text === 'string' ? args.text.length : null,
+      // 授权档位随日志留档：被闸门拦下的那一条能直接看出是「用户没开」还是「请求没带档位」。
+      approval: args?.approvalMode ? String(args.approvalMode).slice(0, 16) : null,
+      oneShot: args?.oneShotGrantId ? true : null,
+      desktop: args?.desktop ? String(args.desktop).slice(0, 12) : null,
       duplicate: args?.duplicate === true || outcome?.duplicate === true,
       retried: outcome?.retriedOnce === true,
       ok: outcome?.ok === true,
@@ -2926,6 +2979,19 @@ async function runComputerAction(action, args, sessionId, timeoutMs = 20_000) {
     }
     if (action === 'virtualProbe') {
       // 只读自检：宿主已存在就读运行时矩阵，未启动则回本地静态资源核对，不新起宿主。
+      const explicitName = String(args?.desktopName || '').trim()
+      if (!explicitName) {
+        // 设置页不带桌面名。宿主是按桌面名分开放的，只认默认名的话，Agent 用过别的名字后
+        // 这里会一直回「宿主未启动」；改成读最近活跃的那个宿主，读到的就是真实运行时。
+        const active = virtualDesktops.list()
+          .filter((item) => virtualDesktops.has(item.name))
+          .sort((a, b) => (b.lastActiveAt || 0) - (a.lastActiveAt || 0))[0]
+        if (active) {
+          const result = await virtualDesktops.probe(active.name)
+          return { ...result, desktopName: active.name }
+        }
+        return probeLocalVirtualDesktop()
+      }
       if (virtualDesktops.has(name)) return virtualDesktops.probe(name)
       return probeLocalVirtualDesktop()
     }
@@ -3217,6 +3283,8 @@ async function executeComputerBridgeJob(job) {
         status: 'forbidden',
         message: '电脑接管未开启',
         hint: '请在 EAB 输入区把「操作授权」设为「按需确认」或「完全访问」，或在设置 → 客户端开启“本次对话”/“始终允许”；前两档对本机当前会话直接生效。',
+        // 把本机判定依据带回去：用户报「明明开了还被拒」时能直接分辨是没登记上、还是请求没带档位。
+        detail: `本机档位=${state.mode}；本会话登记=${state.approvalOverride || state.sessionEnabled ? state.authorization : '无'}；本次请求档位=${approvalMode || '未携带'}`,
       },
     }
     logComputerAction(sessionId, args, outcome)
@@ -5239,7 +5307,7 @@ function currentState(pageId, extra = {}) {
     kind: entry.kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : 'user',
     sessionId: String(entry.sessionId || ''),
     fileProjectId: String(entry.fileProjectId || ''),
-    url: wc.getURL(),
+    url: wc.getURL() || entry.url || '',
     title: entry.pluginTitle || wc.getTitle(),
     favicon: entry.favicon || '',
     loading: wc.isLoading(),
@@ -5818,9 +5886,13 @@ function wireBrowserView(pageId, view) {
   wc.on('before-input-event', (event, input) => handleBrowserShortcut(pageId, wc, event, input))
   for (const event of ['did-start-loading', 'did-stop-loading', 'did-navigate', 'did-navigate-in-page', 'page-title-updated']) {
     wc.on(event, () => {
-      if (event === 'did-navigate') {
+      if (event === 'did-navigate' || event === 'did-navigate-in-page') {
         const entry = browserViews.get(pageId)
-        if (entry) entry.favicon = ''
+        if (entry) {
+          // 记住当前真实地址：同址复用按它判重，跳转之后旧地址不再匹配。
+          entry.url = String(wc.getURL() || entry.url || '')
+          if (event === 'did-navigate') entry.favicon = ''
+        }
       }
       emitState(pageId)
       persistBrowserTabsSoon()
@@ -5853,6 +5925,21 @@ function wireBrowserView(pageId, view) {
   })
 }
 
+/** 同址判断：忽略末尾斜杠、host 大小写与 hash，用来复用已有网页标签。 */
+function samePageUrl(left, right) {
+  const normalize = (value) => {
+    try {
+      const parsed = new URL(String(value || ''))
+      const pathname = parsed.pathname.replace(/\/+$/, '') || '/'
+      return `${parsed.protocol}//${parsed.host.toLowerCase()}${pathname}${parsed.search}`
+    } catch {
+      return String(value || '').trim()
+    }
+  }
+  const target = normalize(right)
+  return Boolean(target) && normalize(left) === target
+}
+
 async function openNativePage(rawUrl, options = {}) {
   const url = options.allowPreviewPage === true
     ? validPreviewWrapperUrl(rawUrl)
@@ -5866,6 +5953,31 @@ async function openNativePage(rawUrl, options = {}) {
     ? requestedPageId
     : `dp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
   const kind = options.kind === AGENT_BROWSER_KIND ? AGENT_BROWSER_KIND : 'user'
+  // 同一对话里再打开同一个地址：切到已有页签，不再叠一个新的（网页端连点同一个链接也只是回到那个页面）。
+  // 恢复历史页签、文件工作区、预览页各有固定 pageId，不走复用。
+  const reuseSafe = !requestedPageId
+    && !options.previewAbsPath
+    && !options.fileProjectId
+    && !options.pluginPage
+    && options.allowLocalFile !== true
+    && options.allowPreviewPage !== true
+    && options.reuseExisting !== false
+  if (reuseSafe) {
+    const targetSessionId = String(options.sessionId || activeChatSessionId || '')
+    const existing = [...browserViews.values()].find((entry) => (
+      !entry.pluginPage
+      && !entry.fileProjectId
+      && entry.kind === kind
+      && String(entry.sessionId || '') === targetSessionId
+      && samePageUrl(entry.url || entry.view.webContents.getURL(), url)
+    ))
+    if (existing) {
+      if (options.activate !== false) activeBrowserPageId = existing.pageId
+      const state = currentState(existing.pageId, { activate: options.activate !== false })
+      if (state && options.broadcast) sendBrowserEvent('eab:browser-tab-open', state)
+      return { ...state, reused: true }
+    }
+  }
   const browserSession = kind === AGENT_BROWSER_KIND ? agentWebSession() : webSession()
   const view = new WebContentsView({
     webPreferences: {
@@ -5885,6 +5997,7 @@ async function openNativePage(rawUrl, options = {}) {
     pageId,
     view,
     kind,
+    url,
     visible: false,
     favicon: '',
     // 每条原生标签都记住它属于哪条对话；文件工作区也一样，切对话就跟着收起。
@@ -7527,6 +7640,7 @@ async function createWindow() {
   })
   mainWindow.webContents.on('did-finish-load', () => {
     flushPendingNotificationOpen()
+    flushPendingConnectorOauth()
     sendWindowChromeState()
     markRenderRecoverySucceeded(mainWindow?.webContents.getURL() || '')
   })
@@ -7577,6 +7691,36 @@ async function createWindow() {
     mainWindow = null
   })
 }
+
+/**
+ * 「截图提问」用的一次性整屏截取：按主屏物理像素抓全分辨率图，交给渲染层当图片附件。
+ * 与 launcherScreenshot 的区别是不压缩到 1280×720，保证小字也能看清。
+ */
+async function captureScreenForComposer() {
+  try {
+    const display = screen.getPrimaryDisplay()
+    const scale = display.scaleFactor || 1
+    const width = Math.max(1, Math.min(5120, Math.round(display.size.width * scale)))
+    const height = Math.max(1, Math.min(2880, Math.round(display.size.height * scale)))
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width, height } })
+    const source = sources.find((item) => item.id.startsWith('screen:')) || sources[0]
+    if (!source || source.thumbnail.isEmpty()) return null
+    const now = new Date()
+    const pad = (value) => String(value).padStart(2, '0')
+    const name = `屏幕截图-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.png`
+    return {
+      dataUrl: `data:image/png;base64,${source.thumbnail.toPNG().toString('base64')}`,
+      name,
+      width,
+      height,
+    }
+  } catch (error) {
+    writeDesktopLog('warn', ['[capture-screen] failed', String(error?.message || error)])
+    return null
+  }
+}
+
+ipcMain.handle('eab:capture-screen', () => captureScreenForComposer())
 
 ipcMain.handle('eab:server-info', () => ({
   serverUrl: chatUrl,
@@ -7700,10 +7844,38 @@ ipcMain.handle('eab:virtual-desktop-share-copy', (event) => {
 
 // 只读自检：宿主已存在读运行时矩阵，未启动回本地资源齐全性核对，不新起宿主。
 ipcMain.handle('eab:virtual-desktop-probe', async (_event, payload = {}) => {
-  const name = String(payload?.desktopName || '').trim() || DEFAULT_VIRTUAL_DESKTOP_NAME
-  if (!virtualDesktops.has(name)) return probeLocalVirtualDesktop()
+  const requested = String(payload?.desktopName || '').trim()
+  // 设置页不指定桌面名。宿主按名字分开放，只认默认名就会在 Agent 用了别的名字时
+  // 一直显示「宿主未启动」；这里改成优先读最近活跃的那个宿主。
+  const activeName = requested
+    ? requested
+    : (virtualDesktops.list()
+      .filter((item) => virtualDesktops.has(item.name))
+      .sort((a, b) => (b.lastActiveAt || 0) - (a.lastActiveAt || 0))[0]?.name || '')
+  const name = activeName || DEFAULT_VIRTUAL_DESKTOP_NAME
+  // 进页面那一次是浅检测：宿主没起就只核对打包资源，不碰系统。
+  // 用户点「重新检测」时传 deep：真的起一次宿主、读桌面/Explorer/UIA 矩阵，再立刻收掉。
+  // 不然宿主平时不开，这一行永远是「宿主未启动」，用户读到的是「能力受限」。
+  const deep = payload?.deep === true
+  if (!virtualDesktops.has(name)) {
+    const local = probeLocalVirtualDesktop()
+    if (!deep || !local.ok) return local
+    try {
+      await virtualDesktops.create(name, {})
+      const runtime = await virtualDesktops.probe(name)
+      return { ...local, ...runtime, deep: true, desktopName: name }
+    } catch (error) {
+      return { ...local, ok: false, deep: true, error: `起宿主自检失败：${String(error?.message || error)}` }
+    } finally {
+      try {
+        await virtualDesktops.close(name)
+      } catch (error) {
+        console.warn('[eab-desktop] 自检后收宿主失败', error?.message || error)
+      }
+    }
+  }
   try {
-    return await virtualDesktops.probe(name)
+    return { ...(await virtualDesktops.probe(name)), deep, desktopName: name }
   } catch (error) {
     return { ...probeLocalVirtualDesktop(), ok: false, error: String(error?.message || error) }
   }
@@ -7993,6 +8165,7 @@ ipcMain.on('eab:desktop-target-ready', (event) => {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return
   desktopTargetReady = true
   flushPendingNotificationOpen(true)
+  flushPendingConnectorOauth(true)
 })
 ipcMain.on('eab:task-activity', (_event, count) => applyActiveTaskCount(count))
 ipcMain.on('eab:service-health', (_event, payload) => applyServiceHealth(payload))
@@ -10461,6 +10634,117 @@ async function showVoiceHud() {
   return win
 }
 
+// D278 语音唤醒：一个隐藏窗口常驻采集，本地识别到唤醒词就起一次语音输入。
+// 规矩：只在用户显式开启时运行；说话结束才送识别（不连续上传）；命中后先收窗口再开录音，避免两个窗口抢麦克风。
+let wakeWindow = null
+let wakeStarted = false
+let wakeLastError = ''
+let wakeTranscribeFailures = 0
+let wakeResumeTimer = null
+
+function wakeNames() {
+  const configured = String(desktopPreferenceConfig().wakeName || '').trim().toLowerCase()
+  const names = ['eab']
+  if (configured && !names.includes(configured)) names.push(configured)
+  return names
+}
+
+function wakeStatus() {
+  return { enabled: desktopPreferenceConfig().voiceWake === true, active: wakeStarted, error: wakeLastError }
+}
+
+function isWakeSender(event) {
+  return Boolean(wakeWindow) && !wakeWindow.isDestroyed() && event.sender === wakeWindow.webContents
+}
+
+function createWakeWindow() {
+  if (wakeWindow && !wakeWindow.isDestroyed()) return wakeWindow
+  const win = new BrowserWindow({
+    width: 320,
+    height: 200,
+    show: false,
+    frame: false,
+    skipTaskbar: true,
+    focusable: false,
+    webPreferences: {
+      preload: path.join(here, 'wake-preload.cjs'),
+      partition: VOICE_PARTITION,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      // 采集窗口不能被后台节流，否则 AudioContext 会被冻住
+      backgroundThrottling: false,
+    },
+  })
+  wakeWindow = win
+  win.on('closed', () => {
+    if (wakeWindow === win) wakeWindow = null
+    wakeStarted = false
+  })
+  win.webContents.on('render-process-gone', (_event, details) => {
+    writeDesktopLog('warn', ['[wake] renderer gone', details?.reason || ''])
+    wakeStarted = false
+    if (wakeWindow === win) wakeWindow = null
+  })
+  void win.loadFile(path.join(here, 'wake-listener.html')).catch((error) => {
+    writeDesktopLog('warn', ['[wake] load failed', String(error?.message || error)])
+  })
+  return win
+}
+
+async function startWakeListener() {
+  if (wakeStarted) return { ok: true, active: true }
+  await refreshVoiceLocalModel()
+  if (!voiceLocalModel.present) {
+    wakeLastError = '先装好离线语音模型，才能离线唤醒'
+    return { ok: false, error: wakeLastError }
+  }
+  createWakeWindow()
+  wakeStarted = true
+  wakeLastError = ''
+  wakeTranscribeFailures = 0
+  writeDesktopLog('info', ['[wake] listener started', `names ${wakeNames().join('|')}`])
+  return { ok: true, active: true }
+}
+
+function stopWakeListener(reason = '') {
+  if (wakeResumeTimer) {
+    clearTimeout(wakeResumeTimer)
+    wakeResumeTimer = null
+  }
+  const win = wakeWindow
+  wakeStarted = false
+  wakeWindow = null
+  if (win && !win.isDestroyed()) {
+    try {
+      win.destroy()
+    } catch {
+      // 已经销毁
+    }
+  }
+  if (reason) writeDesktopLog('info', ['[wake] listener stopped', reason])
+}
+
+async function applyWakePreference(enabled) {
+  if (!enabled) {
+    stopWakeListener('preference-off')
+    return { ok: true }
+  }
+  return startWakeListener()
+}
+
+// 语音输入占着麦克风时唤醒监听要让位，说完再回来
+function scheduleWakeResume() {
+  if (!desktopPreferenceConfig().voiceWake) return
+  if (wakeResumeTimer) clearTimeout(wakeResumeTimer)
+  wakeResumeTimer = setTimeout(() => {
+    wakeResumeTimer = null
+    if (!desktopPreferenceConfig().voiceWake) return
+    if (voicePhase === 'recording' || voicePhase === 'thinking') return
+    void startWakeListener()
+  }, 900)
+}
+
 function voiceSettle(state, title, sub, options = {}) {
   voicePhase = state
   pushVoiceCommand({ type: 'state', state, title, sub })
@@ -10473,11 +10757,14 @@ function voiceSettle(state, title, sub, options = {}) {
     if (!win || win.isDestroyed()) return
     win.hide()
     voicePhase = 'idle'
+    scheduleWakeResume()
   }, options.hideAfter ?? 1400)
 }
 
 async function startVoiceInput() {
   if (voicePhase === 'recording' || voicePhase === 'thinking') return { ok: false, error: '已经在录音' }
+  // 录音要独占麦克风：先把唤醒监听收掉，说完由 scheduleWakeResume 接回来
+  if (wakeStarted) stopWakeListener('voice-input')
   clearVoiceTimers()
   voicePhase = 'recording'
   voiceStartedAt = Date.now()
@@ -10511,6 +10798,7 @@ function cancelVoiceInput() {
   voicePhase = 'idle'
   pushVoiceCommand({ type: 'cancel' })
   if (voiceWindow && !voiceWindow.isDestroyed()) voiceWindow.hide()
+  scheduleWakeResume()
   return { ok: true }
 }
 
@@ -10881,6 +11169,55 @@ ipcMain.handle('eab:voice-toggle', (event) => {
   return toggleVoiceInput()
 })
 
+// D278：语音唤醒的采集窗口只允许隐藏窗口自己调用这几条通道
+ipcMain.handle('eab:wake-config', (event) => {
+  if (!isWakeSender(event)) throw new Error('unexpected wake sender')
+  return { names: wakeNames(), sampleRate: 16000 }
+})
+
+ipcMain.handle('eab:wake-transcribe', async (event, payload = {}) => {
+  if (!isWakeSender(event)) throw new Error('unexpected wake sender')
+  const pcm = String(payload.pcm || '')
+  if (!pcm) throw new Error('没有音频数据')
+  const text = await transcribeVoiceLocal(pcm)
+  return { text }
+})
+
+ipcMain.handle('eab:wake-status', async (event) => {
+  assertMainWindowSender(event)
+  await refreshVoiceLocalModel()
+  return { ...wakeStatus(), modelPresent: voiceLocalModel.present }
+})
+
+ipcMain.on('eab:wake-hit', (event, payload = {}) => {
+  if (!isWakeSender(event)) return
+  writeDesktopLog('info', ['[wake] hit', String(payload.text || '').slice(0, 40)])
+  stopWakeListener('hit')
+  void startVoiceInput()
+})
+
+ipcMain.on('eab:wake-failed', (event, payload = {}) => {
+  if (!isWakeSender(event)) return
+  const message = String(payload.message || '语音唤醒失败')
+  // 采集断了（没麦克风/被拒）只能停；一次识别失败不该把唤醒关掉，留着重试，连续失败才收手
+  const fatal = payload.stage === 'capture'
+  wakeLastError = message
+  writeDesktopLog('warn', ['[wake] failed', fatal ? 'capture' : 'transcribe', message.slice(0, 160)])
+  if (fatal) {
+    stopWakeListener('failed')
+  } else {
+    wakeTranscribeFailures += 1
+    if (wakeTranscribeFailures >= 3) stopWakeListener('failed')
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('eab:wake-error', { message })
+    } catch {
+      // 主窗口在关
+    }
+  }
+})
+
 // D18：离线语音模型的查询 / 下载 / 删除（打包版可用，不是 dev-only）
 ipcMain.handle('eab:voice-model-status', async (event) => {
   assertMainWindowSender(event)
@@ -10896,6 +11233,49 @@ ipcMain.handle('eab:voice-model-download', async (event) => {
 ipcMain.handle('eab:voice-model-remove', async (event) => {
   assertMainWindowSender(event)
   return removeVoiceModel()
+})
+
+// 导入本地模型包：给下不动 GitHub 的机器用，校验仍只认官方 SHA256
+ipcMain.handle('eab:voice-model-import', async (event, options = {}) => {
+  assertMainWindowSender(event)
+  let file = String(options?.path || '').trim()
+  if (!file) {
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '选择离线语音模型包',
+      properties: ['openFile'],
+      filters: [
+        { name: '模型包', extensions: ['bz2', 'tar.bz2'] },
+        { name: '全部文件', extensions: ['*'] },
+      ],
+    })
+    if (picked.canceled || !picked.filePaths?.length) return { ok: false, canceled: true }
+    file = picked.filePaths[0]
+  }
+  if (asrDownloadState && asrDownloadState.phase !== 'error') return { ok: false, error: '正在下载中' }
+  const notify = (payload) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    try { mainWindow.webContents.send('eab:voice-model-progress', payload) } catch { /* 窗口在关 */ }
+  }
+  asrDownloadState = { phase: 'verify', received: 0, total: ASR_MODEL_BYTES }
+  try {
+    const result = await importAsrModel(app.getPath('userData'), file, {
+      onProgress: (progress) => {
+        asrDownloadState = { phase: progress.phase, received: progress.received, total: progress.total }
+        notify(asrDownloadState)
+      },
+    })
+    await refreshVoiceLocalModel()
+    asrDownloadState = null
+    notify({ phase: 'done' })
+    writeDesktopLog('info', ['[asr] model imported', `size ${result.sizeBytes}`, `from ${path.basename(file)}`])
+    return { ok: true, status: voiceModelStatus() }
+  } catch (error) {
+    asrDownloadState = null
+    const message = String(error?.message || error)
+    notify({ phase: 'error', error: message })
+    writeDesktopLog('warn', ['[asr] model import failed', message.slice(0, 200)])
+    return { ok: false, error: message }
+  }
 })
 
 // D14：本地能力包。安装前必须验签，没有「忽略签名」这条路。
@@ -11012,15 +11392,7 @@ ipcMain.handle('eab:capability-remove', async (event, payload) => {
   const userDataDir = app.getPath('userData')
   const id = String(payload?.id || '')
   if (!id) return { ok: false, error: { code: 'EAB_VALIDATION', message: '缺少能力包 id' } }
-  const confirm = await dialog.showMessageBox(mainWindow, {
-    type: 'warning',
-    buttons: ['卸载', '取消'],
-    defaultId: 1,
-    cancelId: 1,
-    message: `卸载 ${id}？`,
-    detail: '会删掉它的所有版本与工作区文件；签名不会被保留，重装要重新验签。',
-  })
-  if (confirm.response !== 0) return { ok: false, error: { code: 'EAB_CANCELED', message: '已取消' } }
+  // 网页版点「卸载」即刻执行、不弹确认框；桌面端跟着网页版走，确认留给操作后的通知与日志行。
   try {
     const removed = await removeCapability(userDataDir, id)
     void refreshDesktopBridgeCapabilities()
@@ -11076,15 +11448,7 @@ ipcMain.handle('eab:capability-trust-remove', async (event, payload) => {
   if (target.builtin) {
     return { ok: false, error: { code: 'EAB_VALIDATION', message: '官方内置公钥不能移除' } }
   }
-  const confirm = await dialog.showMessageBox(mainWindow, {
-    type: 'warning',
-    buttons: ['不再信任', '取消'],
-    defaultId: 1,
-    cancelId: 1,
-    message: `不再信任「${target.label || target.id}」？`,
-    detail: '以后这个开发者签的能力包需要重新确认发布者指纹；已经装好的包不会被卸载。',
-  })
-  if (confirm.response !== 0) return { ok: false, error: { code: 'EAB_CANCELED', message: '已取消' } }
+  // 同「卸载」：网页版没有确认框，桌面端也不再拦一道。
   try {
     return { ok: true, data: { keys: await removeTrustKey(userDataDir, id) } }
   } catch (error) {
@@ -12549,6 +12913,8 @@ app.whenReady().then(async () => {
   // D18：先摸一次离线语音模型在不在，决定第一次说话走本地还是服务端
   void refreshVoiceLocalModel().then((model) => {
     writeDesktopLog('info', ['[asr] model', model.present ? `present ${model.sizeBytes}` : 'absent'])
+    // D278：上次开着语音唤醒就接着听（模型不在就静默跳过，设置页会提示）
+    if (startupPrefs.voiceWake && model.present) void startWakeListener()
   })
   // D9：启动器热键与选区读数的常驻助手（第一次热键前先热好，热键时才快）
   registerLauncherShortcut()

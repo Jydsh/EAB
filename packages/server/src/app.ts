@@ -26,12 +26,12 @@ import { hasAnyConsolePagePermission } from './console/console-permissions.js'
 import { enforceConsoleMemberAccess } from './console/console-guard.js'
 import { registerConsoleAccessRoutes } from './routes/console-access.js'
 import { initChatEventBridge } from './chat/chat-events.js'
-import { initRealtimeControl } from './realtime-control.js'
+import { initRealtimeControl } from './runtime/realtime-control.js'
 import { getBackendRuntime } from './backends/runtime.js'
 import { configureDingTalkClarifyCardStore } from './dingtalk/dingtalk-card.js'
 import { createDingTalkClarifyCardStore } from './dingtalk/dingtalk-clarify-store.js'
-import { readSessionUserId } from './employee-session.js'
-import { findActivePerson } from './session.js'
+import { readSessionUserId } from './auth/employee-session.js'
+import { findActivePerson } from './auth/session.js'
 import { registerAdminRoutes } from './routes/admin.js'
 import { registerAuthRoutes } from './routes/auth.js'
 import { registerBootRoutes } from './routes/boot.js'
@@ -59,6 +59,9 @@ import { registerConsoleDatabaseRoutes } from './routes/console-databases.js'
 import { registerConsoleMcpRoutes } from './routes/console-mcp.js'
 import { registerConsoleRemoteBotRoutes } from './routes/console-remote-bots.js'
 import { registerConnectorRoutes } from './routes/connectors.js'
+import { registerConnectorConnectionRoutes } from './routes/connector-connections.js'
+import { registerConnectorOAuthRoutes } from './routes/connector-oauth.js'
+import { registerConsoleConnectorRoutes } from './routes/console-connectors.js'
 import { registerExpertRoutes } from './routes/experts.js'
 import { registerConsoleA2ARoutes } from './routes/console-a2a.js'
 import { registerA2AInboundRoutes } from './routes/a2a-inbound.js'
@@ -97,7 +100,6 @@ const CONTENT_TYPES: Record<string, string> = {
   'plugin-host.html': 'text/html; charset=utf-8',
   'plugin-kernel.html': 'text/html; charset=utf-8',
   'dsh-runtime.js': 'text/javascript; charset=utf-8',
-  'plugin-kernel-lab.html': 'text/html; charset=utf-8',
   'vendor/react.production.min.js': 'text/javascript; charset=utf-8',
   'vendor/react-dom.production.min.js': 'text/javascript; charset=utf-8',
   'vendor/pbkdf2-sha256.js': 'text/javascript; charset=utf-8',
@@ -193,7 +195,7 @@ function installShellCors(app: FastifyInstance, deps: ServerDeps): void {
       // x-eab-device / x-eab-desktop 必须在这里：少了它们，壳里带设备号或桌面来源标记的请求
       // 会在预检被拦成 Failed to fetch；新建本地项目正好两个头都带。
       'access-control-allow-headers':
-        'authorization, content-type, x-eab-client, x-eab-client-version, x-eab-mobile-token, x-eab-device, x-eab-desktop',
+        'authorization, content-type, x-eab-client, x-eab-client-version, x-eab-mobile-token, x-eab-device, x-eab-desktop, x-eab-desktop-device, x-eab-observe-control',
       'access-control-expose-headers': 'x-eab-api-version, x-eab-version',
       'access-control-max-age': '600',
       // Chromium 的 Private Network Access：壳页面在内网地址上请求同一内网的服务时，
@@ -343,6 +345,19 @@ function consoleAuthorized(req: FastifyRequest, db: ServerDeps['db']): boolean {
 }
 
 /**
+ * 设计验收 / 内核原型 lab 页门禁：只对已授权后台身份开放。
+ * 这类页面是内部验收原型，不面向员工；未授权一律 404，不回登录门页，避免暴露原型入口。
+ */
+function labPageGate(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  db: ServerDeps['db'],
+): FastifyReply | null {
+  if (consoleAuthorized(req, db)) return null
+  return reply.code(404).send({ ok: false, code: 'EAB_NOT_FOUND', message: '接口不存在' })
+}
+
+/**
  * 插件页入口门。
  * 插件页是独立 HTML，不能只靠前端传的 `scope`：直接打开时也必须按
  * 员工 Cookie 或控制台 Cookie 校验；未登录的 scope 分别回员工登录页 /
@@ -475,7 +490,11 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     reply.header('x-eab-api-version', API_CONTRACT_VERSION)
     // 安全头对所有响应生效（含 SSE 与静态资源）：以前只回版本号，
     // 控制台可被第三方 iframe 套壳、也没有任何注入缓解。
-    const security = buildSecurityHeaders({ secure: requestIsSecure(req.headers as Record<string, unknown>, req.protocol) })
+    const security = buildSecurityHeaders({
+      secure: requestIsSecure(req.headers as Record<string, unknown>, req.protocol),
+      // 钉钉扫码内嵌页要被桌面端 app://eab 的登录页 iframe 起来，单独放宽 frame-ancestors。
+      embedFramable: req.url.startsWith('/auth/dingtalk-embed'),
+    })
     for (const [name, value] of Object.entries(security)) {
       // 预览通道要按自己的策略下发（sandbox 隔离），否则会被这层统一 CSP 覆盖回去。
       if (name === 'content-security-policy' && reply.hasHeader(name)) continue
@@ -489,13 +508,9 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   // 两端共用的动效语言：token、组件协议与按需运行时。
   app.get('/ui-motion.css', async (_req, reply) => servePublic('ui-motion.css', reply))
   app.get('/ui-motion.js', async (_req, reply) => servePublic('ui-motion.js', reply))
-  app.get('/ui-motion-lab.html', async (_req, reply) => servePublic('ui-motion-lab.html', reply))
-  app.get('/ui-motion-lab.css', async (_req, reply) => servePublic('ui-motion-lab.css', reply))
   // 两端共用的浮层语言：Toast 语气/暂停态与锚定 Popconfirm。
   app.get('/ui-overlay.css', async (_req, reply) => servePublic('ui-overlay.css', reply))
   app.get('/ui-overlay.js', async (_req, reply) => servePublic('ui-overlay.js', reply))
-  app.get('/ui-overlay-lab.html', async (_req, reply) => servePublic('ui-overlay-lab.html', reply))
-  app.get('/ui-overlay-lab.css', async (_req, reply) => servePublic('ui-overlay-lab.css', reply))
   // D9 小窗形态：只是聊天页的紧凑皮肤与外壳脚本，不含任何数据接口。
   app.get('/launcher-embed.css', async (_req, reply) => servePublic('launcher-embed.css', reply))
   app.get('/launcher-embed.js', async (_req, reply) => servePublic('launcher-embed.js', reply))
@@ -610,8 +625,6 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     servePublic('vendor/pbkdf2-sha256.js', reply, 'private, max-age=3600, must-revalidate'),
   )
 
-  // Phase 0 插件内核原型：只服务 lab 页面和它自己的内核静态文件。
-  app.get('/plugin-kernel-lab.html', async (_req, reply) => servePublic('plugin-kernel-lab.html', reply))
   // 正式插件页：官方 Cordis + slots + renderer 内核；员工端与控制台共用同一份页面。
   // 入口必须校验对应 scope 的会话，不能只信查询参数里的 scope。
   app.get('/plugin-kernel.html', async (req, reply) =>
@@ -648,6 +661,21 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
     app.get('/vendor/react-dom.production.min.js', async (_req, reply) =>
       servePublic('vendor/react-dom.production.min.js', reply, 'private, max-age=3600, must-revalidate'),
     )
+    // 内部验收 / 原型 lab 页：仅后台授权身份可访问，对话端口不注册；未授权 404。
+    app.get('/ui-motion-lab.html', async (req, reply) => {
+      const denied = labPageGate(req, reply, deps.db)
+      return denied ?? servePublic('ui-motion-lab.html', reply)
+    })
+    app.get('/ui-motion-lab.css', async (_req, reply) => servePublic('ui-motion-lab.css', reply))
+    app.get('/ui-overlay-lab.html', async (req, reply) => {
+      const denied = labPageGate(req, reply, deps.db)
+      return denied ?? servePublic('ui-overlay-lab.html', reply)
+    })
+    app.get('/ui-overlay-lab.css', async (_req, reply) => servePublic('ui-overlay-lab.css', reply))
+    app.get('/plugin-kernel-lab.html', async (req, reply) => {
+      const denied = labPageGate(req, reply, deps.db)
+      return denied ?? servePublic('plugin-kernel-lab.html', reply)
+    })
   }
 
   // 品牌图标：手机端桌面图标与网页标签页来自同一份母版（assets/brand/eab-icon.svg），
@@ -682,12 +710,15 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerPluginRoutes(app, deps)
   registerSkillRoutes(app, deps)
   registerConnectorRoutes(app, deps)
+  registerConnectorConnectionRoutes(app, deps)
+  registerConnectorOAuthRoutes(app, deps)
   registerExpertRoutes(app, deps)
   registerConsoleAccessRoutes(app, deps)
   registerConsoleRoutes(app, deps)
   registerConsoleDatabaseRoutes(app, deps)
   registerConsoleMcpRoutes(app, deps)
   registerConsoleRemoteBotRoutes(app, deps)
+  registerConsoleConnectorRoutes(app, deps)
   registerConsoleA2ARoutes(app, deps)
   registerConsoleOnlyOfficeRoutes(app, deps)
   registerConsoleScheduleRoutes(app, deps)

@@ -258,19 +258,17 @@ export function ProjectPage({ project, sessions, client, onClose, onOpenSession,
 
   return (
     <section className="project-page" aria-label={`${project.name} 项目主页`}>
-      <header className="project-page-head">
-        <div className="project-page-identity">
-          <span className="project-page-avatar" aria-hidden="true"><Icon name="folder" /></span>
-          <div className="project-page-title">
-            <h2>{project.name}</h2>
-            <div className="project-page-meta">
-              <span>{isLocal ? '本地项目' : '云空间项目'}</span>
-              <i aria-hidden="true" />
-              <span>{sorted.length} 个对话</span>
-              {path && <><i aria-hidden="true" /><span className="project-page-path" title={path}>{path}</span></>}
-            </div>
-          </div>
+      <header className="page-stage-head">
+        <button type="button" className="page-stage-back" onClick={onClose}>
+          <Icon name="back" />返回
+        </button>
+        <div className="page-stage-copy">
+          <span className="page-stage-title">{project.name}</span>
+          <span className="page-stage-sub">
+            {isLocal ? '本地项目' : '云空间项目'} · {sorted.length} 个对话{path ? ` · ${path}` : ''}
+          </span>
         </div>
+        <span className="page-stage-spacer" />
         <div className="project-page-actions">
           {isLocal && path && (
             <>
@@ -284,9 +282,6 @@ export function ProjectPage({ project, sessions, client, onClose, onOpenSession,
           )}
           <button type="button" className="project-page-action is-primary" onClick={onNewChat}>
             <Icon name="plus" />新建对话
-          </button>
-          <button type="button" className="project-page-close" title="关闭项目主页" aria-label="关闭项目主页" onClick={onClose}>
-            <Icon name="close" />
           </button>
         </div>
       </header>
@@ -468,7 +463,7 @@ export function ProjectPage({ project, sessions, client, onClose, onOpenSession,
               ) : artifacts.length === 0 ? (
                 <div className="project-page-empty">
                   <span>还没有对话产物</span>
-                  <small>任务生成的文件会归到这里；普通对话上传的文件仍在各自对话的资源区。</small>
+                  
                 </div>
               ) : (
                 <div className="project-page-artifact-list">
@@ -518,7 +513,7 @@ export function ProjectPage({ project, sessions, client, onClose, onOpenSession,
                       value={instructionsDraft}
                       maxLength={8000}
                       rows={6}
-                      placeholder="补充项目背景，让这个项目里的回复更贴合实际。"
+                      placeholder="项目说明"
                       onChange={(event) => setInstructionsDraft(event.target.value)}
                     />
                     <div className="project-page-config-foot">
@@ -538,7 +533,7 @@ export function ProjectPage({ project, sessions, client, onClose, onOpenSession,
                   <div className="project-page-config-head">
                     <div className="project-page-config-copy">
                       <strong>云端资源</strong>
-                      <span>项目内所有对话可引用的资料</span>
+                      
                     </div>
                   </div>
                   <div className="project-page-config-chips">

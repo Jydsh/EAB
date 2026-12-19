@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { RequestActor } from '../src/session.js'
+import type { RequestActor } from '../src/auth/session.js'
 import type { ChatToolSpec } from '../src/routes/tools.js'
 import type { ChatMemoryHit } from '../src/chat/chat-memory.js'
 import { buildSystemPrompt } from '../src/routes/chat.js'

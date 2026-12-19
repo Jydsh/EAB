@@ -39,6 +39,8 @@ export function openDatabase(options: OpenDatabaseOptions): Db {
     // WAL：读写不互相阻塞；单写者靠应用层写队列保证
     db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA synchronous = NORMAL')
+    // 页缓存：负值单位为 KiB，16MiB；默认约 2MiB，读多的会话/成员/目录查询可减少磁盘读。
+    db.exec('PRAGMA cache_size = -16384')
   }
   return db
 }

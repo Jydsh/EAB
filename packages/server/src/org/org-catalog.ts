@@ -8,7 +8,7 @@
  * `hotReadVersioned('org', …)`；任何组织域写操作提交后调 `orgCatalogChanged()`
  * 推进版本，整族目录缓存未命中。
  */
-import { bumpHotVersion } from '../hot-cache.js'
+import { bumpHotVersion } from '../runtime/hot-cache.js'
 
 /** 组织域任一写操作提交后调用：推进 org 域版本，整族目录缓存未命中。 */
 export async function orgCatalogChanged(): Promise<void> {

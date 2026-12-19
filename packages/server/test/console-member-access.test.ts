@@ -8,15 +8,15 @@ import { SC } from '@eab/domain'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { hashPassword, hashClientVerifier } from '../src/password.js'
+import { hashPassword, hashClientVerifier } from '../src/auth/password.js'
 
 /** 与前端 EabKdf 同口径：PBKDF2-HMAC-SHA256，固定盐，5 万次，32 字节 hex。 */
 function derive(pw: string): string {
   return pbkdf2Sync(pw, 'eab-client-v1:v1', 50000, 32, 'sha256').toString('hex')
 }
 import { createSession, sessionCookie } from '../src/console/console-auth.js'
-import { createEmployeeSession } from '../src/employee-session.js'
-import { bumpHotVersion } from '../src/hot-cache.js'
+import { createEmployeeSession } from '../src/auth/employee-session.js'
+import { bumpHotVersion } from '../src/runtime/hot-cache.js'
 import {
   consoleScopesForMember,
   saveConsolePagePermissions,
@@ -366,6 +366,30 @@ describe('console member access', () => {
     expect(bind.statusCode).not.toBe(403)
     const identities = await app.inject({ method: 'GET', url: '/api/console/channel-identities', headers })
     expect(identities.statusCode).not.toBe(403)
+  })
+
+  it('grants remote-bots and connectors through the Agent-management section', async () => {
+    const { app, db } = makeApp()
+    saveConsolePagePermissions(db, 'c1', 'u1', [
+      { page: 'system', section: 'agents', canView: true },
+    ], 'test')
+
+    const { cookie } = await login(app)
+    const headers = { 'x-eab-console': '1', cookie }
+
+    const bots = await app.inject({ method: 'GET', url: '/api/console/remote-bots', headers })
+    expect(bots.statusCode).toBe(200)
+    const connectors = await app.inject({ method: 'GET', url: '/api/console/connectors', headers })
+    expect(connectors.statusCode).toBe(200)
+
+    // 取消「Agent 管理」可见后，两条读取接口立即按最小权限拒绝。
+    saveConsolePagePermissions(db, 'c1', 'u1', [], 'test')
+    const deniedBots = await app.inject({ method: 'GET', url: '/api/console/remote-bots', headers })
+    expect(deniedBots.statusCode).toBe(403)
+    expect(JSON.parse(deniedBots.body).code).toBe('EAB_FORBIDDEN')
+    const deniedConnectors = await app.inject({ method: 'GET', url: '/api/console/connectors', headers })
+    expect(deniedConnectors.statusCode).toBe(403)
+    expect(JSON.parse(deniedConnectors.body).code).toBe('EAB_FORBIDDEN')
   })
 
   it('keeps system update as an independently visible secondary page', async () => {

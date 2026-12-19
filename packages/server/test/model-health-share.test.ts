@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryCache } from '../src/backends/cache.js'
 import { setBackendRuntimeForTest } from '../src/backends/runtime.js'
-import { hotGet, hotSet, hotCacheStatus } from '../src/hot-cache.js'
+import { hotGet, hotSet, hotCacheStatus } from '../src/runtime/hot-cache.js'
 import {
   hydrateModelHealth,
   isModelHealthy,

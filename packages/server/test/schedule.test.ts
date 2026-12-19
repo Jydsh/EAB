@@ -17,7 +17,7 @@ import {
   toLocalIso,
   updateSchedule,
   type ScheduleRow,
-} from '../src/schedule.js'
+} from '../src/work/schedule.js'
 
 const TZ = 'Asia/Shanghai'
 const NOW = Date.parse('2026-11-09T12:00:00+08:00')

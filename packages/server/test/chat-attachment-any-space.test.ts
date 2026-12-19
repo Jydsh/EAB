@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { openDatabase, migrate } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import type { RequestActor } from '../src/session.js'
+import type { RequestActor } from '../src/auth/session.js'
 import { resolveChatAttachments } from '../src/routes/chat.js'
 import { saveUserWorkspaceFile } from '../src/routes/workspace.js'
 

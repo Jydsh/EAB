@@ -12,7 +12,7 @@ import net from 'node:net'
 import tls from 'node:tls'
 import { EC, EabError } from '@eab/domain'
 import type { MailSettings } from './settings.js'
-import { resolveSecret } from './secrets.js'
+import { resolveSecret } from './auth/secrets.js'
 
 export interface MailMessage {
   to: string

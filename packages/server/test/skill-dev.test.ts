@@ -8,7 +8,7 @@ import {
   installSkillDevBundle,
   skillPreviewLink,
 } from '../src/skill/skill-dev.js'
-import { setSkillRoot, skillRoot } from '../src/skills.js'
+import { setSkillRoot, skillRoot } from '../src/skill/skills.js'
 import { buildWorkspaceToolView } from '../src/chat/chat-tool-views.js'
 
 const originalRoot = skillRoot()

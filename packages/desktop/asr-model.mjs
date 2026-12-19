@@ -86,15 +86,23 @@ async function sha256OfFile(target) {
   return hash.digest('hex')
 }
 
-async function downloadTo(target, onProgress) {
+async function downloadTo(target, onProgress, resumeFrom = 0) {
   await mkdir(path.dirname(target), { recursive: true })
-  const response = await fetch(ASR_MODEL_URL, { redirect: 'follow' })
+  const headers = resumeFrom > 0 ? { range: `bytes=${resumeFrom}-` } : undefined
+  const response = await fetch(ASR_MODEL_URL, { redirect: 'follow', headers })
+  if (response.status === 416) {
+    // 断点位置等于文件末尾：归档已完整，交给调用方校验
+    return resumeFrom
+  }
   if (!response.ok || !response.body) {
     throw new Error(`下载失败：服务器返回 ${response.status}`)
   }
-  const total = Number(response.headers.get('content-length') || 0)
-  const sink = createWriteStream(target)
-  let received = 0
+  // 服务端不支持 Range 会回 200 全量，这时必须从头写，不能追加
+  const appending = resumeFrom > 0 && response.status === 206
+  const length = Number(response.headers.get('content-length') || 0)
+  const total = appending ? resumeFrom + length : length
+  const sink = createWriteStream(target, appending ? { flags: 'a' } : {})
+  let received = appending ? resumeFrom : 0
   let lastTick = 0
   const source = Readable.fromWeb(response.body)
   source.on('data', (chunk) => {
@@ -161,16 +169,51 @@ export async function ensureAsrModel(userDataDir, options = {}) {
   await mkdir(root, { recursive: true })
   const archive = path.join(root, ARCHIVE_NAME)
   let archiveSize = await fileSize(archive)
-  if (archiveSize !== ASR_MODEL_BYTES) {
-    if (archiveSize) await rm(archive, { force: true })
-    archiveSize = await downloadTo(archive, onProgress)
+  if (archiveSize > ASR_MODEL_BYTES) {
+    // 超过目标体积说明归档损坏，只能重下
+    await rm(archive, { force: true })
+    archiveSize = 0
   }
+  if (archiveSize !== ASR_MODEL_BYTES) {
+    // 上次没下完（断网、退出应用）就从断点续传，74MB 不用每次从头来
+    archiveSize = await downloadTo(archive, onProgress, archiveSize)
+  }
+  const finalSize = await fileSize(archive)
+  if (finalSize !== ASR_MODEL_BYTES) {
+    throw new Error(`下载不完整：${Math.round(finalSize / 1048576)}MB / ${Math.round(ASR_MODEL_BYTES / 1048576)}MB`)
+  }
+  archiveSize = finalSize
+  return installArchive(userDataDir, archive, { onProgress, deleteArchive: true })
+}
+
+/**
+ * 导入本地模型包：给下不动 GitHub 的机器用（自己用代理下好，或者同事拷一份）。
+ * 校验仍只认官方 SHA256，校验不过直接报错；用户选的这个文件一律不动。
+ */
+export async function importAsrModel(userDataDir, archivePath, options = {}) {
+  const { onProgress } = options
+  const file = String(archivePath || '').trim()
+  if (!file) throw new Error('没有选择模型包')
+  const size = await fileSize(file)
+  if (!size) throw new Error('选中的文件是空的或不存在')
+  if (ASR_MODEL_SHA256 === 'PLACEHOLDER') {
+    throw new Error('离线语音模型未配置校验值，当前构建不能导入')
+  }
+  return installArchive(userDataDir, file, { onProgress, deleteArchive: false })
+}
+
+async function installArchive(userDataDir, archive, options = {}) {
+  const { onProgress, deleteArchive = false } = options
+  const root = asrModelsRoot(userDataDir)
+  const target = asrModelDir(userDataDir)
+  await mkdir(root, { recursive: true })
+  const archiveSize = await fileSize(archive)
 
   onProgress?.({ phase: 'verify', received: archiveSize, total: ASR_MODEL_BYTES || archiveSize })
   const digest = await sha256OfFile(archive)
   if (digest.toLowerCase() !== ASR_MODEL_SHA256.toLowerCase()) {
-    await rm(archive, { force: true })
-    throw new Error('模型校验失败，已删除下载文件')
+    if (deleteArchive) await rm(archive, { force: true })
+    throw new Error('不是官方离线语音模型包（校验不一致）')
   }
 
   onProgress?.({ phase: 'extract', received: archiveSize, total: archiveSize })
@@ -186,7 +229,7 @@ export async function ensureAsrModel(userDataDir, options = {}) {
     await rename(source, target)
   } finally {
     await rm(staging, { recursive: true, force: true }).catch(() => {})
-    await rm(archive, { force: true }).catch(() => {})
+    if (deleteArchive) await rm(archive, { force: true }).catch(() => {})
   }
 
   const installed = await asrModelStatus(userDataDir)

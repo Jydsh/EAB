@@ -8,7 +8,7 @@
 import type { SubAgentTask } from './chat-agent-types.js'
 import { parseTaskBudget, type TaskBudget } from '../agent/agent-protocol.js'
 import { EC, EabError } from '@eab/domain'
-import { subAgentDisplayName } from '../sub-agent-names.js'
+import { subAgentDisplayName } from '../agent/sub-agent-names.js'
 
 export const SUB_AGENT_ROLES = ['producer', 'critic', 'researcher', 'builder', 'worker'] as const
 

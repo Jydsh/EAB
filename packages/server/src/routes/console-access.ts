@@ -8,13 +8,13 @@
  * - `GET /api/me/console-entry`：对话页判断是否显示“管理后台”入口；
  * - `POST /api/me/console-entry/session`：从对话页按当前员工身份签发成员后台会话（SSO），并清掉平台超管 Cookie。
  */
-import { timingSafeEqual } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { EC, EabError } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { verifyAny } from '../password.js'
+import { verifyAny } from '../auth/password.js'
 import {
   clearMemberSessionCookie,
   clearSessionCookie,
@@ -41,15 +41,31 @@ import {
   readUserRoleConsolePagePermissions,
   saveConsolePagePermissions,
 } from '../console/console-permissions.js'
-import { findUserByLoginAccount, type LoginUserRow } from '../login-identities.js'
-import { maskAccount } from '../national-id.js'
-import { readSecurePayload } from '../secure-login.js'
+import { findUserByLoginAccount, type LoginUserRow } from '../auth/login-identities.js'
+import { maskAccount } from '../auth/national-id.js'
+import { readSecurePayload } from '../auth/secure-login.js'
 import { CONSOLE_PAGE_KEYS, consolePageActionMetas, consolePageSections } from '../console/console-pages.js'
-import { readSessionUserId } from '../employee-session.js'
-import { findActivePerson, findPerson, roleCodesOf } from '../session.js'
+import { readSessionUserId } from '../auth/employee-session.js'
+import { findActivePerson, findPerson, roleCodesOf } from '../auth/session.js'
 
 const FAIL_LIMIT = 5
 const LOCK_MS = 10 * 60 * 1000
+
+/**
+ * 一次性后台入口票据（桌面端 / 手机壳用）。
+ *
+ * 这些客户端只带 Bearer、没有后台 Cookie 通道，直接把 /admin 丢给它们会落到后台登录页。
+ * 所以按当前员工权限签一张 2 分钟有效的票，票据换后台成员会话 Cookie 后立刻作废。
+ * 两个端口在同一个进程里，票据放模块级就够用。
+ */
+const CONSOLE_ENTRY_TTL_MS = 2 * 60 * 1000
+const consoleEntryTickets = new Map<string, { memberId: string; companyId: string; expiresAt: number }>()
+
+function pruneConsoleEntryTickets(now = Date.now()): void {
+  for (const [key, item] of consoleEntryTickets) {
+    if (now > item.expiresAt) consoleEntryTickets.delete(key)
+  }
+}
 
 function failKey(req: FastifyRequest, account: string): string {
   return `console-member:${req.ip ?? ''}:${account.toLowerCase()}`
@@ -607,5 +623,68 @@ export function registerConsoleAccessRoutes(app: FastifyInstance, deps: ServerDe
       name: member.name,
       href: consoleEntryHref(req),
     })
+  })
+
+  /**
+   * 桌面端 / 手机壳的「管理后台」：签发一次性入口地址。
+   *
+   * 它们没有后台 Cookie，只能拿 Bearer 请求本接口；票据换完即作废，
+   * 因此地址泄露也没法复用。
+   */
+  app.post('/api/me/console-entry/ticket', async (req, reply) => {
+    let userId = ''
+    try {
+      userId = readSessionUserId(deps.db, req) ?? ''
+    } catch {
+      userId = ''
+    }
+    const member = userId ? findActivePerson(deps.db, userId) : null
+    if (!member || member.companyId !== deps.companyId) {
+      throw new EabError(EC.AUTH_REQUIRED, '员工会话已失效，请重新登录对话页')
+    }
+    if (!hasAnyConsolePagePermission(deps.db, member.companyId, member.id)) {
+      throw new EabError(EC.FORBIDDEN, '当前账号还没有开通管理后台权限', {
+        hint: '请联系平台管理员在「成员管理 → 角色权限 → 后台访问」里为你开通页面。',
+      })
+    }
+    pruneConsoleEntryTickets()
+    const ticket = `cet_${randomUUID().replace(/-/g, '')}`
+    const expiresAt = Date.now() + CONSOLE_ENTRY_TTL_MS
+    consoleEntryTickets.set(ticket, { memberId: member.id, companyId: member.companyId, expiresAt })
+    let url = ''
+    try {
+      const target = new URL(consoleEntryHref(req))
+      target.pathname = '/api/console/entry'
+      target.search = `?ticket=${ticket}`
+      url = target.toString()
+    } catch {
+      throw new EabError(EC.VALIDATION, '管理后台地址配置异常，暂时无法打开')
+    }
+    reply.header('cache-control', 'no-store')
+    return ok({ url, expiresAt })
+  })
+
+  /** 入口票据换后台会话：成功后直接进 /admin，失败退回后台登录页。 */
+  app.get<{ Querystring: { ticket?: string } }>('/api/console/entry', async (req, reply) => {
+    pruneConsoleEntryTickets()
+    const ticket = String(req.query.ticket ?? '').trim()
+    const item = ticket ? consoleEntryTickets.get(ticket) : undefined
+    if (ticket) consoleEntryTickets.delete(ticket)
+    if (!item || Date.now() > item.expiresAt) return reply.redirect('/admin', 302)
+    const member = findActivePerson(deps.db, item.memberId)
+    if (!member || member.companyId !== item.companyId) return reply.redirect('/admin', 302)
+    const session = createConsoleMemberSession(deps.db, member.id, member.companyId, req)
+    reply.header('set-cookie', [clearSessionCookie(), session.cookie])
+    appendAudit(deps.db, {
+      companyId: member.companyId,
+      actorUserId: member.id,
+      action: 'console.member.sso',
+      resourceType: 'session',
+      result: 'success',
+      ip: req.ip ?? null,
+      channel: 'desktop',
+      detail: { via: 'desktop-console-entry' },
+    })
+    return reply.redirect('/admin', 302)
   })
 }

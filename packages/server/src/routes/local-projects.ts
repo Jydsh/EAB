@@ -11,8 +11,8 @@ import { EC, EabError, SC } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor, actorFor, findActivePerson, type RequestActor } from '../session.js'
-import { verifyPreviewTicket } from '../preview-ticket.js'
+import { resolveActor, actorFor, findActivePerson, type RequestActor } from '../auth/session.js'
+import { verifyPreviewTicket } from '../project/preview-ticket.js'
 import { assertDesktopOrigin } from '../desktop/desktop-bridge.js'
 import { assertChatPrimaryWritable } from '../chat/chat-primary-guard.js'
 import {
@@ -28,7 +28,7 @@ import {
   writeProjectText,
 } from '../project/project-files.js'
 import { buildOfficePreview, isOfficePreviewExt } from '../office/office-preview.js'
-import { renderPdfPage } from '../pdf-preview.js'
+import { renderPdfPage } from '../office/pdf-preview.js'
 import {
   cloudProjectPrefix,
   createCloudProject,
@@ -39,7 +39,7 @@ import {
   resolveLocalProjectPath,
   updateLocalProject,
   type LocalProject,
-} from '../local-project.js'
+} from '../project/local-project.js'
 import { deleteUserWorkspaceFile, userScopeDir } from './workspace.js'
 import { publishChatEvent } from '../chat/chat-events.js'
 

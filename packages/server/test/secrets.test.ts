@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { deleteSecret, resolveSecret, storeSecret } from '../src/secrets.js'
+import { deleteSecret, resolveSecret, storeSecret } from '../src/auth/secrets.js'
 
 const dirs: string[] = []
 

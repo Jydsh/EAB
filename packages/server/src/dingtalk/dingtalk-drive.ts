@@ -6,7 +6,7 @@
  */
 import { EC, EabError } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
-import { resolveSecret } from '../secrets.js'
+import { resolveSecret } from '../auth/secrets.js'
 import { dingTalkAccessToken } from './dingtalk-card.js'
 
 const DINGTALK_API = 'https://api.dingtalk.com'

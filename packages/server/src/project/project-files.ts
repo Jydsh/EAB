@@ -9,13 +9,13 @@ import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readd
 import { basename, dirname, extname, join, relative } from 'node:path'
 import { EC, EabError } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
-import type { LocalProject } from '../local-project.js'
+import type { LocalProject } from './local-project.js'
 import {
   isSensitiveLocalPath,
   listLocalProjectEntries,
   localProjectRelPath,
   resolveLocalProjectPath,
-} from '../local-project.js'
+} from './local-project.js'
 import { readTextFileRange, searchWorkspaceText, type TextRangeResult, type TextSearchResult } from '../workspace/workspace-text.js'
 import { applyWorkspaceTextEdits, buildWorkspaceEditDiff, type WorkspaceEditDiff, type WorkspaceTextEdit } from '../routes/workspace.js'
 import type { DesktopFileOp } from '../desktop/desktop-bridge.js'

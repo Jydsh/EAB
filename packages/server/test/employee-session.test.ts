@@ -10,7 +10,7 @@ import {
   revokeCurrentSession,
   sessionExpiryOf,
   sessionTokenFromRequest,
-} from '../src/employee-session.js'
+} from '../src/auth/employee-session.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

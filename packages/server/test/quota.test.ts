@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { openDatabase, migrate } from '@eab/storage'
 import { EC } from '@eab/domain'
-import { assertChatQuota, monthNow, scopeUsage, loadQuota } from '../src/quota.js'
+import { assertChatQuota, monthNow, scopeUsage, loadQuota } from '../src/billing/quota.js'
 
 function seededDb() {
   const db = openDatabase({ path: ':memory:' })

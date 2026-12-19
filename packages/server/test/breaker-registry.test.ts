@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { RuntimeBreakerRegistry, breakerKey } from '../src/breaker-registry.js'
+import { RuntimeBreakerRegistry, breakerKey } from '../src/runtime/breaker-registry.js'
 
 describe('Runtime 熔断注册表', () => {
   it('连续 3 次瞬时失败打开 60 秒，冷却后只放一个半开探针', () => {

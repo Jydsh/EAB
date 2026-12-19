@@ -12,7 +12,7 @@ import {
   testDatabaseDraft,
   updateDatabaseConnection,
 } from '../src/database/database-connections.js'
-import { resolveSecret } from '../src/secrets.js'
+import { resolveSecret } from '../src/auth/secrets.js'
 
 const tempDirs: string[] = []
 

@@ -11,9 +11,9 @@ import { EC, EabError, normalizeMobile } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { wantsSessionToken } from '../client-auth.js'
-import { hashClientVerifier, verifyClientVerifier } from '../password.js'
-import { resolveSecret } from '../secrets.js'
+import { wantsSessionToken } from '../auth/client-auth.js'
+import { hashClientVerifier, verifyClientVerifier } from '../auth/password.js'
+import { resolveSecret } from '../auth/secrets.js'
 import {
   SESSION_COOKIE,
   createEmployeeSession,
@@ -21,23 +21,23 @@ import {
   revokeAllSessions,
   revokeCurrentSession,
   sessionExpiryOf,
-} from '../employee-session.js'
-import { findPerson, roleCodesOf } from '../session.js'
+} from '../auth/employee-session.js'
+import { findPerson, roleCodesOf } from '../auth/session.js'
 import { refreshDingTalkUserAvatar } from '../dingtalk/dingtalk-avatar.js'
 import { clearSessionCookie } from '../console/console-auth.js'
 import { createConsoleMemberSession } from '../console/console-member-session.js'
 import { hasAnyConsolePagePermission } from '../console/console-permissions.js'
 import { effectiveNetwork } from '../network-settings.js'
-import { contactViewOf, findUserByLoginAccount } from '../login-identities.js'
+import { contactViewOf, findUserByLoginAccount } from '../auth/login-identities.js'
 import {
   isValidNationalId,
   maskAccount,
   nationalIdDigest,
   nationalIdLast4,
   normalizeNationalId,
-} from '../national-id.js'
-import { secureLoginPublicKey } from '../secure-login.js'
-import { issueEmailCode, verifyEmailCode, assertSendAllowed } from '../email-codes.js'
+} from '../auth/national-id.js'
+import { secureLoginPublicKey } from '../auth/secure-login.js'
+import { issueEmailCode, verifyEmailCode, assertSendAllowed } from '../auth/email-codes.js'
 import { sendMail, isMailConfigured } from '../mailer.js'
 import { sendDingTalkText } from '../dingtalk/dingtalk-code-notify.js'
 import { readConsoleSettings } from '../settings.js'
@@ -157,7 +157,7 @@ p{color:#b6c0bd}.hint{color:#7f8b88}.foot{color:#5d6764}}
 </div><p class="foot">EAB · 企业智能体基座</p></div></body></html>`
 }
 
-function publicBaseUrl(req: FastifyRequest, deps: ServerDeps): string {
+export function publicBaseUrl(req: FastifyRequest, deps: ServerDeps): string {
   // 手机扫码时 OAuth 回调必须能被手机访问，不能落回 127.0.0.1。部署侧只要配置
   // EAB_PUBLIC_URL（局域网 IP 或公网域名），登录二维码和回调就统一走这个地址。
   const configured = process.env.EAB_PUBLIC_URL?.trim()
@@ -175,8 +175,50 @@ function publicBaseUrl(req: FastifyRequest, deps: ServerDeps): string {
     .split(',')[0]
     .trim()
   const proto = forwardedProto || req.protocol || 'http'
-  const host = forwardedHost || String(req.headers.host ?? `127.0.0.1:${deps.config.port}`)
+  let host = forwardedHost || String(req.headers.host ?? `127.0.0.1:${deps.config.port}`)
+  // 反代（nginx 的 $host）会把端口从 Host / X-Forwarded-Host 里吃掉。手机端实际走
+  // :8443 时，回调若落回默认端口 443，钉钉回跳就打到一个手机上打不开的地址，表现为
+  // 授权页一直转圈。端口只留在 X-Forwarded-Port 或原始 Host 里时补回来。
+  if (!/:\d+$/.test(host)) {
+    const forwardedPort = String(req.headers['x-forwarded-port'] ?? '')
+      .split(',')[0]
+      .trim()
+    const hostPort = /:(\d+)$/.exec(String(req.headers.host ?? ''))?.[1] ?? ''
+    const port = /^\d+$/.test(forwardedPort) ? forwardedPort : hostPort
+    if (port && port !== '80' && port !== '443') host = `${host}:${port}`
+  }
   return `${proto}://${host}`
+}
+
+/**
+ * 手机壳上报的「我连的是哪个地址」（body.origin）。
+ *
+ * 手机端预置的服务地址可能带端口（https://域名:8443），而反代转发时把端口丢了，
+ * 服务端自己推导只能得到 443。回调地址一旦和 App 实际访问的端口不一致，钉钉就把
+ * 用户回跳到另一个端口上，登录永远等不到结果。这里只接受同主机、同协议的 origin，
+ * 防止被当成任意跳转。
+ */
+export function reportedClientBase(req: FastifyRequest, deps: ServerDeps, value: unknown): string | undefined {
+  const raw = String(value ?? '').trim()
+  if (!raw) return undefined
+  let target: URL
+  try {
+    target = new URL(raw)
+  } catch {
+    return undefined
+  }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') return undefined
+  if (target.username || target.password || target.pathname !== '/' || target.search || target.hash) return undefined
+  let own: URL
+  try {
+    own = new URL(publicBaseUrl(req, deps))
+  } catch {
+    return undefined
+  }
+  if (target.hostname.toLowerCase() !== own.hostname.toLowerCase()) return undefined
+  // 只允许 http → https 的升级，不允许把 https 的登录降级成明文
+  if (own.protocol === 'https:' && target.protocol !== 'https:') return undefined
+  return target.origin
 }
 
 function safeRedirectPath(value: unknown): string {
@@ -455,6 +497,7 @@ function findSsoMember(
      WHERE ui.provider = ?
        AND u.company_id = ?
        AND u.deleted_at IS NULL
+       AND u.disabled_at IS NULL
        AND u.status = 'active'`
   if (externalUserId) {
     const exact = deps.db
@@ -702,6 +745,7 @@ function findDingTalkMember(
      WHERE ui.provider = 'dingtalk'
        AND u.company_id = ?
        AND u.deleted_at IS NULL
+       AND u.disabled_at IS NULL
        AND u.status = 'active'`
   if (userId) {
     const exact = deps.db
@@ -1049,6 +1093,83 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
     `<h1>${ssoProviderLabel(provider)}授权成功</h1><p>登录页正在完成登录，请回到原来的设备。</p>` +
     `<p class="hint">这个页面可以直接关闭。</p></div></body></html>`
 
+  /**
+   * 内嵌扫码票据：二维码由登录页自己的 iframe 渲染，授权码直接回这个页面换会话。
+   *
+   * 走这条路径时手机只在钉钉里确认授权，不需要手机能打开 EAB，
+   * 因此本机 / 内网 / 没有 IPv6 的部署也能扫码登录。
+   */
+  const EMBED_TICKET_TTL_MS = 6 * 60 * 1000
+  const ssoEmbedTickets = new Map<
+    string,
+    {
+      state: string
+      appId: string
+      corpId: string | null
+      callback: string
+      expiresAt: number
+    }
+  >()
+  const pruneEmbedTickets = (now = Date.now()) => {
+    for (const [key, item] of ssoEmbedTickets) {
+      if (now > item.expiresAt + EMBED_TICKET_TTL_MS) ssoEmbedTickets.delete(key)
+    }
+  }
+
+  /** 内嵌扫码页：只放二维码本体，失败文案用一行灰字。 */
+  const dingTalkEmbedPage = (payload: {
+    state: string
+    appId: string
+    corpId: string | null
+    callback: string
+  }): string => {
+    const config = JSON.stringify({
+      state: payload.state,
+      appId: payload.appId,
+      corpId: payload.corpId ?? '',
+      callback: payload.callback,
+    }).replace(/</g, '\\u003c')
+    return (
+      `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" />` +
+      `<meta name="viewport" content="width=device-width,initial-scale=1" /><title>钉钉扫码登录</title>` +
+      `<style>html,body{margin:0;height:100%;background:transparent}` +
+      `body{display:flex;align-items:center;justify-content:center;` +
+      `font:13px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#667085}` +
+      `#qr{width:100%;height:100%;display:flex;align-items:center;justify-content:center}` +
+      `#qr iframe{width:100%!important;height:100%!important;border:0}` +
+      `.qr-msg{margin:0;padding:0 12px;text-align:center}</style></head><body>` +
+      `<div id="qr"><p class="qr-msg">正在生成二维码…</p></div>` +
+      `<script>(function(){var config=${config};var box=document.getElementById('qr');` +
+      `function show(text){box.innerHTML='';var p=document.createElement('p');p.className='qr-msg';p.textContent=text;box.appendChild(p)}` +
+      `function finish(){box.innerHTML=''}` +
+      `function submit(authCode){fetch('/api/auth/dingtalk/exchange',{method:'POST',headers:{'content-type':'application/json'},credentials:'same-origin',body:JSON.stringify({authCode:authCode,state:config.state})}).then(function(res){return res.json().catch(function(){return null}).then(function(body){if(!res.ok||!body||body.ok!==true){throw new Error((body&&body.error&&body.error.message)||(body&&body.message)||'钉钉登录没有完成')}return body})}).then(finish).catch(function(err){show((err&&err.message)||'钉钉登录没有完成')})}` +
+      `function loadSdk(){var s=document.createElement('script');s.src='https://g.alicdn.com/dingding/h5-dingtalk-login/0.21.0/ddlogin.js';s.async=true;` +
+      `s.onload=function(){if(typeof window.DTFrameLogin!=='function'){show('钉钉扫码组件没有加载成功');return}` +
+      `var params={redirect_uri:encodeURIComponent(config.callback),client_id:config.appId,scope:config.corpId?'openid corpid':'openid',response_type:'code',state:config.state,prompt:'consent'};` +
+      `if(config.corpId){params.corpId=config.corpId;params.org_type='internal'}` +
+      `box.innerHTML='';var size=Math.max(180,Math.min(window.innerWidth||260,window.innerHeight||260));` +
+      `window.DTFrameLogin({id:'qr',width:size,height:size},params,` +
+      `function(result){if(!result||!result.authCode){show('没有拿到钉钉授权码，请重新扫码');return}submit(result.authCode)},` +
+      `function(msg){show(msg?'钉钉扫码登录没有完成：'+msg:'钉钉扫码登录没有完成')})};` +
+      `s.onerror=function(){show('钉钉扫码组件加载失败，请检查网络')};document.head.appendChild(s)}loadSdk()})();</script>` +
+      `</body></html>`
+    )
+  }
+
+  /**
+   * 内嵌扫码页。钉钉只在页面里的 iframe 中渲染二维码，
+   * 授权结果回到本页换会话，全程不需要手机访问 EAB。
+   */
+  app.get<{ Querystring: { t?: string } }>('/auth/dingtalk-embed', async (req, reply) => {
+    pruneEmbedTickets()
+    const id = String(req.query.t ?? '').trim()
+    const item = id ? ssoEmbedTickets.get(id) : undefined
+    reply.header('cache-control', 'no-store')
+    reply.type('text/html; charset=utf-8')
+    if (!item) return reply.status(410).send('<!doctype html><meta charset="utf-8" /><p>二维码已过期，请刷新重试。</p>')
+    return reply.send(dingTalkEmbedPage(item))
+  })
+
   /** 登录页只拿公钥，不需要会话；私钥永远不出进程。 */
   app.get('/api/security/public-key', async (_req, reply) => {
     reply.header('cache-control', 'no-store')
@@ -1187,15 +1308,25 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
     if (!authCode || !state) throw new EabError(EC.VALIDATION, '缺少钉钉授权码，请重新扫码')
 
     const loginState = consumeLoginState(deps, companyId, state)
-    const { profile, externalUserId, member } = await dingtalkIdentityByCode(
-      deps,
-      companyId,
-      authCode,
-    )
+    const loginRedirectPath = loginState.redirect_path ?? ''
+    let identity: Awaited<ReturnType<typeof dingtalkIdentityByCode>>
+    try {
+      identity = await dingtalkIdentityByCode(deps, companyId, authCode)
+    } catch (error) {
+      // 登录页是轮询拿结果的，失败也要落在票据上，否则页面会一直停在“等待扫码”。
+      failQrTicket(
+        loginRedirectPath,
+        error instanceof EabError ? error.message : '钉钉授权失败，请重新扫码',
+      )
+      throw error
+    }
+    const { profile, externalUserId, member } = identity
     if (!member) {
+      const message = `你的钉钉账号（UserID：${externalUserId}）还没有同步到这家 EAB 公司`
+      failQrTicket(loginRedirectPath, message)
       throw new EabError(
         EC.FORBIDDEN,
-        `你的钉钉账号（UserID：${externalUserId}）还没有同步到这家 EAB 公司`,
+        message,
         {
           hint: '请让公司管理员在控制台「渠道」里重新同步一次组织架构；同步完成后回来重新扫码。也可以先用工号、邮箱或手机号登录。',
         },
@@ -1221,6 +1352,14 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       person: publicPerson(person),
       roles: roleCodesOf(deps.db, member.user_id),
       redirectPath: safeRedirectPath(loginState.redirect_path),
+      // 登录页（桌面 / 网页）在内嵌二维码里扫码时，结果通过票据回传，
+      // 这里把换好的会话写进 ticket，父页面照旧轮询 + 领取。
+      qrCompleted: completeQrTicket(
+        loginRedirectPath,
+        session.cookie,
+        publicPerson(person),
+        session.expiresAt,
+      ),
       // 手机/桌面壳：跨源没有 Cookie，内嵌二维码换完也要把 Bearer 一起带走。
       ...(wantsSessionToken(req) ? { token: session.cookie, expiresAt: session.expiresAt } : {}),
     })
@@ -1264,12 +1403,30 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       errorCorrectionLevel: 'M',
       color: { dark: '#1f2329', light: '#ffffff' },
     })
+    // 钉钉额外给一份内嵌扫码页地址：页面里的二维码扫完直接把授权码换会话，
+    // 不要求手机能回连 EAB，本机 / 内网 / 无 IPv6 部署也能登录。
+    let embedUrl = ''
+    if (ssoProvider === 'dingtalk') {
+      const begun = started as { state?: string; appId?: string; corpId?: string | null }
+      if (begun.state && begun.appId) {
+        const embedId = `dte_${randomUUID().replace(/-/g, '')}`
+        ssoEmbedTickets.set(embedId, {
+          state: begun.state,
+          appId: begun.appId,
+          corpId: begun.corpId ?? null,
+          callback: started.callback,
+          expiresAt: started.expiresAt,
+        })
+        embedUrl = `/auth/dingtalk-embed?t=${embedId}`
+      }
+    }
     return ok({
       ticket,
       provider: ssoProvider,
       label: ssoProviderLabel(ssoProvider),
       url: started.url,
       callback: started.callback,
+      ...(embedUrl ? { embedUrl } : {}),
       qrSvg,
       expiresAt: started.expiresAt,
       expiresIn: Math.max(1, Math.floor((started.expiresAt - Date.now()) / 1000)),
@@ -1332,7 +1489,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
     const companyId = deps.companyId
     pruneMobileTickets()
     const ticket = `dtm_${randomUUID().replace(/-/g, '')}`
-    const begun = beginDingTalkLogin(req, deps, companyId, `mobile:${ticket}`)
+    // 回调优先跟着 App 实际连的那个 origin 走（带端口），推导值只是兜底
+    const clientBase = reportedClientBase(req, deps, (req.body as { origin?: unknown })?.origin)
+    const begun = beginDingTalkLogin(req, deps, companyId, `mobile:${ticket}`, clientBase)
     mobileDingTalkTickets.set(ticket, {
       token: '',
       person: null,
@@ -1347,6 +1506,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       device: device.slice(-6),
       host: String(req.headers.host ?? ''),
       origin: String(req.headers.origin ?? ''),
+      clientBase: clientBase ?? '',
       ua: String(req.headers['user-agent'] ?? '').slice(0, 40),
       ip: req.ip,
       callback: begun.callback,
@@ -1605,76 +1765,44 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
     }
   }
   /**
-   * 授权完成后钉钉内置浏览器停在这个页面，只负责把用户送回 App。
+   * 授权完成后钉钉内置浏览器会停在这个页面，它只干一件事：把用户送回 App。
    *
-   * 真机结论：钉钉的 WebView 不放行第三方 scheme，`eab://login/done` 点了没反应，
-   * 所以这里不再把它当唯一出路，而是三条一起给：
-   * 1. 仍然试 `eab://`（浏览器打开、或钉钉放行的机型上直接就回去了）；
-   * 2. 页面 `beforeunload`/`visibilitychange` 都没法触发 —— 靠 App 侧那条原生通知把用户叫回来，
-   *    文案直接写清楚"点通知栏里的钉钉已授权"，用户才知道下一步干什么；
-   * 3. 钉钉 JSAPI 可用时顺手把这一页关掉，用户落回钉钉主界面，按一次返回键就回到 App。
+   * 这一页必须存在 —— 钉钉只能把 code 回跳到 redirect_uri，没有这个端点整条登录就断；
+   * 但不该让用户在它上面读任何东西：App 在后台每 1.2 秒轮询票据，授权一到手就已经登录好了。
+   * 所以这里只有一屏一句话：转圈 + “正在返回工作台”，2.2 秒后退化成
+   * “已授权，返回工作台即可”。不放按钮（真机结论：钉钉 WebView 不放行 eab:// ，
+   * 摆了也是死按钮），不放卡片、渐变和引导文案。
+   *
+   * 自动回去三条路一起试：eab:// 打三次 → 钉钉 JSAPI 关掉这一页 → 用户按一次返回键。
    */
   const mobileLoginDonePage = () =>
     `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" />` +
     `<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />` +
     `<meta name="color-scheme" content="light dark" />` +
-    `<title>已授权 EAB</title>` +
+    `<title>已授权</title>` +
     `<style>` +
     `*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}` +
     `html,body{height:100%;margin:0}` +
-    `body{` +
-    `background:radial-gradient(120% 80% at 50% 0%,#eef6f2 0%,#f7f9f8 46%,#f2f5f4 100%);` +
-    `color:#101614;font:16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;` +
+    `body{background:#fff;color:#101614;display:flex;align-items:center;justify-content:center;` +
+    `padding:24px;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;` +
     `-webkit-font-smoothing:antialiased}` +
-    `.wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;` +
-    `gap:22px;padding:32px 22px calc(32px + env(safe-area-inset-bottom))}` +
-    `.card{width:100%;max-width:340px;padding:36px 26px 26px;text-align:center;background:#fff;` +
-    `border:1px solid #eef1ef;border-radius:26px;box-shadow:0 18px 44px rgba(15,107,87,.10),0 2px 6px rgba(16,22,20,.04);` +
-    `animation:rise .42s cubic-bezier(.22,.68,.28,1) both}` +
-    `@keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}` +
-    `.mark{position:relative;width:64px;height:64px;margin:0 auto;border-radius:20px;` +
-    `background:linear-gradient(150deg,#12876c 0%,#0f6b57 62%,#0b5747 100%);` +
-    `color:#fff;font:700 20px/64px -apple-system,sans-serif;letter-spacing:.5px;` +
-    `box-shadow:0 10px 22px rgba(15,107,87,.28)}` +
-    `.tick{position:absolute;right:-7px;bottom:-7px;width:26px;height:26px;border-radius:50%;` +
-    `background:#0f6b57;border:3px solid #fff;color:#fff;font:700 13px/20px -apple-system,sans-serif;` +
-    `animation:pop .34s .16s cubic-bezier(.2,.9,.3,1.2) both}` +
-    `@keyframes pop{from{transform:scale(.4);opacity:0}to{transform:scale(1);opacity:1}}` +
-    `h1{margin:22px 0 6px;font-size:22px;line-height:1.25;font-weight:700;letter-spacing:-.4px}` +
-    `.sub{margin:0;color:#7f8b88;font-size:13.5px;line-height:1.65;letter-spacing:.1px}` +
-    `.dots{display:flex;align-items:center;justify-content:center;gap:5px;height:18px;margin-top:14px}` +
-    `.dots i{width:6px;height:6px;border-radius:50%;background:#0f6b57;opacity:.28;` +
-    `animation:blink 1.25s infinite ease-in-out}` +
-    `.dots i:nth-child(2){animation-delay:.16s}.dots i:nth-child(3){animation-delay:.32s}` +
-    `@keyframes blink{0%,80%,100%{opacity:.22;transform:scale(.86)}40%{opacity:1;transform:scale(1)}}` +
-    `.btn{display:block;width:100%;margin-top:22px;padding:14px 20px;border:0;border-radius:14px;` +
-    `background:#0f6b57;color:#fff;font-size:15.5px;font-weight:600;letter-spacing:.2px;` +
-    `text-decoration:none;box-shadow:0 8px 18px rgba(15,107,87,.22);` +
-    `transition:transform .16s ease,box-shadow .16s ease}` +
-    `.btn:active{transform:scale(.985);box-shadow:0 4px 10px rgba(15,107,87,.2)}` +
-    `.hint{margin:16px 0 0;color:#9aa3a0;font-size:12.5px;line-height:1.72}` +
-    `.hint b{color:#7f8b88;font-weight:600}` +
-    `.foot{margin:0;color:#b3bab7;font-size:11.5px;letter-spacing:.6px}` +
-    `@media (prefers-color-scheme:dark){` +
-    `body{background:radial-gradient(120% 80% at 50% 0%,#132420 0%,#0d1413 52%,#111817 100%);color:#f2f5f4}` +
-    `.card{background:#161d1b;border-color:#232b29;box-shadow:0 18px 44px rgba(0,0,0,.42)}` +
-    `.sub{color:#8f9b98}.hint{color:#7f8b88}.hint b{color:#9aa3a0}.foot{color:#5d6764}` +
-    `.tick{border-color:#161d1b}}` +
-    `</style></head><body><div class="wrap"><div class="card">` +
-    `<div class="mark">EAB<i class="tick">✓</i></div>` +
-    `<h1>已授权</h1>` +
-    `<p class="sub" id="sub">正在返回 EAB 工作台</p>` +
-    `<div class="dots" id="dots"><i></i><i></i><i></i></div>` +
-    `<a class="btn" id="back" href="eab://login/done">返回 EAB 工作台</a>` +
-    `<p class="hint">一直没回去？点屏幕上方的通知 <b>钉钉已授权</b>，` +
-    `<br>或按一下手机的返回键。</p>` +
-    `</div><p class="foot">EAB · 企业智能体基座</p></div>` +
+    `.box{display:flex;flex-direction:column;align-items:center;gap:16px}` +
+    `.ring{width:24px;height:24px;border-radius:50%;border:2px solid #eceeed;` +
+    `border-top-color:#0f6b5c;animation:spin .8s linear infinite}` +
+    `@keyframes spin{to{transform:rotate(360deg)}}` +
+    `p{margin:0;color:#7f8b88;font-size:14px}` +
+    `@media (prefers-color-scheme:dark){body{background:#0d1413;color:#f2f5f4}` +
+    `.ring{border-color:#232b29}p{color:#8f9b98}}` +
+    `</style></head><body><div class="box">` +
+    `<i class="ring" id="ring"></i><p id="tip">正在返回工作台</p>` +
+    `</div>` +
     `<script>` +
     `function jump(){try{location.href='eab://login/done'}catch(e){}}` +
     `jump();setTimeout(jump,600);setTimeout(jump,1400);` +
-    `setTimeout(function(){var s=document.getElementById('sub'),d=document.getElementById('dots');` +
-    `if(s)s.textContent='授权已完成，请点下面的按钮';if(d)d.style.display='none'},1700);` +
-    `(function(){var s=document.createElement('script');s.src='https://g.alicdn.com/dingding/dingtalk-jsapi/2.10.3/dingtalk.open.js';` +
+    `setTimeout(function(){var r=document.getElementById('ring'),t=document.getElementById('tip');` +
+    `if(r)r.style.display='none';if(t)t.textContent='已授权，返回工作台即可'},2200);` +
+    `(function(){var s=document.createElement('script');` +
+    `s.src='https://g.alicdn.com/dingding/dingtalk-jsapi/2.10.3/dingtalk.open.js';` +
     `s.onload=function(){try{dd.ready(function(){setTimeout(function(){try{dd.biz.navigation.close({})}catch(e){}},1900)})}catch(e){}};` +
     `s.onerror=function(){};document.head.appendChild(s)})();` +
     `</script></body></html>`
@@ -2467,6 +2595,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       }
       const row = findUserByLoginAccount(deps.db, account, deps.config.dbPath)
       if (!row) throw new EabError(EC.VALIDATION, '验证码不正确或已过期')
+      if (row.status !== 'active' || row.disabled_at !== null || row.deleted_at !== null) {
+        throw new EabError(EC.FORBIDDEN, '该账号已停用，请联系管理员')
+      }
       if (!verifyEmailCode(deps.db, { userId: row.id, purpose: 'reset_password', code })) {
         throw new EabError(EC.VALIDATION, '验证码不正确或已过期', { details: { code: 'EMAIL_CODE_INVALID' } })
       }

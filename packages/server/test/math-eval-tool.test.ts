@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import { EC, SC } from '@eab/domain'
 import { executeTool, toolSpecsForAgent, TOOLS } from '../src/routes/tools.js'
-import { breakerKey, runtimeBreaker } from '../src/breaker-registry.js'
+import { breakerKey, runtimeBreaker } from '../src/runtime/breaker-registry.js'
 
 describe('math.eval 汇总工具', () => {
   let db: Db

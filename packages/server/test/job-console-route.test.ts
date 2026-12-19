@@ -6,7 +6,7 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { JOB_KINDS, submitJob } from '../src/job-queue.js'
+import { JOB_KINDS, submitJob } from '../src/runtime/job-queue.js'
 import { relationalStoreFor } from '../src/backends/relational-store.js'
 
 const dirs: string[] = []

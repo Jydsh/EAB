@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
 import { EC } from '@eab/domain'
-import { assertChatQuota, dayNow, formatCostMicros, loadQuota, monthNow } from '../src/quota.js'
+import { assertChatQuota, dayNow, formatCostMicros, loadQuota, monthNow } from '../src/billing/quota.js'
 import {
   costYuanToMicros,
   estimateCostMicros,
   exceedsTurnCostBudget,
   modelPriceOf,
   recordTurnUsage,
-} from '../src/usage-cost.js'
+} from '../src/billing/usage-cost.js'
 
 function dbWithModel() {
   const db = openDatabase({ path: ':memory:' })

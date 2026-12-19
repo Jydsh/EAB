@@ -64,6 +64,13 @@ await page.evaluate(async ({ tile, mark }) => {
     } else if (kind === 'fg') {
       const side = size * (72 / 108)
       ctx.drawImage(window.__mark, (w - side) / 2, (h - side) / 2, side, side)
+    } else if (kind === 'glyph') {
+      // 通知小图标：系统只认 alpha，颜色会被涂成白色/主题色，所以画纯白字标
+      ctx.fillStyle = '#ffffff'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.font = `700 ${Math.round(size * 0.74)}px 'Segoe UI', Inter, Arial, sans-serif`
+      ctx.fillText('E', w / 2, h * 0.52)
     } else if (kind === 'splash') {
       ctx.fillStyle = '#ffffff'
       ctx.fillRect(0, 0, w, h)
@@ -157,6 +164,19 @@ for (const [dens, legacy, fg] of DENS) {
   jobs.push([path.join(RES, `mipmap-${dens}`, 'ic_launcher.png'), legacy, legacy, 'tile'])
   jobs.push([path.join(RES, `mipmap-${dens}`, 'ic_launcher_round.png'), legacy, legacy, 'round'])
   jobs.push([path.join(RES, `mipmap-${dens}`, 'ic_launcher_foreground.png'), fg, fg, 'fg'])
+}
+
+// 通知：小图标（24dp 单色 E 字标）+ 大图标（通知头像位 = 启动图标图块）
+const NOTIFY = [
+  ['mdpi', 24, 64],
+  ['hdpi', 36, 96],
+  ['xhdpi', 48, 128],
+  ['xxhdpi', 72, 192],
+  ['xxxhdpi', 96, 256],
+]
+for (const [dens, stat, big] of NOTIFY) {
+  jobs.push([path.join(RES, `drawable-${dens}`, 'ic_stat_eab.png'), stat, stat, 'glyph'])
+  jobs.push([path.join(RES, `drawable-${dens}`, 'ic_notify_app.png'), big, big, 'tile'])
 }
 
 // 启动图：与旧图同尺寸，避免 styles.xml 里的 drawable 名换掉

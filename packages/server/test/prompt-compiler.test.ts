@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { RequestActor } from '../src/session.js'
+import type { RequestActor } from '../src/auth/session.js'
 import type { ChatToolSpec } from '../src/routes/tools.js'
 import {
   buildSystemPrompt,
@@ -10,7 +10,7 @@ import {
   compilePromptSections,
   promptSnapshotForMeta,
   type PromptSection,
-} from '../src/prompt-compiler.js'
+} from '../src/chat/prompt-compiler.js'
 
 const actor = {
   person: {

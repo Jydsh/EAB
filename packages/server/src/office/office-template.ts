@@ -11,7 +11,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { basename, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { tablesFromMarkdown } from '../docx-create.js'
+import { tablesFromMarkdown } from './docx-create.js'
 
 export interface OfficeTemplateInfo {
   readonly id: string

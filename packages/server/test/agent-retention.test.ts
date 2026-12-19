@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
-import { runRetention } from '../src/retention.js'
+import { runRetention } from '../src/runtime/retention.js'
 
 function testDb() {
   const db = openDatabase({ path: ':memory:' })

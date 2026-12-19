@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { SESSION_MAX_DAYS, slideSessionExpiry } from '../src/employee-session.js'
+import { SESSION_MAX_DAYS, slideSessionExpiry } from '../src/auth/employee-session.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

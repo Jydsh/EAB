@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
 import { runProjectRetention } from '../src/project/project-retention.js'
-import { runRetention } from '../src/retention.js'
+import { runRetention } from '../src/runtime/retention.js'
 
 const roots: string[] = []
 const DAY = 86_400_000

@@ -19,6 +19,8 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   setClientSession: (token) => ipcRenderer.invoke('eab:client-session-set', String(token || '')),
   clearClientSession: () => ipcRenderer.invoke('eab:client-session-clear'),
   getDesktopPreferences: () => ipcRenderer.invoke('eab:desktop-preferences-get'),
+  /** 「截图提问」：取当前主屏整屏截图（dataUrl + 文件名），失败返回 null。 */
+  captureScreen: () => ipcRenderer.invoke('eab:capture-screen'),
   getComputerControl: (sessionId, approvalMode = '') =>
     ipcRenderer.invoke('eab:computer-control-get', {
       sessionId: String(sessionId || ''),
@@ -49,8 +51,13 @@ contextBridge.exposeInMainWorld('eabDesktop', {
     }),
   openVirtualDesktopPreview: (desktopName = '') =>
     ipcRenderer.invoke('eab:virtual-desktop-preview-open', { desktopName: String(desktopName || '') }),
-  virtualDesktopProbe: (desktopName = '') =>
-    ipcRenderer.invoke('eab:virtual-desktop-probe', { desktopName: String(desktopName || '') }),
+  virtualDesktopProbe: (options = {}) => {
+    const payload = typeof options === 'string' ? { desktopName: options } : (options || {})
+    return ipcRenderer.invoke('eab:virtual-desktop-probe', {
+      desktopName: String(payload.desktopName || ''),
+      deep: payload.deep === true,
+    })
+  },
   onComputerControlChanged: (callback) => {
     if (typeof callback !== 'function') return () => undefined
     const handler = () => callback()
@@ -76,6 +83,8 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       terminalInheritEnv:
         typeof patch?.terminalInheritEnv === 'boolean' ? patch.terminalInheritEnv : undefined,
       voiceInput: typeof patch?.voiceInput === 'boolean' ? patch.voiceInput : undefined,
+      voiceWake: typeof patch?.voiceWake === 'boolean' ? patch.voiceWake : undefined,
+      wakeName: typeof patch?.wakeName === 'string' ? patch.wakeName : undefined,
       notificationCategories: Object.keys(categories).length ? categories : undefined,
       quietHours: Object.keys(quietHours).length ? quietHours : undefined,
     })
@@ -103,6 +112,12 @@ contextBridge.exposeInMainWorld('eabDesktop', {
     const handler = (_event, payload) => callback(payload)
     ipcRenderer.on('eab:desktop-notification-open', handler)
     return () => ipcRenderer.removeListener('eab:desktop-notification-open', handler)
+  },
+  onConnectorOauth: (callback) => {
+    if (typeof callback !== 'function') return () => undefined
+    const handler = (_event, payload) => callback(payload)
+    ipcRenderer.on('eab:connector-oauth', handler)
+    return () => ipcRenderer.removeListener('eab:connector-oauth', handler)
   },
   notifyTargetReady: () => ipcRenderer.send('eab:desktop-target-ready'),
   saveServer: (url) => ipcRenderer.invoke('eab:save-server', String(url || '')),
@@ -153,11 +168,20 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   voiceModelStatus: () => ipcRenderer.invoke('eab:voice-model-status'),
   voiceModelDownload: () => ipcRenderer.invoke('eab:voice-model-download'),
   voiceModelRemove: () => ipcRenderer.invoke('eab:voice-model-remove'),
+  voiceModelImport: (options) => ipcRenderer.invoke('eab:voice-model-import', options || {}),
   onVoiceModelProgress: (handler) => {
     if (typeof handler !== 'function') return () => {}
     const listener = (_event, payload) => handler(payload || {})
     ipcRenderer.on('eab:voice-model-progress', listener)
     return () => ipcRenderer.removeListener('eab:voice-model-progress', listener)
+  },
+  // D278 语音唤醒：状态查询 + 失败通知（麦克风被拒这类）
+  wakeStatus: () => ipcRenderer.invoke('eab:wake-status'),
+  onWakeError: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = (_event, payload) => handler(payload || {})
+    ipcRenderer.on('eab:wake-error', listener)
+    return () => ipcRenderer.removeListener('eab:wake-error', listener)
   },
   // 随包自带的本机工具（ffmpeg 这类）：只读清单，没有安装/卸载口子。
   localTools: () => ipcRenderer.invoke('eab:local-tools'),

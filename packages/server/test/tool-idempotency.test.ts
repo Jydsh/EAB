@@ -6,7 +6,7 @@ import { openDatabase, migrate } from '@eab/storage'
 import { SC } from '@eab/domain'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import type { RequestActor } from '../src/session.js'
+import type { RequestActor } from '../src/auth/session.js'
 import { executeTool } from '../src/routes/tools.js'
 import { saveUserWorkspaceFile } from '../src/routes/workspace.js'
 import {

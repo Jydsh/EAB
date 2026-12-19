@@ -4,7 +4,7 @@
  * 从 routes/chat.ts 外迁：把各类工具返回的结构化结果投影成界面卡片一行可读文案，
  * 纯 Record 解析与字符串拼接，不碰 DB、模块级 Map 或全局状态；批次工具名复用 batch-results 常量。
  */
-import { BATCH_ANALYZE_TOOL_NAME, BATCH_READ_TOOL_NAME } from '../batch-results.js'
+import { BATCH_ANALYZE_TOOL_NAME, BATCH_READ_TOOL_NAME } from '../tool/batch-results.js'
 
 /** 联网工具卡的一行摘要；模型仍拿到完整 JSON，界面不再展示大段原始字段。 */
 export function summarizeWebToolResult(functionName: string, value: unknown): string | null {

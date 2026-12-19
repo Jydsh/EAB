@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { actorFor, roleCodesOf } from '../src/session.js'
+import { actorFor, roleCodesOf } from '../src/auth/session.js'
 
 const dbs: Db[] = []
 

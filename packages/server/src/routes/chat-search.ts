@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { EC, EabError, SC, sanitizeToolLeak } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import { ok, requireScope } from '../http.js'
 
 /**

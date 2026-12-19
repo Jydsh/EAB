@@ -14,8 +14,8 @@ import { ulid } from '@eab/domain'
 import { EC, EabError, SCOPE_REGISTRY, isKnownScope, scopeAllows, type Scope } from '@eab/domain'
 import { withTransaction, type Db } from '@eab/storage'
 import { upsertTemporaryRole } from '../org/org-repo.js'
-import { actorFor, roleCodesOf, type RequestActor } from '../session.js'
-import { listPublishedApprovalFlows, type ApprovalFlowNode, type PublishedApprovalFlow } from '../approval-workflows.js'
+import { actorFor, roleCodesOf, type RequestActor } from '../auth/session.js'
+import { listPublishedApprovalFlows, type ApprovalFlowNode, type PublishedApprovalFlow } from './approval-workflows.js'
 
 const ADMIN_ROLE_CODES = new Set([
   'super_admin',

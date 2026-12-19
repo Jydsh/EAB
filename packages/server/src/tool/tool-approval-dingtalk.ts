@@ -16,8 +16,8 @@ import { appendAudit, type Db } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { DingTalkAICardStream, type DingTalkRichCardState } from '../dingtalk/dingtalk-card.js'
 import { dingTalkRecipientOf, sendDingTalkRichTextToUser } from '../dingtalk/dingtalk-outbound.js'
-import { resolveSecret } from '../secrets.js'
-import { actorFor, findActivePerson } from '../session.js'
+import { resolveSecret } from '../auth/secrets.js'
+import { actorFor, findActivePerson } from '../auth/session.js'
 import { publishChatEvent } from '../chat/chat-events.js'
 import {
   riskLabel,

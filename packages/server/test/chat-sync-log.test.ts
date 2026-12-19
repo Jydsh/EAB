@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { readChatSync } from '../src/chat-sync-log.js'
+import { readChatSync, pickSyncSource, summarisePage, needsReset, emptyResult } from '../src/chat/chat-sync-log.js'
 
 /**
  * §206 M3 增量通道：日志表由触发器写入，这里验的是"写什么都会记一行、读的时候给的是 id"。
@@ -163,5 +163,63 @@ describe('§206 增量通道', () => {
     const mine = sync(0)
     expect(mine.sessions).toEqual(['s1'])
     expect(mine.cursor).toBe(1)
+  })
+
+  it('游标比库里最新还新（换过库/换过日志）就要求整份重来', () => {
+    const { insertSession, sync } = fixture()
+    insertSession('s1')
+    const next = sync(99)
+    expect(next.reset).toBe(true)
+    expect(next.cursor).toBe(1)
+    expect(next.sessions).toEqual([])
+  })
+})
+
+describe('§214 日志源选择', () => {
+  it('读 SQLite 就用 SQLite 日志：只接了 Redis 也不该整份白刷', () => {
+    expect(pickSyncSource('sqlite', true)).toBe('sqlite')
+    expect(pickSyncSource('sqlite', false)).toBe('sqlite')
+    expect(pickSyncSource(undefined, false)).toBe('sqlite')
+  })
+
+  it('读 PG 用 PG 日志；PG 日志没建起来就整份重来，不给假结论', () => {
+    expect(pickSyncSource('postgres', true)).toBe('postgres')
+    expect(pickSyncSource('postgres', false)).toBe('reset')
+  })
+})
+
+describe('增量日志纯函数边界', () => {
+  it('summarisePage：session / message 分组，同 sid 重复去重，空 sid 跳过', () => {
+    const page = [
+      { seq: 1, kind: 'session', session_id: 's1' },
+      { seq: 2, kind: 'session', session_id: 's1' },
+      { seq: 3, kind: 'message', session_id: 's2' },
+      { seq: 4, kind: 'message', session_id: '' },
+      { seq: 5, kind: 'session', session_id: 's3' },
+    ]
+    expect(summarisePage(page)).toEqual({ sessions: ['s1', 's3'], messages: ['s2'] })
+  })
+
+  it('summarisePage：同 sid 既是 session 又是 message 时分别归两类', () => {
+    const page = [
+      { seq: 1, kind: 'session', session_id: 's1' },
+      { seq: 2, kind: 'message', session_id: 's1' },
+    ]
+    expect(summarisePage(page)).toEqual({ sessions: ['s1'], messages: ['s1'] })
+  })
+
+  it('needsReset：游标超前于最新或断档都整份重来', () => {
+    expect(needsReset(99, 7, 3)).toBe(true)
+    expect(needsReset(1, 40, 30)).toBe(true)
+  })
+
+  it('needsReset：临界不判断档；oldest=0 时不按断档重来', () => {
+    expect(needsReset(29, 40, 30)).toBe(false) // since == oldest - 1
+    expect(needsReset(5, 5, 0)).toBe(false)
+  })
+
+  it('emptyResult：默认空结果且 reset=false，可显式传 reset=true', () => {
+    expect(emptyResult(7)).toEqual({ cursor: 7, reset: false, hasMore: false, sessions: [], messages: [] })
+    expect(emptyResult(7, true)).toMatchObject({ cursor: 7, reset: true, sessions: [], messages: [] })
   })
 })

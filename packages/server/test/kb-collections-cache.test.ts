@@ -7,7 +7,7 @@ import { SC } from '@eab/domain'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { bumpHotVersion } from '../src/hot-cache.js'
+import { bumpHotVersion } from '../src/runtime/hot-cache.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

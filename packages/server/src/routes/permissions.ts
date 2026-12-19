@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { EC, EabError, SC, isKnownScope, scopeAllows, ulid } from '@eab/domain'
 import { ok, requireScope } from '../http.js'
-import { resolveActor, type RequestActor } from '../session.js'
+import { resolveActor, type RequestActor } from '../auth/session.js'
 import type { ServerDeps } from '../deps.js'
 import {
   cancelPermissionRequest,

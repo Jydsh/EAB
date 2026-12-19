@@ -8,7 +8,7 @@ import {
   resolvePinnedSkills,
   setPersonalSkillEnabled,
   setSkillRoot,
-} from '../src/skills.js'
+} from '../src/skill/skills.js'
 
 const BASE_MANIFEST = {
   name: '测试技能',

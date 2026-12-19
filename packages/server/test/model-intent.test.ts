@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
-import { classifyChatIntent, intentHintOf, keywordIntent, shouldAutoRetrieveKb } from '../src/intent.js'
+import { classifyChatIntent, intentHintOf, keywordIntent, shouldAutoRetrieveKb } from '../src/runtime/intent.js'
 
 function seededDb(options: { route?: boolean } = {}) {
   const db = openDatabase({ path: ':memory:' })

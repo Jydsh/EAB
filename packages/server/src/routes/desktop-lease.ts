@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify'
 import { EC, EabError, SC } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import { assertDesktopOrigin } from '../desktop/desktop-bridge.js'
 import {
   DESKTOP_CAPABILITIES,

@@ -10,7 +10,7 @@
  * 5. 读写统一走 `RelationalStore`，SQLite 与 PostgreSQL 共用同一套 SQL；PG 的 BIGINT 字符串在这里归一化。
  */
 import { randomUUID } from 'node:crypto'
-import type { RuntimeErrorCategory } from '../error-classifier.js'
+import type { RuntimeErrorCategory } from './error-classifier.js'
 import type { RelationalStore } from '../backends/relational-store.js'
 
 export type TraceStatus = 'running' | 'ok' | 'error' | 'cancelled'

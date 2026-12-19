@@ -120,6 +120,8 @@ import type {
   TeamProgressCounter,
 } from '../chat/chat-agent-types.js'
 // 轨迹 / 回合结果类型供外部渠道与既有测试从本路由模块取，保留命名导出契约。
+import { pickSyncSource } from '../chat/chat-sync-log.js'
+
 export type { AgentToolTrace, AgentTurnResult }
 // 子 Agent 工具搜索清洗供既有测试从本路由模块取，保留命名导出契约。
 export { sanitizeSubAgentToolSearchPayload }
@@ -170,9 +172,9 @@ import {
 } from '../tool/tool-approval.js'
 import { syncToolApprovalToDingTalk } from '../tool/tool-approval-dingtalk.js'
 import { ok, parseList, parseObject } from '../http.js'
-import { wantsSessionToken } from '../client-auth.js'
-import { resolveActor, actorFor, findActivePerson, type RequestActor } from '../session.js'
-import { createEmployeeSession, sessionCookieHeader } from '../employee-session.js'
+import { wantsSessionToken } from '../auth/client-auth.js'
+import { resolveActor, actorFor, findActivePerson, type RequestActor } from '../auth/session.js'
+import { createEmployeeSession, sessionCookieHeader } from '../auth/employee-session.js'
 import {
   RELAY_TICKET_TTL_MS,
   claimRelayTicket,
@@ -191,10 +193,10 @@ import {
   prefetchConversationReferenceDetails,
   readChatConversationMessages,
   readChatConversationReference,
-} from '../conversation-reference.js'
+} from '../chat/conversation-reference.js'
 import { callModelStream, callTranscription, callSpeech, callSpeechStream, type CallResult, type ChatMessage as LlmMessage, type LlmToolCall, type ModelStreamEvent, type ModelStreamOptions } from '../llm.js'
 import { planSubAgentModelsWithDecision } from '../agent/agent-model-router.js'
-import { hotReadVersioned } from '../hot-cache.js'
+import { hotReadVersioned } from '../runtime/hot-cache.js'
 import { effectiveAgentTeamSettings } from '../agent/agent-team-settings.js'
 import { callPluginModel, findPluginModel, isPluginModelId, listPluginModels } from '../plugin/plugin-models.js'
 import { applyPluginModelSettings, loadPluginModelSettingsMap } from '../plugin/plugin-model-settings.js'
@@ -217,14 +219,14 @@ import { resolveModelForPurpose, findModelById, capabilitiesOf, DEFAULT_MODEL_MA
 import { resolveVoiceProfile } from '../voice/voice-profile.js'
 import { ensureVoiceAnchor } from '../voice/voice-anchor.js'
 import { speakableReply } from '../voice/voice-text.js'
-import { classifyChatIntent, intentHintOf, shouldAutoRetrieveKb } from '../intent.js'
+import { classifyChatIntent, intentHintOf, shouldAutoRetrieveKb } from '../runtime/intent.js'
 import {
   providerReasoningEffort,
   resolveThinkingEffort,
   thinkingBudgetCeiling,
   thinkingConfigOf,
   type ThinkingConfig,
-} from '../thinking.js'
+} from '../runtime/thinking.js'
 import {
   capToolResultText,
   compactMessagesForModelCall,
@@ -239,14 +241,14 @@ import {
   type CompiledPrompt,
   type PromptSection,
   type PromptSectionId,
-} from '../prompt-compiler.js'
-import { createExecutionController, executionStopNotice, type ExecutionStop } from '../execution-controller.js'
+} from '../chat/prompt-compiler.js'
+import { createExecutionController, executionStopNotice, type ExecutionStop } from '../runtime/execution-controller.js'
 import { resolveRuntimePolicy, runtimePolicyForMeta } from '../runtime/runtime-policy.js'
-import { createProgressWatchdog } from '../progress-watchdog.js'
+import { createProgressWatchdog } from '../runtime/progress-watchdog.js'
 import { isComputerIntent } from '../capability/capability-route.js'
-import { classifyRuntimeError } from '../error-classifier.js'
+import { classifyRuntimeError } from '../runtime/error-classifier.js'
 import { endSpan, finishTrace, startSpan, startTrace } from '../runtime/runtime-trace.js'
-import { breakerKey, runtimeBreaker } from '../breaker-registry.js'
+import { breakerKey, runtimeBreaker } from '../runtime/breaker-registry.js'
 import { parseChatDocument } from '../chat/chat-attachment-document.js'
 import {
   buildSessionJson,
@@ -268,7 +270,7 @@ import {
   saveToolResultBatch,
   summarizeRowStats,
   formatRowStatsBrief,
-} from '../batch-results.js'
+} from '../tool/batch-results.js'
 import type { EmbedFn } from '../kb/kb-vector.js'
 import { retrieveKbCore } from '../kb/kb-retrieval.js'
 import { retrieveSpaceDocs, shouldRetrieveSpace, spaceDocsBlock, type SpaceDocHit } from '../space/space-retrieval.js'
@@ -344,6 +346,7 @@ import {
 import { executePluginTool, pluginPromptTexts, prefersPersonalPluginTools, resolvePluginToolForActor } from '../plugin/plugin-tools.js'
 import { executeMcpToolForActor, resolveMcpToolForActor } from '../mcp/mcp-registry.js'
 import { executeRemoteBotForActor, resolveRemoteBotForActor } from '../remote/remote-bots.js'
+import { executeRestToolForActor, resolveRestToolForActor } from '../connector/rest-adapter.js'
 import {
   evaluateSkillToolCall,
   findSkillForActor,
@@ -351,7 +354,7 @@ import {
   resolvePinnedSkills,
   skillCatalogTexts,
   skillPromptText,
-} from '../skills.js'
+} from '../skill/skills.js'
 import {
   isChatUserOnline,
   isChatUserOnlineAsync,
@@ -360,7 +363,7 @@ import {
   subscribeChatEvents,
   touchChatPresence,
 } from '../chat/chat-events.js'
-import { requestCancelChatRun } from '../realtime-control.js'
+import { requestCancelChatRun } from '../runtime/realtime-control.js'
 import {
   activeChatRuns,
   beginChatRun,
@@ -378,7 +381,7 @@ import {
   settleSubflows,
   type ChatSubflowBranch,
 } from '../chat/chat-subflows.js'
-import { assertChatQuota, companyDayCostMicros, dayNow, formatCostMicros, loadQuota } from '../quota.js'
+import { assertChatQuota, companyDayCostMicros, dayNow, formatCostMicros, loadQuota } from '../billing/quota.js'
 import {
   costYuanToMicros,
   estimateCostMicros,
@@ -386,7 +389,7 @@ import {
   modelPriceOf,
   recordTurnUsage,
   type ModelPrice,
-} from '../usage-cost.js'
+} from '../billing/usage-cost.js'
 import { createChatCapacity, type ChatSlot } from '../chat/chat-capacity.js'
 import { acquireCoordinationLock, coordinationShared, forceReleaseCoordinationLock, type CoordinationLease } from '../backends/coordination.js'
 import type { ChatStore } from '../chat/chat-store.js'
@@ -394,11 +397,11 @@ import { chatWriteStoreOf } from '../chat/chat-write.js'
 import { getActiveChatThread, setActiveChatThread } from '../channel/channel-thread.js'
 import { mergeContinuationRun } from '../chat/chat-continuation.js'
 import { assertChatPrimaryWritable } from '../chat/chat-primary-guard.js'
-import { LockTimeoutError } from '../concurrency.js'
+import { LockTimeoutError } from '../runtime/concurrency.js'
 import { SqliteChatReadSource } from '../backends/chat-read.js'
 import type { ActiveSpace } from '../space.js'
 import { localProjectInstructions } from '../project/project-instructions.js'
-import { cloudProjectPrefix, getLocalProjectForSession, touchLocalProject, resolveSessionLocalProject, localRefProjectFromAttachments } from '../local-project.js'
+import { cloudProjectPrefix, getLocalProjectForSession, touchLocalProject, resolveSessionLocalProject, localRefProjectFromAttachments } from '../project/local-project.js'
 import {
   acquireAgentSessionLock,
   beginAgentStep,
@@ -820,6 +823,27 @@ interface MessageRow {
 }
 
 /** 评价/举报只能作用于当前员工自己的、仍在的会话消息。 */
+/**
+ * 评价/举报改了那条消息的角标，而角标是跟着正文一起下发的 —— 得让增量通道知道"这条会话的正文变了"。
+ *
+ * SQLite 那边 0148 已经给 `chat_message_feedback` 挂了 INSERT/UPDATE/DELETE 三个触发器，
+ * 这里什么都不用做。缺的是 PG：评价表只在 SQLite 里，PG 日志没有它的触发器，
+ * 读源是 PG 的部署下角标要等下一次整份刷新才对上。所以只在 PG 主读时手动补一笔。
+ * 失败不影响评价本身：角标晚一轮刷新，比让用户点不成赞好。
+ */
+async function noteMessageTouched(deps: ServerDeps, actor: RequestActor, message: { id: string; session_id: string }): Promise<void> {
+  const pgSync = deps.backends?.chatSync
+  if (pickSyncSource(deps.backends?.chatRead?.id, Boolean(pgSync)) !== 'postgres' || !pgSync) return
+  try {
+    await pgSync.append({
+      companyId: actor.subject.companyId,
+      userId: actor.person.id,
+      sessionId: message.session_id,
+      messageId: message.id,
+    })
+  } catch { /* 记账失败不影响评价本身 */ }
+}
+
 function ownedMessageRow(
   deps: ServerDeps,
   actor: RequestActor,
@@ -7764,14 +7788,16 @@ export async function runAgentTurn(opts: {
           })
       const mcpTool = def || pluginTool ? null : resolveMcpToolForActor(deps.db, actor, functionName)
       const botTool = def || pluginTool || mcpTool ? null : resolveRemoteBotForActor(deps.db, actor, functionName)
+      const restTool = def || pluginTool || mcpTool || botTool ? null : resolveRestToolForActor(deps.db, actor, functionName)
       const toolId = def?.id
         ?? (pluginTool ? `plugin:${pluginTool.pluginId}:${pluginTool.name}` : null)
         ?? mcpTool?.toolId
         ?? botTool?.toolId
+        ?? restTool?.toolId
         ?? functionName
       const toolName = def?.name
         ?? pluginTool?.name
-        ?? (mcpTool ? `${mcpTool.tool.name}（${mcpTool.server.name}）` : botTool ? `${botTool.bot.name}（远程专家）` : functionName)
+        ?? (mcpTool ? `${mcpTool.tool.name}（${mcpTool.server.name}）` : botTool ? `${botTool.bot.name}（远程专家）` : restTool ? `${restTool.connector.name}（REST）` : functionName)
       progress.waitFor('tool')
       const args = normalizeToolArgs(
         functionName,
@@ -8647,6 +8673,17 @@ export async function runAgentTurn(opts: {
           })
         } else if (botTool) {
           payload = await executeRemoteBotForActor({
+            db: deps.db,
+            dbPath: deps.config.dbPath,
+            actor,
+            functionName,
+            args,
+            signal: opts.signal,
+            timeoutMs: deps.config.mcpToolTimeoutMs ?? 30_000,
+            channel: space.kind === 'cloud' && space.channel?.startsWith('dingtalk') ? 'dingtalk' : 'web',
+          })
+        } else if (restTool) {
+          payload = await executeRestToolForActor({
             db: deps.db,
             dbPath: deps.config.dbPath,
             actor,
@@ -10516,6 +10553,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       deps.db
         .prepare('DELETE FROM chat_message_feedback WHERE company_id = ? AND user_id = ? AND message_id = ?')
         .run(actor.subject.companyId, actor.person.id, message.id)
+      await noteMessageTouched(deps, actor, message)
       return ok({ feedback: null })
     }
     deps.db
@@ -10540,6 +10578,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         now,
         now,
       )
+    await noteMessageTouched(deps, actor, message)
     return ok({ feedback: { rating, reason, updatedAt: now } })
   })
 
@@ -11673,6 +11712,9 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
    */
   app.post<{ Body: { code?: string } }>('/api/chat/relay/claim', async (req, reply) => {
     const ticket = claimRelayTicket(req.body?.code, String(req.ip ?? '-'))
+    if (!findActivePerson(deps.db, ticket.userId)) {
+      throw new EabError(EC.AUTH_REQUIRED, '账号已停用或不存在，请重新登录')
+    }
     const session = createEmployeeSession(deps.db, ticket.userId, req)
     reply.header('set-cookie', sessionCookieHeader(req, session.cookie, 7 * 86400))
     reply.header('cache-control', 'no-store')
@@ -11830,10 +11872,10 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const existingSessionSpace = req.body?.sessionId
       ? (deps.db
           .prepare(
-            'SELECT space_kind, space_id, project_mode, environment, device_id, desktop_mode FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
+            'SELECT space_kind, space_id, project_mode, environment, device_id, desktop_mode, terminal_approval_mode FROM chat_sessions WHERE id = ? AND company_id = ? AND user_id = ? AND deleted_at IS NULL',
           )
           .get(req.body.sessionId, actor.subject.companyId, actor.person.id) as
-          | { space_kind: string | null; space_id: string | null; project_mode: string | null; environment: string | null; device_id: string | null; desktop_mode?: string | null }
+          | { space_kind: string | null; space_id: string | null; project_mode: string | null; environment: string | null; device_id: string | null; desktop_mode?: string | null; terminal_approval_mode?: string | null }
           | undefined)
       : undefined
     const sessionSpaceKind =
@@ -11845,12 +11887,17 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const sessionProjectMode: 'chat' | 'task' = existingSessionSpace?.project_mode === 'task' ? 'task' : 'chat'
     // 草稿会话（前端未落库、首条消息才创建）由请求体带上类型；已有会话沿用库内原值。
     const requestedProjectMode: 'chat' | 'task' = req.body?.projectMode === 'task' ? 'task' : 'chat'
+    // 操作授权档位同理：请求体没带就沿用会话已存的档位。
+    // 以前这里无条件回落 'smart'，再用它 updateSession，会把建会话时选的「完全访问」在首条消息时冲掉。
+    const storedTerminalApprovalMode = existingSessionSpace?.terminal_approval_mode
     const requestedTerminalApprovalMode: 'always' | 'smart' | 'allow' =
       req.body?.terminalApprovalMode === 'always' || req.body?.terminalApprovalMode === 'allow'
         ? req.body.terminalApprovalMode
         : req.body?.terminalApprovalMode === 'smart'
           ? 'smart'
-          : 'smart'
+          : storedTerminalApprovalMode === 'always' || storedTerminalApprovalMode === 'allow' || storedTerminalApprovalMode === 'smart'
+            ? storedTerminalApprovalMode
+            : 'smart'
     const spaceKind: 'cloud' | 'none' | 'local' =
       rawSpaceKind === 'local'
         ? 'local'

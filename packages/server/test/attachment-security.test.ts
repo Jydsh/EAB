@@ -5,7 +5,7 @@ import {
   EICAR_SIGNATURE,
   inspectChatAttachment,
   isChatAttachmentRelPath,
-} from '../src/attachment-security.js'
+} from '../src/chat/attachment-security.js'
 
 function zip(files: Record<string, string>): Buffer {
   const entries: Record<string, Uint8Array> = {}

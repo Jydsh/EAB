@@ -15,8 +15,8 @@ import { appendAudit, type Db } from '@eab/storage'
 import type { ServerConfig } from '../config.js'
 import type { ServerDeps } from '../deps.js'
 import { readVersion } from '../http.js'
-import type { PersonRow, RequestActor } from '../session.js'
-import { deleteSecret, resolveSecret, secretConfigured, storeSecret } from '../secrets.js'
+import type { PersonRow, RequestActor } from '../auth/session.js'
+import { deleteSecret, resolveSecret, secretConfigured, storeSecret } from '../auth/secrets.js'
 import {
   chooseAutoChatModel,
   loadModelCatalogCached,

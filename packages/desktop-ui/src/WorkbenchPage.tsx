@@ -521,25 +521,22 @@ export function WorkbenchPage(props: WorkbenchPageProps) {
 
   return (
     <section className="workbench-page" aria-label="工作台">
-      <header className="wb-head">
-        <div className="wb-head-left">
-          <button type="button" className="icon-button" title={props.onCloseLabel || '返回对话'} onClick={props.onClose}>
-            <Icon name="back" />
-          </button>
-          <div>
-            <h1>{props.title || '工作台'}</h1>
-          </div>
+      <header className="page-stage-head">
+        <button type="button" className="page-stage-back" onClick={props.onClose}>
+          <Icon name="back" />返回
+        </button>
+        <div className="page-stage-copy">
+          <span className="page-stage-title">{props.title || '工作台'}</span>
         </div>
-        <div className="wb-head-right">
-          {(error || notice) && (
-            <span className={`wb-banner${error ? ' is-error' : ''}`} role={error ? 'alert' : 'status'}>
-              {error || notice}
-            </span>
-          )}
-          <button type="button" className="wb-text-button" onClick={() => void loadTasks(selectedId)}>
-            <Icon name="refresh" />刷新
-          </button>
-        </div>
+        <span className="page-stage-spacer" />
+        {(error || notice) && (
+          <span className={`wb-banner${error ? ' is-error' : ''}`} role={error ? 'alert' : 'status'}>
+            {error || notice}
+          </span>
+        )}
+        <button type="button" className="page-stage-refresh" onClick={() => void loadTasks(selectedId)}>
+          <Icon name="refresh" />刷新
+        </button>
       </header>
 
       <div className={`wb-body${emptyBoard ? ' is-empty' : ''}`}>

@@ -19,6 +19,12 @@ export interface DesktopPreferences {
   notificationSound: boolean
   terminalInheritEnv: boolean
   voiceInput: boolean
+  /** D278 语音唤醒：开着就常驻采集，说唤醒词起一次语音输入。 */
+  voiceWake: boolean
+  /** 唤醒词（助手名字），留空只认 EAB。 */
+  wakeName: string
+  wakeActive?: boolean
+  wakeError?: string
   notificationCategories: Record<'done' | 'failed' | 'approval' | 'clarify', boolean>
   quietHours: { enabled: boolean; start: string; end: string }
   launchAtLoginSupported: boolean
@@ -34,8 +40,50 @@ export type DesktopPreferencesPatch = Partial<Omit<DesktopPreferences, 'notifica
   quietHours?: Partial<DesktopPreferences['quietHours']>
 }
 
-export type DoctorStatus = 'ok' | 'warn' | 'fail' | 'skip'
+/** 本地能力包条目（桌面壳 capability-list 原样返回，字段按需要取用）。 */
+export interface CapabilityItem {
+  id: string
+  name?: string
+  activeVersion?: string
+  versions?: string[]
+  description?: string
+  installedAt?: number
+  sizeBytes?: number
+  publisher?: string
+  signatureKeyLabel?: string
+  signatureKeyId?: string
+  present?: boolean
+}
 
+export interface CapabilityRuntime {
+  platform?: string
+  arch?: string
+  containment?: string
+  node?: string
+  jobObject?: boolean
+}
+
+export interface CapabilityTrustKey {
+  id: string
+  label?: string
+  publicKey?: string
+  fingerprint?: string
+  builtin?: boolean
+}
+
+/** 随客户端自带的本机工具（ffmpeg/7-Zip/Poppler 这类），只读清单，没有安装口子。 */
+export interface LocalToolInfo {
+  id: string
+  name?: string
+  summary?: string
+  version?: string
+  path?: string
+  dir?: string
+  bytes?: number
+  usage?: string[]
+}
+
+export type DoctorStatus = 'ok' | 'warn' | 'fail' | 'skip'
 export interface DoctorCheck {
   id: string
   title: string
@@ -131,6 +179,8 @@ export interface EabDesktopBridge {
   getClientSession(): Promise<{ token: string }>
   setClientSession(token: string): Promise<{ ok: boolean }>
   clearClientSession(): Promise<{ ok: boolean }>
+  /** 「截图提问」：主进程抓一张当前屏幕，返回 dataUrl；非桌面环境或失败时为 null。 */
+  captureScreen?(): Promise<{ dataUrl: string; name: string; width: number; height: number } | null>
   getWindowChromeState(): Promise<WindowChromeState>
   onWindowChromeState(callback: (state: WindowChromeState) => void): () => void
   minimizeWindow(): void
@@ -138,6 +188,8 @@ export interface EabDesktopBridge {
   closeWindow(): void
   openServerSettings(): Promise<unknown>
   open(url: string): Promise<unknown>
+  /** 管理后台在独立桌面窗口打开（与工作台共用 Cookie 分区），地址已带一次性入口票据。 */
+  openConsole?(href: string): Promise<{ ok?: boolean; reused?: boolean; error?: string }>
   /** 插件页面在当前工作台窗口内嵌显示，由主进程 WebContentsView 承载；不新开窗口。 */
   openPluginPage?(url: string, title: string): Promise<{ ok?: boolean; reused?: boolean; pageId?: string; title?: string; url?: string; error?: string }>
   /** 当前会话的原生网页/文件标签；标签本身在主进程，这里只拿列表和激活项。 */
@@ -170,6 +222,8 @@ export interface EabDesktopBridge {
   onTabOpen?(callback: (state: Record<string, unknown>) => void): () => void
   onActivate?(callback: (payload: Record<string, unknown>) => void): () => void
   onCommand?(callback: (payload: Record<string, unknown>) => void): () => void
+  /** 连接器 OAuth 自定义协议回跳：connected/error 由目录页刷新并提示；callback 态携带 code/state 待换码。 */
+  onConnectorOauth?(callback: (payload: { status: string; provider: string; msg: string; code: string; state: string }) => void): () => void
   /** 内嵌网页视图的矩形与显隐；坐标相对窗口内容区。 */
   setBounds?(pageId: string, rect: { x: number; y: number; width: number; height: number }): void
   show?(pageId: string): void
@@ -197,6 +251,19 @@ export interface EabDesktopBridge {
   onTerminalMeta?(callback: (payload: TerminalMetaPayload) => void): () => void
   onTerminalOpen?(callback: (payload: { id: string; conversationId: string; shell: string; cwd: string; agent?: boolean }) => void): () => void
   getDesktopInfo(): Promise<Record<string, unknown>>
+  /** 随客户端自带的本机工具清单（只读）：设置页「随客户端自带」组用它，和服务端注册的是同一份。 */
+  localTools?(): Promise<{ ok?: boolean; data?: { tools?: LocalToolInfo[] }; error?: { code?: string; message?: string } }>
+  /** 本地能力包（网页版设置「本地能力」那一组）：装在本机的签名能力包，走桌面壳的验签与沙箱运行。 */
+  capabilityList?(): Promise<{ ok?: boolean; data?: { items?: CapabilityItem[]; runtime?: CapabilityRuntime; root?: string }; error?: { code?: string; message?: string } }>
+  capabilityInstall?(args?: Record<string, unknown>): Promise<{ ok?: boolean; data?: { id?: string; name?: string; activeVersion?: string }; error?: { code?: string; message?: string } }>
+  capabilityRemove?(id: string): Promise<{ ok?: boolean; data?: Record<string, unknown>; error?: { code?: string; message?: string } }>
+  capabilityDevKey?(): Promise<{ ok?: boolean; data?: { publicKey?: string; keys?: unknown[] }; error?: { code?: string; message?: string } }>
+  capabilityTrustList?(): Promise<{ ok?: boolean; data?: { keys?: CapabilityTrustKey[] }; error?: { code?: string; message?: string } }>
+  capabilityTrustAdd?(args?: Record<string, unknown>): Promise<{ ok?: boolean; data?: { key?: CapabilityTrustKey }; error?: { code?: string; message?: string } }>
+  capabilityTrustRemove?(id: string): Promise<{ ok?: boolean; data?: Record<string, unknown>; error?: { code?: string; message?: string } }>
+  /** 试跑：跑一次能力包入口，过程事件走 onCapabilityEvent，结果按 { ok, code, durationMs, containment, ... } 返回。 */
+  capabilityRun?(args: { id: string; args?: unknown[] }): Promise<{ ok?: boolean; data?: Record<string, unknown>; error?: { code?: string; message?: string } }>
+  onCapabilityEvent?(callback: (payload: { id?: string; line?: string; stream?: string }) => void): () => void
   getDesktopPreferences(): Promise<DesktopPreferences>
   setDesktopPreferences(patch: DesktopPreferencesPatch): Promise<DesktopPreferences>
   diagnostics(): Promise<Record<string, unknown>>
@@ -234,6 +301,13 @@ export interface EabDesktopBridge {
   }): Promise<{ ok?: boolean; path?: string; size?: number; count?: number; error?: string }>
   /** 本机电脑授权：会话切到「全部允许」时同步登记，切回其它档位时撤销。 */
   setComputerApproval?(options: { sessionId: string; allow: boolean; mode?: 'smart' | 'allow' }): Promise<Record<string, unknown>>
+  /** 电脑接管档位：设置页「电脑接管」读的那份本机状态（服务端不存，只在本机 desktop-config）。 */
+  getComputerControl?(sessionId?: string, approvalMode?: string): Promise<ComputerControlState>
+  setComputerControl?(payload: { mode: 'off' | 'session' | 'always'; sessionId?: string; confirmSensitive?: boolean }): Promise<ComputerControlState>
+  setComputerPause?(payload: { sessionId: string; paused: boolean }): Promise<ComputerControlState>
+  onComputerControlChanged?(callback: () => void): () => void
+  /** 虚拟桌面自检：默认只读（宿主开着读运行时矩阵，没开核对打包资源）；传 deep 会真起一次宿主读完再收掉。 */
+  virtualDesktopProbe?(options?: { desktopName?: string; deep?: boolean }): Promise<VirtualDesktopProbe>
   /** 桌面能力租约：项目目录、文件预览等本机动作必须先拿到租约，主进程才放行。 */
   getLeaseState?(): Promise<{
     ok: boolean
@@ -268,7 +342,67 @@ export interface EabDesktopBridge {
   /** 在资源管理器打开项目文件夹；主进程只允许打开目录，不会启动任意可执行文件。 */
   openPath?(targetPath: string): Promise<{ ok: boolean; error?: string }>
   revealPath?(targetPath: string): Promise<{ ok: boolean; error?: string }>
+  /** 跨应用语音输入：Ctrl+Alt+M 说话，文字写进当前输入框。 */
+  voiceStatus?(): Promise<Record<string, unknown>>
+  voiceToggle?(): Promise<Record<string, unknown>>
+  /** D18 端侧离线语音：模型状态只问主进程，渲染层不猜路径也不缓存。 */
+  voiceModelStatus?(): Promise<VoiceModelStatus>
+  voiceModelDownload?(): Promise<{ ok?: boolean; status?: VoiceModelStatus; error?: string }>
+  voiceModelRemove?(): Promise<{ ok?: boolean; status?: VoiceModelStatus; error?: string }>
+  /** 导入本地模型包：不传 path 时主进程弹系统选择框，返回 canceled 表示用户取消。 */
+  voiceModelImport?(options?: { path?: string }): Promise<{ ok?: boolean; canceled?: boolean; status?: VoiceModelStatus; error?: string }>
+  onVoiceModelProgress?(handler: (payload: VoiceModelProgress) => void): () => void
+  /** D278 语音唤醒：状态只问主进程（是否开启、是否真的在听、失败原因）。 */
+  wakeStatus?(): Promise<{ enabled?: boolean; active?: boolean; error?: string; modelPresent?: boolean }>
+  onWakeError?(handler: (payload: { message?: string }) => void): () => void
   quitApp(): Promise<unknown>
+}
+
+/** 离线语音模型：与主进程 `voiceModelStatus()` 一一对应。 */
+export interface VoiceModelStatus {
+  label?: string
+  present?: boolean
+  sizeMb?: number
+  expectedMb?: number
+  dir?: string
+  downloading?: VoiceModelProgress | null
+}
+
+/** 电脑接管状态：主进程 `computerControlState()` 的渲染层投影。 */
+export interface ComputerControlState {
+  mode: 'off' | 'session' | 'always'
+  enabled: boolean
+  sessionEnabled?: boolean
+  approvalOverride?: boolean
+  approvalTrust?: string
+  oneShotOverride?: boolean
+  paused?: boolean
+  expiresAt?: number
+  sessionId?: string
+  ttlHours?: number
+  confirmSensitive?: boolean
+  authorization?: string
+}
+
+/** 虚拟桌面自检结果：宿主开着是运行时矩阵，没开是打包资源核对。 */
+export interface VirtualDesktopProbe {
+  ok?: boolean
+  deep?: boolean
+  desktopName?: string
+  desktopOpen?: boolean
+  explorerAvailable?: boolean | null
+  uiaAvailable?: boolean | null
+  windowCount?: number
+  resources?: Record<string, boolean>
+  limits?: string[]
+  error?: string
+}
+
+export interface VoiceModelProgress {
+  phase?: 'download' | 'verify' | 'extract' | 'done' | 'error' | string
+  received?: number
+  total?: number
+  error?: string
 }
 
 declare global {
@@ -278,3 +412,4 @@ declare global {
 }
 
 export const desktopBridge = (): EabDesktopBridge | null => window.eabDesktop ?? null
+

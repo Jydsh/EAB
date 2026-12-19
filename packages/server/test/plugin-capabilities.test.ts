@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDatabase } from '@eab/storage'
-import { loadPlugins, pluginRoot, setPluginRoot } from '../src/plugins.js'
+import { loadPlugins, pluginRoot, setPluginRoot } from '../src/plugin/plugins.js'
 
 const originalRoot = pluginRoot()
 const temps: string[] = []

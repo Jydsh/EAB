@@ -10,7 +10,7 @@ import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { isConsoleRequest } from '../console/console-auth.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import {
   companyDayCostMicros,
   dayNow,
@@ -22,7 +22,7 @@ import {
   usageRowsForMonth,
   type QuotaLimits,
   type QuotaScopeType,
-} from '../quota.js'
+} from '../billing/quota.js'
 
 function requireConsole(req: FastifyRequest, deps: ServerDeps): void {
   if (!isConsoleRequest(req, deps.config)) {

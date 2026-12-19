@@ -6,7 +6,7 @@ import { openDatabase, migrate, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { hashClientVerifier } from '../src/password.js'
+import { hashClientVerifier } from '../src/auth/password.js'
 import { sendDingTalkText, dingTalkExternalId } from '../src/dingtalk/dingtalk-code-notify.js'
 
 const dirs: string[] = []

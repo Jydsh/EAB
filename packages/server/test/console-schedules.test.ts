@@ -7,7 +7,7 @@ import {
   pauseCompanySchedule,
   resumeCompanySchedule,
 } from '../src/console/console-schedules.js'
-import { appendScheduleEvent } from '../src/schedule.js'
+import { appendScheduleEvent } from '../src/work/schedule.js'
 
 const NOW = Date.parse('2026-11-13T10:00:00+08:00')
 const DAY = 24 * 60 * 60 * 1000

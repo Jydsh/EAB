@@ -55,7 +55,6 @@ export function SplitResizer(props: SplitResizerProps) {
       aria-valuenow={Math.round(props.value)}
       aria-valuemin={props.min}
       aria-valuemax={Math.round(props.max)}
-      title={`${props.label}（拖动调整，键盘 ← → 微调）`}
       onPointerDown={(event) => {
         if (event.button !== 0) return
         event.preventDefault()

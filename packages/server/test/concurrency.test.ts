@@ -6,7 +6,7 @@ import {
   LockTimeoutError,
   SemaphoreQueueFullError,
   SemaphoreTimeoutError,
-} from '../src/concurrency.js'
+} from '../src/runtime/concurrency.js'
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 

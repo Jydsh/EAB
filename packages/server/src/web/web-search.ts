@@ -1,5 +1,5 @@
 import { EC, EabError } from '@eab/domain'
-import { fetchJson } from '../net-policy.js'
+import { fetchJson } from '../runtime/net-policy.js'
 
 /**
  * 互联网搜索适配器。

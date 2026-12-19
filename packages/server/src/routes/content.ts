@@ -10,10 +10,10 @@ import { basename } from 'node:path'
 import { EC, EabError, SC, ulid } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor, type RequestActor } from '../session.js'
+import { resolveActor, type RequestActor } from '../auth/session.js'
 import { callImageGeneration } from '../llm.js'
 import { resolveModelForPurpose } from '../model/model-registry.js'
-import { analyzeVideoBuffer, renderVideoReport, type VideoAnalysisResult } from '../video-analysis.js'
+import { analyzeVideoBuffer, renderVideoReport, type VideoAnalysisResult } from '../tool/video-analysis.js'
 import {
   readUserWorkspaceFileAsync,
   saveUserWorkspaceFile,

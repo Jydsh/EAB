@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { migrate, openDatabase } from '@eab/storage'
 import { createPluginDevScaffold, installPluginDevBundle, pluginPreviewLink } from '../src/plugin/plugin-dev.js'
-import { pluginRoot, setPluginRoot } from '../src/plugins.js'
+import { pluginRoot, setPluginRoot } from '../src/plugin/plugins.js'
 
 const originalRoot = pluginRoot()
 const temps: string[] = []

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { EC, EabError } from '@eab/domain'
-import { classifyRuntimeError, runtimeErrorCategoryLabel } from '../src/error-classifier.js'
+import { classifyRuntimeError, runtimeErrorCategoryLabel } from '../src/runtime/error-classifier.js'
 
 describe('Runtime 错误分类', () => {
   it('429/5xx/网络错误算瞬时，可重试且计入熔断', () => {

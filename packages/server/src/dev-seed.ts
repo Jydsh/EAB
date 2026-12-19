@@ -8,7 +8,7 @@ import { pbkdf2Sync, randomUUID } from 'node:crypto'
 import { BUILTIN_ROLES } from '@eab/authz'
 import type { Classification } from '@eab/domain'
 import { withTransaction, type Db } from '@eab/storage'
-import { hashClientVerifier } from './password.js'
+import { hashClientVerifier } from './auth/password.js'
 
 export const COMPANY_ID = 'c1'
 export const COMPANY_NAME = '甲科技'

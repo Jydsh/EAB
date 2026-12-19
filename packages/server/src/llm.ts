@@ -6,12 +6,12 @@
  */
 import { EC, EabError } from '@eab/domain'
 import type { Db } from '@eab/storage'
-import { resolveSecret, secretConfigured } from './secrets.js'
+import { resolveSecret, secretConfigured } from './auth/secrets.js'
 import {
   anthropicThinkingBudget,
   geminiThinkingBudget,
   providerReasoningEffort,
-} from './thinking.js'
+} from './runtime/thinking.js'
 
 export interface LlmToolCall {
   readonly id: string

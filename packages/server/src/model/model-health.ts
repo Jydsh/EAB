@@ -17,7 +17,7 @@ import {
   type PluginModelDefinition,
 } from '../plugin/plugin-models.js'
 import { runAsLeader } from '../backends/coordination.js'
-import { hotGet, hotSet } from '../hot-cache.js'
+import { hotGet, hotSet } from '../runtime/hot-cache.js'
 import type { ChatMessage } from '../llm.js'
 
 interface ModelHealthEntry {

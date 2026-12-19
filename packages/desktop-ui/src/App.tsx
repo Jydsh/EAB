@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { ComponentProps, CSSProperties, KeyboardEvent, ReactNode, UIEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { ClipboardEvent, ComponentProps, CSSProperties, KeyboardEvent, ReactNode, UIEvent } from 'react'
 import {
   ApiError,
   createClient,
@@ -9,8 +9,8 @@ import {
   type ChatMessage,
   type ChatMessageAttachment,
   type ChatMessageMeta,
+  type ChatModel,
   type ChatSessionView,
-  type ChatShareState,
   type ChatTimelineItem,
   type ChatToolCall,
   type EabClient,
@@ -22,6 +22,7 @@ import {
   type SessionProjectMode,
   type SessionSpaceKind,
   type SessionSummary,
+  type SkillCatalogItem,
   type TerminalApprovalMode,
   type VoiceSettings,
   type WorkTask,
@@ -55,7 +56,7 @@ import { ProjectRenameDialog } from './ProjectRenameDialog'
 import { SessionRenameDialog } from './SessionRenameDialog'
 import { BootSkeleton, ConversationSkeleton, useDelayedLoading } from './Skeleton'
 import LoginPage from './LoginPage'
-import { NativeWorkspace } from './NativeWorkspace'
+import { NativeTabSessionSync } from './NativeTabs'
 import { captureOverlayTrigger, closeOverlayOnEscape, restoreOverlayTrigger, trapOverlayTab } from './overlayTrap'
 
 type Phase = 'loading' | 'no-server' | 'login' | 'ready' | 'fatal'
@@ -63,6 +64,8 @@ type Theme = 'light' | 'dark'
 
 const SIDEBAR_WIDTH_KEY = 'eab.desktop.sidebar-width'
 const RAIL_WIDTH_KEY = 'eab.desktop.rail-width'
+/** 用户对「右栏只剩对话摘要」时的收起偏好，对应网页版 eab.chat.workbenchCollapsed.v2。 */
+const RAIL_SUMMARY_COLLAPSED_KEY = 'eab.desktop.railSummaryCollapsed'
 
 function storedWidth(key: string, fallback: number, min: number, max: number) {
   const value = Number(localStorage.getItem(key) || '')
@@ -179,16 +182,30 @@ interface SessionRuntimeSettings {
   projectDeviceId: string | null
 }
 
-const RUNTIME_META: Record<RuntimeTarget, { label: string; desc: string; icon: string }> = {
-  chat: { label: '对话', desc: '直接对话，不占用电脑', icon: 'chat' },
-  local: { label: '本地电脑', desc: '在这台电脑上执行任务', icon: 'monitor' },
-  cloud: { label: '云电脑', desc: '在个人云空间执行任务', icon: 'cloud' },
-}
-
 const TERMINAL_APPROVAL_META: Record<TerminalApprovalMode, { label: string; desc: string; icon: string }> = {
   always: { label: '始终询问', desc: '执行每条命令前都先问你', icon: 'alert' },
   smart: { label: '按需确认', desc: '由助手自己判断：拿不准、或有不可逆影响的操作前问你，其余直接执行', icon: 'check' },
   allow: { label: '完全访问', desc: '本机文件读写、命令行、应用控制、截屏与联网全部直接执行，不再问你', icon: 'alert' },
+}
+
+/** 模型名/口令比对口径照搬网页版：去掉空格与常见分隔符后小写比较。 */
+function compactModelText(value: string): string {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[\s\u3000·_.\-/／（）()]+/g, '')
+}
+
+/** 先精确命中模型名或 id，再退回子串包含，规则和网页版 handleModelCommand 一致。 */
+function modelMatches(models: ChatModel[], query: string): ChatModel[] {
+  const q = compactModelText(query).replace(/模型$/g, '')
+  if (!q) return []
+  const exact = models.filter((model) => compactModelText(model.name) === q || compactModelText(model.id) === q)
+  if (exact.length > 0) return exact
+  return models.filter((model) => {
+    const name = compactModelText(model.name)
+    const id = compactModelText(model.id)
+    return name.includes(q) || id.includes(q) || (name.length >= 2 && q.includes(name))
+  })
 }
 
 function runtimeTargetFrom(environment: SessionEnvironment | null | undefined, projectMode: SessionProjectMode | null | undefined, deviceId: string | null | undefined): RuntimeTarget {
@@ -261,12 +278,13 @@ export default function App() {
   const previewTriggerRef = useRef<HTMLElement | null>(null)
   const attachmentPreviewUrlsRef = useRef<string[]>([])
   const headerMenuRef = useRef<HTMLDivElement | null>(null)
-  const shareMenuRef = useRef<HTMLDivElement | null>(null)
   const modelMenuRef = useRef<HTMLDivElement | null>(null)
   const thinkingMenuRef = useRef<HTMLDivElement | null>(null)
   const runtimeMenuRef = useRef<HTMLDivElement | null>(null)
   const approvalMenuRef = useRef<HTMLDivElement | null>(null)
   const projectMenuRef = useRef<HTMLDivElement | null>(null)
+  const modeMenuRef = useRef<HTMLDivElement | null>(null)
+  const modeChipRef = useRef<HTMLButtonElement | null>(null)
   const attachMenuRef = useRef<HTMLDivElement | null>(null)
   const attachButtonRef = useRef<HTMLButtonElement | null>(null)
   const runtimeChipRef = useRef<HTMLButtonElement | null>(null)
@@ -310,6 +328,10 @@ export default function App() {
   const [person, setPerson] = useState<PersonView | null>(null)
   const [personAvatarUrl, setPersonAvatarUrl] = useState('')
   const personAvatarObjectRef = useRef('')
+  // 助手身份（名字 + 头像）来自 /api/me 的 assistant，跟管理后台「企业身份」保持一致。
+  const [assistantIdentity, setAssistantIdentity] = useState<{ name: string; avatarUrl: string }>({ name: '', avatarUrl: '' })
+  const [assistantAvatarUrl, setAssistantAvatarUrl] = useState('')
+  const assistantAvatarObjectRef = useRef('')
   const [roles, setRoles] = useState<string[]>([])
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [activeId, setActiveId] = useState('')
@@ -336,8 +358,35 @@ export default function App() {
   const [reasoningBySession, setReasoningBySession] = useState<Record<string, string>>({})
   const [pendingModelId, setPendingModelId] = useState('')
   const [pendingReasoningEffort, setPendingReasoningEffort] = useState('')
-  const [railOpen, setRailOpen] = useState(false)
+  // 网页版（8787 /chat）右栏在会话态默认展开、摘要就是首页视图；桌面端原来默认收起，
+  // 用户要的「对齐网页版」首先就是这一条：进入对话即可看到右栏，收起由用户自己按。
+  const [railOpen, setRailOpen] = useState(true)
   const [newTabSignal, setNewTabSignal] = useState(0)
+  /** 顶栏把右栏顶开时指定的落地视图：右栏是按需挂载的，初始视图由打开方给。 */
+  const [railInitialView, setRailInitialView] = useState('')
+  /** 侧栏「更多」推给右栏的面板请求（云空间 / 审批），seq 自增用于重复点同一项。 */
+  const [railPaneRequest, setRailPaneRequest] = useState<{ kind: string; seq: number } | null>(null)
+  const [railTabKind, setRailTabKind] = useState('summary')
+  const [summarySignal, setSummarySignal] = useState(0)
+  /** 右栏辅助标签数：为零时右栏只剩摘要，是否收起按下面的偏好决定。 */
+  const [railAuxCount, setRailAuxCount] = useState(0)
+  /** 右栏里的浏览器页签数：顶栏那颗键按网页版口径改名（有页签叫「打开标签页」）。 */
+  const [railNativeTabCount, setRailNativeTabCount] = useState(0)
+  const [railSummaryCollapsedPref, setRailSummaryCollapsedPref] = useState(() => {
+    try {
+      return localStorage.getItem(RAIL_SUMMARY_COLLAPSED_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
+  /** 「管理后台」入口按服务端权限露出：和网页版同一个接口 /api/me/console-entry。 */
+  const [consoleEntryVisible, setConsoleEntryVisible] = useState(false)
+  /**
+   * 辅助标签把右栏撑开之前，用户本来对「只剩摘要」的收起选择。
+   * 网页版同一套：开辅助面板时记下偏好，关掉最后一个辅助标签后还原，
+   * 不能让右栏停在展开态（chat.js: workbenchSummaryCollapsedBeforeAux）。
+   */
+  const railPrefBeforeAuxRef = useRef<boolean | null>(null)
   const [taskOpenSignal, setTaskOpenSignal] = useState(0)
   const [agentRunsBySession, setAgentRunsBySession] = useState<Record<string, AgentRun[]>>({})
   const [agentTeamSignal, setAgentTeamSignal] = useState(0)
@@ -361,7 +410,7 @@ export default function App() {
   const [sidebarPeekTop, setSidebarPeekTop] = useState<number | null>(null)
   const peekTimerRef = useRef<number | null>(null)
   const [sidebarWidth, setSidebarWidth] = useState(() => storedWidth(SIDEBAR_WIDTH_KEY, 264, 200, 2400))
-  const [railWidth, setRailWidth] = useState(() => storedWidth(RAIL_WIDTH_KEY, 320, 260, 2400))
+  const [railWidth, setRailWidth] = useState(() => storedWidth(RAIL_WIDTH_KEY, 400, 260, 2400))
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth)
   const [selectedMessageId, setSelectedMessageId] = useState('')
   const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem('eab.desktop.theme') === 'dark' ? 'dark' : 'light'))
@@ -404,18 +453,24 @@ export default function App() {
   const [messageDeleteTarget, setMessageDeleteTarget] = useState<ChatMessage | null>(null)
   const [messageDeleting, setMessageDeleting] = useState(false)
   const [conversationRefs, setConversationRefs] = useState<ConversationRef[]>([])
+  const [selectedSkills, setSelectedSkills] = useState<Array<{ id: string; name: string }>>([])
+  const [skillMenuOpen, setSkillMenuOpen] = useState(false)
+  const [fileRefMenuOpen, setFileRefMenuOpen] = useState(false)
+  const [skillCatalog, setSkillCatalog] = useState<SkillCatalogItem[] | null>(null)
+  const [skillCatalogLoading, setSkillCatalogLoading] = useState(false)
   const [docEditor, setDocEditor] = useState<DocEditorState | null>(null)
   const [docDiscardOpen, setDocDiscardOpen] = useState(false)
   const [docBusyId, setDocBusyId] = useState('')
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false)
-  const [shareMenuOpen, setShareMenuOpen] = useState(false)
-  const [shareInfo, setShareInfo] = useState<ChatShareState | null>(null)
-  const [shareBusy, setShareBusy] = useState(false)
+  /** 顶栏更多菜单里的二级分组（导出 / 更多），照网页端 session-menu 的展开式样。 */
+  const [headerSubmenu, setHeaderSubmenu] = useState<'' | 'export' | 'more'>('')
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const [thinkingMenuOpen, setThinkingMenuOpen] = useState(false)
   const [runtimeMenuOpen, setRuntimeMenuOpen] = useState(false)
   const [approvalMenuOpen, setApprovalMenuOpen] = useState(false)
   const [projectMenuOpen, setProjectMenuOpen] = useState(false)
+  /** 网页版输入框左段第一个胶囊是「对话 / 工作任务」会话模式，这里跟着同一口径。 */
+  const [modeMenuOpen, setModeMenuOpen] = useState(false)
   const [voiceActive, setVoiceActive] = useState(false)
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettings | null>(null)
   const [speakingId, setSpeakingId] = useState('')
@@ -459,6 +514,58 @@ export default function App() {
     if (personAvatarObjectRef.current) URL.revokeObjectURL(personAvatarObjectRef.current)
   }, [])
 
+  // 助手头像走 /api/company/assistant-avatar（要带登录头，所以先取 blob 再转对象地址）。
+  // 地址里带 updatedAt 版本号，管理后台换图后 URL 会变，缓存自然失效；没配头像时退回首字方块。
+  useEffect(() => {
+    const client = clientRef.current
+    const raw = assistantIdentity.avatarUrl
+    if (!raw || !client) {
+      if (assistantAvatarObjectRef.current) {
+        URL.revokeObjectURL(assistantAvatarObjectRef.current)
+        assistantAvatarObjectRef.current = ''
+      }
+      setAssistantAvatarUrl('')
+      return
+    }
+    let cancelled = false
+    client.assetBlob(raw)
+      .then(({ blob }) => {
+        if (cancelled) return
+        const url = URL.createObjectURL(blob)
+        if (assistantAvatarObjectRef.current) URL.revokeObjectURL(assistantAvatarObjectRef.current)
+        assistantAvatarObjectRef.current = url
+        setAssistantAvatarUrl(url)
+      })
+      .catch(() => {
+        if (!cancelled) setAssistantAvatarUrl('')
+      })
+    return () => { cancelled = true }
+  }, [assistantIdentity.avatarUrl])
+
+  useEffect(() => () => {
+    if (assistantAvatarObjectRef.current) URL.revokeObjectURL(assistantAvatarObjectRef.current)
+  }, [])
+
+  // 「管理后台」入口按服务端权限露出：和网页版同一个接口 /api/me/console-entry。
+  useEffect(() => {
+    const client = clientRef.current
+    if (!person?.id || !client) {
+      setConsoleEntryVisible(false)
+      return
+    }
+    let live = true
+    client.getConsoleEntry()
+      .then((result) => {
+        if (live) setConsoleEntryVisible(Boolean(result?.visible))
+      })
+      .catch(() => {
+        if (live) setConsoleEntryVisible(false)
+      })
+    return () => {
+      live = false
+    }
+  }, [person?.id])
+
   const activeSession = sessions.find((session) => session.id === activeId) || null
   const agentRuns = activeId ? agentRunsBySession[activeId] || [] : []
   const activeSettings = activeId ? sessionSettings[activeId] : null
@@ -470,6 +577,9 @@ export default function App() {
   const currentRuntimeTarget: RuntimeTarget = activeId
     ? runtimeTargetFrom(activeEnvironment, activeProjectMode, activeDeviceId)
     : pendingRuntime
+  // 会话模式胶囊照网页版 runtime-chip：图标 + 名字，名字跟执行位置走（本地电脑 / 云电脑 / 对话）。
+  const modeChipLabel = currentRuntimeTarget === 'local' ? '本地电脑' : currentRuntimeTarget === 'cloud' ? '云电脑' : '对话'
+  const modeChipIcon = currentRuntimeTarget === 'local' ? 'monitor' : currentRuntimeTarget === 'cloud' ? 'cloud' : 'chat'
   const currentApprovalMode: TerminalApprovalMode = activeId
     ? activeSettings?.terminalApprovalMode || 'smart'
     : pendingApproval
@@ -493,6 +603,11 @@ export default function App() {
   const activeProjectDeviceId = pendingProject?.deviceId || activeSettings?.projectDeviceId || null
   // 管理动作只认刚加载出来的项目对象，避免登记名或目录过期时对着幽灵项目操作。
   const activeProject = projects.find((project) => project.id === activeProjectId) || null
+  /** 项目胶囊照网页端 space-chip：本地执行位置没选项目就写「选择项目」，云空间没选写「个人云空间」。 */
+  const projectChipLabel = currentRuntimeTarget === 'cloud'
+    ? (activeProject?.name || '个人云空间')
+    : (activeProject?.name || '选择项目')
+  const projectChipIcon = currentRuntimeTarget === 'cloud' ? 'cloud' : 'folder'
   const activeTaskSummary = activeSession?.workTask || null
   const taskProject = projects.find((project) => project.id === (taskDetail?.task?.projectId || '')) || null
   const taskRootPath = taskProject?.rootPath || taskProject?.projectPath || ''
@@ -604,7 +719,6 @@ export default function App() {
     ? sessions.filter((session) => session.spaceId === projectPage.id)
     : []
   const projectPickerAvailable = currentRuntimeTarget !== 'chat'
-  const projectChipLabel = activeProjectName || '选择项目'
   const answering = streaming || Boolean(remoteRun)
   const models = catalog?.models || []
   const activeModelId = activeId ? String(modelBySession[activeId] || '') : pendingModelId
@@ -621,7 +735,6 @@ export default function App() {
   const activeReasoningEffort = thinkingOptions.some((option) => option.id === rawReasoningEffort)
     ? rawReasoningEffort
     : defaultReasoningEffort
-  const activeThinkingOption = thinkingOptions.find((option) => option.id === activeReasoningEffort) || null
   const attachmentsUploading = attachments.some((file) => file.uploadState === 'uploading')
   const updateStatus = updateState?.status || 'idle'
   const updatePercent = Math.round((Number(updateState?.progress) || 0) * 100)
@@ -687,6 +800,8 @@ export default function App() {
   }, [])
 
   // 两栏都只保留最小宽度：上限跟着窗口走，不设固定天花板，只要对话区还留得下 520px。
+  // 网页端同样是「按内容宽算上下限、不设像素天花板」（splitBounds：对话≥380、右栏≥300）。
+  // 右栏打开时版心已取消 1320 上限（.chat-stage.has-rail），所以这里不能再拿 1320/2 封顶。
   const CHAT_MIN_WIDTH = 520
   const sidebarMax = Math.max(200, viewportWidth - (railOpen ? railWidth : 0) - CHAT_MIN_WIDTH)
   const railMax = Math.max(260, viewportWidth - (sidebarOpen ? sidebarWidth : 0) - CHAT_MIN_WIDTH)
@@ -739,25 +854,25 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (!headerMenuOpen && !shareMenuOpen && !modelMenuOpen && !thinkingMenuOpen && !runtimeMenuOpen && !approvalMenuOpen && !projectMenuOpen && !attachMenuOpen) return
+    if (!headerMenuOpen && !modelMenuOpen && !thinkingMenuOpen && !runtimeMenuOpen && !approvalMenuOpen && !projectMenuOpen && !attachMenuOpen && !modeMenuOpen) return
     const close = (event: MouseEvent) => {
       const target = event.target as Node
       if (headerMenuRef.current?.contains(target)
-        || shareMenuRef.current?.contains(target)
         || modelMenuRef.current?.contains(target)
         || thinkingMenuRef.current?.contains(target)
         || runtimeMenuRef.current?.contains(target)
         || approvalMenuRef.current?.contains(target)
         || attachMenuRef.current?.contains(target)
-        || projectMenuRef.current?.contains(target)) return
+        || projectMenuRef.current?.contains(target)
+        || modeMenuRef.current?.contains(target)) return
       setHeaderMenuOpen(false)
-      setShareMenuOpen(false)
       setModelMenuOpen(false)
       setThinkingMenuOpen(false)
       setRuntimeMenuOpen(false)
       setApprovalMenuOpen(false)
       setProjectMenuOpen(false)
       setAttachMenuOpen(false)
+      setModeMenuOpen(false)
     }
     const closeByKeyboard = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape') return
@@ -765,11 +880,12 @@ export default function App() {
       else if (runtimeMenuOpen) runtimeChipRef.current?.focus()
       else if (approvalMenuOpen) approvalChipRef.current?.focus()
       else if (projectMenuOpen) projectChipRef.current?.focus()
+      else if (modeMenuOpen) modeChipRef.current?.focus()
       setRuntimeMenuOpen(false)
       setApprovalMenuOpen(false)
       setProjectMenuOpen(false)
+      setModeMenuOpen(false)
       setAttachMenuOpen(false)
-      setShareMenuOpen(false)
       setModelMenuOpen(false)
       setThinkingMenuOpen(false)
     }
@@ -779,7 +895,7 @@ export default function App() {
       window.removeEventListener('mousedown', close)
       window.removeEventListener('keydown', closeByKeyboard)
     }
-  }, [headerMenuOpen, shareMenuOpen, modelMenuOpen, thinkingMenuOpen, runtimeMenuOpen, approvalMenuOpen, projectMenuOpen, attachMenuOpen])
+  }, [headerMenuOpen, modelMenuOpen, thinkingMenuOpen, runtimeMenuOpen, approvalMenuOpen, projectMenuOpen, attachMenuOpen, modeMenuOpen])
 
   const fail = useCallback((message: string) => {
     setError(message)
@@ -1072,6 +1188,19 @@ export default function App() {
     setPerson(me.person)
     setRoles(me.roles || [])
     setSendMode(me.chatSendMode === 'interrupt' ? 'interrupt' : 'queue')
+    // 语音唤醒默认只认 EAB；账号里配了助手名字就跟着换成那个名字（网页版也按助手名字唤醒）。
+    const assistantName = String(me.assistant?.name || '').trim()
+    setAssistantIdentity({ name: assistantName, avatarUrl: String(me.assistant?.avatarUrl || '') })
+    if (assistantName) {
+      const bridge = desktopBridge()
+      void bridge?.getDesktopPreferences?.()
+        .then((prefs) => (
+          prefs && prefs.wakeName !== assistantName
+            ? bridge?.setDesktopPreferences?.({ wakeName: assistantName })
+            : null
+        ))
+        .catch(() => undefined)
+    }
     setVoiceSettings(voice)
     voiceSettingsRef.current = voice
     await Promise.all([loadSessions(client, preferredId), refreshCatalog(client)])
@@ -1491,6 +1620,7 @@ export default function App() {
   }
 
   function closePages() {
+    closeComposerMenus()
     setWorkbenchOpen(false)
     setTasksPageOpen(false)
     setSchedulesOpen(false)
@@ -1500,7 +1630,21 @@ export default function App() {
     setProjectPage(null)
   }
 
+  /** 切页或换会话时收起输入区与标题栏上所有浮层，避免浮层挂在空白处。 */
+  function closeComposerMenus() {
+    setModeMenuOpen(false)
+    setRuntimeMenuOpen(false)
+    setApprovalMenuOpen(false)
+    setProjectMenuOpen(false)
+    setModelMenuOpen(false)
+    setThinkingMenuOpen(false)
+    setAttachMenuOpen(false)
+    setSkillMenuOpen(false)
+    setFileRefMenuOpen(false)
+  }
+
   function showPage(page: 'chat' | 'workbench' | 'schedules' | 'library' | 'cloud' | 'approvals') {
+    closeComposerMenus()
     setWorkbenchOpen(page === 'workbench')
     setTasksPageOpen(false)
     setSchedulesOpen(page === 'schedules')
@@ -1558,9 +1702,69 @@ export default function App() {
 
   /** 顶栏＋与 Ctrl+Shift+B：右栏收起时先展开，再落到「新标签页」入口。 */
   function openNewTabPage() {
+    // 用户主动开入口：撤掉「辅助标签关完后按原偏好收起」的待还原标记，
+    // 否则右栏一挂载（辅助标签数还是 0）就会被这条规则立刻收起。
+    railPrefBeforeAuxRef.current = null
+    setRailInitialView('newtab')
     setRailOpen(true)
     setNewTabSignal((value) => value + 1)
+    // 右栏已经开着时由信号切页；收起状态挂载时靠初始视图落到新标签页。落地后清掉，避免影响下次打开。
+    window.setTimeout(() => setRailInitialView(''), 400)
   }
+
+  /** 顶栏「对话摘要」：右栏被别的视图占着时，从主对话顶栏回到摘要（网页版同一处独立入口）。 */
+  function openSummaryPane() {
+    railPrefBeforeAuxRef.current = null
+    setRailInitialView('summary')
+    setRailOpen(true)
+    setRailSummaryPref(false)
+    setSummarySignal((value) => value + 1)
+    window.setTimeout(() => setRailInitialView(''), 400)
+  }
+
+  /**
+   * 侧栏「更多」里的云空间 / 审批：网页版是开右栏面板（openCloudSpacePane / openPermissionPane），
+   * 不整页跳走、也不动收起偏好——关掉这枚标签后右栏按原偏好还原。
+   */
+  function openRailPane(kind: 'cloud' | 'perm' | `native:${string}`) {
+    showPage('chat')
+    railPrefBeforeAuxRef.current = null
+    setRailOpen(true)
+    setRailPaneRequest({ kind, seq: (railPaneRequest?.seq || 0) + 1 })
+  }
+
+  /** 记用户对「右栏只剩摘要」的收起偏好；系统为了显示辅助标签强制展开时不动这条偏好。 */
+  function setRailSummaryPref(collapsed: boolean) {
+    setRailSummaryCollapsedPref(collapsed)
+    try {
+      localStorage.setItem(RAIL_SUMMARY_COLLAPSED_KEY, collapsed ? '1' : '0')
+    } catch {
+      /* 存不下只影响下次默认，不影响本次 */
+    }
+  }
+  /** 顶栏右栏开关：收起时记住偏好，展开时算作“希望摘要可见”。 */
+  function toggleRail() {
+    const next = !railOpen
+    // 手动展开同样算用户意图，先清掉待还原标记，别被「辅助标签清空后收起」顶回去。
+    if (next) railPrefBeforeAuxRef.current = null
+    setRailOpen(next)
+    setRailSummaryPref(!next)
+  }
+  function closeRail() {
+    setRailOpen(false)
+    setRailSummaryPref(true)
+  }
+  // 辅助标签撑开右栏时记下用户原本的收起偏好；最后一个辅助标签关掉后按偏好还原。
+  useEffect(() => {
+    const recorded = railPrefBeforeAuxRef.current
+    if (railAuxCount > 0) {
+      if (recorded === null) railPrefBeforeAuxRef.current = railSummaryCollapsedPref
+      return
+    }
+    if (recorded === null) return
+    railPrefBeforeAuxRef.current = null
+    if (recorded) setRailOpen(false)
+  }, [railAuxCount, railSummaryCollapsedPref])
 
   useEffect(() => {
     function onKey(event: globalThis.KeyboardEvent) {
@@ -1575,6 +1779,22 @@ export default function App() {
     // openNewTabPage 只碰两个 setState，不需要进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectPage])
+
+  /** Ctrl+Shift+U 收起/展开右栏摘要（与网页版同一个快捷键）。 */
+  useEffect(() => {
+    function onKey(event: globalThis.KeyboardEvent) {
+      if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return
+      if (event.code !== 'KeyU') return
+      if (projectPage) return
+      const target = event.target as HTMLElement | null
+      if (target?.closest('input, textarea, [contenteditable="true"]')) return
+      event.preventDefault()
+      toggleRail()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+    // toggleRail 要读当前 railOpen，所以这个监听随开关状态重新登记。
+  }, [projectPage, railOpen])
 
   /** Ctrl+B 收起/展开侧栏（与顶栏那枚面板图标同源）；终端里 Ctrl+B 要留给 tmux，聚焦终端时不拦。 */
   useEffect(() => {
@@ -1653,8 +1873,32 @@ export default function App() {
     return client.getWorkTaskFiles(taskId)
   }, [])
 
-  function openTaskWorkspace(projectId: string) {
-    const project = projects.find((item) => item.id === projectId)
+  /** 侧栏「更多」里的「打开工作空间」：只有工作任务对话才有自己的项目目录。 */
+  async function openCurrentTaskWorkspace() {
+    const client = clientRef.current
+    const summary = activeTaskSummary
+    if (!client || !summary) {
+      fail('只有工作任务对话才有自己的工作空间')
+      return
+    }
+    let detail = taskDetail && taskDetail.task.id === summary.id ? taskDetail : null
+    if (!detail) {
+      try {
+        detail = await client.getWorkTask(summary.id)
+        setTaskDetail(detail)
+      } catch (error) {
+        fail((error as Error).message || '任务详情读取失败')
+        return
+      }
+    }
+    const projectId = detail?.task.projectId || ''
+    if (!projectId) {
+      fail('这个任务还没有关联的项目目录')
+      return
+    }
+    openTaskWorkspace(projectId)
+  }
+  function openTaskWorkspace(projectId: string) {    const project = projects.find((item) => item.id === projectId)
     if (!project) {
       fail('找不到这个任务所属项目')
       return
@@ -2087,7 +2331,14 @@ export default function App() {
         return
       }
       const result = await bridge.openFileWorkspace(project.id, activeIdRef.current || '', relPath, line, newFile)
-      if (result?.ok === false) fail(result.error || '打开文件工作区失败')
+      if (result?.ok === false) {
+        fail(result.error || '打开文件工作区失败')
+        return
+      }
+      // 文件工作区现在画在右栏里：主进程开好这条标签后直接落到它上面。
+      const pageId = String((result?.state as { pageId?: string } | undefined)?.pageId || '')
+      if (pageId) openRailPane(`native:${pageId}`)
+      else setRailOpen(true)
     } catch (failed) {
       fail((failed as Error).message || '打开文件工作区失败')
     }
@@ -2407,16 +2658,16 @@ export default function App() {
     }
   }
 
-  async function handleExportSession(id: string) {
+  async function handleExportSession(id: string, format: 'md' | 'json' = 'md') {
     const client = clientRef.current
     if (!client) return
     try {
-      const data = await client.exportSession(id)
+      const data = await client.exportSession(id, format)
       const blob = new Blob([data.text], { type: data.contentType })
       const href = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = href
-      link.download = data.filename || `EAB-${id}.md`
+      link.download = data.filename || `EAB-${id}.${format === 'json' ? 'json' : 'md'}`
       document.body.appendChild(link)
       link.click()
       link.remove()
@@ -2509,6 +2760,29 @@ export default function App() {
     void bridge.open(url)
   }
 
+  /**
+   * 管理后台：先按当前员工身份换一张一次性后台入口票据，再交给桌面壳打开后台窗口。
+   *
+   * 直接把 /admin 丢给系统浏览器会落到后台登录页（两套 Cookie 不通），
+   * 所以走服务端签发的入口票据，进后台就是本人、且只看到本人被授权的页面。
+   */
+  async function openConsole() {
+    const bridge = bridgeRef.current
+    const client = clientRef.current
+    if (!server?.serverUrl) return
+    if (!client || !bridge?.openConsole) {
+      openExternal('/admin')
+      return
+    }
+    try {
+      const { url } = await client.consoleEntryTicket()
+      const result = await bridge.openConsole(url)
+      if (result && result.ok === false) fail(result.error || '打开管理后台失败')
+    } catch (error) {
+      fail((error as Error).message || '打开管理后台失败')
+    }
+  }
+
   async function copyToClipboard(text: string): Promise<boolean> {
     try {
       const result = await bridgeRef.current?.terminalCopy?.(text) as { ok?: boolean } | undefined
@@ -2527,77 +2801,12 @@ export default function App() {
     const base = new URL(server.serverUrl)
     const url = `${base.origin}/chat?session=${encodeURIComponent(activeSession.id)}`
     void copyToClipboard(url).then((copied) => {
-      if (copied) setStatusText('链接已复制到剪贴板')
+      if (copied) setStatusText('分享链接已复制')
       else fail('复制链接失败')
     })
     setHeaderMenuOpen(false)
   }
 
-  function publicShareUrl(info: ChatShareState | null) {
-    if (!info?.path || !server?.serverUrl) return ''
-    return new URL(info.path, new URL(server.serverUrl).origin).href
-  }
-
-  function shareExpiryText(info: ChatShareState | null) {
-    if (!info?.expiresAt) return '链接长期有效'
-    const date = new Date(info.expiresAt)
-    if (Number.isNaN(date.getTime())) return '链接已生效'
-    return `${date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })} 前可访问`
-  }
-
-  function toggleShareMenu() {
-    setHeaderMenuOpen(false)
-    setShareMenuOpen((open) => {
-      const next = !open
-      if (next && activeSession) {
-        const sessionId = activeSession.id
-        setShareInfo(null)
-        void clientRef.current?.getSessionShare(sessionId)
-          .then((info) => {
-            if (activeId === sessionId) setShareInfo(info)
-          })
-          .catch(() => setShareInfo(null))
-      }
-      return next
-    })
-  }
-
-  async function createPublicShare() {
-    if (!activeSession || !clientRef.current) return
-    setShareBusy(true)
-    try {
-      const info = await clientRef.current.createSessionShare(activeSession.id)
-      setShareInfo({ ...info, shared: true })
-      const url = publicShareUrl(info)
-      if (url && await copyToClipboard(url)) setStatusText('公开分享链接已复制，7 天内可访问')
-      else if (url) setStatusText('分享链接已创建，可从菜单复制')
-    } catch (error) {
-      fail((error as Error).message || '创建分享链接失败')
-    } finally {
-      setShareBusy(false)
-    }
-  }
-
-  async function copyPublicShare() {
-    const url = publicShareUrl(shareInfo)
-    if (!url) return
-    if (await copyToClipboard(url)) setStatusText('分享链接已复制')
-    else fail('复制分享链接失败')
-  }
-
-  async function stopPublicShare() {
-    if (!activeSession || !clientRef.current) return
-    setShareBusy(true)
-    try {
-      await clientRef.current.revokeSessionShare(activeSession.id)
-      setShareInfo({ shared: false })
-      setStatusText('已停止分享')
-    } catch (error) {
-      fail((error as Error).message || '停止分享失败')
-    } finally {
-      setShareBusy(false)
-    }
-  }
 
   /** 引用/追问：和网页版一致，引用块放输入框最上面，用户已写的草稿接在后面。 */
   function quoteMessage(message: ChatMessage) {
@@ -2660,6 +2869,70 @@ export default function App() {
 
   function removeConversationRef(id: string) {
     setConversationRefs((current) => current.filter((item) => item.id !== id))
+  }
+
+  /** 「＋ → 技能」：目录按需加载一次，选中项作为 skillIds 随消息下发（与网页版一致）。 */
+  async function openSkillMenu() {
+    setSkillMenuOpen((open) => !open)
+    if (skillCatalog || skillCatalogLoading) return
+    const client = clientRef.current
+    if (!client) return
+    setSkillCatalogLoading(true)
+    try {
+      setSkillCatalog(await client.listSkillCatalog())
+    } catch (error) {
+      setSkillCatalog([])
+      setStatusText(error instanceof ApiError ? error.message : '技能列表加载失败')
+    } finally {
+      setSkillCatalogLoading(false)
+    }
+  }
+
+  /** 本会话里出现过的文件，供「引用对话中的文件」重新挂到待发送附件。 */
+  const sessionFiles = useMemo(() => {
+    const seen = new Map<string, ChatMessageAttachment>()
+    for (const message of messages) {
+      const list = message.meta?.attachments
+      if (!Array.isArray(list)) continue
+      for (const file of list) {
+        const key = String(file.workspaceFileId || file.name || '')
+        if (!key || seen.has(key)) continue
+        if (!file.workspaceFileId) continue
+        seen.set(key, file)
+      }
+    }
+    return Array.from(seen.values()).reverse().slice(0, 40)
+  }, [messages])
+
+  function referenceSessionFile(file: ChatMessageAttachment) {
+    const fileId = String(file.workspaceFileId || '')
+    if (!fileId) return
+    setAttachments((current) => {
+      if (current.some((item) => item.workspaceFileId === fileId)) return current
+      return [
+        ...current,
+        {
+          localId: `ref-${fileId}`,
+          uploadState: 'ready' as UploadState,
+          name: file.name,
+          size: Number(file.size || 0),
+          type: String(file.type || 'application/octet-stream'),
+          workspaceFileId: fileId,
+          workspaceRelPath: file.workspaceRelPath || undefined,
+          workspaceMime: file.workspaceMime || undefined,
+          workspaceKind: file.workspaceKind || undefined,
+          workspaceStatus: file.workspaceStatus || undefined,
+        },
+      ]
+    })
+  }
+
+  function toggleSkill(skill: { id: string; name: string }) {
+    setSelectedSkills((current) => (
+      current.some((item) => item.id === skill.id)
+        ? current.filter((item) => item.id !== skill.id)
+        : [...current, skill]
+    ))
   }
 
   /** 回答转文档：先落成云空间 Markdown，再在桌面内直接编辑、覆盖保存。 */
@@ -2841,7 +3114,60 @@ export default function App() {
     if (target?.file) void uploadAttachment(target)
   }
 
-  async function readAttachmentFiles(files: FileList | null) {
+  /** 「＋ → 截图提问」：由壳层抓一张当前屏幕，直接当图片附件塞进输入区（网页版这条只提示 Ctrl+V）。 */
+  async function captureScreenshot() {
+    const bridge = desktopBridge()
+    if (!bridge?.captureScreen) {
+      fail('当前环境不支持直接截屏，按 Ctrl + V 粘贴截图即可')
+      return
+    }
+    setAttachMenuOpen(false)
+    setSkillMenuOpen(false)
+    setStatusText('正在截取屏幕')
+    try {
+      const shot = await bridge.captureScreen()
+      if (!shot?.dataUrl) {
+        fail('截屏失败，按 Ctrl + V 粘贴截图即可')
+        return
+      }
+      const base64 = String(shot.dataUrl).split(',')[1] || ''
+      if (!base64) {
+        fail('截屏失败，按 Ctrl + V 粘贴截图即可')
+        return
+      }
+      // 渲染层 CSP 禁 data: 请求，别用 fetch 转 blob，直接解 base64。
+      const binary = atob(base64)
+      const bytes = new Uint8Array(binary.length)
+      for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+      const file = new File([new Blob([bytes], { type: 'image/png' })], shot.name || '屏幕截图.png', { type: 'image/png' })
+      await readAttachmentFiles([file])
+    } catch (error) {
+      fail(error instanceof ApiError ? error.message : '截屏失败，按 Ctrl + V 粘贴截图即可')
+    }
+  }
+
+  /** 输入框粘贴：剪贴板里有图片/文件时当附件收下，纯文本仍走浏览器默认粘贴。 */
+  function handleComposerPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const items = event.clipboardData?.items
+    if (!items) return
+    const pasted: File[] = []
+    for (const item of Array.from(items)) {
+      if (item.kind !== 'file') continue
+      const file = item.getAsFile()
+      if (!file) continue
+      if (!file.name) {
+        const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')
+        pasted.push(new File([file], `粘贴图片-${Date.now()}.${ext}`, { type: file.type || 'image/png' }))
+      } else {
+        pasted.push(file)
+      }
+    }
+    if (pasted.length === 0) return
+    event.preventDefault()
+    void readAttachmentFiles(pasted)
+  }
+
+  async function readAttachmentFiles(files: FileList | File[] | null) {
     if (!files?.length) return
     const room = Math.max(0, 5 - attachments.length)
     if (room === 0) {
@@ -2923,6 +3249,68 @@ export default function App() {
     }
   }
 
+  /**
+   * 网页版支持的模型切换口令，桌面端同一套规则：
+   * `/model` `/模型` `换模型` 列出可用模型；`/auto` `/自动` 切回自动；
+   * `/model X` `切换到 X` `换成 X` `用 X 模型` 按模型名或 id 模糊匹配。
+   */
+  async function handleModelCommand(text: string, hasFiles: boolean): Promise<boolean> {
+    const handled = await runModelCommand(text, hasFiles)
+    // 口令只在本地生效，输入框要跟着清空，不能把 /model 之类留在草稿里。
+    if (handled) setDraft('')
+    return handled
+  }
+
+  async function runModelCommand(text: string, hasFiles: boolean): Promise<boolean> {
+    const raw = String(text || '').trim()
+    if (!raw || raw.length > 160 || hasFiles || answering) return false
+    if (/^\/(model|models|模型)$/i.test(raw) || /^(切换模型|换模型)$/.test(raw)) {
+      setModelMenuOpen(true)
+      setStatusText(`可用模型 ${models.length} 个，点一个切换`)
+      return true
+    }
+    if (/^\/(auto|自动)$/i.test(raw)) {
+      await handleSelectModel('')
+      setStatusText(`已切回自动选择${autoModel?.name ? `（现在会选「${autoModel.name}」）` : ''}`)
+      return true
+    }
+    const patterns = [
+      /^\/model\s+([\s\S]+)$/i,
+      /^切换到\s*([\s\S]+)$/,
+      /^切换模型(?:到|为|成)?\s*([\s\S]+)$/,
+      /^换成\s*([\s\S]+)$/,
+      /^换用\s*([\s\S]+)$/,
+      /^使用\s*([\s\S]+?)\s*模型$/,
+      /^用\s*([\s\S]+?)\s*模型$/,
+    ]
+    let query = ''
+    for (const pattern of patterns) {
+      const match = pattern.exec(raw)
+      if (match) {
+        query = String(match[1] || '').trim().replace(/(?:模型|吧|呢|。|！|!)$/g, '').trim()
+        break
+      }
+    }
+    if (!query) return false
+    const compact = compactModelText(query)
+    if (compact === '自动' || compact === 'auto' || compact === '默认') {
+      await handleSelectModel('')
+      setStatusText(`已切回自动选择${autoModel?.name ? `（现在会选「${autoModel.name}」）` : ''}`)
+      return true
+    }
+    const matches = modelMatches(models, query)
+    if (matches.length === 1) {
+      await handleSelectModel(matches[0].id)
+      setStatusText(`已切换到「${matches[0].name}」。接下来的消息会使用它。`)
+      return true
+    }
+    setModelMenuOpen(true)
+    setStatusText(matches.length === 0
+      ? `没有找到「${query}」，可用模型见列表`
+      : `找到 ${matches.length} 个匹配「${query}」的模型，点一个切换`)
+    return true
+  }
+
   async function deliver(
     textOverride = '',
     fileOverride?: ChatAttachmentInput[],
@@ -2944,6 +3332,8 @@ export default function App() {
         return
       }
     }
+    const commandFiles = (fileOverride?.length ?? 0) + attachments.length
+    if (!replaceMessageId && await handleModelCommand(text, commandFiles > 0)) return
     forceBottomRef.current = true
     stickToBottomRef.current = true
     const files: ChatAttachmentInput[] = fileOverride
@@ -3135,6 +3525,7 @@ export default function App() {
       setStreaming(true)
       setStatusText('正在思考')
       streamSessionRef.current = sessionId
+      const pinnedSkillIds = selectedSkills.map((skill) => skill.id)
       const controller = new AbortController()
       streamAbortRef.current = controller
       let assistantText = ''
@@ -3273,7 +3664,7 @@ export default function App() {
           setStatusText('')
           fail(String(data.message || '回答生成失败'))
         }
-      }, controller.signal, clientMessageId, turnReasoningEffort)
+      }, controller.signal, clientMessageId, turnReasoningEffort, pinnedSkillIds)
     } catch (error) {
       if ((error as Error).name === 'AbortError') {
         setStatusText('已停止')
@@ -3384,10 +3775,16 @@ export default function App() {
     onOpenTeam: () => { showPage('chat'); setAgentTeamSignal((value) => value + 1); setRailOpen(true) },
     onOpenSchedules: () => showPage('schedules'),
     onOpenPlugins: () => showPage('library'),
-    onOpenCloud: () => showPage('cloud'),
-    onOpenApprovals: () => showPage('approvals'),
+    onOpenCloud: () => openRailPane('cloud'),
+    onOpenApprovals: () => openRailPane('perm'),
+    onOpenWorkspace: () => void openCurrentTaskWorkspace(),
+    workspaceEntryVisible: Boolean(activeTaskSummary),
+    canOpenConsole: consoleEntryVisible,
+    onOpenConsole: () => void openConsole(),
     onOpenSettings: openSettingsPanel,
-    onSelectSession: (id) => navigateTo(id),
+    // 设置页是整屏覆盖层，侧栏还露在外面：从这里选中会话（含搜索浮层点结果）要先把设置收掉，
+    // 否则会话已经切过去了，用户眼前还是设置页。
+    onSelectSession: (id) => { setSettingsOpen(false); navigateTo(id) },
     onPinSession: (id, pinned) => void handlePinSession(id, pinned),
     onArchiveSession: (id, archived) => void handleArchiveSession(id, archived),
     onRenameSession: (id, title) => void handleRenameSession(id, title),
@@ -3439,11 +3836,17 @@ export default function App() {
         )}
 
         <main className={`chat-stage${railOpen ? ' has-rail' : ''}`}>
-          <NativeWorkspace userId={person?.id || ''} sessionId={activeId || ''} />
+          <NativeTabSessionSync userId={person?.id || ''} sessionId={activeId || ''} />
           <header className="chat-head">
             <div className="chat-head-left">
               <div className="head-nav">
-                {/* 顶栏左段与服务端网页版同序：左栏开关、后退、前进、新建对话；与右段各自贴边，标题居中。 */}
+                {/* 顶栏左段与服务端网页版同序（chat.html 会话头）：后退、前进、左栏开关、新建对话；与右段各自贴边，标题居中。 */}
+                <button type="button" className="icon-button" data-tip="后退" aria-label="后退" disabled={historyIndex <= 0} onClick={() => historyStep(-1)}>
+                  <Icon name="back" />
+                </button>
+                <button type="button" className="icon-button" data-tip="前进" aria-label="前进" disabled={historyIndex >= historyRef.current.length - 1} onClick={() => historyStep(1)}>
+                  <Icon name="forward" />
+                </button>
                 <button
                   type="button"
                   className="icon-button sidebar-toggle"
@@ -3456,12 +3859,6 @@ export default function App() {
                 >
                   <Icon name="sidebar" />
                 </button>
-                <button type="button" className="icon-button" data-tip="后退" aria-label="后退" disabled={historyIndex <= 0} onClick={() => historyStep(-1)}>
-                  <Icon name="back" />
-                </button>
-                <button type="button" className="icon-button" data-tip="前进" aria-label="前进" disabled={historyIndex >= historyRef.current.length - 1} onClick={() => historyStep(1)}>
-                  <Icon name="forward" />
-                </button>
                 <button type="button" className="icon-button" data-tip="新对话" aria-label="新对话" onClick={newChat}>
                   <Icon name="compose" />
                 </button>
@@ -3470,8 +3867,7 @@ export default function App() {
 
             <div className="chat-title">
               <div className="chat-title-row">
-                <span className="chat-title-dot" aria-hidden="true" />
-                <h1 title={projectPage ? projectPage.name : `共享会话 · ${server ? safeHost(server.serverUrl) : 'EAB'} · 所有端同步`}>
+                <h1 title={projectPage ? projectPage.name : undefined}>
                   {projectPage ? projectPage.name : activeSession?.title || (pendingProjectMode === 'task' ? '新工作任务' : '新对话')}
                 </h1>
                 {!projectPage && activeSession && (
@@ -3513,94 +3909,114 @@ export default function App() {
                   aria-label="更多"
                   aria-haspopup="menu"
                   aria-expanded={headerMenuOpen}
-                  onClick={() => setHeaderMenuOpen((open) => !open)}
+                  onClick={() => setHeaderMenuOpen((open) => {
+                    setHeaderSubmenu('')
+                    return !open
+                  })}
                 >
                   <Icon name="more" />
                 </button>
                 {headerMenuOpen && (
                   <div className="head-menu" role="menu">
-                    <div className="head-menu-note head-menu-device" title={deviceName || '本机'}>执行设备 · {deviceName || '本机'}</div>
-                    <button type="button" role="menuitem" onClick={copySessionLink} disabled={!activeSession || Boolean(projectPage)}>
-                      <Icon name="copy" />复制会话链接
+                    <div className="head-menu-title" title={activeSession?.title || '新对话'}>{activeSession?.title || '新对话'}</div>
+                    <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); copySessionLink() }} disabled={!activeSession || Boolean(projectPage)}>
+                      <Icon name="share" /><span className="head-menu-label">分享链接</span>
                     </button>
-                    <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); if (activeSession) void handleExportSession(activeSession.id) }} disabled={!activeSession || Boolean(projectPage)}>
-                      <Icon name="download" />导出 Markdown
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => { setHeaderMenuOpen(false); openSessionRename(headerMenuRef.current) }}
+                      disabled={!activeSession || Boolean(projectPage)}
+                    >
+                      <Icon name="rename" /><span className="head-menu-label">重命名</span>
                     </button>
-                    <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); setRailOpen(true) }} disabled={Boolean(projectPage)}>
-                      <Icon name="layers" />打开工作台
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="is-danger"
+                      onClick={() => { setHeaderMenuOpen(false); if (activeSession) void handleDeleteSession(activeSession.id) }}
+                      disabled={!activeSession || Boolean(projectPage)}
+                    >
+                      <Icon name="trash" /><span className="head-menu-label">删除</span>
                     </button>
-                    <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); setTheme((value) => value === 'light' ? 'dark' : 'light') }}>
-                      <Icon name={theme === 'light' ? 'moon' : 'sun'} />{theme === 'light' ? '切换深色模式' : '切换浅色模式'}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={headerSubmenu === 'export' ? 'is-open' : ''}
+                      aria-expanded={headerSubmenu === 'export'}
+                      onClick={() => setHeaderSubmenu((value) => value === 'export' ? '' : 'export')}
+                      disabled={!activeSession || Boolean(projectPage)}
+                    >
+                      <Icon name="download" /><span className="head-menu-label">导出对话</span>
+                      <span className="head-menu-subarrow" aria-hidden="true">›</span>
                     </button>
-                    <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); openExternal('/admin') }}>
-                      <Icon name="grid" />管理后台
+                    <div className="head-menu-submenu" hidden={headerSubmenu !== 'export'}>
+                      <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); if (activeSession) void handleExportSession(activeSession.id, 'md') }}>
+                        <Icon name="download" /><span className="head-menu-label">Markdown（阅读稿）</span><span className="head-menu-shortcut">.md</span>
+                      </button>
+                      <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); if (activeSession) void handleExportSession(activeSession.id, 'json') }}>
+                        <Icon name="download" /><span className="head-menu-label">JSON（含工具轨迹）</span><span className="head-menu-shortcut">.json</span>
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={headerSubmenu === 'more' ? 'is-open' : ''}
+                      aria-expanded={headerSubmenu === 'more'}
+                      onClick={() => setHeaderSubmenu((value) => value === 'more' ? '' : 'more')}
+                    >
+                      <Icon name="more" /><span className="head-menu-label">更多</span>
+                      <span className="head-menu-subarrow" aria-hidden="true">›</span>
                     </button>
-                    <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); openSettingsPanel() }}>
-                      <Icon name="gear" />设置
-                    </button>
+                    <div className="head-menu-submenu" hidden={headerSubmenu !== 'more'}>
+                      <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); void continueInNewChat() }} disabled={answering}>
+                        <Icon name="branch" /><span className="head-menu-label">在新对话中继续</span>
+                      </button>
+                      <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); setTheme((value) => value === 'light' ? 'dark' : 'light') }}>
+                        <Icon name={theme === 'light' ? 'moon' : 'sun'} /><span className="head-menu-label">{theme === 'light' ? '切换到深色' : '切换到浅色'}</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
-              <div className="head-menu-wrap" ref={shareMenuRef}>
+              {messages.length > 0 && (
                 <button
                   type="button"
                   className="icon-button"
-                  data-tip="分享会话"
-                  aria-label="分享会话"
-                  aria-haspopup="menu"
-                  aria-expanded={shareMenuOpen}
+                  data-tip="分享链接"
+                  aria-label="分享链接"
                   disabled={!activeSession || Boolean(projectPage)}
-                  onClick={toggleShareMenu}
+                  onClick={copySessionLink}
                 >
                   <Icon name="share" />
                 </button>
-                {shareMenuOpen && (
-                  <div className="head-menu head-share-menu" role="menu">
-                    <div className="head-menu-note">
-                      {shareInfo?.shared ? `公开链接 · ${shareExpiryText(shareInfo)}` : '公开链接对方无需登录即可查看'}
-                    </div>
-                    <button type="button" role="menuitem" onClick={copySessionLink} disabled={!activeSession}>
-                      <Icon name="copy" />复制会话链接
-                    </button>
-                    {shareInfo?.shared ? (
-                      <>
-                        <button type="button" role="menuitem" onClick={() => void copyPublicShare()} disabled={shareBusy}>
-                          <Icon name="share" />复制分享链接
-                        </button>
-                        <button type="button" role="menuitem" className="is-danger" onClick={() => void stopPublicShare()} disabled={shareBusy}>
-                          <Icon name="trash" />{shareBusy ? '正在停止…' : '停止分享'}
-                        </button>
-                      </>
-                    ) : (
-                      <button type="button" role="menuitem" onClick={() => void createPublicShare()} disabled={shareBusy || !activeSession}>
-                        <Icon name="share" />{shareBusy ? '正在创建…' : '创建分享链接（7 天）'}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                className={`head-toggle${railOpen ? ' is-active' : ''}`}
-                data-tip={projectPage ? '项目主页不显示摘要栏' : railOpen ? '关闭摘要与任务栏' : '打开摘要与任务栏'}
-                aria-label={railOpen ? '关闭摘要与任务栏' : '打开摘要与任务栏'}
-                aria-pressed={railOpen}
-                disabled={Boolean(projectPage)}
-                onClick={() => setRailOpen((open) => !open)}
-              >
-                <Icon name="sliders" />
-              </button>
-              <button
-                type="button"
-                className="head-toggle head-newtab"
-                data-tip="新建标签页 Ctrl+Shift+B"
-                aria-label="新建标签页"
-                aria-keyshortcuts="Control+Shift+B"
-                disabled={Boolean(projectPage)}
-                onClick={openNewTabPage}
-              >
-                <Icon name="plus" />
-              </button>
+              )}
+              {!(railOpen && railTabKind === 'summary') && (
+                <button
+                  type="button"
+                  className="head-toggle"
+                  data-tip="打开对话摘要"
+                  aria-label="打开对话摘要"
+                  aria-expanded="false"
+                  disabled={Boolean(projectPage)}
+                  onClick={openSummaryPane}
+                >
+                  <Icon name="sliders" />
+                </button>
+              )}
+              {!railOpen && (
+                <button
+                  type="button"
+                  className="head-toggle head-newtab"
+                  data-tip={`${railNativeTabCount ? '打开标签页' : '新建标签页'} Ctrl+Shift+B`}
+                  aria-label={railNativeTabCount ? '打开标签页' : '新建标签页'}
+                  aria-keyshortcuts="Control+Shift+B"
+                  disabled={Boolean(projectPage)}
+                  onClick={openNewTabPage}
+                >
+                  <Icon name="plus" />
+                </button>
+              )}
             </div>
           </header>
 
@@ -3659,6 +4075,8 @@ export default function App() {
                           sourceTitle={sourceTitle}
                           selfName={person?.name}
                           selfAvatarUrl={personAvatarUrl}
+                          assistantName={assistantIdentity.name}
+                          assistantAvatarUrl={assistantAvatarUrl}
                           last={index === messages.length - 1}
                           answering={answering && index === messages.length - 1}
                           liveStatus={index === messages.length - 1 && answering ? (remoteRun ? '另一端正在回答…' : statusText || '正在生成回答…') : ''}
@@ -3720,6 +4138,20 @@ export default function App() {
                     ))}
                   </div>
                 )}
+                {selectedSkills.length > 0 && (
+                  <div className="attachment-strip skill-strip">
+                    {selectedSkills.map((skill) => (
+                      <div className="attachment-chip is-skill" key={skill.id} title={`技能：${skill.name}`}>
+                        <span className="attachment-icon"><Icon name="book" /></span>
+                        <span className="attachment-name">{skill.name}</span>
+                        <small>技能</small>
+                        <button type="button" aria-label={`移除技能 ${skill.name}`} onClick={() => toggleSkill(skill)}>
+                          <Icon name="close" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {attachments.length > 0 && (
                   <div className="attachment-strip">
                     {attachments.map((file) => (
@@ -3752,7 +4184,8 @@ export default function App() {
                     value={draft}
                     onChange={(event) => setDraft(event.target.value)}
                     onKeyDown={handleComposerKeyDown}
-                    placeholder="输入消息，Enter 发送，Shift + Enter 换行"
+                    onPaste={handleComposerPaste}
+                    placeholder="输入消息，Enter 发送"
                     disabled={busy && !streaming}
                   />
                   <div className="composer-toolbar">
@@ -3764,6 +4197,25 @@ export default function App() {
                         hidden
                         onChange={(event) => void readAttachmentFiles(event.target.files)}
                       />
+                      {/* 网页版左段第一个是语音按钮，第二个才是 ＋；桌面端按同一顺序排。 */}
+                      <button
+                        type="button"
+                        className={`tool-button composer-voice${voiceActive ? ' is-live' : ''}`}
+                        aria-label={voiceActive ? '停止语音输入' : '语音输入'}
+                        title={voiceActive ? '语音输入中，再点结束' : '语音输入'}
+                        onClick={() => {
+                          setModelMenuOpen(false)
+                          setThinkingMenuOpen(false)
+                          setRuntimeMenuOpen(false)
+                          setApprovalMenuOpen(false)
+                          setProjectMenuOpen(false)
+                          setModeMenuOpen(false)
+                          setAttachMenuOpen(false)
+                          toggleVoice()
+                        }}
+                      >
+                        <Icon name="mic" />
+                      </button>
                       <div className="model-pop-wrap composer-setting attach-setting" ref={attachMenuRef}>
                         <button
                           ref={attachButtonRef}
@@ -3772,213 +4224,254 @@ export default function App() {
                           aria-haspopup="menu"
                           aria-expanded={attachMenuOpen}
                           aria-label="添加内容"
-                          title={voiceActive ? '语音输入中' : '添加文件、图片或语音输入'}
+                          title={voiceActive ? '语音输入中' : '添加内容'}
                           onClick={() => {
                             setModelMenuOpen(false)
                             setThinkingMenuOpen(false)
                             setRuntimeMenuOpen(false)
                             setApprovalMenuOpen(false)
                             setProjectMenuOpen(false)
-                            setAttachMenuOpen((open) => !open)
+                            setAttachMenuOpen(!attachMenuOpen)
+                            if (!attachMenuOpen) {
+                              setSkillMenuOpen(false)
+                              setFileRefMenuOpen(false)
+                            }
                           }}
                         >
                           {voiceActive ? <span className="voice-icon"><i /></span> : <Icon name="plus" />}
                         </button>
                         {attachMenuOpen && (
-                          <div className="model-pop composer-setting-pop attach-pop" role="menu" aria-label="添加内容">
+                          <div className={`model-pop composer-setting-pop attach-pop${skillMenuOpen || fileRefMenuOpen ? ' is-wide' : ''}`} role="menu" aria-label="添加内容">
                             <button type="button" role="menuitem" onClick={() => { setAttachMenuOpen(false); fileInputRef.current?.click() }}>
                               <span className="composer-setting-title"><Icon name="attach" />文件与图片</span>
-                              <span>最多 5 个，单个 20MB</span>
+                              
                             </button>
                             <button type="button" role="menuitem" className={voiceActive ? 'is-active' : ''} onClick={() => { setAttachMenuOpen(false); toggleVoice() }}>
                               <span className="composer-setting-title"><Icon name="mic" />{voiceActive ? '停止语音输入' : '语音输入'}</span>
-                              <span>{voiceActive ? '再次点击结束本次听写' : '说出的内容会直接进输入框'}</span>
+                              
                             </button>
+                            <button type="button" role="menuitem" onClick={() => { void captureScreenshot() }}>
+                              <span className="composer-setting-title"><Icon name="camera" />截图提问</span>
+                              
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className={`has-sub${fileRefMenuOpen ? ' is-open' : ''}`}
+                              aria-expanded={fileRefMenuOpen}
+                              onClick={() => setFileRefMenuOpen((open) => !open)}
+                            >
+                              <span className="composer-setting-title">
+                                <Icon name="file" />引用对话中的文件{sessionFiles.length > 0 ? ` · ${sessionFiles.length}` : ''}
+                              </span>
+                              
+                            </button>
+                            {fileRefMenuOpen && (
+                              <div className="attach-submenu" role="group" aria-label="会话文件">
+                                {sessionFiles.length === 0 && <div className="attach-submenu-empty">本会话还没有文件</div>}
+                                {sessionFiles.map((file) => {
+                                  const chosen = attachments.some((item) => item.workspaceFileId && item.workspaceFileId === file.workspaceFileId)
+                                  return (
+                                    <button
+                                      key={String(file.workspaceFileId)}
+                                      type="button"
+                                      className={`attach-submenu-item${chosen ? ' is-active' : ''}`}
+                                      aria-pressed={chosen}
+                                      onClick={() => referenceSessionFile(file)}
+                                    >
+                                      <span className="attach-submenu-check">{chosen ? <Icon name="check" /> : null}</span>
+                                      <span className="attach-submenu-text">
+                                        <span className="attach-submenu-name">{file.name}</span>
+                                      </span>
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className={`has-sub${skillMenuOpen ? ' is-open' : ''}`}
+                              aria-expanded={skillMenuOpen}
+                              onClick={() => { setFileRefMenuOpen(false); void openSkillMenu() }}
+                            >
+                              <span className="composer-setting-title"><Icon name="book" />技能{selectedSkills.length > 0 ? ` · 已选 ${selectedSkills.length}` : ''}</span>
+                              
+                            </button>
+                            {skillMenuOpen && (
+                              <div className="attach-submenu" role="group" aria-label="技能">
+                                {skillCatalogLoading && <div className="attach-submenu-empty">加载技能中…</div>}
+                                {!skillCatalogLoading && (skillCatalog?.length ?? 0) === 0 && (
+                                  <div className="attach-submenu-empty">暂无可选用的技能</div>
+                                )}
+                                {(skillCatalog ?? []).map((skill) => {
+                                  const active = selectedSkills.some((item) => item.id === skill.id)
+                                  return (
+                                    <button
+                                      key={skill.id}
+                                      type="button"
+                                      className={`attach-submenu-item${active ? ' is-active' : ''}`}
+                                      aria-pressed={active}
+                                      onClick={() => toggleSkill({ id: skill.id, name: skill.name })}
+                                    >
+                                      <span className="attach-submenu-check">{active ? <Icon name="check" /> : null}</span>
+                                      <span className="attach-submenu-text">
+                                        <span className="attach-submenu-name">{skill.name}</span>
+                                        
+                                      </span>
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
-                      <div className="model-pop-wrap composer-setting" ref={runtimeMenuRef}>
+                      {/* 网页版左段顺序是 语音 → ＋ → 对话 → 按需确认，会话模式胶囊排在 ＋ 之后。 */}
+                      <div className="model-pop-wrap composer-setting mode-setting" ref={modeMenuRef}>
                         <button
-                          ref={runtimeChipRef}
+                          ref={modeChipRef}
                           type="button"
-                          className={`model-chip composer-chip is-${currentRuntimeTarget}${settingsSaving ? ' is-busy' : ''}`}
+                          className="model-chip composer-chip mode-chip"
                           aria-haspopup="menu"
-                          aria-expanded={runtimeMenuOpen}
-                          aria-label={`执行位置：${RUNTIME_META[currentRuntimeTarget].label}`}
-                          title={`执行位置：${RUNTIME_META[currentRuntimeTarget].label} · ${RUNTIME_META[currentRuntimeTarget].desc}`}
-                          disabled={settingsSaving}
+                          aria-expanded={modeMenuOpen}
+                          aria-label={`会话模式：${modeChipLabel}`}
+                          title={`会话模式：${modeChipLabel}`}
                           onClick={() => {
                             setModelMenuOpen(false)
                             setThinkingMenuOpen(false)
+                            setRuntimeMenuOpen(false)
                             setApprovalMenuOpen(false)
-                            setRuntimeMenuOpen((open) => !open)
+                            setProjectMenuOpen(false)
+                            setAttachMenuOpen(false)
+                            setModeMenuOpen((open) => !open)
                           }}
                         >
-                          <Icon name={RUNTIME_META[currentRuntimeTarget].icon} />
-                          <span>{RUNTIME_META[currentRuntimeTarget].label}</span>
-                          <Icon name="chevron" />
+                          <span className="mode-chip-icon"><Icon name={modeChipIcon} /></span>
+                          <span>{modeChipLabel}</span>
+                          {/* 网页版 runtime-chip 的箭头是右向 12 号线性 chevron，展开时转 90° 变成向下。 */}
+                          <Icon name="chevronRight" />
                         </button>
-                        {runtimeMenuOpen && (
-                          <div className="model-pop composer-setting-pop" role="menu" aria-label="执行位置">
-                            <div className="model-pop-head">这条会话在哪执行</div>
-                            {(['chat', 'local', 'cloud'] as RuntimeTarget[]).map((target) => {
-                              const meta = RUNTIME_META[target]
-                              const disabled = target === 'local' && !deviceId
-                              return (
-                                <button
-                                  type="button"
-                                  role="menuitemradio"
-                                  aria-checked={target === currentRuntimeTarget}
-                                  key={target}
-                                  disabled={disabled}
-                                  className={target === currentRuntimeTarget ? 'is-active' : ''}
-                                  onClick={() => void handleSelectRuntime(target)}
-                                >
-                                  <span className="composer-setting-title"><Icon name={meta.icon} />{meta.label}{disabled ? ' · 未连接' : ''}</span>
-                                  <span>{target === 'local' && deviceName ? `${meta.desc}（${deviceName}）` : meta.desc}</span>
-                                </button>
-                              )
-                            })}
-                            <div className="composer-setting-note">切换后从下一条消息起生效，会话列表会同步归到对应分组。</div>
+                        {modeMenuOpen && (
+                          <div className="model-pop composer-setting-pop mode-pop" role="menu" aria-label="会话模式">
+                            {/* 照网页版 runtime-menu 的三段结构：对话 / 在电脑上执行·本地电脑 / 工作任务·云电脑。
+                                「工作任务」不是独立模式，它就是云电脑那一行的类型标签；本地那行的类型标签跟当前会话模式走。 */}
+                            <button
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={currentRuntimeTarget === 'chat'}
+                              className={currentRuntimeTarget === 'chat' ? 'is-active' : ''}
+                              onClick={() => {
+                                setModeMenuOpen(false)
+                                void handleSelectRuntime('chat')
+                              }}
+                            >
+                              <span className="cso-icon"><Icon name="chat" /></span>
+                              <span className="cso-copy"><strong>对话</strong></span>
+                              <span className="cso-check" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={currentRuntimeTarget === 'local'}
+                              disabled={!deviceId}
+                              title={deviceName || '本地电脑'}
+                              className={currentRuntimeTarget === 'local' ? 'is-active' : ''}
+                              onClick={() => {
+                                setModeMenuOpen(false)
+                                void handleSelectRuntime('local')
+                              }}
+                            >
+                              <span className="cso-icon"><Icon name="monitor" /></span>
+                              <span className="cso-copy">
+                                <span className="cso-line">
+                                  <em className="cso-kind">{activeProjectMode === 'task' ? '工作任务' : '在电脑上执行'}</em>
+                                  <i className="cso-dot" />
+                                  <strong>本地电脑</strong>
+                                </span>
+                              </span>
+                              <span className="cso-check" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={currentRuntimeTarget === 'cloud'}
+                              className={currentRuntimeTarget === 'cloud' ? 'is-active' : ''}
+                              onClick={() => {
+                                setModeMenuOpen(false)
+                                void handleSelectRuntime('cloud')
+                              }}
+                            >
+                              <span className="cso-icon"><Icon name="cloud" /></span>
+                              <span className="cso-copy">
+                                <span className="cso-line">
+                                  <em className="cso-kind">工作任务</em>
+                                  <i className="cso-dot" />
+                                  <strong>云电脑</strong>
+                                </span>
+                              </span>
+                              <span className="cso-check" aria-hidden="true" />
+                            </button>
+                            
                           </div>
                         )}
                       </div>
-                      {projectPickerAvailable && (
+                      {/* 网页端输入区左段顺序是 ＋ → 对话 → 项目 → 按需确认：项目胶囊独立跟在对话胶囊后面，
+                          点开只列项目（space-menu），不再把项目塞进对话菜单里。 */}                      {projectPickerAvailable && (
                         <div className="model-pop-wrap composer-setting project-setting" ref={projectMenuRef}>
                           <button
                             ref={projectChipRef}
                             type="button"
-                            className={`model-chip composer-chip project-chip${activeProjectId ? ' has-project' : ''}${settingsSaving ? ' is-busy' : ''}`}
+                            className="model-chip composer-chip project-chip"
                             aria-haspopup="menu"
                             aria-expanded={projectMenuOpen}
                             aria-label={`项目：${projectChipLabel}`}
-                            title={activeProjectName ? `项目：${activeProjectName}` : '选择这条会话使用的项目'}
-                            disabled={settingsSaving}
+                            title={`项目：${projectChipLabel}`}
                             onClick={() => {
                               setModelMenuOpen(false)
                               setThinkingMenuOpen(false)
                               setRuntimeMenuOpen(false)
                               setApprovalMenuOpen(false)
+                              setModeMenuOpen(false)
+                              setAttachMenuOpen(false)
                               setProjectMenuOpen((open) => !open)
                             }}
                           >
-                            <Icon name={currentRuntimeTarget === 'cloud' ? 'cloud' : 'folder'} />
+                            <Icon name={projectChipIcon} />
                             <span>{projectChipLabel}</span>
-                            <Icon name="chevron" />
+                            <Icon name="chevronRight" />
                           </button>
                           {projectMenuOpen && (
                             <div className="model-pop composer-setting-pop project-pop" role="menu" aria-label="项目">
-                              <div className="model-pop-head">这条会话使用哪个项目</div>
-                              <div className="project-list">
-                                {projectsLoading && <div className="project-empty">正在读取项目…</div>}
-                                {!projectsLoading && projectLoadError && (
-                                  <div className="project-empty is-error">
-                                    <span>{projectLoadError}</span>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        const client = clientRef.current
-                                        if (client) void loadProjects(client, currentRuntimeTarget)
-                                      }}
-                                    >
-                                      重试
-                                    </button>
-                                  </div>
-                                )}
-                                {!projectsLoading && !projectLoadError && projects.length === 0 && (
-                                  <div className="project-empty">
-                                    {currentRuntimeTarget === 'cloud' ? '个人云空间里还没有项目' : '这台电脑上还没有登记项目'}
-                                  </div>
-                                )}
-                                {!projectsLoading && !projectLoadError && projects.map((project) => {
-                                  const checked = project.id === activeProjectId
-                                  return (
-                                    <button
-                                      type="button"
-                                      role="menuitemradio"
-                                      aria-checked={checked}
-                                      key={project.id}
-                                      className={`project-item${checked ? ' is-active' : ''}`}
-                                      onClick={() => void handleSelectProject(project)}
-                                    >
-                                      <span className="project-item-main">
-                                        <Icon name={project.origin === 'cloud' ? 'cloud' : 'folder'} />
-                                        <span className="project-item-name">{project.name}</span>
-                                        {checked && <Icon name="check" />}
-                                      </span>
-                                      <span className="project-item-sub">
-                                        {project.projectPath || project.rootPath || (project.origin === 'cloud' ? '个人云空间' : '本机目录')}
-                                        {project.deviceOnline === false ? ' · 离线' : ''}
-                                      </span>
-                                    </button>
-                                  )
-                                })}
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  className="project-item project-create"
-                                  disabled={currentRuntimeTarget === 'local' && !deviceId}
-                                  title={currentRuntimeTarget === 'local' && !deviceId ? '没有读到本机设备标识，暂时不能登记本地项目' : undefined}
-                                  onClick={openProjectCreator}
-                                >
-                                  <span className="project-item-main">
-                                    <Icon name="plus" />
-                                    <span className="project-item-name">{currentRuntimeTarget === 'cloud' ? '在云空间创建项目' : '创建新项目'}</span>
-                                  </span>
-                                  <span className="project-item-sub">
-                                    {currentRuntimeTarget === 'cloud' ? '在个人云空间建目录，云电脑直接执行' : '选择这台电脑上的文件夹作为项目目录'}
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  role="menuitemradio"
-                                  aria-checked={!activeProjectId && activeSpaceKind === 'cloud'}
-                                  className={`project-item project-none${!activeProjectId && activeSpaceKind === 'cloud' ? ' is-active' : ''}`}
-                                  onClick={() => void handleSelectProject(null)}
-                                >
-                                    <span className="project-item-main">
-                                      <Icon name={currentRuntimeTarget === 'cloud' ? 'cloud' : 'folder'} />
-                                      <span className="project-item-name">{currentRuntimeTarget === 'cloud' ? '个人云空间' : '不使用项目'}</span>
-                                      <Icon name="check" />
-                                    </span>
-                                    <span className="project-item-sub">
-                                      {currentRuntimeTarget === 'cloud' ? '只聊这件事，不落到具体项目目录' : '文件仍跟对话走，不绑定项目目录'}
-                                    </span>
-                                  </button>
-                              </div>
-                              {activeProject && (
-                                <div className="project-manage" role="group" aria-label="管理当前项目">
-                                  {activeProject.origin === 'local' && (
-                                    <button
-                                      type="button"
-                                      className="project-manage-action"
-                                      title={activeProject.rootPath ? `在资源管理器打开 ${activeProject.rootPath}` : '这个项目没有记录本机目录'}
-                                      disabled={!activeProject.rootPath && !activeProject.projectPath}
-                                      onClick={() => void openActiveProjectFolder()}
-                                    >
-                                      <Icon name="folder" />
-                                      打开文件夹
-                                    </button>
-                                  )}
-                                  <button type="button" className="project-manage-action" onClick={openActiveProjectRename}>
-                                    <Icon name="rename" />
-                                    重命名
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="project-manage-action is-danger"
-                                    onClick={requestRemoveActiveProject}
-                                  >
-                                    <Icon name="trash" />
-                                    {activeProject.origin === 'cloud' ? '删除项目' : '移除项目'}
-                                  </button>
-                                </div>
-                              )}
-                              <div className="composer-setting-note">
-                                {currentRuntimeTarget === 'cloud'
-                                  ? '这里只列个人云空间里的项目；本地项目仍在那台电脑上使用。'
-                                  : '这里只列这台电脑登记过的项目；离线项目不能选中执行。'}
-                              </div>
+                              <ProjectMenuBody
+                                projects={projects}
+                                loading={projectsLoading}
+                                error={projectLoadError}
+                                activeProjectId={activeProjectId}
+                                activeProject={activeProject}
+                                activeSpaceKind={activeSpaceKind}
+                                runtime={currentRuntimeTarget}
+                                createDisabled={currentRuntimeTarget === 'local' && !deviceId}
+                                onRetry={() => {
+                                  const client = clientRef.current
+                                  if (client) void loadProjects(client, currentRuntimeTarget)
+                                }}
+                                onSelect={(project) => {
+                                  setProjectMenuOpen(false)
+                                  void handleSelectProject(project)
+                                }}
+                                onCreate={() => {
+                                  setProjectMenuOpen(false)
+                                  openProjectCreator()
+                                }}
+                                onSelectNone={() => {
+                                  setProjectMenuOpen(false)
+                                  void handleSelectProject(null)
+                                }}
+                                onOpenFolder={() => void openActiveProjectFolder()}
+                                onRename={openActiveProjectRename}
+                                onRemove={requestRemoveActiveProject}
+                              />
                             </div>
                           )}
                         </div>
@@ -3997,17 +4490,18 @@ export default function App() {
                             setModelMenuOpen(false)
                             setThinkingMenuOpen(false)
                             setRuntimeMenuOpen(false)
+                            setModeMenuOpen(false)
                             setApprovalMenuOpen((open) => !open)
                           }}
                         >
                           <Icon name={TERMINAL_APPROVAL_META[currentApprovalMode].icon} />
                           <span>{TERMINAL_APPROVAL_META[currentApprovalMode].label}</span>
-                          <Icon name="chevron" />
+                          {/* 网页版 terminal-approval-chip 同款：右向 chevron，展开转 90°。 */}
+                          <Icon name="chevronRight" />
                         </button>
                         {approvalMenuOpen && (
                           <div className="model-pop composer-setting-pop approval-pop" role="menu" aria-label="操作授权">
-                            <div className="model-pop-head">本机操作的授权方式</div>
-                            {((currentApprovalMode === 'always' ? ['smart', 'allow', 'always'] : ['smart', 'allow']) as TerminalApprovalMode[]).map((mode) => {
+                            {(['always', 'smart', 'allow'] as TerminalApprovalMode[]).map((mode) => {
                               const meta = TERMINAL_APPROVAL_META[mode]
                               return (
                                 <button
@@ -4018,12 +4512,13 @@ export default function App() {
                                   className={`${mode === currentApprovalMode ? 'is-active' : ''}${mode === 'allow' ? ' is-warn' : ''}`}
                                   onClick={() => void handleSelectApproval(mode)}
                                 >
-                                  <span className="composer-setting-title"><Icon name={meta.icon} />{meta.label}</span>
-                                  <span>{meta.desc}</span>
+                                  <span className="cso-icon"><Icon name={meta.icon} /></span>
+                                  <span className="cso-copy"><strong>{meta.label}</strong><em>{meta.desc}</em></span>
+                                  <span className="cso-check" aria-hidden="true" />
                                 </button>
                               )
                             })}
-                            <div className="composer-setting-note">「完全访问」只对这条会话生效，并同步登记本机电脑授权；公司策略与审计记录仍然生效。</div>
+                            
                           </div>
                         )}
                       </div>
@@ -4039,68 +4534,72 @@ export default function App() {
                             setThinkingMenuOpen(false)
                             setRuntimeMenuOpen(false)
                             setApprovalMenuOpen(false)
+                            setModeMenuOpen(false)
                             setModelMenuOpen((open) => !open)
                           }}
                         >
-                          <span className="model-dot" />
-                          {activeModel?.name || '自动'}
+                          {/* 网页版这一格是纯文字：自动时「自动（解析到的模型名）」，手选时只写模型名。 */}
+                          {activeModelId ? (activeModel?.name || '自动') : (
+                            <>
+                              自动
+                              {(activeModel || autoModel)?.name && <span className="model-chip-sub">（{(activeModel || autoModel)!.name}）</span>}
+                            </>
+                          )}
                           <Icon name="chevron" />
                         </button>
                         {modelMenuOpen && (
-                          <div className="model-pop" role="menu">
-                            <div className="model-pop-head">本轮模型</div>
-                            <button type="button" role="menuitem" className={!activeModelId ? 'is-active' : ''} onClick={() => void handleSelectModel('')}>
-                              <strong>自动选择模型</strong>
-                              <span>按任务类型与实测速度自动路由</span>
-                            </button>
-                            {models.map((model) => (
-                              <button type="button" role="menuitem" key={model.id} className={model.id === activeModelId ? 'is-active' : ''} onClick={() => void handleSelectModel(model.id)}>
-                                <strong>{model.name}</strong>
-                                <span>{model.desc || model.providerName || '聊天模型'}</span>
+                          <div className="model-menu" role="menu">
+                            {/* 照网页版 model-menu 的三段：滚动列表 / 推理强度行 / 向左展开的档位面板。 */}
+                            <div className="model-menu-list">
+                              <button type="button" role="menuitem" className={`model-option${!activeModelId ? ' is-active' : ''}`} onClick={() => void handleSelectModel('')}>
+                                <strong>自动选择</strong>
+                                <span>{autoModel?.name ? `让系统按你的权限挑，现在会选 ${autoModel.name}` : '让系统按你的权限挑'}</span>
                               </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                      {thinkingOptions.length > 0 && (
-                        <div className="think-pop-wrap" ref={thinkingMenuRef}>
-                          <button
-                            type="button"
-                            className="model-chip think-chip"
-                            aria-haspopup="menu"
-                            aria-expanded={thinkingMenuOpen}
-                            title="本轮思考深度"
-                            onClick={() => {
-                              setModelMenuOpen(false)
-                              setRuntimeMenuOpen(false)
-                              setApprovalMenuOpen(false)
-                              setThinkingMenuOpen((open) => !open)
-                            }}
-                          >
-                            <Icon name="layers" />
-                            {activeThinkingOption?.label || activeReasoningEffort}
-                            <Icon name="chevron" />
-                          </button>
-                          {thinkingMenuOpen && (
-                            <div className="model-pop think-pop" role="menu" aria-label="思考档位">
-                              <div className="model-pop-head">本轮思考深度</div>
-                              {thinkingOptions.map((option) => (
-                                <button
-                                  type="button"
-                                  role="menuitemradio"
-                                  aria-checked={option.id === activeReasoningEffort}
-                                  key={option.id}
-                                  className={option.id === activeReasoningEffort ? 'is-active' : ''}
-                                  onClick={() => void handleSelectThinking(option.id)}
-                                >
-                                  <strong>{option.label || option.id}</strong>
-                                  <span>{option.hint || '模型声明的思考档位'}</span>
+                              {models.map((model) => (
+                                <button type="button" role="menuitem" key={model.id} className={`model-option${model.id === activeModelId ? ' is-active' : ''}`} onClick={() => void handleSelectModel(model.id)}>
+                                  <strong>{model.name}</strong>
+                                  <span>{model.desc || model.providerName || '聊天模型'}</span>
                                 </button>
                               ))}
                             </div>
-                          )}
-                        </div>
-                      )}
+                            {thinkingOptions.length > 0 && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="model-think-row"
+                                  aria-haspopup="listbox"
+                                  aria-expanded={thinkingMenuOpen}
+                                  onClick={() => setThinkingMenuOpen((open) => !open)}
+                                >
+                                  <span className="model-think-icon" aria-hidden="true"><Icon name="think" /></span>
+                                  <span className="model-think-label">推理强度</span>
+                                  <span className="model-think-value">
+                                    {thinkingOptions.find((option) => option.id === activeReasoningEffort)?.label || activeReasoningEffort}
+                                  </span>
+                                  <span className="model-think-chevron" aria-hidden="true"><Icon name="chevronRight" /></span>
+                                </button>
+                                {thinkingMenuOpen && (
+                                  <div className="model-think-panel" role="listbox" aria-label="推理强度">
+                                    {thinkingOptions.map((option) => (
+                                      <button
+                                        type="button"
+                                        role="option"
+                                        aria-selected={option.id === activeReasoningEffort}
+                                        key={option.id}
+                                        className={`think-option${option.id === activeReasoningEffort ? ' is-active' : ''}`}
+                                        onClick={() => void handleSelectThinking(option.id)}
+                                      >
+                                        <strong>{option.label || option.id}</strong>
+                                        <span className="think-check" aria-hidden="true" />
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
                       {answering ? (
                         <>
                           {(draft.trim().length > 0 || attachments.length > 0) && (
@@ -4158,7 +4657,7 @@ export default function App() {
                   streaming={answering}
                   selectedId={selectedMessageId}
                   onSelectMessage={(id) => setSelectedMessageId(id)}
-                  onClose={() => setRailOpen(false)}
+                  onClose={closeRail}
                   client={clientRef.current}
                   selfId={person?.id || ''}
                   sessionId={activeSession?.id || ''}
@@ -4169,6 +4668,12 @@ export default function App() {
                   taskBusy={taskBusy}
                   taskOpenSignal={taskOpenSignal}
                   newTabSignal={newTabSignal}
+                  initialView={railInitialView}
+                  summarySignal={summarySignal}
+                  onTabKind={setRailTabKind}
+                  onAuxCountChange={setRailAuxCount}
+                  onNativeTabCountChange={setRailNativeTabCount}
+          paneRequest={railPaneRequest}
                   onTaskRefresh={() => void refreshTaskDetail()}
                   onTaskPause={() => void actOnTask('pause')}
                   onTaskResume={() => void actOnTask('resume')}
@@ -4190,7 +4695,7 @@ export default function App() {
                   onOpenWorkspace={canOpenProjectFiles ? () => { void openProjectFileWorkspace(activeProject) } : undefined}
                   onNewFile={canOpenProjectFiles ? () => { void openProjectFileWorkspace(activeProject, '', 0, true) } : undefined}
                   onPickProject={projectPickerAvailable ? () => setProjectMenuOpen(true) : undefined}
-                  onOpenUrl={(url) => { void bridgeRef.current?.open?.(url)?.catch(() => null) }}
+                  onOpenUrl={(url) => { setRailOpen(true); void bridgeRef.current?.open?.(url)?.catch(() => null) }}
                 />
               </div>
             )}
@@ -4300,31 +4805,33 @@ export default function App() {
               onClose={() => setApprovalsOpen(false)}
             />
           )}
+          {/* 设置页和舞台页一样占主区，左栏保持可见（网页版 settings-stage 也是这个分区）。 */}
+          <SettingsPanel
+            open={settingsOpen}
+            server={server}
+            personName={person?.name || ''}
+            personAvatarUrl={personAvatarUrl}
+            client={clientRef.current}
+            theme={theme}
+            onClose={closeSettingsPanel}
+            onTheme={setTheme}
+            onOpenServerSettings={() => void bridgeRef.current?.openServerSettings()}
+            onOpenAdmin={() => { setSettingsOpen(false); void openConsole() }}
+            canOpenAdmin={consoleEntryVisible}
+            onLogout={() => void handleLogout()}
+            onSendModeChange={(mode) => setSendMode(mode)}
+            onVoiceChange={(settings) => {
+              setVoiceSettings(settings)
+              voiceSettingsRef.current = settings
+            }}
+            update={updateState}
+            onCheckUpdate={() => void checkDesktopUpdate()}
+            onOpenUpdate={openUpdateDialog}
+            queuedPending={Boolean(queuedTurn)}
+            sessionId={activeId}
+          />
         </main>
       </div>
-
-      <SettingsPanel
-        open={settingsOpen}
-        server={server}
-        personName={person?.name || ''}
-        personAvatarUrl={personAvatarUrl}
-        client={clientRef.current}
-        theme={theme}
-        onClose={closeSettingsPanel}
-        onTheme={setTheme}
-        onOpenServerSettings={() => void bridgeRef.current?.openServerSettings()}
-        onOpenAdmin={() => { setSettingsOpen(false); openExternal('/admin') }}
-        onLogout={() => void handleLogout()}
-        onSendModeChange={(mode) => setSendMode(mode)}
-        onVoiceChange={(settings) => {
-          setVoiceSettings(settings)
-          voiceSettingsRef.current = settings
-        }}
-        update={updateState}
-        onCheckUpdate={() => void checkDesktopUpdate()}
-        onOpenUpdate={openUpdateDialog}
-        queuedPending={Boolean(queuedTurn)}
-      />
 
       {statusText && !answering && (
         <div className="app-toast" role="status" aria-live="polite">{statusText}</div>
@@ -4336,7 +4843,7 @@ export default function App() {
             <header className="image-viewer-head">
               <div>
                 <strong>{previewImage.name}</strong>
-                <small>来自共享云空间，所有端都能打开</small>
+                
               </div>
               <div className="image-viewer-actions">
                 {previewImage.workspaceFileId && (
@@ -4395,7 +4902,7 @@ export default function App() {
             />
             {docEditor.error && <p className="doc-editor-error" role="alert">{docEditor.error}</p>}
             <footer className="doc-editor-foot">
-              <span>保存在个人云空间，网页、手机和桌面共用同一份文件。</span>
+              
               <div>
                 <button type="button" className="wb-text-button" disabled={docEditor.busy} onClick={closeDocumentEditor}>关闭</button>
                 <button type="button" className="primary" disabled={docEditor.busy || docEditor.content === docEditor.saved} onClick={() => void saveDocumentEditor()}>
@@ -4432,7 +4939,7 @@ export default function App() {
                           ? '更新没有完成'
                           : 'EAB 桌面版更新'}
                 </h3>
-                <small>更新包来自当前登录的 EAB 服务器，安装前会校验 SHA256。</small>
+                
               </div>
             </div>
             <div className="update-dialog-versions">
@@ -4630,11 +5137,8 @@ function Frame({ chrome, children }: { chrome: WindowChromeState; children: Reac
     <div className="app-frame">
       {bridge?.usesCustomWindowChrome && (
         <header className="titlebar">
-          <div className="titlebar-drag">
-            <span className="titlebar-brand">EAB</span>
-            <span className="titlebar-sep" />
-            <span className="titlebar-title">企业智能体基座</span>
-          </div>
+          {/* 标题条只留拖拽区和窗口按钮：产品名在侧栏顶部，重复一遍是冗余。 */}
+          <div className="titlebar-drag" />
           <div className="window-actions">
             <button title="最小化" onClick={() => bridge.minimizeWindow()}><MinimizeIcon /></button>
             <button title={chrome.maximized ? '还原' : '最大化'} onClick={() => void bridge.toggleMaximizeWindow()}>
@@ -4706,3 +5210,118 @@ function CloseIcon() {
 }
 
 
+
+
+
+
+type ProjectMenuBodyProps = {
+  projects: LocalProjectView[]
+  loading: boolean
+  error: string
+  activeProjectId: string
+  activeProject: LocalProjectView | null
+  activeSpaceKind: SessionSpaceKind
+  runtime: 'chat' | 'local' | 'cloud'
+  createDisabled?: boolean
+  onRetry: () => void
+  onSelect: (project: LocalProjectView) => void
+  onCreate: () => void
+  onSelectNone: () => void
+  onOpenFolder: () => void
+  onRename: () => void
+  onRemove: () => void
+}
+
+/**
+ * 项目列表：对话菜单与输入区「项目」胶囊共用同一份，
+ * 照网页端 space-menu 的行结构（项目名 + 设备/路径 + 勾选 + 创建 + 不使用项目 + 管理动作）。
+ */
+function ProjectMenuBody(props: ProjectMenuBodyProps) {
+  const cloud = props.runtime === 'cloud'
+  return (
+    <>
+      <div className="mode-pop-scroll">
+        {props.loading && <div className="project-empty">正在读取项目…</div>}
+        {!props.loading && props.error && (
+          <div className="project-empty is-error">
+            <span>{props.error}</span>
+            <button type="button" onClick={props.onRetry}>重试</button>
+          </div>
+        )}
+        {!props.loading && !props.error && props.projects.length === 0 && (
+          <div className="project-empty">{cloud ? '个人云空间里还没有项目' : '这台电脑上还没有登记项目'}</div>
+        )}
+        {!props.loading && !props.error && props.projects.map((project) => {
+          const checked = project.id === props.activeProjectId
+          return (
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={checked}
+              key={project.id}
+              className={`project-item${checked ? ' is-active' : ''}`}
+              onClick={() => props.onSelect(project)}
+            >
+              <span className="project-item-main">
+                <Icon name={project.origin === 'cloud' ? 'cloud' : 'folder'} />
+                <span className="project-item-name">{project.name}</span>
+                {checked && <Icon name="check" />}
+              </span>
+              <span className="project-item-sub">
+                {project.projectPath || project.rootPath || (project.origin === 'cloud' ? '个人云空间' : '本机目录')}
+                {project.deviceOnline === false ? ' · 离线' : ''}
+              </span>
+            </button>
+          )
+        })}
+        <button
+          type="button"
+          className="project-item project-create"
+          disabled={props.createDisabled}
+          onClick={props.onCreate}
+        >
+          <span className="project-item-main">
+            <Icon name="plus" />
+            <span className="project-item-name">{cloud ? '在云空间创建项目' : '创建新项目'}</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          role="menuitemradio"
+          aria-checked={!props.activeProjectId && props.activeSpaceKind === 'cloud'}
+          className={`project-item project-none${!props.activeProjectId && props.activeSpaceKind === 'cloud' ? ' is-active' : ''}`}
+          onClick={props.onSelectNone}
+        >
+          <span className="project-item-main">
+            <Icon name={cloud ? 'cloud' : 'folder'} />
+            <span className="project-item-name">{cloud ? '个人云空间' : '不使用项目'}</span>
+          </span>
+        </button>
+      </div>
+      {props.activeProject && (
+        <div className="mode-pop-manage">
+          {props.activeProject.origin === 'local' && (
+            <button
+              type="button"
+              title="打开文件夹"
+              disabled={!props.activeProject.rootPath && !props.activeProject.projectPath}
+              onClick={props.onOpenFolder}
+            >
+              <Icon name="folder" />
+            </button>
+          )}
+          <button type="button" title="重命名" onClick={props.onRename}>
+            <Icon name="rename" />
+          </button>
+          <button
+            type="button"
+            title={props.activeProject.origin === 'cloud' ? '删除项目' : '移除项目'}
+            onClick={props.onRemove}
+          >
+            <Icon name="trash" />
+          </button>
+        </div>
+      )}
+    </>
+  )
+}

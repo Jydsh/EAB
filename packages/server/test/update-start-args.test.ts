@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildUpdateArgs } from '../src/update.js'
+import { buildUpdateArgs } from '../src/runtime/update.js'
 
 const ROOT = 'D:\\AI kaifa\\EAB'
 

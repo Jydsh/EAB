@@ -14,7 +14,7 @@ import type { FastifyInstance } from 'fastify'
 import { EC, EabError, SC, ulid } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import {
   clearChannelDesktopBinding,
   getChannelDesktopBinding,
@@ -22,7 +22,7 @@ import {
 } from '../channel/channel-desktop.js'
 import { executeChannelUnbind, previewChannelUnbind } from '../channel/channel-unbind.js'
 import { orgCatalogChanged } from '../org/org-catalog.js'
-import { refreshFeishuStream } from '../feishu-bot.js'
+import { refreshFeishuStream } from '../feishu/feishu-bot.js'
 import { refreshDingTalkStream } from '../dingtalk/dingtalk-bot.js'
 
 export type BindableProvider = 'feishu' | 'dingtalk' | 'wecom'

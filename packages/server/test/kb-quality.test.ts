@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { migrate, openDatabase } from '@eab/storage'
-import type { RequestActor } from '../src/session.js'
+import type { RequestActor } from '../src/auth/session.js'
 import { buildSystemPrompt } from '../src/routes/chat.js'
 import { kbFreshnessOf, retrieveKbCore, type KbFreshness } from '../src/kb/kb-retrieval.js'
 

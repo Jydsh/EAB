@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createProgressWatchdog } from '../src/progress-watchdog.js'
+import { createProgressWatchdog } from '../src/runtime/progress-watchdog.js'
 
 function clock(start = 0) {
   let value = start

@@ -13,6 +13,11 @@
 export interface SecurityHeaderInput {
   /** 请求是否走 HTTPS（含反代声明的 x-forwarded-proto） */
   readonly secure: boolean
+  /**
+   * 若是需要被桌面端（`app://eab`）内嵌的那一页，则只放宽 frame-ancestors：
+   * 钉钉扫码页要嵌在桌面端登录页里，`app:` 源不能被 `'self'` 认作同源。
+   */
+  readonly embedFramable?: boolean
 }
 
 /** 钉钉网页登录脚本的唯一外部域名。 */
@@ -34,7 +39,7 @@ export function buildSecurityHeaders(input: SecurityHeaderInput): Record<string,
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
-    "frame-ancestors 'self'",
+    input.embedFramable ? "frame-ancestors 'self' app:" : "frame-ancestors 'self'",
   ].join('; ')
 
   const headers: Record<string, string> = {
@@ -44,6 +49,8 @@ export function buildSecurityHeaders(input: SecurityHeaderInput): Record<string,
     'referrer-policy': 'same-origin',
     'permissions-policy': 'geolocation=(self), microphone=(self), camera=()',
   }
+  // X-Frame-Options 无法表达 `app:` 源，内嵌页只能靠 CSP 的 frame-ancestors 收口。
+  if (input.embedFramable) delete headers['x-frame-options']
   // HSTS 只在确实走 HTTPS 时下发：明文访问时下发会把后续本地调试直接锁死。
   if (input.secure) headers['strict-transport-security'] = 'max-age=31536000; includeSubDomains'
   return headers

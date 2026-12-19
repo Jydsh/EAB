@@ -5,11 +5,16 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.KeyguardManager;
+import android.annotation.TargetApi;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -71,10 +76,20 @@ public class MainActivity extends BridgeActivity {
     private static final String CHANNEL_ID = "eab_login";
     private static final int NOTIFY_ID_LOGIN = 1001;
     private static final int REQ_POST_NOTIFICATIONS = 9001;
+    /** 26/27 没有 BiometricPrompt 时，改用系统"确认锁屏密码"页，结果走 onActivityResult */
+    private static final int REQ_UNLOCK = 9002;
+
+    /** B5：token 落盘的保险箱（懒建，只有真用到才碰 Keystore） */
+    private SecureVault vault;
+    /** 正在弹解锁框：连点两下不要叠两个系统弹窗 */
+    private volatile boolean unlockBusy = false;
 
     /* 四类业务通知各一条通道：用户在系统设置里能单独关掉某一类，
        我们自己页面上的开关不必替系统做这件事。 */
     private static final String[] NOTICE_KINDS = {"task", "confirm", "fail", "system"};
+
+    /** 通知头像位用的图块：解一次缓存住，每条通知都解一遍没必要 */
+    private Bitmap notifyIcon;
     private static final String EXTRA_NOTICE_TAP = "eab_notice_tap";
     /** 用户点了通知、网页还没来取的那份目标 */
     private volatile String noticeTapJson = null;
@@ -272,7 +287,164 @@ public class MainActivity extends BridgeActivity {
                 noticeTapJson = null;
                 return value == null ? "" : value;
             }
+            /* ---------- 本机保险箱与解锁（2026-12-17，B5） ---------- */
+
+            /** 取本机保险箱里的值；没有、解不开都返回空串 */
+            @JavascriptInterface
+            public String vaultGet(String key) {
+                return getVault().read(key);
+            }
+
+            /** 写本机保险箱；true 才算真的落盘（失败时页面可以选择不删明文） */
+            @JavascriptInterface
+            public boolean vaultSet(String key, String value) {
+                return getVault().write(key, value);
+            }
+
+            @JavascriptInterface
+            public boolean vaultDelete(String key) {
+                return getVault().remove(key);
+            }
+
+            /**
+             * 这台手机守不守得住门：JSON {vault, deviceSecure, biometric, sdk}。
+             * 页面据此决定"启动需解锁"的默认值和开关是否可用。
+             */
+            @JavascriptInterface
+            public String lockInfo() {
+                return readLockInfo();
+            }
+
+            /**
+             * 弹系统解锁：指纹/面容优先，没有就用设备密码。
+             * 结果异步回推 window.eabUnlockResult('ok'|'cancel'|'fail'|'none')。
+             */
+            @JavascriptInterface
+            public void requestUnlock(String title, String subtitle) {
+                showUnlock(title, subtitle);
+            }
         }, "eabNative");
+    }
+
+    /* ============================ B5：保险箱与解锁 ============================ */
+
+    private SecureVault getVault() {
+        if (vault == null) vault = new SecureVault(this);
+        return vault;
+    }
+
+    private String readLockInfo() {
+        JSONObject out = new JSONObject();
+        try {
+            KeyguardManager keyguard = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            boolean secure = keyguard != null && keyguard.isDeviceSecure();
+            out.put("vault", true);
+            out.put("deviceSecure", secure);
+            out.put("biometric", secure && hasBiometric());
+            out.put("sdk", Build.VERSION.SDK_INT);
+        } catch (Throwable ignored) {
+            // 查不到就当"守不住"，页面会把开关关掉，不会把人锁在外面
+        }
+        return out.toString();
+    }
+
+    /** 有没有可用的指纹/面容（设备密码不算在这里，它是另一条兜底路） */
+    private boolean hasBiometric() {
+        try {
+            return androidx.biometric.BiometricManager.from(this)
+                    .canAuthenticate(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                    == androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void showUnlock(final String title, final String subtitle) {
+        runOnUiThread(() -> {
+            KeyguardManager keyguard = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            if (keyguard == null || !keyguard.isDeviceSecure()) {
+                dispatchUnlock("none");
+                return;
+            }
+            if (unlockBusy) return;
+            unlockBusy = true;
+            // 指纹/面容优先，androidx 在 26/27 上自己会退到设备密码；连弹窗都起不来才走我们自己的兜底
+            if (!showUnlockPrompt(title, subtitle)) {
+                showCredentialPrompt(keyguard, title, subtitle);
+            }
+        });
+    }
+
+    /** 弹系统解锁框。true = 已经弹出来了（结果异步回推）；false = 起不来，调用方换兜底 */
+    private boolean showUnlockPrompt(String title, String subtitle) {
+        try {
+            androidx.biometric.BiometricPrompt prompt = new androidx.biometric.BiometricPrompt(this,
+                    androidx.core.content.ContextCompat.getMainExecutor(this), unlockCallback());
+            unlockPrompt = prompt;
+            prompt.authenticate(new androidx.biometric.BiometricPrompt.PromptInfo.Builder()
+                    .setTitle(title)
+                    .setSubtitle(subtitle)
+                    // 允许设备密码一起验：指纹被锁定、手上是水、口罩识别不了的时候还有一条路
+                    .setAllowedAuthenticators(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
+                            | androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                    .build());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private androidx.biometric.BiometricPrompt.AuthenticationCallback unlockCallback() {
+        return new androidx.biometric.BiometricPrompt.AuthenticationCallback() {
+            @Override
+            public void onAuthenticationSucceeded(androidx.biometric.BiometricPrompt.AuthenticationResult result) {
+                unlockBusy = false;
+                dispatchUnlock("ok");
+            }
+
+            @Override
+            public void onAuthenticationError(int code, CharSequence message) {
+                unlockBusy = false;
+                // 机器上压根没录过生物特征：这道门守不住，页面要放开并且把开关关掉
+                dispatchUnlock(code == androidx.biometric.BiometricPrompt.ERROR_NO_BIOMETRICS ? "none" : "cancel");
+            }
+        };
+    }
+
+    private androidx.biometric.BiometricPrompt unlockPrompt;
+
+    /** 26/27：没有 BiometricPrompt，退到系统的"验证设备密码"页 */
+    private void showCredentialPrompt(KeyguardManager keyguard, String title, String subtitle) {
+        try {
+            Intent intent = keyguard.createConfirmDeviceCredentialIntent(title, subtitle);
+            if (intent == null) {
+                unlockBusy = false;
+                dispatchUnlock("none");
+                return;
+            }
+            startActivityForResult(intent, REQ_UNLOCK);
+        } catch (Throwable ignored) {
+            unlockBusy = false;
+            dispatchUnlock("fail");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_UNLOCK) {
+            unlockBusy = false;
+            dispatchUnlock(resultCode == RESULT_OK ? "ok" : "cancel");
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    /** 解锁结果回推：页面里 window.eabUnlockResult 收，收完自己掀锁层 */
+    private void dispatchUnlock(final String result) {
+        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+        if (webView == null) return;
+        webView.post(() -> webView.evaluateJavascript(
+                "window.eabUnlockResult&&window.eabUnlockResult('" + result + "')", null));
     }
 
     /** 原生自己的一份小状态：只记"麦克风问过没有"，用来区分"从没问过"和"永久拒绝" */
@@ -928,6 +1100,18 @@ public class MainActivity extends BridgeActivity {
         requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_POST_NOTIFICATIONS);
     }
 
+    /** 通知里那张「头像」和桌面图标是同一张图块，不再一个小气泡一个图块各说各话 */
+    private Bitmap notifyLargeIcon() {
+        if (notifyIcon == null) {
+            try {
+                notifyIcon = BitmapFactory.decodeResource(getResources(), R.drawable.ic_notify_app);
+            } catch (Throwable ignored) {
+                // 解不出来就退回小图标，不因为一张图把整条通知丢掉
+            }
+        }
+        return notifyIcon;
+    }
+
     /** 授权成功：高优先级通知 + 点击直达本 Activity（用户点击是唯一不被系统拦的前台切换） */
     private void notifyLoginReady() {
         ensureNotificationChannel();
@@ -942,6 +1126,8 @@ public class MainActivity extends BridgeActivity {
                 .setContentTitle("钉钉已授权")
                 .setContentText("点这里回到 EAB 继续登录")
                 .setSmallIcon(R.drawable.ic_stat_eab)
+                .setLargeIcon(notifyLargeIcon())
+                .setColor(Color.parseColor("#0F6B5C"))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setDefaults(NotificationCompat.DEFAULT_ALL)
@@ -1067,6 +1253,8 @@ public class MainActivity extends BridgeActivity {
                 .setContentText(body)
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
                 .setSmallIcon(R.drawable.ic_stat_eab)
+                .setLargeIcon(notifyLargeIcon())
+                .setColor(Color.parseColor("#0F6B5C"))
                 .setAutoCancel(true)
                 .setContentIntent(pending)
                 .setCategory("fail".equals(kind)
@@ -1254,6 +1442,11 @@ public class MainActivity extends BridgeActivity {
             if (webView != null) {
                 WebSettings settings = webView.getSettings();
                 settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+                // §240：手机端页面是"定版"的，跟豆包一样不许双指放大 —— 网页 viewport 已声明
+                // user-scalable=no，这里再从原生关掉缩放控件与支持位，系统辅助功能开着也不放行
+                settings.setSupportZoom(false);
+                settings.setBuiltInZoomControls(false);
+                settings.setDisplayZoomControls(false);
                 String ua = settings.getUserAgentString();
                 if (ua != null && !ua.contains("EABShell")) {
                     settings.setUserAgentString(ua + " EABShell");

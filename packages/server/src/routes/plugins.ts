@@ -35,10 +35,10 @@ import {
   uninstallPluginPackage,
   uninstallUserPlugin,
   type PluginRecord,
-} from '../plugins.js'
-import { consoleActor, resolveActor } from '../session.js'
-import { createEmployeeSession, sessionCookieHeader } from '../employee-session.js'
-import { issuePluginPageTicket, verifyPluginPageTicket } from '../plugin-page-ticket.js'
+} from '../plugin/plugins.js'
+import { consoleActor, resolveActor, findActivePerson } from '../auth/session.js'
+import { createEmployeeSession, sessionCookieHeader } from '../auth/employee-session.js'
+import { issuePluginPageTicket, verifyPluginPageTicket } from '../plugin/plugin-page-ticket.js'
 
 const ASSET_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -632,6 +632,12 @@ export function registerPluginRoutes(app: FastifyInstance, deps: ServerDeps): vo
         .code(403)
         .type('text/html; charset=utf-8')
         .send('<!doctype html><meta charset="utf-8"><title>插件页不可用</title><p>插件页不属于当前公司。</p>')
+    }
+    if (!findActivePerson(deps.db, payload.userId)) {
+      return reply
+        .code(401)
+        .type('text/html; charset=utf-8')
+        .send('<!doctype html><meta charset="utf-8"><title>插件页不可用</title><p>账号已停用或不存在，请回 App 重新进入。</p>')
     }
     const plugins = loadPluginsForUser(deps.db, payload.companyId, payload.userId)
     const plugin = plugins.find((item) => item.id === payload.pluginId)

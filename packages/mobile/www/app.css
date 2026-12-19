@@ -36,6 +36,9 @@
   --warn: #a56a00;
   --warn-soft: #fdf4e3;
   /* 间距只走 4 的倍数（4/8/12/16/20/24/28/32/40/44），1px 与 2px 仅用于文字与图标的光学对位 */
+  /* 页面左右留白：正文列、输入框、空态、「回到最新」共用同一条竖线。
+     20 是 390 宽下正文列 350 的取值，一行约 20 个汉字；窄屏（≤360）退到 16。 */
+  --gutter: 20px;
   /* 圆角只留七档：4 极小标记 / 8 小控件 / 12 常规 / 16 中等面 / 20 大面 / 999 胶囊 / 50% 圆形 */
   --r-xs: 4px;
   --r-sm: 8px;
@@ -74,6 +77,8 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 .screen {
   position: absolute;
   inset: 0;
+  /* §226：抽屉在下层（z 1），页面压在上面 */
+  z-index: 2;
   display: flex;
   flex-direction: column;
   background: var(--surface);
@@ -144,34 +149,6 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 body.is-compact .bar { padding-top: calc(var(--safe-t) + 5px); padding-bottom: 0px; }
 body.is-compact .page-title { font-size: var(--fs-title); }
 body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
-
-/* 搜索框：和列表一样安静，聚焦只换边框色 */
-.search {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 38px;
-  margin-top: 8px;
-  padding: 0 8px;
-  border-radius: 12px;
-  background: var(--surface-2);
-  border: 1px solid transparent;
-  transition: border-color 0.16s ease;
-}
-.search:focus-within { border-color: var(--brand-ink); }
-.search svg { width: 16px; height: 16px; flex: 0 0 16px; color: var(--muted-2); }
-.search input {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 100%;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  font-size: var(--fs-title);
-  outline: none;
-}
-.search input::placeholder { color: var(--muted-2); }
-.search input::-webkit-search-cancel-button { -webkit-appearance: none; }
 
 /* 头部与内容直接相邻，不做渐隐过渡 */
 
@@ -513,8 +490,9 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 .session:active { background: var(--surface-2); transform: scale(0.992); }
 
 /* ────────────── 多选：长按会话进入，标题行整条让位给 取消 / 已选 n / 删除 */
-#list-bar.is-selecting .bar-row,
-#list-bar.is-selecting #list-search-box { display: none; }
+/* 多选时把搜索头与胶囊让出去，只留 取消 / 已选 n / 置顶 / 删除 */
+#screen-list.is-selecting .spage-head,
+#screen-list.is-selecting .spage-tabs { display: none; }
 .sel-row {
   display: flex;
   align-items: center;
@@ -719,17 +697,47 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 }
 .notice-act:active { opacity: 0.6; }
 
-/* ─────────────────────────── 对话页头部 */
+/* ─────────────────────────── 对话页头部
+   §259：全站页头只有三件 —— 左边返回/抽屉、中间居中标题、右边操作。
+   中间那块绝对定位铺满整行，标题才是相对屏幕居中（不受左右图标个数影响）；
+   左右两列各留 92px 不让标题压到图标上。 */
 .bar-chat {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: calc(var(--safe-t) + 6px) 8px 8px;
+  padding: calc(var(--safe-t) + 8px) 8px 8px;
 }
 .bar-chat::after {
   bottom: -18px;
   height: 18px;
 }
+
+/* 页头下那一行数据：版本、工具数、文件大小、服务状态…
+   §259 起从页头里搬出来，页头只留标题。空串时整行收掉，不留白。 */
+.page-meta {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0 16px 8px;
+  font-size: var(--fs-micro);
+  color: var(--muted);
+  line-height: 1.35;
+  letter-spacing: 0.2px;
+}
+.page-meta:empty { display: none; }
+/* 状态（进行中/待审批）：绿字 + 前面一颗小点，是"在跑"的信号，不是一句解释 */
+.page-meta.is-state { color: var(--brand-ink); }
+.page-meta.is-state::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 1.5px;
+}
+.page-meta.is-warn { color: var(--warn); }
 
 /* ────────────── 会话内查找：一行塞下 放大镜 + 输入 + 计数 + 上下 + 关
    放在 header 与消息区之间，跟着 flex 走，键盘弹出也不会把输入框顶出屏幕。 */
@@ -793,20 +801,19 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   to { box-shadow: 0 0 0 2px rgba(15, 107, 92, 0.26); }
 }
 
-/* 对话页头：左右两列定宽、中间 1fr。
-   左列放得下"抽屉 + 新建"两枚 36 图标，右列与左列同宽，
-   这样中间那格的中线正好落在屏幕中线上（标题不会被图标压住）。 */
-#screen-chat .bar-chat {
-  display: grid;
-  grid-template-columns: 76px minmax(0, 1fr) 76px;
-  align-items: center;
-  gap: 0;
-}
+/* 页头三列：左右两组各自贴边，中间标题绝对定位居中（§259 全站统一） */
 .bar-left,
 .bar-right { display: flex; align-items: center; gap: 2px; min-width: 0; }
-.bar-right { justify-content: flex-end; }
+.bar-right { justify-content: flex-end; margin-left: auto; }
 
-.bar-mid { min-width: 0; text-align: center; }
+.bar-mid {
+  position: absolute;
+  left: 0;
+  right: 0;
+  padding: 0 92px;
+  text-align: center;
+  pointer-events: none;
+}
 
 .chat-title {
   margin: 0;
@@ -821,22 +828,7 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 .bar-mid.is-long { text-align: left; }
 .bar-mid.is-long .chat-title { text-align: left; }
 
-/* 标题下那一行：一行 11px 的小字，跟标题一起构成两行题头。
-   行高按 1.2 收，两行加起来约 34px，正好跟左右两列 36 的图标对齐，
-   不会把页头撑得比图标还高。 */
-.chat-sub {
-  margin: 2px 0 0;
-  font-size: var(--fs-micro);
-  color: var(--muted-2);
-  letter-spacing: 0.3px;
-  line-height: 1.2;
-  max-height: 18px;
-  overflow: hidden;
-  transition: max-height 0.18s ease, opacity 0.18s ease;
-}
-/* 标题退回左对齐时这一行必须跟着走，否则上面靠左、下面居中，一眼就散 */
-.bar-mid.is-long .chat-sub { text-align: left; }
-body.is-compact .chat-sub { max-height: 0; opacity: 0; }
+/* §259：页头不再有标题下的那行小字，信息改走 .page-meta（见上方页头段） */
 
 /* ─────────────────────────── 消息 */
 /* 翻更早一页要自己接管滚动位置：浏览器 scroll anchoring 在贴顶时补不动，
@@ -853,7 +845,11 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
-  padding: 16px 16px 16px;
+  /* §233：内容滚到标题栏下、输入区上沿时不再硬切一刀（真机上表现为标题底下露出一条
+     半截的字）。上下各 12px 渐隐，只吃 padding 的 16px——贴顶或贴底时正文一个字都不会被吃掉。 */
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 calc(100% - 12px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 calc(100% - 12px), transparent 100%);
+  padding: 16px var(--gutter) 16px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -933,7 +929,7 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
   color: var(--on-brand);
   padding: 12px 16px;
   border-radius: 20px;
-  max-width: 84%;
+  max-width: 80%;
   box-shadow: none;
 }
 /* 气泡里的行内代码与链接：底是深的，前两者要跟着反白，否则看不见 */
@@ -1280,7 +1276,7 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
   align-items: stretch;
   justify-content: flex-start;
   gap: 0;
-  padding: 64px 16px 8px;
+  padding: 64px var(--gutter) 8px;
   text-align: left;
   animation: msg-in 0.2s ease both;
 }
@@ -1316,7 +1312,7 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
    它有浮层的资格，所以允许一层浅投影；别的地方仍然不放阴影。 */
 .to-bottom {
   position: absolute;
-  right: 16px;
+  right: var(--gutter);
   bottom: calc(100% + 10px);
   width: 36px;
   height: 36px;
@@ -1336,7 +1332,7 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
 /* ─────────────────────────── 输入区 */
 .dock {
   flex: 0 0 auto;
-  padding: 8px 16px calc(12px + var(--safe-b));
+  padding: 8px var(--gutter) calc(12px + var(--safe-b));
   background: var(--surface);
   position: relative;
   z-index: 2;
@@ -1356,13 +1352,15 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
 .model-bar {
   display: flex;
   gap: 8px;
-  padding: 0 2px 8px;
+  padding: 6px 2px; /* §250：上下各 6px，胶囊 32px 才补得出 44px 的命中区（原 0/8 加总只 40） */
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
 .model-bar[hidden] { display: none; }
 .model-bar::-webkit-scrollbar { display: none; }
+/* §248：项目胶囊只在派了电脑时出现，收起来时整颗不占位（display:inline-flex 会盖掉 hidden） */
+.model-chip[hidden] { display: none; }
 .model-chip {
   flex: 0 0 auto;
   display: inline-flex;
@@ -1604,7 +1602,7 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  padding: 8px 16px calc(12px + var(--safe-b));
+  padding: 8px var(--gutter) calc(12px + var(--safe-b));
 }
 .ef-send {
   width: 48px; height: 48px;
@@ -1892,6 +1890,9 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
   font-size: var(--fs-sub);
 }
 .msg.user .file-chip { background: rgba(255, 255, 255, 0.6); }
+/* 原件不在本机：虚线一格，一眼看出是缺的，不是加载中 */
+.file-chip.attach-miss { background: transparent; box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); }
+.msg.user .file-chip.attach-miss { background: transparent; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.5); }
 .file-chip i {
   flex: 0 0 auto;
   width: 26px; height: 26px;
@@ -1925,7 +1926,20 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
   animation: msg-in 0.16s ease both;
 }
 .img-viewer[hidden] { display: none; }
-.img-viewer img { max-width: 100%; max-height: 100%; border-radius: 8px; display: block; }
+.img-viewer img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 8px;
+  display: block;
+  /* 手势自己算，别让 WebView 插手滚动 */
+  touch-action: none;
+  transform-origin: 50% 50%;
+  will-change: transform;
+}
+/* 放大之后圆角反而挡内容（标记打在层上，图本身只带 transform） */
+.img-viewer.is-zoomed { overflow: hidden; }
+.img-viewer.is-zoomed img { border-radius: 0; }
+.img-viewer img.is-zoom-anim { transition: transform 0.18s ease; }
 .img-viewer-x {
   position: absolute;
   top: 14px; right: 14px;
@@ -1954,20 +1968,41 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
   flex: 1;
   min-height: 0;
   padding: 56px 8px 24px;
-  overflow: auto;
-  -webkit-overflow-scrolling: touch;
+  /* 滚动交给手势（见 §238），这里不再自己滚 */
+  overflow: hidden;
+  /* 宽图比屏还宽时两侧对称溢出，手势的位移按"居中"算才对得上 */
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
 }
 .chart-viewer .md-chart {
-  width: auto;
+  /* 宽图按 viewBox 原尺寸写宽，所以这里跟内容走，不跟屏幕走 */
+  width: max-content;
+  max-width: none;
   min-width: 0;
+  flex: 0 0 auto;
   margin: 0 auto;
   border-color: rgba(255, 255, 255, 0.12);
   background: var(--surface);
+  /* 手势自己算，别让 WebView 插手滚动 */
+  touch-action: none;
+  transform-origin: 50% 50%;
+  will-change: transform;
 }
+.chart-viewer .md-chart.is-zoom-anim { transition: transform 0.18s ease; }
 .chart-viewer .md-chart .answer-chart-head { border-bottom-color: rgba(20, 26, 25, 0.08); }
 /* 宽度由 JS 按 viewBox 原尺寸写入：宽图 640 能在层里横滑看清，饼图不该被放大到糊 */
-.chart-viewer .md-chart .answer-chart-body { overflow-x: auto; }
+.chart-viewer .md-chart .answer-chart-body { overflow: visible; }
 .chart-viewer .md-chart .answer-chart-body svg { max-width: none; }
+/* 宽表 / 长代码行进同一层（§239）：层里不再自己滚，宽度由 JS 按真实排版写死；
+   手势归 zoomMake 管，别让 WebView 在半路把拖动截走 */
+.chart-viewer .tbl,
+.chart-viewer .md-code {
+  margin: 0;
+  overflow: visible;
+  touch-action: none;
+}
+.chart-viewer .md-code pre { overflow: visible; }
 
 
 /* ─────────────────────────── 任务 */
@@ -2518,22 +2553,30 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
 .drawer-layer {
   position: fixed;
   inset: 0;
-  z-index: 40;
+  /* §226：40 → 1。抽屉不再是"盖在页面上的浮层"，而是页面背后那一层 */
+  z-index: 1;
   overflow: hidden;
 }
 .drawer-layer[hidden] { display: none; }
 
+/* 抽屉沉到下层之后，遮罩不再是"压暗层"，而是"点页面就收回"的透明接招层：
+   从页面左边缘铺到右边，只接一次点击，什么都不画（也不烧一层 backdrop 合成）。 */
 .drawer-mask {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: calc(var(--dp, 0) * var(--dw, 0px));
+  z-index: 45;
+  background: transparent;
   pointer-events: none;
-  /* 遮罩只做"压暗 + 磨砂"：模糊别太重，否则后面正文直接糊成一片白 */
-  background: rgba(240, 243, 244, 0.24);
-  backdrop-filter: blur(9px) saturate(125%);
-  -webkit-backdrop-filter: blur(9px) saturate(125%);
-  will-change: opacity;
+  /* §247：遮罩全屏铺着，收起时必须从命中树里彻底消失——
+     只给 pointer-events:none 挡不住 WebView/CDP 的几何命中，
+     真机与自动化里都会出现「点了没反应」。 */
+  visibility: hidden;
 }
+body.drawer-open .drawer-mask { visibility: visible; }
+
 
 .drawer {
   position: absolute;
@@ -2544,14 +2587,13 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
   display: flex;
   flex-direction: column;
   padding: calc(var(--safe-t) + 24px) 0 calc(var(--safe-b) + 10px);
-  border-radius: 0 24px 24px 0;
-  background: rgba(251, 251, 252, 0.74);
+  /* §226：抽屉是"低一档的表面"——实色灰底、不模糊、不投影、自己不动。
+     它一直待在这儿，是上面那张页面被推走才露出它。 */
+  border-radius: 0;
+  background: var(--bg);
   background-image: none;
-  backdrop-filter: blur(28px) saturate(170%);
-  -webkit-backdrop-filter: blur(28px) saturate(170%);
-  box-shadow: 0 18px 60px rgba(15, 24, 21, 0.16), inset 0 0 0 0.5px rgba(255, 255, 255, 0.55);
-  transform: translate3d(-100%, 0, 0);
-  will-change: transform;
+  box-shadow: none;
+  transform: none;
   overflow: hidden;
 }
 
@@ -2750,15 +2792,12 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
 .icon-btn-quiet svg { width: 19px; height: 19px; }
 .bar-chat { gap: 0; }
 
-/* 主内容不做位移：.screen-chat 上挂着 chat-in 动画（fill: both），
-   普通 transform 会被动画的 fill 盖掉，出现"有时动有时不动"，索性只留遮罩。 */
-
 [data-theme="dark"] .drawer {
-  background: rgba(24, 30, 28, 0.8);
+  background: var(--bg);
   background-image: none;
-  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.52), inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  box-shadow: none;
 }
-[data-theme="dark"] .drawer-mask { background: rgba(8, 12, 11, 0.42); }
+[data-theme="dark"] .drawer-mask { background: transparent; }
 [data-theme="dark"] .drawer-item:active,
 [data-theme="dark"] .drawer-row:active,
 [data-theme="dark"] .drawer-row.is-on,
@@ -2812,10 +2851,8 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
    参考它们的三点：顶栏只有一行（标题 + 两个动作，不挂说明文字）、列表去掉表格分割线、
    输入区是唯一"重"的元素。这里只调结构与节奏，不动交互。 */
 
-/* 顶部：标题降一档，右侧动作收紧 */
-#screen-list .bar,
-#screen-task .bar,
-#screen-me .bar { padding: calc(var(--safe-t) + 16px) 16px 8px; }
+/* 顶部：标题降一档，右侧动作收紧（§259 起页头高度全站统一 52，这里不再单独放宽） */
+#screen-list .bar { padding: calc(var(--safe-t) + 16px) 16px 8px; }
 .page-title { font-size: var(--fs-title); font-weight: 700; letter-spacing: -0.5px; }
 .bar-note { display: none; }
 .new-btn { height: 32px; padding: 0 8px 0 8px; font-size: var(--fs-sub); gap: 0px; }
@@ -2823,11 +2860,6 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
 .icon-btn svg { width: 21px; height: 21px; }
 #screen-list .icon-btn,
 #screen-task .icon-btn { color: var(--muted); }
-
-/* 搜索：默认收起，点右上角放大镜才展开 */
-.search { display: none; height: 36px; margin-top: 8px; padding: 0 8px; border-radius: 12px; }
-#list-bar.is-searching .search { display: flex; }
-#list-bar.is-searching .page-title { font-size: var(--fs-title); }
 
 /* 会话列表：去掉表格感，行是轻卡片，时间靠右 */
 .sessions > li:not(.grp-title) + li:not(.grp-title)::before { display: none; }
@@ -2843,7 +2875,7 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
 .grp-title:first-child { padding-top: 0px; }
 
 /* 列表/任务列表滚到底时别被 Tab 栏切掉最后一行 */
-#list-scroll { padding: 2px 8px calc(var(--tab-h) + var(--safe-b) + 16px); }
+#screen-list .spage-body { padding-bottom: calc(var(--safe-b) + 16px); }
 #task-scroll { padding: 8px 8px calc(var(--tab-h) + var(--safe-b) + 16px); }
 
 /* 任务：改成一卡多行，和「我的」「云空间」同一套收纳节奏 */
@@ -2901,24 +2933,8 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
 /* 对话页：标题单行，消息间距更紧，气泡更方 */
 .bar-chat { padding: calc(var(--safe-t) + 8px) 8px 8px; }
 .chat-title { font-size: var(--fs-title); }
-/* 题头小字只留一层灰，不再叠 opacity：11px 再压透明度就发虚。
-   用 --muted 而不是 --muted-2：11px 的 --muted-2 在白底上对比只有 2.8，属于看不清那一档 */
-.chat-sub { font-size: var(--fs-micro); color: var(--muted); opacity: 1; }
-/* 任务状态写在标题下面：绿字 + 前面一颗小点，是"在跑"的信号，不是一句解释 */
-.chat-sub.is-state { color: var(--brand-ink); }
-.chat-sub.is-state::before {
-  content: "";
-  display: inline-block;
-  width: 5px;
-  height: 5px;
-  margin-right: 4px;
-  border-radius: 50%;
-  background: currentColor;
-  vertical-align: 1.5px;
-}
-.chat-sub.is-warn { color: var(--warn); }
-.msgs { padding: 16px 16px 16px; gap: 24px; }
-.msg.user .bubble { padding: 12px 16px; border-radius: 20px; max-width: 84%; }
+.msgs { padding: 16px var(--gutter) 16px; gap: 24px; }
+.msg.user .bubble { padding: 12px 16px; border-radius: 20px; max-width: 80%; }
 .msg.ai .bubble { padding: 0; border-radius: 0; }
 .msg.ai .bubble.is-media { padding: 8px; border-radius: 16px; }
 .msg-actions { margin-top: 8px; gap: 0; }
@@ -2928,16 +2944,15 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
 .mark { width: 60px; height: 60px; border-radius: 16px; }
 
 /* 输入区：全页唯一"重"的元素 */
-.dock { padding: 8px 16px calc(12px + var(--safe-b)); }
+.dock { padding: 8px var(--gutter) calc(12px + var(--safe-b)); }
 .field { border-radius: 24px; box-shadow: none; }
 
 
 /* ─────────────────────────── 窄屏微调 */
 @media (max-width: 360px) {
+  :root { --gutter: 16px; }
   .bar { padding-left: 8px; padding-right: 8px; }
   .page-title { font-size: var(--fs-title); }
-  .msgs { padding: 8px 8px 8px; }
-  .dock { padding-left: 8px; padding-right: 8px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2998,27 +3013,35 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
   min-height: 28px;
   padding: 0 2px;
   text-align: left;
-  font-size: var(--fs-micro);
+  font-size: var(--fs-sub);
   letter-spacing: 0.1px;
-  color: var(--muted-2);
+  color: var(--muted);
 }
 .proc-bar .ico { flex: 0 0 13px; width: 13px; height: 13px; display: grid; place-items: center; color: var(--muted-2); }
 .proc-bar .ico svg { width: 13px; height: 13px; }
-.proc-bar .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.proc-bar .t em { font-style: normal; color: var(--muted); margin-left: 8px; }
+.proc-bar .t { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; overflow: hidden; }
+/* 主：这一步在做什么；次：步数/时长；第三层：最新一句，占剩下的宽度、超了就省略 */
+.proc-bar .t b { flex: 0 0 auto; font-weight: 600; color: var(--text); }
+.proc-bar .t em { flex: 0 0 auto; font-style: normal; font-weight: 400; color: var(--muted); }
+.proc-bar .t .pv { flex: 1 1 auto; min-width: 0; font-weight: 400; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.proc-bar .t .pv::before { content: "·"; margin-right: 6px; color: var(--muted-2); }
+.proc.is-run .proc-bar .t b { color: var(--brand-ink); }
 .proc-bar .chev { flex: 0 0 11px; width: 11px; height: 11px; display: grid; place-items: center; color: var(--muted-2); transition: transform 0.18s ease; }
 .proc-bar .chev svg { width: 11px; height: 11px; }
-.proc.is-open .proc-bar .chev { transform: rotate(180deg); }
+/* 和网页端一致：收起朝右、展开朝下 */
+.proc-bar .chev { transform: rotate(-90deg); }
+.proc.is-open .proc-bar .chev { transform: rotate(0deg); }
 .proc-bar:active { opacity: 0.72; }
 
 .proc-body {
   position: relative;
   margin: 2px 0 8px;
   padding-left: 16px;
-  max-height: 52vh;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
+  /* §231 不在消息流里套滚动区：原来 52vh + overflow-y:auto，一条长思考展开后只能在这个
+     四百来像素的窗口里翻，外层的 #msgs 又被 overscroll-behavior:contain 拦住，手势全被内层吃掉，
+     整页就"滚不动"了。现在时间轴按真高排进消息流，跟着整页一起滚。 */
+  max-height: none;
+  overflow: visible;
 }
 .proc-body::before {
   content: "";
@@ -3070,6 +3093,11 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
 .pi.is-run::before { animation: proc-pulse 1.2s infinite ease-in-out; }
 @keyframes proc-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
 .pi.is-text { white-space: pre-wrap; word-break: break-word; display: block; -webkit-line-clamp: unset; }
+/* 点开的这一条显示全文（放后面压住 is-tool 的一行截断），再点收起 */
+.pi[data-full="1"] .pi-t { display: block; -webkit-line-clamp: unset; }
+.pi[data-full="1"] .pi-ln { display: block; -webkit-line-clamp: unset; }
+/* 跑着的时候图标脉冲：一行高度就能说明在动，不占正文的位置 */
+.proc.is-run .proc-bar .ico { color: var(--brand); animation: proc-pulse 1.2s infinite ease-in-out; }
 
 /* 子 Agent 分支：挂在「并行子 Agent」这项下面 */
 .pi .pi-sub {
@@ -3229,31 +3257,24 @@ body.is-compact .chat-sub { max-height: 0; opacity: 0; }
 /* 对话页左上不再有抽屉键，这一格留空只为把标题压回正中 */
 .bar-spacer { flex: 0 0 34px; width: 34px; }
 
-/* 拉抽屉时整页往后退：轻微右移 + 缩小 + 圆角 + 模糊。
-   --dp 是 0~1 的拉动进度，由 setupDrawer().paint() 每帧写入。
-   位移必须先把 .screen 的进场动画停掉——动画 fill: both 会盖住内联 transform。 */
+/* §226 页面才是那张"卡片"：被推走、左两角圆、左侧投一道影到抽屉上。
+   --dp 是 0~1 的拉动进度，--dw 是抽屉宽（px），都由 setupDrawer().paint() 每帧写入。
+   位移必须先停掉 .screen 的进场动画——动画 fill: both 会盖住这里的 transform。 */
 body.drawer-pull .screen {
   animation: none !important;
-  transform: translate3d(calc(var(--dp, 0) * 14px), 0, 0) scale(calc(1 - var(--dp, 0) * 0.03));
-  border-radius: calc(var(--dp, 0) * 18px);
+  transform: translate3d(calc(var(--dp, 0) * var(--dw, 0px)), 0, 0);
+  border-radius: calc(var(--dp, 0) * 20px) 0 0 calc(var(--dp, 0) * 20px);
   overflow: hidden;
-  filter: blur(calc(var(--dp, 0) * 4px));
   transform-origin: 0 50%;
-  box-shadow: none;
-  will-change: transform, filter;
+  box-shadow: -8px 0 24px rgba(15, 24, 21, 0.1);
+  will-change: transform;
 }
 /* 只在"松手归位"这一段加过渡；跟手拖动时不加，否则手指走一半被缓动拖住 */
 body.drawer-anim .screen {
-  transition: transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1), filter 0.26s ease, border-radius 0.26s ease;
+  transition: transform 0.28s cubic-bezier(0.22, 0.61, 0.36, 1),
+              border-radius 0.28s cubic-bezier(0.22, 0.61, 0.36, 1);
 }
-/* 页面自己已经糊了，遮罩不必再叠一层 backdrop blur：两层叠起来会把正文糊成白墙，也白烧一份 GPU */
-body.drawer-pull .drawer-mask {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-@media (prefers-reduced-motion: reduce) {
-  body.drawer-pull .screen { filter: none; }
-}
+/* 遮罩已经透明，不再需要"关掉自己的 backdrop blur"那条补丁 */
 
 /* ─────────────────────────── 骨架屏通用件
    抽屉「最近」：22px 图标 + 一行标题，跟真行同尺寸，数据到了不横跳 */
@@ -3826,6 +3847,14 @@ button.sp-row {
 .seg.seg-day { flex: 1; gap: 0; justify-content: space-between; }
 .seg.seg-day button { width: 32px; padding: 0; }
 /* 插件·技能：一张列表两个页签，页签只换数据不换页面 */
+.conn-searchbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px 0;
+}
+.conn-searchbar svg { width: 18px; height: 18px; flex: 0 0 18px; color: var(--muted); }
+.conn-searchbar .drawer-find { height: 36px; }
 .page-seg { display: flex; flex: 0 0 auto; gap: 8px; padding: 8px 16px; }
 .page-seg button {
   flex: 1;
@@ -3873,6 +3902,8 @@ button.sp-row {
   min-height: 64px;
 }
 .arch-row + .arch-row { box-shadow: inset 0 1px 0 var(--line); }
+.conn-icon { flex: 0 0 24px; width: 24px; height: 24px; display: grid; place-items: center; color: var(--muted); }
+.conn-icon svg { width: 20px; height: 20px; }
 .arch-main {
   flex: 1 1 auto;
   min-width: 0;
@@ -3902,6 +3933,39 @@ button.sp-row {
   color: var(--muted-2);
   font-variant-numeric: tabular-nums;
 }
+.arch-desc {
+  font-size: var(--fs-sub);
+  line-height: 1.35;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+}
+.conn-intro { margin-top: 8px; font-size: var(--fs-sub); line-height: 1.5; color: var(--muted); }
+.conn-actions { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+.conn-actions:empty { display: none; }
+.conn-action {
+  height: 40px;
+  border: 1px solid var(--danger);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--danger);
+  font-size: var(--fs-sub);
+  font-weight: 600;
+}
+.conn-action:focus { outline: none; border-color: var(--danger); }
+.conn-action.is-primary {
+  border-color: var(--brand);
+  background: var(--brand);
+  color: var(--on-brand);
+}
+.conn-action.is-primary:focus { outline: none; border-color: var(--brand); }
+.conn-account { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }
+.conn-account-main { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
+.conn-account-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sub); }
+.conn-account .conn-action { height: 32px; flex: 0 0 auto; padding: 0 12px; }
 /* 插件行尾的状态牌：只给"停用/异常"这种非默认态，正常在用的留空不占位 */
 .arch-tag {
   flex: 0 0 auto;
@@ -3915,6 +3979,10 @@ button.sp-row {
   background: rgba(16, 24, 22, 0.05);
 }
 [data-theme="dark"] .arch-tag { background: rgba(255, 255, 255, 0.08); }
+.arch-tag.is-ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, var(--surface)); }
+.arch-tag.is-warn { color: var(--warn); background: var(--warn-soft); }
+.arch-tag.is-bad { color: var(--danger); background: var(--danger-soft); }
+.arch-tag.is-idle { color: var(--muted); background: rgba(16, 24, 22, 0.05); }
 .arch-restore {
   flex: 0 0 auto;
   height: 30px;
@@ -4280,3 +4348,493 @@ html[data-theme='dark'] .sel-handle::after { background: var(--brand-ink); }
 .pp-error-acts .btn-primary { width: 100%; }
 .pp-back { height: 44px; border-radius: 999px; font-size: var(--fs-sub); color: var(--muted); }
 .pp-back:active { background: var(--surface-2); }
+/* ═════════════════════ B5：启动解锁 ═════════════════════
+   一屏只有品牌、人和一颗按钮；锁着的时候连导航都不该露出半条。 */
+.lock {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 24px 24px;
+  background: var(--surface);
+}
+.lock[hidden] { display: none; }
+.lock-brand {
+  font-size: var(--fs-hero);
+  font-weight: 700;
+  letter-spacing: -0.5px;
+  color: var(--text);
+}
+.lock-name {
+  margin: 0 0 28px;
+  font-size: var(--fs-sub);
+  color: var(--muted);
+}
+.lock-btn {
+  width: 100%;
+  max-width: 300px;
+  height: 48px;
+  border-radius: var(--r-md);
+  background: var(--brand);
+  color: #fff;
+  font-size: var(--fs-title);
+  font-weight: 500;
+}
+.lock-btn:active { background: var(--brand-press); }
+.lock-out {
+  margin-top: 4px;
+  min-height: 44px;
+  padding: 10px 12px;
+  font-size: var(--fs-sub);
+  color: var(--muted);
+}
+/* ─────────────────────────── 本机诊断
+   值这一列长短不齐（地址 / 设备号 / 耗时），一律单行裁尾，全文在复制里 */
+#screen-diag .bar-mid { flex: 1 1 auto; }
+#screen-diag .row-value {
+  max-width: 58%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#screen-diag .row-value.is-bad { color: var(--danger); }
+
+/* ── 搜索界面（§240 引入；§242 起它就是会话页本身 #screen-list，不再单独浮一层）：
+   搜索框 + 取消 / 范围胶囊 / 搜索历史 / 结果。选中态用品牌绿软底——全站只有一个主色。 */
+.spage-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+  padding: calc(var(--safe-t) + 12px) var(--gutter) 8px;
+  background: var(--surface);
+}
+.spage-box {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.spage-box svg { flex: 0 0 auto; width: 18px; height: 18px; }
+.spage-box input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-size: var(--fs-title);
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.spage-box input::placeholder { color: var(--muted-2); }
+.spage-box input::-webkit-search-cancel-button { display: none; }
+.spage-cancel {
+  flex: 0 0 auto;
+  padding: 8px 2px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-size: var(--fs-title);
+}
+.spage-cancel:active { color: var(--muted); }
+.spage-tabs {
+  display: flex;
+  gap: 8px;
+  padding: 8px var(--gutter) 12px;
+  background: var(--surface);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.spage-tabs::-webkit-scrollbar { display: none; }
+.spage-tab {
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-sub);
+}
+.spage-tab.is-on {
+  border-color: transparent;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  font-weight: 600;
+}
+.spage-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 0 0 24px;
+}
+/* 会话行原本躺在 .scroll 的内边距里，现在由段落自己给左右留白 */
+#spage-all .sessions { padding: 0 var(--gutter); }
+#spage-all .notice { margin: 0 var(--gutter) 8px; }
+#spage-all .empty { padding-top: 56px; }
+#screen-list .sel-row { padding: 0 var(--gutter); background: var(--surface); }
+.spage-tabs { flex: 0 0 auto; }
+.spage-tabs[hidden] { display: none; }
+.spage-block { margin-bottom: 12px; }
+.spage-sec {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 46px; /* §250：这一行只放 11px 小字 + 25px 的「新建」，行高 43px 会把命中区裁掉 2px */
+  padding: 10px var(--gutter) 8px;
+}
+.spage-sec-t { font-size: var(--fs-sub); color: var(--muted); }
+.spage-acts { display: flex; align-items: center; gap: 16px; }
+.spage-act {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: var(--fs-sub);
+}
+.spage-act.is-main { color: var(--brand-ink); }
+/* §242：会话页右上角的「新建」，和搜索历史的「管理」不是一类东西，单独一个类 */
+.spage-new {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--brand-ink);
+  font-size: var(--fs-sub);
+  font-weight: 500;
+}
+.spage-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 var(--gutter);
+}
+.spage-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-sub);
+}
+.spage-chip-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.spage-chip-x {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--line-strong);
+  color: var(--surface);
+  font-size: var(--fs-micro);
+  line-height: 1;
+}
+.spage-rows { background: var(--surface); }
+.spage-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px var(--gutter);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: none;
+  text-align: left;
+}
+.spage-row:last-child { border-bottom: 0; }
+.spage-row:active { background: var(--surface-2); }
+.spage-row-ico { flex: 0 0 auto; width: 24px; height: 24px; color: var(--brand-ink); }
+.spage-row-ico svg { width: 100%; height: 100%; }
+.spage-row-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.spage-row-t {
+  font-size: var(--fs-title);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.spage-row-sub {
+  font-size: var(--fs-sub);
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.spage-row-time { flex: 0 0 auto; font-size: var(--fs-sub); color: var(--muted-2); }
+.spage-empty, .spage-hint {
+  margin: 0;
+  padding: 24px var(--gutter);
+  color: var(--muted);
+  font-size: var(--fs-sub);
+  text-align: center;
+}
+.spage-hint { padding: 8px var(--gutter) 16px; color: var(--muted-2); }
+
+/* §240：整页不再被双指/双击放大 —— 手机 App 里页面是"定版"的，
+   放大只发生在内容层自己的手势里（看图、看图表、看宽表）。 */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { touch-action: pan-x pan-y; }
+
+/* ══════════════════════════════ §250 命中区：视觉尺寸不动，可点面积补到 44px ══════════════════════════════
+   手机端很多控件视觉只有 25–36px 高（返回、新建、发送、麦克风、胶囊、暂停/继续、试听、更多），
+   拇指按下去经常打偏。这里不动视觉尺寸，只在元素上叠一块透明的 ::after 把可点区域补到 44px：
+   纵向统一补到 44，横向左右各让 3px（相邻两键之间还留 2px，避免抢邻键的点击）。 */
+:is(.icon-btn, .bar-text, .spage-new, .sp-more, .vp-play, .arch-restore,
+    .drawer-all, .drawer-search, .seg button,
+    #btn-plus, #btn-mic, #btn-send) {
+  position: relative;
+}
+
+:is(.icon-btn, .bar-text, .spage-new, .sp-more, .vp-play, .arch-restore,
+    .drawer-all, .drawer-search, .seg button,
+    #btn-plus, #btn-mic, #btn-send)::after {
+  content: '';
+  position: absolute;
+  left: -3px;
+  right: -3px;
+  top: 50%;
+  height: max(100%, 44px);
+  transform: translateY(-50%);
+}
+
+/* 胶囊横排挨得紧（间距约 6px），横向一点都不外扩，只补高度 */
+.model-chip {
+  position: relative;
+}
+
+.model-chip::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: max(100%, 44px);
+  transform: translateY(-50%);
+}
+
+/* ══════════════════════════════ §251 看电脑画面 ══════════════════════════════
+   整屏黑底：画面是别人的桌面，边框和留白都只会挡内容。帧按 contain 铺，
+   不裁不拉；没有帧的时候图片整体隐藏，只留页头那行状态。 */
+.screen-live {
+  padding-bottom: var(--safe-b);
+  background: #0e100f;
+}
+
+.screen-live .bar { background: transparent; border-bottom-color: rgba(255, 255, 255, 0.06); }
+.screen-live .chat-title { color: rgba(255, 255, 255, 0.94); }
+.screen-live .chat-sub { color: rgba(255, 255, 255, 0.45); }
+.screen-live .chat-sub.is-warn { color: #f08a72; }
+.screen-live .icon-btn { color: rgba(255, 255, 255, 0.86); }
+.screen-live .icon-btn:active { background: rgba(255, 255, 255, 0.08); }
+#btn-live-pause .i-play { display: none; }
+#btn-live-pause[aria-pressed="true"] .i-pause { display: none; }
+#btn-live-pause[aria-pressed="true"] .i-play { display: block; }
+
+.live-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 8px 12px;
+}
+
+#live-img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 8px;
+}
+
+#live-img:not([src]) { visibility: hidden; }
+#live-img { user-select: none; -webkit-user-drag: none; }
+
+.live-stage[data-ctl="1"] { touch-action: none; cursor: crosshair; }
+.screen-live #btn-live-control[aria-pressed="true"] { color: var(--brand-ink); }
+
+/* ══════════════════════════════ §253 反控键盘 ══════════════════════════════
+   一行键：输入法、Esc/Tab/Ctrl、方向键、删除、回车。键多但都能滑到，
+   默认只占 36px 高，不跟画面抢地方。中文走输入法文本框，功能键直接发 key。 */
+.live-keys {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.live-keys[hidden] { display: none; }
+
+.live-row { display: flex; gap: 8px; }
+
+.live-key {
+  flex: 1 1 0;
+  min-width: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.live-key:active { background: rgba(255, 255, 255, 0.16); }
+.live-key svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.live-key[aria-pressed="true"] { background: rgba(255, 255, 255, 0.2); color: #fff; }
+
+/* 输入法通道：看不见但能聚焦，软键盘才会弹出来；不要让它在页面上占位 */
+.live-type {
+  position: fixed;
+  left: 0;
+  top: -48px;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  font-size: 16px;
+  resize: none;
+}
+/* ─────────────── 云空间：路径条与文件夹行（§254） ───────────────
+   云空间映射工作区真实目录，进文件夹后靠这条路径条回到任意一级；
+   文件夹行沿用文件行的高度和栅格，只把左侧图标换成线性文件夹、右侧换成箭头。 */
+.sp-crumb {
+  display: flex;
+  align-items: center;
+  padding: 4px 12px;
+  background: var(--surface);
+  box-shadow: inset 0 -1px 0 var(--line);
+}
+.sp-crumb[hidden] { display: none; }
+.sp-crumb-track {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.sp-crumb-track::-webkit-scrollbar { display: none; }
+.sp-crumb-node {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--fs-sub);
+  white-space: nowrap;
+  -webkit-appearance: none;
+}
+.sp-crumb-node:active { background: var(--surface-2); }
+.sp-crumb-node.is-now { color: var(--text); font-weight: 600; }
+.sp-crumb-sep { flex: 0 0 auto; color: var(--muted-2); font-size: var(--fs-sub); }
+.sp-ico.is-dir { background: var(--surface-3); color: var(--muted); }
+.sp-ico.is-dir svg { width: 20px; height: 20px; }
+.sp-go {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  color: var(--muted-2);
+}
+.sp-go svg { width: 16px; height: 16px; }/* ─────────────── §255 工具这一步点开：参数 / 返回 ───────────────
+   和网页端 toolDetailHtml 一样的语义，只是手机上不做内层滚动：
+   JSON 摊成多行、超长截断，跟着整页一起滚（§231 的教训）。 */
+.pi.is-tool { padding: 10px 0; }
+.pi .pi-chev {
+  flex: 0 0 11px;
+  width: 11px; height: 11px;
+  display: grid; place-items: center;
+  margin-top: 4px;
+  color: var(--muted-2);
+  transition: transform 0.18s ease;
+  transform: rotate(-90deg);
+}
+.pi .pi-chev svg { width: 11px; height: 11px; }
+.pi[data-full="1"] .pi-chev { transform: rotate(0deg); }
+.pi-det { display: grid; gap: 8px; margin: 6px 0 2px; }
+.pi-kv { display: grid; gap: 4px; }
+.pi-kv .pi-k { font-size: var(--fs-micro); line-height: 1.4; color: var(--muted-2); }
+.pi-kv pre {
+  margin: 0;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+/* ══════════════════════════════ §258 云空间页头：标题居中、图标靠右，配额一行进度条
+   §259 起标题跟着全站统一居中（原先贴左那版是单页特例），页头仍是三件套，
+   容量这件事本来就跟「当前在哪一层」无关，不该跟着目录变。 */
+
+.sp-quota {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* 左右跟着列表容器（.scroll 的 16px）走，进度条与行边缘对齐 */
+  padding: 2px 16px 10px;
+  background: var(--surface);
+}
+.sp-quota[hidden] { display: none; }
+.sp-quota-track {
+  flex: 1 1 auto;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.sp-quota-fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--brand);
+  transition: width 0.28s cubic-bezier(0.22, 0.68, 0.3, 1);
+}
+.sp-quota.is-warn .sp-quota-fill { background: var(--warn); }
+.sp-quota-t {
+  flex: 0 0 auto;
+  font-size: var(--fs-micro);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.2px;
+}

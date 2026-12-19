@@ -1,7 +1,7 @@
 import Fastify from 'fastify'
 import { describe, expect, it } from 'vitest'
 import { MAX_ROUTE_PARAM_LENGTH } from '../src/app.js'
-import { signOfficeJwt } from '../src/onlyoffice.js'
+import { signOfficeJwt } from '../src/onlyoffice/onlyoffice.js'
 
 const secret = 'test-onlyoffice-secret-0123456789abcdef'
 

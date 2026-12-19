@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { subAgentDisplayName, SUB_AGENT_HEAVENLY_STEMS, SUB_AGENT_ZODIAC_NAMES } from '../src/sub-agent-names.js'
+import { subAgentDisplayName, SUB_AGENT_HEAVENLY_STEMS, SUB_AGENT_ZODIAC_NAMES } from '../src/agent/sub-agent-names.js'
 
 describe('子 Agent 团队显示名', () => {
   it('前 12 个用十二生肖，第 13–22 个用十天干', () => {

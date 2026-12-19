@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { ChatMessage, ChatMessageAttachment, ChatTimelineItem, ChatToolCall, EabClient } from './api'
 import { Icon } from './Icons'
@@ -33,6 +33,9 @@ interface MessageCardProps {
   selfName?: string
   /** 当前登录人的头像；有照片时不再显示首字。 */
   selfAvatarUrl?: string
+  /** 助手身份：名字与头像都跟管理后台「企业身份」一致，没配头像时才退回首字方块。 */
+  assistantName?: string
+  assistantAvatarUrl?: string
   /** 回答转为工作区 Markdown 文档并在桌面内编辑。 */
   onToDocument?: (message: ChatMessage, sourceTitle?: string) => void
   /** 以当前会话为常驻引用，新开一条对话继续。 */
@@ -54,6 +57,14 @@ function blobToDataUrl(blob: Blob): Promise<string> {
     reader.onerror = () => reject(reader.error || new Error('图片读取失败'))
     reader.readAsDataURL(blob)
   })
+}
+
+/** 回合状态文案：照网页端 run-head 的口径，失败与截断都不算「已完成」。 */
+function runStateTextOf(message: ChatMessage & { pending?: boolean }, answering: boolean): string {
+  if (message.pending) return answering ? '处理中' : '等待回答'
+  if (message.meta?.turnState === 'failed') return '未完成'
+  if (message.meta?.partial) return '未完成'
+  return '已完成'
 }
 
 /** 整轮用时文案：和网页版一致，60 秒以内写「X秒」，过了写「X分Y秒」。 */
@@ -87,6 +98,13 @@ export function MessageCard(props: MessageCardProps) {
   const [moreOpen, setMoreOpen] = useState(false)
   const [morePos, setMorePos] = useState({ left: 0, top: 0 })
   const moreButtonRef = useRef<HTMLButtonElement | null>(null)
+  // 网页版回答操作里有「参考的记忆」：服务端在消息 meta 里回传本轮召回轨迹，没有召回就不出这枚按钮。
+  const memoryRecall = Array.isArray(message.meta?.longTermMemoryRecall)
+    ? message.meta.longTermMemoryRecall.filter((item) => item && typeof item === 'object' && String(item.excerpt || '').trim())
+    : []
+  const [memoryOpen, setMemoryOpen] = useState(false)
+  const [memoryPos, setMemoryPos] = useState({ left: 0, top: 0 })
+  const memoryButtonRef = useRef<HTMLButtonElement | null>(null)
   const reasoning = message.meta?.reasoning || ''
   const tools = message.meta?.toolCalls || []
   const timeline = message.meta?.timeline || []
@@ -168,6 +186,49 @@ export function MessageCard(props: MessageCardProps) {
       window.removeEventListener('resize', onScroll)
     }
   }, [moreOpen])
+
+  /** 「参考的记忆」浮层：贴在这枚按钮上方或下方，列表只列本轮真正召回的记忆。 */
+  useEffect(() => {
+    if (!memoryOpen) return
+    const close = (event: MouseEvent) => {
+      const target = event.target as Element | null
+      if (target?.closest('.memory-popover') || target?.closest('[data-memory-button]')) return
+      setMemoryOpen(false)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMemoryOpen(false)
+    }
+    const onScroll = () => setMemoryOpen(false)
+    document.addEventListener('mousedown', close)
+    document.addEventListener('keydown', onKey)
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', onScroll)
+    return () => {
+      document.removeEventListener('mousedown', close)
+      document.removeEventListener('keydown', onKey)
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', onScroll)
+    }
+  }, [memoryOpen])
+
+  function toggleMemoryPopover() {
+    const button = memoryButtonRef.current
+    if (!button) return
+    if (memoryOpen) {
+      setMemoryOpen(false)
+      return
+    }
+    const rect = button.getBoundingClientRect()
+    const width = 288
+    const height = Math.min(memoryRecall.length, 4) * 52 + 54
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
+    const above = rect.top - height - 5
+    const below = rect.bottom + 5
+    // 和网页版一致：优先向上弹，按钮贴近窗口底部时才往下。
+    const top = above >= 8 ? above : Math.max(8, Math.min(below, window.innerHeight - height - 8))
+    setMemoryPos({ left, top })
+    setMemoryOpen(true)
+  }
 
   function toggleMoreMenu() {
     const button = moreButtonRef.current
@@ -302,7 +363,7 @@ export function MessageCard(props: MessageCardProps) {
                     }
                   }}
                 />
-                {attachments.length > 0 && <p className="user-edit-note">重新发送只带文字，原消息的附件不会跟过来。</p>}
+                
                 <div className="user-edit-actions">
                   <span>Esc 取消 · Ctrl/⌘+Enter 发送</span>
                   <button type="button" onClick={() => setEditing(false)}>取消</button>
@@ -315,33 +376,33 @@ export function MessageCard(props: MessageCardProps) {
           </div>
           <div className="user-meta-row">
             {message.text && (props.onQuote || props.onDelete || props.onEditResend || props.onBranch) && (
-              <div className="user-actions">
+              <div className="message-actions" role="group" aria-label="消息操作">
                 {props.onQuote && (
-                  <button type="button" title="引用这条消息继续追问" onClick={() => props.onQuote?.(message)}>
-                    <Icon name="quote" />引用
+                  <button type="button" title="引用这条消息继续追问" aria-label="引用这条消息继续追问" onClick={() => props.onQuote?.(message)}>
+                    <Icon name="quote" />
                   </button>
                 )}
-                <button type="button" title="复制这条消息" onClick={() => {
+                <button type="button" title={copied ? '已复制' : '复制这条消息'} aria-label={copied ? '已复制' : '复制这条消息'} onClick={() => {
                   void navigator.clipboard.writeText(message.text).then(() => {
                     setCopied(true)
                     setTimeout(() => setCopied(false), 1500)
                   })
                 }}>
-                  <Icon name="copy" />{copied ? '已复制' : '复制'}
+                  <Icon name={copied ? 'check' : 'copy'} />
                 </button>
                 {props.onEditResend && (
-                  <button type="button" title="编辑这条消息并重新发送" disabled={props.editDisabled} onClick={beginEdit}>
-                    <Icon name="edit" />编辑
+                  <button type="button" title="编辑这条消息并重新发送" aria-label="编辑这条消息并重新发送" disabled={props.editDisabled} onClick={beginEdit}>
+                    <Icon name="edit" />
                   </button>
                 )}
                 {props.onBranch && (
-                  <button type="button" title="在新对话中继续" disabled={props.editDisabled} onClick={() => props.onBranch?.(message)}>
-                    <Icon name="branch" />新对话
+                  <button type="button" title="在新对话中继续" aria-label="在新对话中继续" disabled={props.editDisabled} onClick={() => props.onBranch?.(message)}>
+                    <Icon name="branch" />
                   </button>
                 )}
                 {props.onDelete && (
-                  <button type="button" title="删除这条消息" disabled={props.deleteDisabled} onClick={() => props.onDelete?.(message)}>
-                    <Icon name="trash" />删除
+                  <button type="button" className="is-danger" title="删除这条消息" aria-label="删除这条消息" disabled={props.deleteDisabled} onClick={() => props.onDelete?.(message)}>
+                    <Icon name="trash" />
                   </button>
                 )}
               </div>
@@ -358,55 +419,98 @@ export function MessageCard(props: MessageCardProps) {
   }
 
   const thoughtPreview = reasoning ? reasoningPreview(reasoning, Boolean(message.pending)) : ''
-  // 网页版消息头口径：只在正文落定后显示「已完成，用时 X」，进行中仍写状态词。
+  // 网页版回合头（chat.js run-head / chat.css @38185 起）：33 高、14 号字、底部 0.5px 发丝线，
+  //   状态 + 「，」+ 「用时 X」同一行；只有存在可展开的执行过程时才是按钮并带箭头。
   const wallMs = Number(message.meta?.timing?.wallMs) || 0
-  const statusLabel = message.pending
-    ? (props.answering ? '正在回答' : '等待回答')
-    : (wallMs > 0 ? `已完成，用时 ${turnDurationText(wallMs)}` : '已完成')
+  const hasRunBody = tools.length > 0 || processTimeline.length > 0
+  // 展开头只写动作类别（网页端 runProcessTitle：执行了命令 / 修改了文件 / 已调用工具…）。
+  const chainLabel = runProcessTitle(tools) || '已完成分析'
+  const notes = useMemo(
+    () => timeline.filter((item) => item.kind !== 'reasoning' && item.kind !== 'tool'),
+    [timeline],
+  )
+  const runStateText = runStateTextOf(message, Boolean(props.answering))
+  const runFailed = !message.pending && (message.meta?.turnState === 'failed' || Boolean(message.meta?.partial))
+  const planTitle = String(message.meta?.plan?.title || '').trim()
+  const runDurationText = message.pending ? '' : (wallMs > 0 ? turnDurationText(wallMs) : '')
+  const runHeadInner = (
+    <>
+      <span className="run-state">{runStateText}</span>
+      {runDurationText ? (
+        <>
+          <span className="run-sep" aria-hidden="true">，</span>
+          <span className="run-meter">
+            <span className="run-meter-prefix">用时</span>
+            <span className="run-duration-value">{runDurationText}</span>
+          </span>
+        </>
+      ) : null}
+      {hasRunBody && planTitle ? (
+        <>
+          <span className="run-sep" aria-hidden="true">·</span>
+          <span className="run-title" title={planTitle}>{planTitle}</span>
+        </>
+      ) : null}
+    </>
+  )
   return (
     <article className={`message-row assistant${message.pending ? ' is-pending' : ''}`} id={`message-${message.id}`}>
-      <div className="assistant-avatar"><i>小</i><i>E</i></div>
+      <div className={`assistant-avatar${props.assistantAvatarUrl ? ' has-photo' : ''}`}>
+        {props.assistantAvatarUrl
+          ? <img src={props.assistantAvatarUrl} alt={props.assistantName || '助手'} />
+          : (props.assistantName || '小E').slice(0, 2).split('').map((char, i) => <i key={i}>{char}</i>)}
+      </div>
       <div className="assistant-main">
-        <div className="assistant-head">
-          <span className="assistant-status">{statusLabel}</span>
+        <div className={`run-panel${message.pending ? ' is-active' : ''}${runFailed ? ' is-error' : ''}${hasRunBody ? '' : ' is-head-only'}${hasRunBody && showProcess ? ' is-expanded' : ''}`}>
+          {hasRunBody ? (
+            <button
+              type="button"
+              className="run-head"
+              aria-expanded={showProcess}
+              aria-label={`${showProcess ? '收起' : '展开'}执行过程，${runStateText}${runDurationText ? `，用时 ${runDurationText}` : ''}`}
+              onClick={() => setShowProcess((open) => !open)}
+            >
+              {runHeadInner}
+              <span className="run-chevron"><Icon name="chevron" /></span>
+            </button>
+          ) : (
+            <div className="run-head is-static" role="status">{runHeadInner}</div>
+          )}
         </div>
 
         {reasoning && (
-          <div className={`thought-box${message.pending ? ' is-live' : ''}${showThought ? ' is-open' : ''}`}>
+          <div className={`run-cot${message.pending ? ' is-live' : ''}${showThought ? ' is-open' : ''}`}>
             <button
               type="button"
-              className="thought-head"
+              className="run-cot-head"
               onClick={() => setShowThought((open) => !open)}
               aria-expanded={showThought}
               aria-label={thoughtPreview ? `展开思考：${thoughtPreview}` : '展开思考'}
             >
-              <span className="thought-kicker">{message.pending ? '思考中' : '思考'}</span>
-              <span className="thought-preview">{thoughtPreview}</span>
-              <span className="thought-chevron"><Icon name="chevron" /></span>
+              <span className="run-cot-kicker">{message.pending ? '思考中' : '思考'}</span>
+              <span className="run-cot-preview">{thoughtPreview}</span>
+              <span className="run-cot-chevron" aria-hidden="true">›</span>
             </button>
-            {showThought && <div className="thought-body">{reasoning}</div>}
+            {showThought && <div className="run-cot-body">{reasoning}</div>}
           </div>
         )}
 
-        {(tools.length > 0 || processTimeline.length > 0) && (
-          <div className={`process-box${showProcess ? ' is-open' : ''}`}>
-            <button type="button" className="process-toggle" onClick={() => setShowProcess((open) => !open)} aria-expanded={showProcess}>
-              <span className="process-icon"><Icon name="layers" /></span>
-              <span>{message.pending ? '正在执行' : `执行过程 · ${Math.max(tools.length, processTimeline.length)} 步`}</span>
-              <span className="process-chevron"><Icon name="chevron" /></span>
-            </button>
-            {showProcess && tools.length > 0 && (
-              <div className="process-tools">
-                {tools.map((tool) => <ToolChip key={tool.id} tool={tool} />)}
+        {/* 执行过程是回合头点开的正文（网页版 run-body）：展开头只写动作类别，
+            步骤行是 24 高的 DisclosureRow——14px 图标、13px 文案，悬停时图标让位给箭头。 */}
+        {hasRunBody && showProcess && (
+          <div className="run-body">
+            <div className="run-chain-head">
+              <span className="run-chain-label">{chainLabel}</span>
+            </div>
+            {tools.length > 0 && (
+              <div className="run-steps">
+                {tools.map((tool) => <RunStep key={tool.id} tool={tool} />)}
               </div>
             )}
-            {showProcess && processTimeline.length > 0 && (
-              <div className="process-timeline">
-                {processTimeline.slice(-12).map((item) => (
-                  <div className={`timeline-item is-${item.kind}`} key={item.id}>
-                    <span className="timeline-dot" />
-                    <span>{timelineLabel(item)}</span>
-                  </div>
+            {notes.length > 0 && (
+              <div className="run-notes">
+                {notes.slice(-12).map((item) => (
+                  <div className={`run-note is-${item.kind}`} key={item.id}>{timelineLabel(item)}</div>
                 ))}
               </div>
             )}
@@ -463,97 +567,108 @@ export function MessageCard(props: MessageCardProps) {
         )}
 
         {!message.pending && message.text && (
-          <div className="message-actions">
-            <button type="button" title="复制回答" onClick={() => {
+          <div className="message-actions" role="group" aria-label="消息操作">
+            <button type="button" title={copied ? '已复制' : '复制这条回答的正文'} aria-label={copied ? '已复制' : '复制回答'} onClick={() => {
               void navigator.clipboard.writeText(message.text).then(() => {
                 setCopied(true)
                 setTimeout(() => setCopied(false), 1500)
               })
             }}>
-              <Icon name="copy" />{copied ? '已复制' : '复制'}
+              <Icon name={copied ? 'check' : 'copy'} />
             </button>
-            {props.onQuote && (
-              <button type="button" title="引用这条回答继续追问" onClick={() => props.onQuote?.(message)}>
-                <Icon name="quote" />追问
-              </button>
-            )}
-            {(props.onToDocument || props.onContinueInNewChat || props.onSaveAsSkill) && (
-              <button
-                ref={moreButtonRef}
-                type="button"
-                className={moreOpen ? 'is-active' : ''}
-                title="更多消息操作"
-                aria-haspopup="menu"
-                aria-expanded={moreOpen}
-                onClick={toggleMoreMenu}
-              >
-                <Icon name="more" />更多
-              </button>
-            )}
             {props.onSpeak && props.canSpeak !== false && (
               <button
                 type="button"
                 className={props.speaking ? 'is-active' : ''}
                 title={props.speaking ? '停止朗读' : '朗读这条回答'}
+                aria-label={props.speaking ? '停止朗读' : '朗读这条回答'}
                 aria-pressed={props.speaking}
                 onClick={() => props.onSpeak?.(message)}
               >
-                <Icon name="voice" />{props.speaking ? '停止' : '朗读'}
+                <Icon name="voice" />
               </button>
             )}
-            <button type="button" title="查看这次回答的思考与工具" onClick={() => props.onOpenProcess(message.id)}>
-              <Icon name="layers" />过程
-            </button>
-            <span className="message-feedback-actions" role="group" aria-label="这条回答有帮助吗">
-              <button
-                type="button"
-                className={`feedback-button${feedback?.rating === 'up' ? ' is-active' : ''}`}
-                title={feedback?.rating === 'up' ? '已标记有帮助，再点一次取消' : '这条回答有帮助'}
-                aria-pressed={feedback?.rating === 'up'}
-                disabled={feedbackBusy}
-                onClick={() => void handleHelpful()}
-              >
-                <Icon name="thumb" />有帮助
-              </button>
-              <button
-                type="button"
-                className={`feedback-button${feedback?.rating === 'down' ? ' is-active is-down' : ''}`}
-                title={feedback?.rating === 'down' ? '已标记没帮助，再点一次取消' : '这条回答没帮助'}
-                aria-pressed={feedback?.rating === 'down'}
-                disabled={feedbackBusy}
-                onClick={() => void handleUnhelpful()}
-              >
-                <Icon name="thumbDown" />没帮助
-              </button>
-            </span>
             <button
               type="button"
-              className={`feedback-button report-button${reported ? ' is-active is-down' : ''}`}
-              title={reported ? '这条回答已举报，平台会按规则处理' : '举报这条回答'}
-              aria-pressed={reported}
-              disabled={reported}
-              onClick={openReport}
+              className={feedback?.rating === 'up' ? 'is-active' : ''}
+              title={feedback?.rating === 'up' ? '已标记有帮助，再点一次取消' : '这条回答有帮助'}
+              aria-label={feedback?.rating === 'up' ? '已标记有帮助，再点一次取消' : '这条回答有帮助'}
+              aria-pressed={feedback?.rating === 'up'}
+              disabled={feedbackBusy}
+              onClick={() => void handleHelpful()}
             >
-              <Icon name="alert" />{reported ? '已举报' : '举报'}
+              <Icon name="thumb" />
             </button>
-            {props.onDelete && (
+            <button
+              type="button"
+              className={feedback?.rating === 'down' ? 'is-active is-down' : ''}
+              title={feedback?.rating === 'down' ? '已标记没帮助，再点一次取消' : '这条回答没帮助'}
+              aria-label={feedback?.rating === 'down' ? '已标记没帮助，再点一次取消' : '这条回答没帮助'}
+              aria-pressed={feedback?.rating === 'down'}
+              disabled={feedbackBusy}
+              onClick={() => void handleUnhelpful()}
+            >
+              <Icon name="thumbDown" />
+            </button>
+            {memoryRecall.length > 0 && (
               <button
+                ref={memoryButtonRef}
                 type="button"
-                className="is-danger"
-                title="删除这条回答"
-                disabled={props.deleteDisabled}
-                onClick={() => props.onDelete?.(message)}
+                data-memory-button="1"
+                className={memoryOpen ? 'is-active' : ''}
+                title="查看这次回答参考的记忆"
+                aria-label="查看这次回答参考的记忆"
+                aria-haspopup="dialog"
+                aria-expanded={memoryOpen}
+                onClick={toggleMemoryPopover}
               >
-                <Icon name="trash" />删除
+                <Icon name="book" />
               </button>
             )}
-            {(message.meta?.tokens?.completion || message.meta?.tokens?.prompt) && (
-              <span className="message-tokens">
-                {message.meta?.tokens?.prompt || 0} → {message.meta?.tokens?.completion || 0} tokens
-              </span>
+            {props.onQuote && (
+              <button type="button" title="引用这条回答继续追问" aria-label="引用这条回答继续追问" onClick={() => props.onQuote?.(message)}>
+                <Icon name="quote" />
+              </button>
+            )}
+            <button type="button" title="查看这次回答的思考与工具" aria-label="查看这次回答的思考与工具" onClick={() => props.onOpenProcess(message.id)}>
+              <Icon name="layers" />
+            </button>
+            {(props.onToDocument || props.onContinueInNewChat || props.onSaveAsSkill || props.onDelete) && (
+              <button
+                ref={moreButtonRef}
+                type="button"
+                className={moreOpen ? 'is-active' : ''}
+                title="更多操作"
+                aria-label="更多操作"
+                aria-haspopup="menu"
+                aria-expanded={moreOpen}
+                onClick={toggleMoreMenu}
+              >
+                <Icon name="more" />
+              </button>
             )}
             {feedbackError && !feedbackOpen && <span className="message-feedback-error" role="alert">{feedbackError}</span>}
           </div>
+        )}
+
+        {memoryOpen && createPortal(
+          <div
+            className="memory-popover"
+            role="dialog"
+            aria-label="参考的记忆"
+            style={{ left: memoryPos.left, top: memoryPos.top }}
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="memory-popover-head">
+              <span>参考的记忆</span>
+            </div>
+            <div className="memory-popover-list">
+              {memoryRecall.map((item, index) => (
+                <p key={String(item.id || index)}>{String(item.excerpt || '').trim()}</p>
+              ))}
+            </div>
+          </div>,
+          document.body,
         )}
 
         {moreOpen && createPortal(
@@ -575,7 +690,7 @@ export function MessageCard(props: MessageCardProps) {
                 }}
               >
                 <span className="message-more-icon"><Icon name="file" /></span>
-                <span><strong>转为文档编辑</strong><small>存到云空间，打开文档继续改</small></span>
+                <span><strong>转为文档编辑</strong></span>
               </button>
             )}
             {props.onContinueInNewChat && (
@@ -589,7 +704,7 @@ export function MessageCard(props: MessageCardProps) {
                 }}
               >
                 <span className="message-more-icon"><Icon name="forward" /></span>
-                <span><strong>在新对话中继续</strong><small>这一段作为常驻引用</small></span>
+                <span><strong>在新对话中继续</strong></span>
               </button>
             )}
             {props.onSaveAsSkill && (
@@ -603,10 +718,37 @@ export function MessageCard(props: MessageCardProps) {
                 }}
               >
                 <span className="message-more-icon"><Icon name="book" /></span>
-                <span><strong>存为技能</strong><small>把这套流程沉淀成个人技能</small></span>
+                <span><strong>存为技能</strong></span>
               </button>
             )}
-            {props.actionBusy && <p className="message-more-hint">正在处理，请稍候</p>}
+            
+            <button
+              type="button"
+              role="menuitem"
+              disabled={reported}
+              onClick={() => {
+                setMoreOpen(false)
+                openReport()
+              }}
+            >
+              <span className="message-more-icon"><Icon name="alert" /></span>
+              <span><strong>{reported ? '已举报' : '举报这条回答'}</strong></span>
+            </button>
+            {props.onDelete && (
+              <button
+                type="button"
+                role="menuitem"
+                className="is-danger"
+                disabled={props.deleteDisabled}
+                onClick={() => {
+                  setMoreOpen(false)
+                  props.onDelete?.(message)
+                }}
+              >
+                <span className="message-more-icon"><Icon name="trash" /></span>
+                <span><strong>删除这条回答</strong></span>
+              </button>
+            )}
           </div>,
           document.body,
         )}
@@ -630,7 +772,7 @@ export function MessageCard(props: MessageCardProps) {
                 <div>
                   <span>ANSWER FEEDBACK</span>
                   <h2 id={`feedback-title-${message.id}`}>这条回答哪里没帮到你？</h2>
-                  <p>选择最接近的原因，可补充说明。评价只记录在当前回答上，不会改变对话内容。</p>
+                  
                 </div>
                 <button type="button" className="icon-button" aria-label="关闭评价" disabled={feedbackBusy} onClick={() => closeFeedback()}>
                   <Icon name="close" />
@@ -656,7 +798,7 @@ export function MessageCard(props: MessageCardProps) {
                   maxLength={1000}
                   rows={3}
                   autoFocus
-                  placeholder="例如：漏掉了某个前提，或结论和文档不一致"
+                  placeholder="补充说明"
                   onChange={(event) => setFeedbackDetail(event.target.value)}
                 />
               </label>
@@ -690,7 +832,7 @@ export function MessageCard(props: MessageCardProps) {
                 <div>
                   <span>REPORT ANSWER</span>
                   <h2 id={`report-title-${message.id}`}>举报这条回答</h2>
-                  <p>举报会提交给平台管理员核查，不会通知其他对话成员。请选择原因并尽量说明问题所在。</p>
+                  
                 </div>
                 <button type="button" className="icon-button" aria-label="关闭举报" disabled={reportBusy} onClick={() => closeReport()}>
                   <Icon name="close" />
@@ -716,7 +858,7 @@ export function MessageCard(props: MessageCardProps) {
                   maxLength={2000}
                   rows={3}
                   autoFocus
-                  placeholder="例如：回答给出了错误的操作步骤，或包含不该出现的隐私信息"
+                  placeholder="补充说明"
                   onChange={(event) => setReportDetail(event.target.value)}
                 />
               </label>
@@ -738,14 +880,167 @@ export function MessageCard(props: MessageCardProps) {
 const FEEDBACK_REASONS = ['不准确', '不完整', '没有帮助', '格式问题', '其他']
 const REPORT_REASONS = ['不准确', '有害内容', '侵权或隐私', '其他']
 
-function ToolChip({ tool }: { tool: ChatToolCall }) {
-  const label = toolSummaryLabel(tool)
+type RunStepKind = 'read' | 'edit' | 'run' | 'browse' | 'tool'
+
+/** 与网页端 chat.js runStepKind 同一套分类规则：同一类动作永远用同一个图标。 */
+function runStepKind(tool: ChatToolCall): RunStepKind {
+  const toolId = String(tool.toolId || '')
+  const name = String(tool.name || '')
+  if (toolId === 'browser' || name === '内置浏览器') return 'browse'
+  if (toolId === 'project.exec' || toolId === 'project.job' || name === '执行项目命令' || name === '项目后台任务') return 'run'
+  if (/workspace\.(edit|write|rename|delete)|office\./i.test(toolId) || /编辑|写入|保存|重命名|删除/.test(name)) return 'edit'
+  if (/workspace\.(read|search|list)|web\.(search|fetch)|kb\.search|skill|plugin/i.test(toolId) || /读取|搜索|检索|技能|插件/.test(name)) return 'read'
+  return 'tool'
+}
+
+/** 网页端 chat.js RUN_STEP_ICONS 原样搬过来：16 视框、1.2 描边、14px 渲染。 */
+function RunStepIcon({ kind }: { kind: RunStepKind }) {
+  if (kind === 'read') {
+    return (
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M3.5 2.5h5l3 3v8h-8v-11Z" fill="none" stroke="currentColor" strokeWidth="1.2" />
+        <path d="M8.3 2.8v3.1h3M5.3 8h4.4M5.3 10.4h3.1" fill="none" stroke="currentColor" strokeWidth="1.1" />
+      </svg>
+    )
+  }
+  if (kind === 'edit') {
+    return (
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M3 13l.7-3.2L10.9 2.6a1.2 1.2 0 0 1 1.7 1.7L5.9 11.6 3 13Z" fill="none" stroke="currentColor" strokeWidth="1.2" />
+        <path d="M9.7 4.2l1.9 1.9" fill="none" stroke="currentColor" strokeWidth="1.1" />
+      </svg>
+    )
+  }
+  if (kind === 'run') {
+    return (
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M2.8 3.5h10.4v9H2.8z" fill="none" stroke="currentColor" strokeWidth="1.2" />
+        <path d="M4.4 6.2l2 1.8-2 1.8M8 9.6h3.2" fill="none" stroke="currentColor" strokeWidth="1.1" />
+      </svg>
+    )
+  }
+  if (kind === 'browse') {
+    return (
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <rect x="2.5" y="3" width="11" height="9.2" rx="1.1" fill="none" stroke="currentColor" strokeWidth="1.2" />
+        <path d="M2.8 5.9h10.4M4.3 4.5h.1M5.8 4.5h.1" fill="none" stroke="currentColor" strokeWidth="1.1" />
+      </svg>
+    )
+  }
   return (
-    <span className={`tool-chip is-${tool.status || 'done'}`} title={label}>
-      <span className="tool-chip-dot" />
-      <span className="tool-chip-label">{label}</span>
-      {tool.durationMs ? <em>{formatMs(tool.durationMs)}</em> : null}
-    </span>
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <circle cx="8" cy="8" r="3.3" fill="none" stroke="currentColor" strokeWidth="1.2" />
+      <path d="M8 2.4v1.4M8 12.2v1.4M2.4 8h1.4M12.2 8h1.4" fill="none" stroke="currentColor" strokeWidth="1.1" />
+    </svg>
+  )
+}
+
+const RUN_PROCESS_LABELS: Record<string, string> = {
+  run: '执行了命令',
+  edit: '修改了文件',
+  read: '已读取文件',
+  code: '已搜索代码',
+  web: '已搜索网页',
+  browse: '已访问网页',
+  tool: '已调用工具',
+}
+
+/** 网页端 chat.js runProcessCategory：展开头的归类口径，比图标分类更细（代码/网页分开）。 */
+function runProcessCategory(tool: ChatToolCall): string {
+  const toolId = String(tool.toolId || '')
+  const name = String(tool.name || '')
+  if (toolId === 'browser' || name === '内置浏览器') return 'browse'
+  if (toolId === 'project.exec' || toolId === 'project.job' || toolId === 'terminal' || name === '执行项目命令' || name === '项目后台任务') return 'run'
+  if (/workspace\.(edit|write|rename|delete)|office\./i.test(toolId) || /编辑|写入|保存|重命名|删除/.test(name)) return 'edit'
+  if (/web\.(search|fetch)|网页|联网/i.test(`${toolId} ${name}`)) return 'web'
+  if (/workspace\.search|kb\.search|搜索代码|检索代码/i.test(`${toolId} ${name}`)) return 'code'
+  if (/workspace\.(read|list)|读取|列出|查看文件/i.test(`${toolId} ${name}`)) return 'read'
+  return 'tool'
+}
+
+/** 网页端 chat.js runProcessTitle：按出现次数排前三类，两类用「并」相连，三类以上用「，」。 */
+function runProcessTitle(tools: ChatToolCall[]): string {
+  const order: string[] = []
+  const counts = new Map<string, number>()
+  for (const tool of tools) {
+    const category = runProcessCategory(tool)
+    if (!counts.has(category)) {
+      counts.set(category, 0)
+      order.push(category)
+    }
+    counts.set(category, (counts.get(category) || 0) + 1)
+  }
+  const ranked = order
+    .map((category, index) => ({ category, index, count: counts.get(category) || 0 }))
+    .sort((left, right) => right.count - left.count || left.index - right.index)
+  const labels = ranked.slice(0, 3).map(({ category }) => RUN_PROCESS_LABELS[category] || RUN_PROCESS_LABELS.tool)
+  const first = labels[0]
+  if (!first) return ''
+  const continuation = (label: string) => (label.startsWith('已') && first.startsWith('已') ? label.slice(1) : label)
+  const second = labels[1]
+  if (!second) return first
+  if (labels.length === 2) return `${first}并${continuation(second)}`
+  const title = [first, ...labels.slice(1).map(continuation)].join('，')
+  return ranked.length > 3 ? `${title}等` : title
+}
+
+/** 参数/结果是整段 JSON 时按缩进展开，和网页端 prettyPayload 一个读法。 */
+function prettyPayload(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') {
+    const text = value.trim()
+    if (!text) return ''
+    if (/^[[{]/.test(text)) {
+      try {
+        return JSON.stringify(JSON.parse(text), null, 2)
+      } catch {
+        return text
+      }
+    }
+    return text
+  }
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return String(value)
+  }
+}
+
+/** 网页端 runStepHtml 的一条步骤行：图标 + 文案 + 状态徽标，展开后是参数/结果。 */
+function RunStep({ tool }: { tool: ChatToolCall }) {
+  const label = toolSummaryLabel(tool)
+  const status = tool.status === 'error' ? 'is-error' : tool.status === 'running' ? 'is-running' : 'is-done'
+  const argsText = tool.args && Object.keys(tool.args).length > 0 ? prettyPayload(tool.args) : ''
+  const resultText = prettyPayload(tool.summary)
+  const hasDetail = Boolean(argsText || resultText)
+  const row = (
+    <>
+      <span className="run-step-icon" aria-hidden="true"><RunStepIcon kind={runStepKind(tool)} /></span>
+      <span className="run-step-label">{label}</span>
+      {tool.status === 'running' && <span className="run-step-badge is-running"><i />执行中</span>}
+      {tool.status === 'error' && <span className="run-step-badge is-error"><i />失败</span>}
+      {hasDetail && (
+        <span className="run-step-chevron" aria-hidden="true">
+          <svg viewBox="0 0 16 16"><path d="M5 6.5l3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.2" /></svg>
+        </span>
+      )}
+    </>
+  )
+  if (!hasDetail) {
+    return <div className={`run-step ${status}`}><div className="run-step-row">{row}</div></div>
+  }
+  return (
+    <details className={`run-step ${status}`}>
+      <summary className="run-step-row">{row}</summary>
+      <div className="run-step-body">
+        {argsText && (
+          <div className="tool-row"><span>参数</span><pre>{argsText}</pre></div>
+        )}
+        {resultText && (
+          <div className="tool-row"><span>{tool.status === 'error' ? '错误' : '结果'}</span><pre>{resultText}</pre></div>
+        )}
+      </div>
+    </details>
   )
 }
 
@@ -857,7 +1152,7 @@ function ClarifyCard({ clarify, onAnswer }: { clarify: Record<string, unknown>; 
           <button type="button" className="primary" onClick={submit} disabled={kind !== 'text' && selected.length === 0}>继续</button>
         </div>
       )}
-      <small className="clarify-note">选择后会作为你的回复发送到当前会话，所有端同步可见。</small>
+      
     </section>
   )
 }
@@ -869,6 +1164,5 @@ function formatClock(value?: string) {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
-function formatMs(ms: number) {
-  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`
-}
+
+

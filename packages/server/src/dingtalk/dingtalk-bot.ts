@@ -41,7 +41,7 @@ import { refreshSessionSummary, sessionSummaryForPrompt } from '../chat/chat-sum
 import { extractMemoryShadow } from '../memory/memory-extractor.js'
 import { publishChatEvent, type ChatLiveToolEventPayload } from '../chat/chat-events.js'
 import { mergeContinuationRun } from '../chat/chat-continuation.js'
-import { findActivePerson, findPerson, actorFor, type RequestActor } from '../session.js'
+import { findActivePerson, findPerson, actorFor, type RequestActor } from '../auth/session.js'
 import { channelDesktopTurn } from '../channel/channel-desktop-turn.js'
 import {
   CHANNEL_STOP_IDLE_TEXT,
@@ -55,10 +55,10 @@ import { getActiveChatThread } from '../channel/channel-thread.js'
 import { consumeChannelExecTicket } from '../channel/channel-exec-ticket.js'
 import type { ServerDeps } from '../deps.js'
 import { chatWriteStoreOf } from '../chat/chat-write.js'
-import { resolveSecret } from '../secrets.js'
+import { resolveSecret } from '../auth/secrets.js'
 import { resolveModelForPurpose } from '../model/model-registry.js'
 import { callTranscription, type ChatMessage as LlmMessage, type LlmContent } from '../llm.js'
-import { shouldAutoRetrieveKb } from '../intent.js'
+import { shouldAutoRetrieveKb } from '../runtime/intent.js'
 import {
   acquireTurn,
   chooseAutoChatModel,
@@ -90,10 +90,10 @@ import {
 import { toolSpecsForAgent } from '../routes/tools.js'
 import type { ActiveSpace } from '../space.js'
 import { saveUserWorkspaceFile } from '../routes/workspace.js'
-import { prepareDshImCompat, syncDshImSession } from '../dsh-im-compat.js'
+import { prepareDshImCompat, syncDshImSession } from '../channel/dsh-im-compat.js'
 import { pluginPromptTexts } from '../plugin/plugin-tools.js'
-import { skillCatalogTexts } from '../skills.js'
-import { assertChatQuota } from '../quota.js'
+import { skillCatalogTexts } from '../skill/skills.js'
+import { assertChatQuota } from '../billing/quota.js'
 import { planChannelModelCommand, planChannelModelPicker, planChannelModelSelection, type ChannelModelOption } from '../channel/channel-model-command.js'
 import { SWITCH_CHAT_MODEL_TOOL_SPEC, updateConversationModelPreference, type ModelSwitchContext } from '../channel/channel-model-switch.js'
 import {

@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { EC, EabError } from '@eab/domain'
-import { assertPublicHttpUrl, isPrivateAddress } from '../net-policy.js'
+import { assertPublicHttpUrl, isPrivateAddress } from '../runtime/net-policy.js'
 import type { BrowserStorageState } from './browser-session-store.js'
 
 /**

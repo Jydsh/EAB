@@ -197,7 +197,6 @@ export function TaskDetailPane(props: {
   return (
     <div className="task-pane">
       <header className="task-pane-head">
-        <span className="task-pane-mark"><Icon name="compose" /></span>
         <div className="task-pane-title-wrap">
           <span className="task-pane-kicker">TASK DETAIL</span>
           <strong title={title}>{title}</strong>
@@ -206,14 +205,13 @@ export function TaskDetailPane(props: {
             <small>{total > 0 ? `${done}/${total} 步` : '尚未生成计划'}{artifactCount > 0 ? ` · ${artifactCount} 个产物` : ''}</small>
           </div>
         </div>
-        <button type="button" className="icon-button" title="刷新任务详情" onClick={props.onRefresh}><Icon name="refresh" /></button>
+        <div className="task-pane-head-actions">
+          {status && RUNNING.has(status) && <button type="button" className="task-pane-action" disabled={props.busy} onClick={props.onPause}>暂停</button>}
+          {status && RESUMABLE.has(status) && <button type="button" className="task-pane-action is-primary" disabled={props.busy} onClick={props.onResume}>继续</button>}
+          {status && !TERMINAL.has(status) && <button type="button" className="task-pane-action is-danger" disabled={props.busy} onClick={props.onCancel}>取消</button>}
+          <button type="button" className="icon-button" title="刷新任务详情" onClick={props.onRefresh}><Icon name="refresh" /></button>
+        </div>
       </header>
-
-      <div className="task-pane-actions">
-        {status && RUNNING.has(status) && <button type="button" className="task-action" disabled={props.busy} onClick={props.onPause}>暂停</button>}
-        {status && RESUMABLE.has(status) && <button type="button" className="task-action is-primary" disabled={props.busy} onClick={props.onResume}>继续</button>}
-        {status && !TERMINAL.has(status) && <button type="button" className="task-action is-danger" disabled={props.busy} onClick={props.onCancel}>取消</button>}
-      </div>
 
       <div className="task-pane-tabs" role="tablist" aria-label="任务详情分类" ref={paneTabsRef} onKeyDown={(event) => tablistKeyDown(event, paneTabsRef.current)}>
         {tabs.map((item) => (
@@ -283,7 +281,7 @@ export function TaskDetailPane(props: {
 
 function TaskEvents({ events }: { events: WorkTaskEvent[] }) {
   const [open, setOpen] = useState<Record<number, boolean>>({})
-  if (!events.length) return <div className="task-pane-empty">还没有执行事件。任务开始后，计划、步骤、工具和产物会按时间出现在这里。</div>
+  if (!events.length) return <div className="task-pane-empty">还没有执行事件</div>
   return (
     <div className="task-events">
       {[...events].slice(-80).map((event) => {
@@ -391,7 +389,7 @@ function TaskFiles(props: {
       ) : !props.result ? (
         <div className="task-pane-empty">还没有文件清单。</div>
       ) : files.length === 0 ? (
-        <div className="task-pane-empty">这个任务还没有碰过文件。读过、写过、删过的文件都会列在这里。</div>
+        <div className="task-pane-empty">这个任务还没有碰过文件</div>
       ) : (
         <div className="task-file-list" aria-label="本任务碰过的文件">
           {files.map((file, index) => {

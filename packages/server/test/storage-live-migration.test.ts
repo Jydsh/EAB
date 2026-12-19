@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { LiveDatabase } from '../src/live-db.js'
+import { LiveDatabase } from '../src/runtime/live-db.js'
 import { copyDatabaseCompanionFiles, migrateStorageJobs } from '../src/settings.js'
 
 const dirs: string[] = []

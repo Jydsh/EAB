@@ -20,9 +20,9 @@ import { SC } from '@eab/domain'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { hashClientVerifier } from '../src/password.js'
-import { createEmployeeSession } from '../src/employee-session.js'
-import { bumpHotVersion } from '../src/hot-cache.js'
+import { hashClientVerifier } from '../src/auth/password.js'
+import { createEmployeeSession } from '../src/auth/employee-session.js'
+import { bumpHotVersion } from '../src/runtime/hot-cache.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

@@ -13,8 +13,8 @@ import { basename, extname, join, relative } from 'node:path'
 import { EC, EabError, SC, resolveVisibleCollections } from '@eab/domain'
 import { loadKbCollectionAcls } from '@eab/storage'
 import type { Db } from '@eab/storage'
-import { resolveSecret } from '../secrets.js'
-import type { RequestActor } from '../session.js'
+import { resolveSecret } from '../auth/secrets.js'
+import type { RequestActor } from '../auth/session.js'
 
 export type KbSourceKind = 'local' | 'dify' | 'obsidian' | 'generic'
 

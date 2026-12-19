@@ -14,16 +14,22 @@ import { assertScoped, buildScopeFilter, predicateToSql } from '@eab/authz'
 import type { Db } from '@eab/storage'
 import type { ToolParameterSchema } from '../llm.js'
 import { safeJoin, isWithinRoot } from '@eab/workspace'
-import { parseTabularText } from '../delimited.js'
-import { buildXlsx, buildXlsxFromTabular, type XlsxSheet } from '../xlsx-create.js'
-import { buildDocxFromMarkdown, tablesFromMarkdown } from '../docx-create.js'
+import { parseTabularText } from '../tool/delimited.js'
+import {
+  isPptxFileName,
+  isXlsxFileName,
+  looksLikeAbsolutePath,
+} from '../tool/tool-file-names.js'
+import { evaluate, summarizeValues } from '../tool/tool-numeric-stats.js'
+import { buildXlsx, buildXlsxFromTabular, type XlsxSheet } from '../office/xlsx-create.js'
+import { buildDocxFromMarkdown, tablesFromMarkdown } from '../office/docx-create.js'
 import type { ServerDeps } from '../deps.js'
 import { observeDesktopScreenshot, renderUiSnapshotText, type UiSnapshotPayload } from '../desktop/desktop-observe.js'
 import { ok, requireScope } from '../http.js'
 import { resolveDesktopDeviceForContext } from '../desktop/desktop-device-resolve.js'
-import { resolveActor, type RequestActor } from '../session.js'
-import { deriveClientVerifier, hashClientVerifier } from '../password.js'
-import { KeyedMutex, KeyedSemaphore, LockAbortedError, LockTimeoutError, SemaphoreQueueFullError, SemaphoreTimeoutError } from '../concurrency.js'
+import { resolveActor, type RequestActor } from '../auth/session.js'
+import { deriveClientVerifier, hashClientVerifier } from '../auth/password.js'
+import { KeyedMutex, KeyedSemaphore, LockAbortedError, LockTimeoutError, SemaphoreQueueFullError, SemaphoreTimeoutError } from '../runtime/concurrency.js'
 import { acquireCoordinationSlot, coordinationStatus, readCapacityCount } from '../backends/coordination.js'
 import { beginToolInflight } from '../tool/tool-inflight.js'
 import {
@@ -53,8 +59,8 @@ import {
 } from '../tool/tool-idempotency.js'
 import { retrieveExternalKb } from '../kb/kb-external.js'
 import { getDocAsset } from '../kb/kb-assets.js'
-import { classifyRuntimeError } from '../error-classifier.js'
-import { breakerKey, runtimeBreaker } from '../breaker-registry.js'
+import { classifyRuntimeError } from '../runtime/error-classifier.js'
+import { breakerKey, runtimeBreaker } from '../runtime/breaker-registry.js'
 import { endSpan, startSpan } from '../runtime/runtime-trace.js'
 import { CHAT_MODE_LABEL, toolAllowedInMode, toolClassOf, type ChatMode } from '../chat/chat-mode.js'
 import { TOOLS, AGENT_CORE_TOOL_IDS, toolFunctionName } from './tools-catalog.js'
@@ -63,6 +69,7 @@ import { executePluginTool, pluginToolCatalogFor, pluginToolSpecsFor, pluginTool
 import { prewarmPluginToolSandbox } from '../plugin/plugin-sandbox.js'
 import { mcpToolSpecsFor, resolveMcpToolForActor } from '../mcp/mcp-registry.js'
 import { remoteBotToolSpecsFor, resolveRemoteBotForActor } from '../remote/remote-bots.js'
+import { restToolSpecsFor } from '../connector/rest-adapter.js'
 import { hasUsableA2APeers, delegateA2ATask, cancelA2ADelegation } from '../a2a/a2a-registry.js'
 import { refreshPluginHosts } from '../plugin/plugin-host.js'
 import { createPluginDevScaffold, installPluginDevBundle, normalizePluginDevId, pluginDevIdFromDir, pluginPreviewLink, PLUGIN_DEV_DIR } from '../plugin/plugin-dev.js'
@@ -72,8 +79,8 @@ import {
   ensureSkillInstallApproval,
   loadPersonalSkills,
   previewSkillInstall,
-} from '../skills.js'
-import { loadPersonalPluginsForUser } from '../plugins.js'
+} from '../skill/skills.js'
+import { loadPersonalPluginsForUser } from '../plugin/plugins.js'
 import {
   readToolRoleAccessMap,
   toolAllowedForActor,
@@ -86,15 +93,15 @@ import {
   workspaceUsedBytes,
 } from '../workspace/workspace-quota.js'
 import { CAPABILITY_TOOL_GROUPS, DESKTOP_ALWAYS_TOOL_IDS, OFFICE_BASE_TOOL_IDS, isSingleFileOfficeEdit, officeToolIdsForQuery, routeCapabilities } from '../capability/capability-route.js'
-import { getWeather } from '../weather.js'
+import { getWeather } from '../connector/weather.js'
 import { webFetch } from '../web/web-fetch.js'
 import { searchWeb } from '../web/web-search.js'
 import { effectiveWebSearchEnv } from '../web/web-search-config.js'
 import { assertWebToolRateLimit, type WebToolId } from '../web/web-rate-limit.js'
 import { browserStatus, executeBrowserAction, type BrowserAction } from '../browser/browser-session.js'
-import { assertPublicHttpUrl } from '../net-policy.js'
+import { assertPublicHttpUrl } from '../runtime/net-policy.js'
 import { browserNetworkSettingsView } from '../browser/browser-network-config.js'
-import { issuePreviewTicket } from '../preview-ticket.js'
+import { issuePreviewTicket } from '../project/preview-ticket.js'
 import { publishAgentArtifact } from '../agent/agent-artifacts.js'
 import {
   updateAgentPlanStep,
@@ -150,11 +157,11 @@ import {
 } from './workspace.js'
 import { generateImageToWorkspace, analyzeVideoToWorkspace } from './content.js'
 import { countTextLines, readTextFileRange, searchWorkspaceText, type TextRangeResult, type TextSearchResult } from '../workspace/workspace-text.js'
-import { saveTextBatch } from '../batch-results.js'
+import { saveTextBatch } from '../tool/batch-results.js'
 import { analyzeWorkspaceFile } from '../workspace/workspace-analyze.js'
 import {
   type LocalProject,
-} from '../local-project.js'
+} from '../project/local-project.js'
 import { getWorkTask } from '../work/work-tasks.js'
 import {
   getWorkTaskChangeByOp,
@@ -196,7 +203,7 @@ import {
   runProjectCommand,
   startProjectJob,
 } from '../project/project-runner.js'
-import { createSchedule, listSchedules, removeSchedule } from '../schedule.js'
+import { createSchedule, listSchedules, removeSchedule } from '../work/schedule.js'
 import {
   addDocxComment,
   addXlsxCellComment,
@@ -694,121 +701,6 @@ function auditWebTool(
     })
   } catch {
     // 审计存储故障不阻断工具返回
-  }
-}
-
-/** 只允许数字、括号、四则运算；用递归下降，不用 eval */
-function evaluate(expression: string): number {
-  const tokens = expression.replace(/\s+/g, '')
-  if (!/^[0-9+\-*/().%]+$/.test(tokens)) throw new EabError(EC.VALIDATION, '表达式只允许数字与 + - * / ( ) %')
-  let index = 0
-  function number(): number {
-    const start = index
-    while (index < tokens.length && /[0-9.]/.test(tokens[index])) index++
-    if (start === index) throw new EabError(EC.VALIDATION, '表达式格式错误')
-    return Number(tokens.slice(start, index))
-  }
-  function factor(): number {
-    if (tokens[index] === '+') {
-      index++
-      return factor()
-    }
-    if (tokens[index] === '-') {
-      index++
-      return -factor()
-    }
-    if (tokens[index] === '(') {
-      index++
-      const value = addsub()
-      if (tokens[index] !== ')') throw new EabError(EC.VALIDATION, '括号不匹配')
-      index++
-      return value
-    }
-    return number()
-  }
-  function muldiv(): number {
-    let value = factor()
-    while (tokens[index] === '*' || tokens[index] === '/' || tokens[index] === '%') {
-      const op = tokens[index++]
-      const right = factor()
-      if ((op === '/' || op === '%') && right === 0) throw new EabError(EC.VALIDATION, '不能除以 0')
-      value = op === '*' ? value * right : op === '/' ? value / right : value % right
-    }
-    return value
-  }
-  function addsub(): number {
-    let value = muldiv()
-    while (tokens[index] === '+' || tokens[index] === '-') {
-      const op = tokens[index++]
-      const right = muldiv()
-      value = op === '+' ? value + right : value - right
-    }
-    return value
-  }
-  const result = addsub()
-  if (index !== tokens.length) throw new EabError(EC.VALIDATION, '表达式有未解析的字符')
-  if (!Number.isFinite(result)) throw new EabError(EC.VALIDATION, '结果超出范围')
-  return result
-}
-
-/**
- * 汇总一组数值：模型常把时长/金额口头心算，漏行或算错。
- * 这里统一解析数字与“10.3小时”“10:18”这类时长写法，按小时求和并给出条数。
- */
-function summaryValueAt(item: unknown, index: number, depth = 0): unknown {
-  if (item && typeof item === 'object') {
-    if (Array.isArray(item) || depth >= 2) {
-      throw new EabError(
-        EC.VALIDATION,
-        `values[${index}] 必须是数字或时长字符串，不能是数组/嵌套对象。请传纯数值，例如 [65.15, 55.2, 57.43]`,
-      )
-    }
-    const record = item as Record<string, unknown>
-    // 兼容模型把“周标签 + 数值”包成 {label, value}；只取 value，标签不参与计算。
-    if ('value' in record) return summaryValueAt(record.value, index, depth + 1)
-    throw new EabError(
-      EC.VALIDATION,
-      `values[${index}] 不是有效数字：收到对象但不含 value。values 只收纯数字或 {value: 数字}；标签请留在图表数据里`,
-    )
-  }
-  return item
-}
-
-function summarizeValues(raw: unknown[]): { count: number; sum: number; avg: number; min: number; max: number; unit: 'hours' | 'number' } {
-  if (!raw.length) throw new EabError(EC.VALIDATION, 'values 不能为空')
-  if (raw.length > 500) throw new EabError(EC.VALIDATION, 'values 最多 500 项')
-  let unit: 'hours' | 'number' = 'number'
-  const nums = raw.map((item, index) => {
-    const valueItem = summaryValueAt(item, index)
-    if (typeof valueItem === 'number') {
-      if (!Number.isFinite(valueItem)) throw new EabError(EC.VALIDATION, `values[${index}] 不是有效数字`)
-      return valueItem
-    }
-    const text = String(valueItem ?? '').trim()
-    if (!text) throw new EabError(EC.VALIDATION, `values[${index}] 为空`)
-    const clock = text.match(/^(\d{1,3}):(\d{2})(?::(\d{2}))?$/)
-    if (clock) {
-      const minutes = Number(clock[2]) + (clock[3] ? Number(clock[3]) / 60 : 0)
-      if (minutes >= 60) throw new EabError(EC.VALIDATION, `values[${index}] 的分钟数不能超过 59`)
-      unit = 'hours'
-      return Number(clock[1]) + minutes / 60
-    }
-    const hoursSuffix = /(小时|个小时|hours?|hrs?|h)$/i.test(text)
-    const numeric = text.replace(/(小时|个小时|hours?|hrs?|h)$/i, '').trim()
-    const value = Number(numeric)
-    if (!Number.isFinite(value)) throw new EabError(EC.VALIDATION, `values[${index}] 不是有效数字：${text}`)
-    if (hoursSuffix) unit = 'hours'
-    return value
-  })
-  const sum = nums.reduce((total, value) => total + value, 0)
-  const round = (value: number) => Math.round(value * 100) / 100
-  return {
-    count: nums.length,
-    sum: round(sum),
-    avg: round(sum / nums.length),
-    min: round(Math.min(...nums)),
-    max: round(Math.max(...nums)),
-    unit,
   }
 }
 
@@ -1454,20 +1346,6 @@ interface OfficeFileRef {
   deviceId: string
 }
 
-/** xlsx 与 xlsm 共用 OOXML 内容层；xlsm 只多一个 vbaProject 部件，局部改 XML 不会丢宏。 */
-function isXlsxFileName(name: string): boolean {
-  return /\.(xlsx|xlsm)$/i.test(name)
-}
-
-function isPptxFileName(name: string): boolean {
-  return /\.pptx$/i.test(name)
-}
-
-/** Windows 盘符绝对路径或 POSIX 绝对路径；用来判断模型是不是把本机路径塞进了 path。 */
-function looksLikeAbsolutePath(value: string): boolean {
-  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\') || value.startsWith('/')
-}
-
 /** 本轮可用的桌面设备：优先当前本地项目绑定的电脑，其次发起对话的桌面客户端。 */
 function officeDeviceId(space: ActiveSpace, context: ToolExecutionContext): string {
   if (space.kind === 'local' && space.deviceId) return space.deviceId
@@ -1794,7 +1672,12 @@ export function toolSpecsForActor(
     .map((spec) => spec as ChatToolSpec)
     // 远程 Bot 是外部工具源，不能覆盖内置、插件或 MCP 的同名 function
     .filter((spec) => !builtinNames.has(spec.function.name) && !pluginNames.has(spec.function.name) && !mcpNames.has(spec.function.name))
-  return [...builtin, ...pluginSpecs, ...mcpSpecs, ...botSpecs]
+  const botNames = new Set(botSpecs.map((spec) => spec.function.name))
+  const restSpecs = restToolSpecsFor(db, actor)
+    .map((spec) => spec as ChatToolSpec)
+    // REST 是外部工具源，不能覆盖内置、插件、MCP 或远程 Bot 的同名 function
+    .filter((spec) => !builtinNames.has(spec.function.name) && !pluginNames.has(spec.function.name) && !mcpNames.has(spec.function.name) && !botNames.has(spec.function.name))
+  return [...builtin, ...pluginSpecs, ...mcpSpecs, ...botSpecs, ...restSpecs]
 }
 
 /** 执行一个工具。鉴权在本函数内再做一次，调用方仍需自己处理高危审批。 */
@@ -2691,6 +2574,10 @@ export async function executeTool(
               {
                 action: 'axSnapshot',
                 sessionId: context.sessionId ? String(context.sessionId) : '',
+                // 这是 observe 的内部补拍，属于同一个动作：不把本轮的授权档位带上，
+                // 桌面端闸门看到空档位会判「电脑接管未开启」，模型只能拿到一句失败（D287 真机复现）。
+                approvalMode: approvalModeForBridge,
+                oneShotGrantId: oneShotGrantId ?? undefined,
                 maxElements: 160,
                 depth: 12,
                 desktop: useIsolated ? 'isolated' : 'current',

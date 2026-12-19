@@ -74,6 +74,7 @@ public class EabVdHost {
   public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
   public const int JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9;
   public const uint CREATE_NO_WINDOW = 0x08000000;
+  public const uint CREATE_SUSPENDED = 0x00000004;
   public const uint WM_MOUSEMOVE = 0x0200;
   public const uint WM_LBUTTONDOWN = 0x0201;
   public const uint WM_LBUTTONUP = 0x0202;
@@ -911,6 +912,27 @@ public class EabVdHost {
   static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
 
   [DllImport("kernel32.dll", SetLastError = true)]
+  static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateProcess(IntPtr process, uint exitCode);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern uint ResumeThread(IntPtr thread);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetHandleInformation(IntPtr handle, out uint flags);
+
+  [DllImport("kernel32.dll")]
+  static extern void SetLastError(uint code);
+
+  public static bool IsValidHandle(IntPtr handle) {
+    if (handle == IntPtr.Zero) return false;
+    uint flags;
+    return GetHandleInformation(handle, out flags);
+  }
+
+  [DllImport("kernel32.dll", SetLastError = true)]
   public static extern bool TerminateJobObject(IntPtr job, uint exitCode);
 
   [DllImport("kernel32.dll", SetLastError = true)]
@@ -944,16 +966,47 @@ public class EabVdHost {
     si.desktop = @"winsta0\" + desktop;
     var command = new StringBuilder("\"" + exe + "\"" + (string.IsNullOrEmpty(args) ? "" : " " + args));
     var pi = new PROCESS_INFORMATION();
-    if (!CreateProcessW(exe, command, IntPtr.Zero, IntPtr.Zero, false, CREATE_NO_WINDOW, IntPtr.Zero, null, ref si, out pi)) {
+    // Windows PowerShell 5.1 的 .NET Framework 不会在调用前清零 last error，成功调用后
+    // GetLastWin32Error 读到的可能还是旧值（以前这里报的 err=6 就是这么来的）。
+    SetLastError(0);
+    // 先挂起再收进 Job：进程一旦跑起来就已经在任何继承来的 Job 里，这时再 Assign
+    // 会被拒（ERROR_ACCESS_DENIED）；挂起状态收编成功率高得多，也顺便堵住启动瞬间拉起子进程。
+    if (!CreateProcessW(exe, command, IntPtr.Zero, IntPtr.Zero, false, CREATE_NO_WINDOW | CREATE_SUSPENDED, IntPtr.Zero, null, ref si, out pi)) {
       assigned = false;
       error = "CreateProcess err=" + Marshal.GetLastWin32Error();
       return 0;
     }
-    assigned = job != IntPtr.Zero && AssignProcessToJobObject(job, pi.process);
+    assigned = false;
+    error = "";
+    if (job != IntPtr.Zero) {
+      SetLastError(0);
+      assigned = AssignProcessToJobObject(job, pi.process);
+      if (!assigned) {
+        int firstError = Marshal.GetLastWin32Error();
+        // CreateProcess 回的进程句柄偶发不可用（err=6）：用 pid 重开一个干净句柄再试一次。
+        var fresh = OpenProcess(0x1F0FFF /* PROCESS_ALL_ACCESS */, false, pi.pid);
+        if (fresh != IntPtr.Zero) {
+          SetLastError(0);
+          assigned = AssignProcessToJobObject(job, fresh);
+          if (!assigned) error = "AssignProcessToJobObject err=" + Marshal.GetLastWin32Error() + "（重开句柄后仍失败，首次 err=" + firstError + "）";
+          CloseHandle(fresh);
+        } else {
+          error = "AssignProcessToJobObject err=" + firstError + "（OpenProcess 也拿不到句柄）";
+        }
+      }
+    }
+    ResumeThread(pi.thread);
     CloseHandle(pi.thread);
     CloseHandle(pi.process);
-    error = assigned || job == IntPtr.Zero ? "" : ("AssignProcessToJobObject err=" + Marshal.GetLastWin32Error());
     return pi.pid;
+  }
+
+  public static bool KillPid(int pid) {
+    var handle = OpenProcess(0x0001 /* PROCESS_TERMINATE */, false, pid);
+    if (handle == IntPtr.Zero) return false;
+    bool ok = TerminateProcess(handle, 1);
+    CloseHandle(handle);
+    return ok;
   }
 
   public static WindowInfo[] Windows(IntPtr desk) {
@@ -1069,6 +1122,10 @@ $script:StartAppCache = $null
 $script:StartAppCacheAt = [DateTime]::MinValue
 $script:AppIconCache = @{}
 $script:StatsSample = $null
+$script:TrackedPids = @()
+# 每次启动的应用都记一行到本机文件：宿主自己被强杀时（来不及跑 finally），
+# 下次开同名桌面前由 virtual-desktop-cleanup.ps1 按这个清单收掉残留进程。
+$script:PidFile = Join-Path $env:LOCALAPPDATA ("EAB\virtual-desktops\" + $DesktopName + ".pids")
 $script:Running = $true
 
 function Reply($payload) {
@@ -1090,7 +1147,13 @@ function Get-Desk {
 }
 
 function Get-Job {
-  if ($script:Job -ne [IntPtr]::Zero) { return $script:Job }
+  # 句柄可能已经被 close/terminate 收走，剩下非零的旧值；直接拿去 AssignProcessToJobObject
+  # 只会回 ERROR_INVALID_HANDLE（err=6）。这里先验一次有效性，失效就重建。
+  if ($script:Job -ne [IntPtr]::Zero) {
+    if ([EabVdHost]::IsValidHandle($script:Job)) { return $script:Job }
+    $script:Job = [IntPtr]::Zero
+    $script:JobError = ''
+  }
   $err = ''
   $job = [EabVdHost]::CreateKillJob([ref]$err)
   if ($job -eq [IntPtr]::Zero) {
@@ -1100,6 +1163,31 @@ function Get-Job {
   $script:Job = $job
   $script:JobError = ''
   return $script:Job
+}
+
+# 进程进不了 Job 时（宿主自己就在某个不允许嵌套的 Job 里，Assign 一律 ACCESS_DENIED），
+# 靠这份 PID 清单兜底：close/退出时逐个 TerminateProcess，避免隐藏桌面里留下无窗口的残留进程。
+function Register-LaunchPid($pidValue, $assigned) {
+  if ($pidValue -le 0) { return }
+  if (-not $assigned -and ($script:TrackedPids -notcontains [int]$pidValue)) {
+    $script:TrackedPids += [int]$pidValue
+  }
+  # 不管进没进 Job 都落一行：宿主被外部强杀时来不及跑 finally，只能靠这份清单。
+  try {
+    $procName = ''
+    try { $procName = (Get-Process -Id $pidValue -ErrorAction Stop).ProcessName } catch { }
+    $dir = Split-Path -Parent $script:PidFile
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    [IO.File]::AppendAllText($script:PidFile, ("{0}`t{1}" -f [int]$pidValue, $procName) + [Environment]::NewLine)
+  } catch { }
+}
+
+function Clear-TrackedPids {
+  foreach ($tracked in $script:TrackedPids) {
+    try { [void][EabVdHost]::KillPid([int]$tracked) } catch { }
+  }
+  $script:TrackedPids = @()
+  try { if (Test-Path -LiteralPath $script:PidFile) { Remove-Item -LiteralPath $script:PidFile -Force } } catch { }
 }
 
 function Get-Windows {
@@ -1199,6 +1287,7 @@ function Ensure-Shell {
   $assigned = $false
   $err = ''
   $pidValue = [EabVdHost]::Launch($script:Name, $exe, '', $job, [ref]$assigned, [ref]$err)
+  Register-LaunchPid $pidValue $assigned
   Start-Sleep -Milliseconds 900
   return @(Get-Windows | Where-Object { $_.title -eq 'Program Manager' } | Select-Object -First 1)
 }
@@ -1211,7 +1300,8 @@ function Ensure-ExplorerWindow {
   $job = Get-Job
   $assigned = $false
   $err = ''
-  [void][EabVdHost]::Launch($script:Name, $exe, 'shell:MyComputerFolder', $job, [ref]$assigned, [ref]$err)
+  $pidValue = [EabVdHost]::Launch($script:Name, $exe, 'shell:MyComputerFolder', $job, [ref]$assigned, [ref]$err)
+  Register-LaunchPid $pidValue $assigned
   Start-Sleep -Milliseconds 1200
   return @(Get-Windows | Where-Object { $_.process -eq 'explorer' -and $_.title -ne 'Program Manager' } | Select-Object -First 1)
 }
@@ -1397,6 +1487,7 @@ function Open-StartApp([string]$appId, [string]$name) {
   $assigned = $false
   $err = ''
   $pidValue = [EabVdHost]::Launch($script:Name, $exe, $launchArgs, $job, [ref]$assigned, [ref]$err)
+  Register-LaunchPid $pidValue $assigned
   # Chrome 这类单实例应用在隐藏桌面里冷启动可能超过 1.4s；按 200ms 轮询最多 4s，
   # 一出现新窗口就停，避免每个应用都固定等满。
   $windows = @(Get-Windows)
@@ -1509,7 +1600,8 @@ function Open-AppsFolder {
   if (-not $exe) { return $null }
   $assigned = $false
   $err = ''
-  [void][EabVdHost]::Launch($script:Name, $exe, 'shell:AppsFolder', (Get-Job), [ref]$assigned, [ref]$err)
+  $pidValue = [EabVdHost]::Launch($script:Name, $exe, 'shell:AppsFolder', (Get-Job), [ref]$assigned, [ref]$err)
+  Register-LaunchPid $pidValue $assigned
   Start-Sleep -Milliseconds 1200
   return @(Get-Windows | Where-Object { $_.title -eq 'Applications' } | Select-Object -First 1)
 }
@@ -1527,7 +1619,8 @@ function Start-DesktopItem([string]$name) {
     if ($cmd) {
       $assigned = $false
       $err = ''
-      [void][EabVdHost]::Launch($script:Name, $cmd, "/c start `"`" `"$path`"", (Get-Job), [ref]$assigned, [ref]$err)
+      $pidValue = [EabVdHost]::Launch($script:Name, $cmd, "/c start `"`" `"$path`"", (Get-Job), [ref]$assigned, [ref]$err)
+      Register-LaunchPid $pidValue $assigned
       Start-Sleep -Milliseconds 2500
       $after = @(Get-Windows | Where-Object { $_.title -ne 'Program Manager' }).Count
       if ($after -gt $before) { return $true }
@@ -1545,7 +1638,8 @@ function Start-DesktopItem([string]$name) {
   if (-not $shellArgs) { return $false }
   $assigned = $false
   $err = ''
-  [void][EabVdHost]::Launch($script:Name, $exe, $shellArgs, (Get-Job), [ref]$assigned, [ref]$err)
+  $pidValue = [EabVdHost]::Launch($script:Name, $exe, $shellArgs, (Get-Job), [ref]$assigned, [ref]$err)
+  Register-LaunchPid $pidValue $assigned
   Start-Sleep -Milliseconds 700
   return $true
 }
@@ -1632,10 +1726,12 @@ function Invoke-Create($req) {  $desk = Get-Desk
           $pidValue = [int]$already[0].pid
         } else {
           $pidValue = [EabVdHost]::Launch($script:Name, $exe, $launchArgs, $job, [ref]$jobAssigned, [ref]$launchError)
+          Register-LaunchPid $pidValue $jobAssigned
           $launched = $exe
         }
       } else {
         $pidValue = [EabVdHost]::Launch($script:Name, $exe, $launchArgs, $job, [ref]$jobAssigned, [ref]$launchError)
+        Register-LaunchPid $pidValue $jobAssigned
         $launched = $fileTarget
         $targetProcess = ''
       }
@@ -1683,7 +1779,10 @@ function Invoke-Create($req) {  $desk = Get-Desk
     windows = @($windows)
     shell = $(if ($shell) { 'explorer' } else { $null })
     hint = $hint
-    error = $(if ($launchError) { $launchError } else { $null })
+    # 只有 CreateProcess 失败才算 error；进不了 Job 是降级（close/退出时按 PID 兜底收尾），
+    # 放进 error 会让模型把建好的桌面当成失败。
+    error = $(if ($launchError -and $pidValue -le 0) { $launchError } else { $null })
+    warning = $(if ($launchError -and $pidValue -gt 0) { $launchError } else { $null })
     jobAssigned = $jobAssigned
     jobError = $(if ($script:JobError) { $script:JobError } else { $null })
     hostPid = $PID
@@ -1730,6 +1829,7 @@ function Invoke-Launch($req) {
   $jobAssigned = $false
   $err = ''
   $pidValue = [EabVdHost]::Launch($script:Name, $exe, $launchArgs, $job, [ref]$jobAssigned, [ref]$err)
+  Register-LaunchPid $pidValue $jobAssigned
   if ($fileTarget) {
     Start-Sleep -Milliseconds 1200
     $windows = @(Get-Windows)
@@ -1762,7 +1862,8 @@ function Invoke-Launch($req) {
     targetWindowCount = $targetWindows.Count
     windows = @($windows)
     shell = $(if ($shell) { 'explorer' } else { $null })
-    error = $(if ($err) { $err } else { $null })
+    error = $(if ($err -and $pidValue -le 0) { $err } else { $null })
+    warning = $(if ($err -and $pidValue -gt 0) { $err } else { $null })
     jobAssigned = $jobAssigned
     hostPid = $PID
   }
@@ -3201,6 +3302,7 @@ function Invoke-Close($req) {
   foreach ($pidValue in $killed) {
     try { Stop-Process -Id $pidValue -Force -ErrorAction SilentlyContinue } catch { }
   }
+  Clear-TrackedPids
   if ($desk -ne [IntPtr]::Zero) {
     [void][EabVdHost]::CloseDesktop($desk)
     $script:Desk = [IntPtr]::Zero
@@ -3286,9 +3388,11 @@ try {
   } catch { }
   try {
     foreach ($item in @([EabVdHost]::Windows($script:Desk))) {
-      if ($item.Pid -gt 0) { Stop-Process -Id $item.Pid -Force -ErrorAction SilentlyContinue }
+      if ($item.Pid -gt 0) { [void][EabVdHost]::KillPid([int]$item.Pid) }
     }
   } catch { }
+  # 单独一层：枚举窗口失败也不能把 PID 兜底一起跳过。
+  try { Clear-TrackedPids } catch { }
   try {
     if ($script:Desk -ne [IntPtr]::Zero) {
       [void][EabVdHost]::CloseDesktop($script:Desk)

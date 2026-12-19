@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Scope } from '@eab/domain'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { actorFor, consoleActor } from '../src/session.js'
-import { publishApprovalWorkflow, saveApprovalWorkflow } from '../src/approval-workflows.js'
+import { actorFor, consoleActor } from '../src/auth/session.js'
+import { publishApprovalWorkflow, saveApprovalWorkflow } from '../src/permission/approval-workflows.js'
 import {
   cancelPermissionRequest,
   createPermissionRequest,

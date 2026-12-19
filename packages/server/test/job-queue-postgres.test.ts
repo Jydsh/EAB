@@ -9,7 +9,7 @@ import {
   listJobs,
   recoverStaleJobs,
   submitJob,
-} from '../src/job-queue.js'
+} from '../src/runtime/job-queue.js'
 import {
   PostgresRelationalStore,
   type PgTransactionalPool,

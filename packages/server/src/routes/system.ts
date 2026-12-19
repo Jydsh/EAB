@@ -10,7 +10,7 @@ import {
   companyAssistantView,
   readCompanyAssistantAvatar,
   resolveAssistantDataDir,
-} from '../company-assistant.js'
+} from '../agent/company-assistant.js'
 import { isConsoleRequest, hasConsoleSession } from '../console/console-auth.js'
 import { pluginToolSemaphore, sharedPluginCapacityStats } from '../plugin/plugin-tools.js'
 import { pluginSandboxPoolStats } from '../plugin/plugin-sandbox.js'
@@ -19,12 +19,12 @@ import { activeAgentRunCount, cancelAgentRunTree, getAgentRunDetail, listAgentRu
 import { toolDurationStats } from '../tool/tool-metrics.js'
 import { getTrace, listTraces, traceMetrics } from '../runtime/runtime-trace.js'
 import { relationalStoreFor } from '../backends/relational-store.js'
-import { runtimeBreaker } from '../breaker-registry.js'
+import { runtimeBreaker } from '../runtime/breaker-registry.js'
 import { toolInflightCount, toolInflightSnapshot } from '../tool/tool-inflight.js'
-import { requestCancelAgentRun } from '../realtime-control.js'
+import { requestCancelAgentRun } from '../runtime/realtime-control.js'
 import { API_CONTRACT_VERSION, capabilityList, ok, readVersion } from '../http.js'
-import { actorFor, listPersonas, resolveActor, roleCodesOf } from '../session.js'
-import { contactViewOf } from '../login-identities.js'
+import { actorFor, listPersonas, resolveActor, roleCodesOf } from '../auth/session.js'
+import { contactViewOf } from '../auth/login-identities.js'
 import { callSpeech } from '../llm.js'
 import { ensureVoiceAnchor } from '../voice/voice-anchor.js'
 import { resolveModelForPurpose } from '../model/model-registry.js'

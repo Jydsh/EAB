@@ -7,6 +7,17 @@
  */
 
 const $ = (sel) => document.querySelector(sel)
+const ICON_CHECK = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg>'
+const ICON_X = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>'
+const ICON_SPARKLE = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg>'
+const CONNECTOR_TYPE_META = {
+  mcp: { label: 'MCP', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="12" cy="12" r="2.4"/></svg>' },
+  bot: { label: '远程专家', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6.5h16A1.5 1.5 0 0 1 21.5 8v6A1.5 1.5 0 0 1 20 15.5H9l-4.5 3.5V15.5H4A1.5 1.5 0 0 1 2.5 14V8A1.5 1.5 0 0 1 4 6.5Z"/><path d="M8.5 10.5h.01M12 10.5h.01M15.5 10.5h.01"/></svg>' },
+  rest: { label: 'REST', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7.3l3-3a4 4 0 0 0-5.7-5.7l-1.5 1.5"/><path d="M14 10a4 4 0 0 0-5.7-.3l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5"/></svg>' },
+  im: { label: 'IM 渠道', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 20l1.1-5.6A8.5 8.5 0 1 1 21 11.5Z"/></svg>' },
+  oauth: { label: 'OAuth', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="3"/><path d="M10.5 12.5 19 4"/><path d="m15 8 3 3"/></svg>' },
+  context: { label: '知识上下文', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5Z"/><path d="M8 9h8M8 13h5"/></svg>' },
+}
 const qs = (extra) => {
   const params = new URLSearchParams(location.search)
   if (extra) params.set('as', extra)
@@ -2365,6 +2376,10 @@ const state = {
   /** /api/connectors 已接入外部连接器目录缓存，懒加载（只读展示，不勾选注入）。 */
   connectors: [],
   connectorsLoaded: false,
+  /** 连接器目录顶部切换：市场（全部可见）/ 已安装（connected=true）。 */
+  connectorTab: 'market',
+  /** 连接器市场本地搜索词（名称/描述/分类过滤，不重新拉目录）。 */
+  connectorQuery: '',
   /** 本轮对话框显式勾选的优先编队岗位（多选）：{ agentKey, name }；发送时取 agentKey 数组带给后端。 */
   selectedRoles: [],
   /** /api/experts 专家目录缓存（内部岗位 + A2A 远端只读），懒加载。 */
@@ -2660,7 +2675,7 @@ let threadScrollLastTop = 0
 let threadHasNewBelow = false
 /** 引导问题等待用户选择的最长时间；超时自动采用第一个方向。 */
 const CLARIFY_AUTO_SELECT_MS = 90000
-const DEFAULT_INPUT_PLACEHOLDER = '输入消息，Enter 发送，Shift + Enter 换行；/model 切换模型'
+const DEFAULT_INPUT_PLACEHOLDER = '输入消息，Enter 发送'
 const CHAT_LOCATION_STORAGE_KEY = 'eab.chat.location.v1'
 const QUEUE_STORAGE_KEY = 'eab.chat.queue.v1'
 
@@ -8745,7 +8760,7 @@ async function openRelayPanel(sessionId) {
           claimed = true
           stopTimers()
           qrBox.classList.add('is-claimed')
-          qrBox.innerHTML = '<span class="relay-qr-check" aria-hidden="true">✓</span>'
+          qrBox.innerHTML = `<span class="relay-qr-check" aria-hidden="true">${ICON_CHECK}</span>`
           codeBox.hidden = true
           ledeBox.textContent = '手机已经接手，这个对话可以在手机上继续'
           setMeta('已经接到手机上，去手机上接着聊吧', 'ok')
@@ -9943,7 +9958,7 @@ function renderTerminalApprovalMenu() {
         <span class="terminal-approval-option-title">${item.label}</span>
         <span class="terminal-approval-option-desc">${item.desc}</span>
       </span>
-      <span class="terminal-approval-check">${key === mode ? '✓' : ''}</span>
+      <span class="terminal-approval-check">${key === mode ? ICON_CHECK : ''}</span>
     </button>`)
     .join('')}`
   menu.hidden = false
@@ -10062,7 +10077,7 @@ function renderChatModeMenu() {
         <span class="chat-mode-option-title">${item.label}</span>
         <span class="chat-mode-option-desc">${item.desc}</span>
       </span>
-      <span class="chat-mode-option-check">${key === mode ? '✓' : ''}</span>
+      <span class="chat-mode-option-check">${key === mode ? ICON_CHECK : ''}</span>
     </button>`)
     .join('')}`
   menu.hidden = false
@@ -10457,7 +10472,7 @@ function renderComposerMoreMenu() {
         <span class="composer-more-approval-title">${item.label}</span>
         <span class="composer-more-approval-desc">${item.desc}</span>
       </span>
-      <span class="composer-more-approval-check">✓</span>
+      <span class="composer-more-approval-check">${ICON_CHECK}</span>
     </button>`).join('')}`
   for (const button of approvalHost.querySelectorAll('[data-composer-approval]')) {
     button.addEventListener('click', () => {
@@ -10688,7 +10703,7 @@ function runtimeDeviceOption(device, currentDeviceId) {
       <span class="runtime-option-status${online ? '' : ' is-offline'}" aria-hidden="true"></span>
       <span class="runtime-option-name">${esc(title)}</span>
     </span>
-    <span class="runtime-option-check" aria-hidden="true">${active ? '✓' : ''}</span>
+    <span class="runtime-option-check" aria-hidden="true">${active ? ICON_CHECK : ''}</span>
   </button>`
 }
 
@@ -10784,7 +10799,7 @@ function renderRuntimeMenu() {
     <span class="runtime-option-label">
       <span class="runtime-option-name">${RUNTIME_TARGET_META.chat.label}</span>
     </span>
-    <span class="runtime-option-check" aria-hidden="true">${current === 'chat' ? '✓' : ''}</span>
+    <span class="runtime-option-check" aria-hidden="true">${current === 'chat' ? ICON_CHECK : ''}</span>
   </button>`
   // 执行位置和项目归属互不阻挡：任务在哪个电脑上跑，都能再切到云电脑（项目跟着走）。
   const cloudOption = `<button class="runtime-option${current === 'cloud' ? ' is-active' : ''}" type="button" role="menuitemradio" aria-checked="${current === 'cloud' ? 'true' : 'false'}" aria-label="工作任务 · 云电脑，${RUNTIME_TARGET_META.cloud.desc}" title="${RUNTIME_TARGET_META.cloud.desc}" data-runtime-target="cloud">
@@ -10794,7 +10809,7 @@ function renderRuntimeMenu() {
       <span class="runtime-option-status" aria-hidden="true"></span>
       <span class="runtime-option-name">${RUNTIME_TARGET_META.cloud.label}</span>
     </span>
-    <span class="runtime-option-check" aria-hidden="true">${current === 'cloud' ? '✓' : ''}</span>
+    <span class="runtime-option-check" aria-hidden="true">${current === 'cloud' ? ICON_CHECK : ''}</span>
   </button>`
   menu.innerHTML = `${chatOption}${ownRow}${otherDeviceRows}${emptyRow}${cloudOption}`
   for (const option of menu.querySelectorAll('[data-runtime-target]')) {
@@ -11272,7 +11287,7 @@ function renderSpaceMenu() {
             <span class="space-menu-project-name">${esc(project.name)}</span>
             ${device}
             ${path}
-            ${active ? '<span class="space-menu-check" aria-hidden="true">✓</span>' : ''}
+            ${active ? `<span class="space-menu-check" aria-hidden="true">${ICON_CHECK}</span>` : ''}
           </button>`
         })
         .join('')
@@ -11288,7 +11303,7 @@ function renderSpaceMenu() {
       <button class="space-menu-action${cloudActive ? ' is-active' : ''}" type="button" data-space-action="no-project">
         <span class="space-menu-action-icon is-muted">${onCloud ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5h7a2.4 2.4 0 0 0 .3-4.8A3.6 3.6 0 0 0 5 5.5a3 3 0 0 0-.5 6Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>' : spaceMenuNoProjectIcon()}</span>
         <span>${onCloud ? '个人云空间' : '不使用项目'}</span>
-        ${cloudActive ? '<span class="space-menu-check" aria-hidden="true">✓</span>' : ''}
+        ${cloudActive ? `<span class="space-menu-check" aria-hidden="true">${ICON_CHECK}</span>` : ''}
       </button>
     </div>`
 
@@ -17076,7 +17091,7 @@ function permApplyHtml() {
         <span class="perm-field-hint">角色只用于匹配审批策略和审批人。审批通过只给本人授权，不会把权限写入这个角色。</span>
       </div>
       <div class="perm-grant-note">
-        <span class="perm-grant-icon" aria-hidden="true">✓</span>
+        <span class="perm-grant-icon" aria-hidden="true">${ICON_CHECK}</span>
         <div><strong>审批通过后只授予你本人</strong><span>不会加入任何角色，也不会连带开放给同角色的其他成员；到期自动失效。</span></div>
       </div>
       <div class="perm-field">
@@ -17235,7 +17250,7 @@ function permFlowNodeHtml(request, group, meId) {
         : '等待上一节点完成'
   return `
     <li class="perm-flow-item is-${state}">
-      <span class="perm-flow-marker" aria-hidden="true">${group.status === 'approved' ? '✓' : group.status === 'rejected' ? '×' : current ? '●' : String(group.stepNo)}</span>
+      <span class="perm-flow-marker" aria-hidden="true">${group.status === 'approved' ? ICON_CHECK : group.status === 'rejected' ? ICON_X : current ? '●' : String(group.stepNo)}</span>
       <div class="perm-flow-node">
         <div class="perm-flow-node-head">
           <span class="perm-flow-node-kicker">节点 ${String(group.stepNo).padStart(2, '0')}${current ? ' · 当前' : ''}</span>
@@ -17272,7 +17287,7 @@ function permFlowHtml(request, meId) {
       </div>` : ''}
       <ol class="perm-flow-list">
         <li class="perm-flow-item is-done is-submit">
-          <span class="perm-flow-marker" aria-hidden="true">✓</span>
+          <span class="perm-flow-marker" aria-hidden="true">${ICON_CHECK}</span>
           <div class="perm-flow-node">
             <div class="perm-flow-node-head"><span class="perm-flow-node-kicker">提交申请</span><span class="perm-flow-node-state">已提交</span></div>
             <strong class="perm-flow-node-title">${esc(request.requesterName)}</strong>
@@ -17281,7 +17296,7 @@ function permFlowHtml(request, meId) {
         </li>
         ${groups.map((group) => permFlowNodeHtml(request, group, meId)).join('')}
         <li class="perm-flow-item ${request.status === 'approved' ? 'is-done' : request.status === 'rejected' ? 'is-rejected' : request.status === 'pending' ? 'is-waiting' : 'is-skipped'} is-end">
-          <span class="perm-flow-marker" aria-hidden="true">${request.status === 'approved' ? '✓' : '■'}</span>
+          <span class="perm-flow-marker" aria-hidden="true">${request.status === 'approved' ? ICON_CHECK : '■'}</span>
           <div class="perm-flow-node">
             <div class="perm-flow-node-head"><span class="perm-flow-node-kicker">授权生效</span><span class="perm-flow-node-state">${request.status === 'approved' ? '已完成' : request.status === 'pending' ? '等待审批' : '未生效'}</span></div>
             <strong class="perm-flow-node-title">${request.status === 'approved' ? (request.requestType === 'scope' ? '仅授予本人所选权限' : '角色授权本人') : request.status === 'pending' ? (request.requestType === 'scope' ? '仅授予本人所选权限' : '角色授权本人') : '未授予任何权限'}</strong>
@@ -18126,7 +18141,7 @@ function agentThreadEntryHtml(entry, run) {
     </div>`
   }
   if (entry.kind === 'tool') {
-    const mark = entry.status === 'error' ? '✕' : entry.status === 'running' ? '◐' : '✓'
+    const mark = entry.status === 'error' ? ICON_X : entry.status === 'running' ? '◐' : ICON_CHECK
     const detail = entry.summary || (entry.status === 'running' ? '执行中…' : '')
     const seconds = entry.durationMs > 0 ? ` · ${formatElapsed(entry.durationMs)}` : ''
     return `<div class="agent-chat-tool is-${entry.status === 'error' ? 'error' : entry.status === 'running' ? 'running' : 'done'}">
@@ -18243,7 +18258,7 @@ function agentReasoningPanelHtml(run, entries, index, isLastBlock) {
   return `<div class="agent-cot-block" data-agent-panel-key="${esc(key)}">
     <div class="think-panel${active ? ' is-active' : ''}${expanded ? '' : ' is-collapsed'}">
       <button class="think-head" type="button" data-agent-cot-toggle="${esc(key)}" aria-expanded="${expanded ? 'true' : 'false'}" aria-label="展开思考过程">
-        <span class="think-icon" aria-hidden="true">✦</span>
+        <span class="think-icon" aria-hidden="true">${ICON_SPARKLE}</span>
         <span class="think-title">${active ? '思考中' : '思考'}</span>
         <span class="think-divider"${preview ? '' : ' hidden'}>·</span>
         <span class="think-preview">${esc(preview)}</span>
@@ -22496,7 +22511,7 @@ function renderVirtualDesktopProbe(payload) {
   const parts = []
   if (payload.desktopOpen === true) parts.push('隐藏桌面已就绪')
   else if (payload.desktopOpen === false && payload.resources) {
-    parts.push(Object.values(payload.resources).every(Boolean) ? '宿主未启动 · 资源齐全' : '打包资源缺失')
+    parts.push(Object.values(payload.resources).every(Boolean) ? '按需启动 · 资源齐全' : '打包资源缺失')
   }
   if (payload.explorerAvailable === true) parts.push('Explorer 可用')
   else if (payload.explorerAvailable === false) parts.push('Explorer 不可用')
@@ -22504,17 +22519,22 @@ function renderVirtualDesktopProbe(payload) {
   else if (payload.uiaAvailable === false) parts.push('UIA 不可用')
   if (typeof payload.windowCount === 'number') parts.push(`当前 ${payload.windowCount} 个窗口`)
   if (payload.error) parts.push(payload.error)
-  if (limits.length) parts.push(limits[0])
+  // limits[0] 常常就是上面已经写过的那件事（比如「宿主未启动」），重复贴一遍反而看不懂。
+  if (limits.length && !String(limits[0]).startsWith('宿主未启动')) parts.push(limits[0])
   if (hint) hint.textContent = parts.join(' · ') || '未取到状态'
   if (payload.ok === false) { state.dataset.state = 'bad'; state.textContent = '不可用' }
-  else if (payload.desktopOpen === true && payload.explorerAvailable !== false && payload.uiaAvailable !== false) {
-    state.dataset.state = 'ready'; state.textContent = '可用'
-  } else {
-    state.dataset.state = 'busy'; state.textContent = '受限'
+  else if (payload.desktopOpen === true) {
+    if (payload.explorerAvailable === false || payload.uiaAvailable === false) { state.dataset.state = 'busy'; state.textContent = '受限' }
+    else { state.dataset.state = 'ready'; state.textContent = '可用' }
   }
+  // 宿主平时不开：资源齐就是「按需启动」，不能读成能力受限。
+  else if (payload.resources && Object.values(payload.resources).every(Boolean)) {
+    state.dataset.state = 'ready'; state.textContent = '可用'
+  }
+  else { state.dataset.state = 'busy'; state.textContent = '受限' }
 }
 
-async function refreshVirtualDesktopProbe() {
+async function refreshVirtualDesktopProbe(options = {}) {
   const state = $('#settings-vd-probe-state')
   if (!desktopBrowserHost || typeof desktopBrowserHost.virtualDesktopProbe !== 'function' || !state) return
   if (vdProbeBusy) return
@@ -22522,7 +22542,8 @@ async function refreshVirtualDesktopProbe() {
   state.dataset.state = 'busy'
   state.textContent = '检测中…'
   try {
-    const payload = await desktopBrowserHost.virtualDesktopProbe()
+    // 手动「重新检测」跑深检测：真起一次宿主读完再收掉，才看得出桌面/Explorer/UIA 到底通不通。
+    const payload = await desktopBrowserHost.virtualDesktopProbe(options.deep ? { deep: true } : undefined)
     renderVirtualDesktopProbe(payload)
   } catch (error) {
     state.dataset.state = 'bad'
@@ -26578,7 +26599,7 @@ async function renderTerminalShellMenu() {
       return `<button class="web-terminal-shell-item${isActive ? ' is-active' : ''}" type="button" role="menuitem" data-terminal-shell="${esc(shell.id)}" ${disabled ? 'disabled aria-disabled="true"' : ''} title="${esc(disabled ? shell.reason || '当前不可用' : shell.title || shell.label)}">
         <span class="web-terminal-shell-name">${esc(shell.label)}</span>
         ${disabled ? `<span class="web-terminal-shell-reason">${esc(shell.reason || '不可用')}</span>` : ''}
-        <span class="web-terminal-shell-check" aria-hidden="true">${isActive ? '✓' : ''}</span>
+        <span class="web-terminal-shell-check" aria-hidden="true">${isActive ? ICON_CHECK : ''}</span>
       </button>`
     })
     .join('')
@@ -28450,7 +28471,7 @@ async function showVoiceSettings() {
         const active = item.id === activeVoiceId
         return `<div class="voice-card${active ? ' is-active' : ''}">
           <button class="voice-card-pick" type="button" data-voice-pick="${esc(item.id)}" aria-pressed="${active ? 'true' : 'false'}">
-            <span class="voice-card-check" aria-hidden="true">${active ? '✓' : ''}</span>
+            <span class="voice-card-check" aria-hidden="true">${active ? ICON_CHECK : ''}</span>
             <span class="voice-card-copy">
               <strong>${esc(item.name)}</strong>
               <em>${esc(item.instructions)}</em>
@@ -28469,7 +28490,7 @@ async function showVoiceSettings() {
       </div>
       <div class="voice-card${activeVoiceId === 'default' ? ' is-active' : ''}">
         <button class="voice-card-pick" type="button" data-voice-pick="default" aria-pressed="${activeVoiceId === 'default' ? 'true' : 'false'}">
-          <span class="voice-card-check" aria-hidden="true">${activeVoiceId === 'default' ? '✓' : ''}</span>
+          <span class="voice-card-check" aria-hidden="true">${activeVoiceId === 'default' ? ICON_CHECK : ''}</span>
           <span class="voice-card-copy">
             <strong>系统默认 <span class="voice-badge">内置</span></strong>
             <em>${esc(voiceById('default')?.instructions || '清晰、自然、亲切的中文女声，语速平稳，适合办公助手。')}</em>
@@ -28769,7 +28790,7 @@ async function showMemories() {
           : '还没有记忆。聊到稳定的偏好或事实时，会自动记住。'
     const list = visible.length
       ? `<div class="mem-list" data-motion="stagger">${cards}</div>`
-      : `<div class="mem-empty"><span class="mem-empty-icon">✦</span><p>${esc(emptyText)}</p></div>`
+      : `<div class="mem-empty"><span class="mem-empty-icon">${ICON_SPARKLE}</span><p>${esc(emptyText)}</p></div>`
     const tabs = filters.map(([key, label]) => {
       const count = countFor(key, stats)
       return `<button class="mem-filter${activeFilter === key ? ' is-active' : ''}" type="button" data-mem-filter="${key}">${label}<span>${count}</span></button>`
@@ -30270,6 +30291,14 @@ function showSkillInstall() {
       <span id="si-flow-first">① 读取文件夹</span><i>→</i><span>② 静态安全扫描</span><i>→</i><span>③ 安装到个人</span>
       <div class="install-note" id="si-note"></div>
     </div>
+    <div class="install-preview" id="si-preview" hidden>
+      <div class="install-preview-head">
+        <strong id="si-preview-title"></strong>
+        <span class="pill" id="si-preview-risk"></span>
+      </div>
+      <div class="install-preview-meta" id="si-preview-meta"></div>
+      <div class="install-preview-findings" id="si-preview-findings"></div>
+    </div>
     <div class="install-progress" id="si-progress" hidden aria-live="polite">
       <div class="install-progress-track"><span class="install-progress-bar"></span></div>
       <div class="install-progress-meta"><span id="si-progress-text">正在安装…</span><span id="si-progress-time" class="mono">0s</span></div>
@@ -30277,7 +30306,7 @@ function showSkillInstall() {
     <div class="modal-state" id="si-state"></div>
     <div class="modal-actions">
       <button class="btn ghost" type="button" data-si-cancel>取消</button>
-      <button class="btn primary" type="button" id="si-submit" disabled>安装技能</button>
+      <button class="btn primary" type="button" id="si-submit" disabled>下一步</button>
     </div>
   </div>`
   document.body.appendChild(overlay)
@@ -30293,12 +30322,20 @@ function showSkillInstall() {
   const progressEl = overlay.querySelector('#si-progress')
   const progressText = overlay.querySelector('#si-progress-text')
   const progressTime = overlay.querySelector('#si-progress-time')
+  const previewEl = overlay.querySelector('#si-preview')
+  const previewTitle = overlay.querySelector('#si-preview-title')
+  const previewRisk = overlay.querySelector('#si-preview-risk')
+  const previewMeta = overlay.querySelector('#si-preview-meta')
+  const previewFindings = overlay.querySelector('#si-preview-findings')
   const tabs = Array.from(overlay.querySelectorAll('[data-si-source]'))
   const panels = Array.from(overlay.querySelectorAll('[data-si-panel]'))
   let entries = []
   let source = 'browser-dir'
   let progressTimer = null
   let progressStartedAt = 0
+  let previewData = null
+  let previewBody = null
+  let phase = 'form'
 
   const sourceNotes = {
     'browser-dir': {
@@ -30363,13 +30400,57 @@ function showSkillInstall() {
     entries = list
     nameEl.textContent = `${label} · ${list.length} 个文件`
     stateEl.className = 'modal-state ok'
-    stateEl.textContent = list.length ? '已选择，点「安装技能」上传并扫描' : ''
+    stateEl.textContent = list.length ? '已选择，点「下一步」扫描预览' : ''
     syncSubmit()
+  }
+  const buildSourceBody = () => {
+    const body = { source }
+    if (source === 'git') {
+      body.repo = overlay.querySelector('#si-git-repo').value.trim()
+      body.ref = overlay.querySelector('#si-git-ref').value.trim()
+      body.subdir = overlay.querySelector('#si-git-subdir').value.trim()
+    } else if (source === 'http') {
+      body.url = overlay.querySelector('#si-http-url').value.trim()
+    }
+    return body
+  }
+  const resetToForm = () => {
+    phase = 'form'
+    previewData = null
+    previewBody = null
+    previewEl.hidden = true
+    previewFindings.innerHTML = ''
+    submit.textContent = '下一步'
+    setInstalling(false)
+    stateEl.className = 'modal-state'
+    stateEl.textContent = ''
+  }
+  const renderPreview = (data) => {
+    const p = data.preview || {}
+    previewTitle.textContent = p.name || p.skillId || '安装技能'
+    previewRisk.textContent = SKILL_RISK_LABEL[p.risk] || p.risk || '—'
+    previewRisk.className = `pill ${mySkillRiskTone(p.risk)}`
+    const meta = []
+    if (p.version) meta.push(`v${p.version}`)
+    if (p.level) meta.push(SKILL_LEVEL_LABEL[p.level] || p.level)
+    if (Number(data.fileCount)) meta.push(`${data.fileCount} 个文件`)
+    if (p.alreadyInstalled) meta.push('已有同名技能，确认后覆盖')
+    previewMeta.innerHTML = meta.map((m) => `<span class="chip">${esc(m)}</span>`).join('')
+    const findings = Array.isArray(p.findings) ? p.findings : []
+    previewFindings.innerHTML = findings.length
+      ? findings.slice(0, 12).map((f) => `<article class="ws-tool-row">
+          <div class="ws-tool-main">
+            <div class="ws-tool-head"><code>${esc(f.code || '')}</code><span class="pill ${f.severity === 'critical' || f.severity === 'high' ? 'danger' : 'warn'}">${esc(f.category || f.severity || '命中')}</span></div>
+            <p>${esc(f.message || f.code || '')}</p>
+          </div>
+        </article>`).join('')
+      : '<div class="plugin-note">静态扫描通过；技能只注入业务说明，不执行脚本。</div>'
+    previewEl.hidden = false
   }
   overlay.addEventListener('click', (event) => {
     if (event.target === overlay || event.target.closest('[data-si-cancel]') || event.target.closest('.modal-x')) close()
   })
-  for (const tab of tabs) tab.addEventListener('click', () => syncSource(tab.dataset.siSource))
+  for (const tab of tabs) tab.addEventListener('click', () => { resetToForm(); syncSource(tab.dataset.siSource) })
   const pick = overlay.querySelector('#si-pick-folder')
   const input = overlay.querySelector('#si-folder-input')
   pick.addEventListener('click', async () => {
@@ -30403,42 +30484,66 @@ function showSkillInstall() {
   syncSource(source)
   bindHintTips(overlay)
 
-  submit.addEventListener('click', async () => {
-    const body = {
-      source,
-      overwrite: overlay.querySelector('#si-overwrite').checked,
+  const runPreview = async () => {
+    const body = buildSourceBody()
+    if (source === 'git' && !body.repo) {
+      stateEl.className = 'modal-state bad'
+      stateEl.textContent = '请填 GitHub 仓库（owner/repo）'
+      return
     }
-    if (source === 'git') {
-      body.repo = overlay.querySelector('#si-git-repo').value.trim()
-      body.ref = overlay.querySelector('#si-git-ref').value.trim()
-      body.subdir = overlay.querySelector('#si-git-subdir').value.trim()
-      if (!body.repo) {
-        stateEl.className = 'modal-state bad'
-        stateEl.textContent = '请填 GitHub 仓库（owner/repo）'
-        return
-      }
-    } else if (source === 'http') {
-      body.url = overlay.querySelector('#si-http-url').value.trim()
-      if (!body.url) {
-        stateEl.className = 'modal-state bad'
-        stateEl.textContent = '请填写技能压缩包 URL'
-        return
-      }
-    } else {
-      if (!entries.length) {
-        stateEl.className = 'modal-state bad'
-        stateEl.textContent = '请选择技能文件夹'
-        return
-      }
+    if (source === 'http' && !body.url) {
+      stateEl.className = 'modal-state bad'
+      stateEl.textContent = '请填写技能压缩包 URL'
+      return
+    }
+    if (source === 'browser-dir' && !entries.length) {
+      stateEl.className = 'modal-state bad'
+      stateEl.textContent = '请选择技能文件夹'
+      return
+    }
+    if (source === 'browser-dir') body.files = await readPluginFolderFiles(entries)
+    startProgress(source === 'git'
+      ? '正在从 GitHub 下载仓库并扫描…'
+      : source === 'http'
+        ? '正在下载技能压缩包并扫描…'
+        : '正在上传并扫描技能包…')
+    submit.disabled = true
+    try {
+      const res = await api(`/api/my/skills/preview${qs()}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      stopProgressClock()
+      progressEl.hidden = true
+      previewData = res
+      previewBody = buildSourceBody()
+      renderPreview(res)
+      phase = 'preview'
+      submit.textContent = res.preview?.alreadyInstalled ? '覆盖安装' : '确认安装'
+      submit.disabled = false
+      setInstalling(true)
       stateEl.className = 'modal-state'
-      stateEl.textContent = '正在读取文件夹…'
-      body.files = await readPluginFolderFiles(entries)
+      stateEl.textContent = ''
+    } catch (err) {
+      failProgress()
+      submit.disabled = false
+      stateEl.className = 'modal-state bad'
+      stateEl.textContent = `扫描失败：${err.message}`
     }
+  }
+
+  const confirmInstall = async () => {
+    const body = { ...previewBody }
+    const overwrite = overlay.querySelector('#si-overwrite').checked
+    body.overwrite = previewData?.preview?.alreadyInstalled ? true : overwrite
+    if (source === 'browser-dir') body.files = await readPluginFolderFiles(entries)
     startProgress(source === 'git'
       ? '正在从 GitHub 下载仓库 tarball 并解包…'
       : source === 'http'
         ? '正在下载技能压缩包并解包…'
-        : '正在上传并扫描技能包…')
+        : '正在上传并安装技能包…')
+    submit.disabled = true
     submit.textContent = '安装中…'
     try {
       await api(`/api/my/skills/install${qs()}`, {
@@ -30462,7 +30567,7 @@ function showSkillInstall() {
     } catch (err) {
       failProgress()
       submit.disabled = false
-      submit.textContent = '安装技能'
+      submit.textContent = '确认安装'
       if (err?.details?.approvalId || err?.code === 'EAB_APPROVAL_REQUIRED') {
         stateEl.className = 'modal-state'
         stateEl.textContent = `已提交安装审批：${err.message || '等待管理员通过'}`
@@ -30471,6 +30576,11 @@ function showSkillInstall() {
         stateEl.textContent = `安装失败：${err.message}`
       }
     }
+  }
+
+  submit.addEventListener('click', () => {
+    if (phase === 'preview') { void confirmInstall(); return }
+    void runPreview()
   })
 }
 
@@ -31099,7 +31209,7 @@ function renderThinkingMenu(config) {
           <strong>${esc(item.label || item.id)}</strong>
           <small>${esc(item.hint || '模型声明的思考档位。')}</small>
         </span>
-        <span class="think-check" aria-hidden="true">${active ? '✓' : ''}</span>
+        <span class="think-check" aria-hidden="true">${active ? ICON_CHECK : ''}</span>
       </button>`
     })
     .join('')
@@ -35997,7 +36107,7 @@ function thinkPanelHtml(reasoning) {
   const preview = firstLinePreview(reasoning, 96)
   return `<div class="think-panel is-collapsed">
     <button class="think-head" type="button" data-tip="展开这次回答的完整思考过程" aria-expanded="false" aria-label="展开思考过程">
-      <span class="think-icon" aria-hidden="true">✦</span>
+      <span class="think-icon" aria-hidden="true">${ICON_SPARKLE}</span>
       <span class="think-title">思考</span>
       <span class="think-divider"${preview ? '' : ' hidden'}>·</span>
       <span class="think-preview">${esc(preview)}</span>
@@ -37126,7 +37236,7 @@ function clarifySuggestHtml(clarify, options = {}) {
     const recommended = clarifyRecommendVisible(clarify) && (option?.recommended === true || option?.recommended === 'true')
     return `<button class="clarify-guide-option${picked ? ' is-picked' : ''}${recommended ? ' is-recommended' : ''}" type="button"
       data-clarify-answer="${esc(label)}" aria-pressed="${picked ? 'true' : 'false'}">
-      <span class="clarify-guide-badge" aria-hidden="true">${picked ? '✓' : optionIndex + 1}</span>
+      <span class="clarify-guide-badge" aria-hidden="true">${picked ? ICON_CHECK : optionIndex + 1}</span>
       <span class="clarify-guide-copy">
         <strong class="clarify-guide-label">${esc(label)}${recommended ? '<span class="clarify-guide-rec">推荐</span>' : ''}</strong>
         ${description ? `<span class="clarify-guide-desc">${esc(description)}</span>` : ''}
@@ -37255,7 +37365,7 @@ function bindClarifySuggest(container, clarify) {
         const picked = option.classList.toggle('is-picked')
         option.setAttribute('aria-pressed', picked ? 'true' : 'false')
         const badge = option.querySelector('.clarify-guide-badge')
-        if (badge) badge.textContent = picked ? '✓' : String([...root.querySelectorAll('.clarify-guide-option')].indexOf(option) + 1)
+        if (badge) badge.innerHTML = picked ? ICON_CHECK : String([...root.querySelectorAll('.clarify-guide-option')].indexOf(option) + 1)
         saveDraft()
         refreshSend()
         return
@@ -37264,7 +37374,7 @@ function bindClarifySuggest(container, clarify) {
         other.classList.toggle('is-picked', other === option)
         other.setAttribute('aria-pressed', other === option ? 'true' : 'false')
         const badge = other.querySelector('.clarify-guide-badge')
-        if (badge) badge.textContent = other === option ? '✓' : String([...root.querySelectorAll('.clarify-guide-option')].indexOf(other) + 1)
+        if (badge) badge.innerHTML = other === option ? ICON_CHECK : String([...root.querySelectorAll('.clarify-guide-option')].indexOf(other) + 1)
       }
       saveDraft()
       refreshSend()
@@ -37500,7 +37610,7 @@ function clarifyPanelHtml(clarify, options = {}) {
       const selected = picked.includes(label)
       return `<button class="clarify-option${questionKind === 'multiple' ? ' clarify-option-check' : ''}${recommended ? ' is-recommended' : ''}${selected ? ' is-selected' : ''}" type="button"
         data-clarify-answer="${esc(label)}" aria-pressed="${selected ? 'true' : 'false'}">
-        ${questionKind === 'multiple' ? '<span class="clarify-check" aria-hidden="true">✓</span>' : ''}
+        ${questionKind === 'multiple' ? '<span class="clarify-check" aria-hidden="true">${ICON_CHECK}</span>' : ''}
         <span class="clarify-option-label">${esc(label)}${recommended ? '<span class="clarify-recommend">推荐</span>' : ''}</span>
         ${description ? `<span class="clarify-option-desc">${esc(description)}</span>` : ''}
       </button>`
@@ -39895,7 +40005,7 @@ function createAiTurn(options = {}) {
       <div class="run-slot" hidden></div>
       <div class="think-panel is-collapsed" hidden>
         <button class="think-head" type="button" data-tip="查看这次回答的思考过程；生成中也会实时更新" aria-expanded="false" aria-label="展开思考过程">
-          <span class="think-icon" aria-hidden="true">✦</span><span class="think-title">思考中</span><span class="think-divider" hidden>·</span><span class="think-preview"></span><span class="think-chevron" aria-hidden="true">⌄</span>
+          <span class="think-icon" aria-hidden="true">${ICON_SPARKLE}</span><span class="think-title">思考中</span><span class="think-divider" hidden>·</span><span class="think-preview"></span><span class="think-chevron" aria-hidden="true">⌄</span>
         </button>
         <div class="think-body"></div>
       </div>
@@ -41592,7 +41702,7 @@ function renderAttachments() {
   strip.hidden = false
   const skillChips = state.selectedSkills
     .map((skill, index) => `<div class="attach-chip is-skill" title="${esc(skill.name)} · 本轮指定技能">
-        <span class="skill-chip-ico" aria-hidden="true">✦</span>
+        <span class="skill-chip-ico" aria-hidden="true">${ICON_SPARKLE}</span>
         <span class="attach-name" title="${esc(skill.name)}">${esc(skill.name)}</span>
         <button class="attach-remove" type="button" data-skill-remove="${index}" aria-label="移除技能 ${esc(skill.name)}" title="移除技能">×</button>
       </div>`)
@@ -45045,7 +45155,7 @@ function bindSettings() {
       const vdProbeButton = event.target.closest?.('#settings-vd-probe-run')
       if (vdProbeButton && !vdProbeButton.disabled) {
         event.preventDefault()
-        void refreshVirtualDesktopProbe()
+        void refreshVirtualDesktopProbe({ deep: true })
         return
       }
       const categoryButton = event.target.closest?.('[data-notify-category]')
@@ -45199,17 +45309,17 @@ const SSO_PROVIDER_TEXT = {
   dingtalk: {
     name: '钉钉',
     sub: '打开手机钉钉扫一扫，确认后这台电脑会自动登录。',
-    foot: '二维码由 EAB 服务端生成；手机需要能访问当前服务地址，扫码只用于企业身份登录。',
+    foot: '',
   },
   feishu: {
     name: '飞书',
     sub: '打开手机飞书扫一扫，确认后这台电脑会自动登录。',
-    foot: '二维码由 EAB 服务端生成；手机需要能访问当前服务地址，扫码只用于企业身份登录。',
+    foot: '',
   },
   wecom: {
     name: '企业微信',
     sub: '打开手机企业微信扫一扫，确认后这台电脑会自动登录。',
-    foot: '二维码由 EAB 服务端生成；手机需要能访问当前服务地址，扫码只用于企业身份登录。',
+    foot: '',
   },
 }
 const SSO_TAB_IDS = {
@@ -45420,17 +45530,27 @@ async function showSsoQr(provider, force = false) {
       body: JSON.stringify({ provider }),
     })
     if (generation !== qrGeneration) return
-    if (!data?.ticket || !data?.qrSvg) throw new Error('服务端没有返回可用二维码')
+    if (!data?.ticket || !(data?.qrSvg || data?.embedUrl)) throw new Error('服务端没有返回可用二维码')
     qrTicket = String(data.ticket)
     qrExpiresAt = Number(data.expiresAt) || (Date.now() + Number(data.expiresIn || 300) * 1000)
     if (frame) {
       frame.innerHTML = ''
-      const img = document.createElement('img')
-      img.alt = `${text.name}扫码登录二维码`
-      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data.qrSvg)}`
-      frame.appendChild(img)
+      if (data.embedUrl) {
+        // 内嵌扫码：二维码在登录页自己的 iframe 里渲染，手机只在钉钉里确认，
+        // 不需要手机回连 EAB，本机 / 内网 / 无 IPv6 部署也能登录。
+        const embed = document.createElement('iframe')
+        embed.className = 'login-qr-embed'
+        embed.setAttribute('title', `${text.name}扫码登录`)
+        embed.src = data.embedUrl
+        frame.appendChild(embed)
+      } else {
+        const img = document.createElement('img')
+        img.alt = `${text.name}扫码登录二维码`
+        img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data.qrSvg)}`
+        frame.appendChild(img)
+      }
     }
-    if (openLink && data.url) {
+    if (openLink && data.url && !data.embedUrl) {
       openLink.href = data.url
       openLink.hidden = false
     }
@@ -45482,7 +45602,10 @@ function selectSsoMethod(method) {
   const sub = $('#login-qr-sub')
   const foot = $('#login-qr-foot')
   if (sub) sub.textContent = ssoProviderText(method).sub
-  if (foot) foot.textContent = ssoProviderText(method).foot
+  if (foot) {
+    foot.textContent = ssoProviderText(method).foot
+    foot.hidden = !ssoProviderText(method).foot
+  }
   if (loginMode === 'qr') void showSsoQr(method, false)
 }
 
@@ -46874,7 +46997,7 @@ watchAnswerFilePeeks()
             const active = selectedIds.has(skill.id)
             const desc = String(skill.description || '').trim().slice(0, 42)
             return `<button class="add-menu-sub skill-menu-item${active ? ' is-active' : ''}" type="button" data-skill-id="${esc(skill.id)}" data-skill-name="${esc(skill.name)}" aria-pressed="${active}">
-              <span class="skill-menu-check" aria-hidden="true">${active ? '✓' : ''}</span>
+              <span class="skill-menu-check" aria-hidden="true">${active ? ICON_CHECK : ''}</span>
               <span class="skill-menu-text">
                 <span class="skill-menu-name">${esc(skill.name)}</span>
                 ${desc ? `<span class="skill-menu-desc">${esc(desc)}</span>` : ''}
@@ -46910,9 +47033,25 @@ watchAnswerFilePeeks()
     })
   }
 
+  /** 读取并清理回调 302 带回的连接器授权标记；非标记路径返回 null，避免刷新重复触发 */
+  function consumeConnectorReturnQuery() {
+    const params = new URLSearchParams(location.search)
+    const status = params.get('connector-oauth')
+    if (status !== 'connected' && status !== 'error') return null
+    const result = { status, provider: params.get('provider') || '', msg: params.get('msg') || '' }
+    params.delete('connector-oauth')
+    params.delete('provider')
+    params.delete('msg')
+    const qs = params.toString()
+    history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : ''))
+    return result
+  }
+
   async function ensureConnectorPanel() {
     const panel = $('#add-panel-connector')
     if (!panel) return
+    const returned = consumeConnectorReturnQuery()
+    if (returned?.status === 'connected') state.connectorsLoaded = false
     if (!state.connectorsLoaded) {
       panel.innerHTML = '<div class="add-menu-empty">加载连接器中…</div>'
       try {
@@ -46924,6 +47063,10 @@ watchAnswerFilePeeks()
       state.connectorsLoaded = true
     }
     renderConnectorMenu()
+    if (returned) {
+      if (returned.status === 'connected') banner(returned.provider ? `已连接 ${returned.provider}` : '已连接', 'ok')
+      else banner(returned.msg || '连接失败', 'err')
+    }
   }
 
   function renderConnectorMenu() {
@@ -46935,41 +47078,155 @@ watchAnswerFilePeeks()
       offline: { cls: 'is-offline', label: '离线' },
       unknown: { cls: 'is-offline', label: '未知' },
     }
-    const kindMeta = {
-      mcp: { label: 'MCP' },
-      bot: { label: '远程专家' },
+    const all = state.connectors
+    const installed = all.filter((conn) => conn.connected === true)
+    const tab = state.connectorTab === 'installed' ? 'installed' : 'market'
+    const q = state.connectorQuery.trim().toLowerCase()
+    const matches = (conn) => {
+      if (!q) return true
+      const label = CONNECTOR_TYPE_META[conn.type]?.label || conn.type || ''
+      return [conn.name, conn.description, conn.category, conn.transport, conn.id, label]
+        .some((f) => String(f || '').toLowerCase().includes(q))
     }
-    const list = state.connectors
+    const list = (tab === 'installed' ? installed : all).filter(matches)
+
+    const groupOrder = ['mcp', 'bot', 'rest', 'im', 'oauth', 'context']
+    const groups = new Map()
+    for (const conn of list) {
+      const type = conn.type || conn.kind || 'other'
+      const meta = CONNECTOR_TYPE_META[type]
+      const fallback = meta?.label || type
+      const key = conn.category || fallback
+      if (!groups.has(key)) groups.set(key, { type, fallback, items: [] })
+      groups.get(key).items.push(conn)
+    }
+    const rank = (key) => {
+      const g = groups.get(key)
+      const i = groupOrder.indexOf(g.type)
+      return i === -1 ? groupOrder.length : i
+    }
+
+    const tabBtn = (key, label) => `<button type="button" class="conn-tab${tab === key ? ' is-on' : ''}" data-conn-tab="${key}">${label}</button>`
+    const searchHtml = `<div class="conn-searchbar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg><input id="conn-search" type="search" placeholder="搜索连接器" autocomplete="off" aria-label="搜索连接器" value="${esc(state.connectorQuery)}" /></div>`
+    const tabHtml = `<div class="conn-tabs">${tabBtn('market', `市场 ${all.length}`)}${tabBtn('installed', `已安装 ${installed.length}`)}</div>`
+    const emptyText = q ? '没有匹配的连接器' : tab === 'installed' ? '还没有已连接的连接器' : '暂无可用连接器'
+
     if (list.length === 0) {
-      panel.innerHTML = '<div class="add-menu-empty">暂无已接入的连接器；外部工具由企业在后台统一配置</div>'
-      return
-    }
-    panel.innerHTML = list
-      .map((conn) => {
-        const health = healthMeta[conn.health] ?? healthMeta.unknown
-        const kind = kindMeta[conn.kind] ?? { label: '连接器' }
-        const tools = Array.isArray(conn.tools) ? conn.tools : []
-        const toolsHtml = tools
-          .map((tool) => {
+      panel.innerHTML = `${searchHtml}${tabHtml}<div class="add-menu-empty">${emptyText}</div>`
+    } else {
+      const groupsHtml = [...groups.keys()].sort((a, b) => rank(a) - rank(b)).map((key) => {
+        const g = groups.get(key)
+        const meta = CONNECTOR_TYPE_META[g.type]
+        const itemsHtml = g.items.map((conn) => {
+          const health = healthMeta[conn.health] ?? healthMeta.unknown
+          const bound = conn.connected === true
+          const tools = Array.isArray(conn.tools) ? conn.tools : []
+          const accounts = Array.isArray(conn.accounts) ? conn.accounts : []
+          const toolsHtml = tools.map((tool) => {
             const desc = String(tool.description || '').trim().slice(0, 42)
-            return `<div class="conn-tool">
-              <span class="conn-tool-name">${esc(tool.name)}</span>
-              ${desc ? `<span class="conn-tool-desc">${esc(desc)}</span>` : ''}
+            return `<div class="conn-tool"><span class="conn-tool-name">${esc(tool.name)}</span>${desc ? `<span class="conn-tool-desc">${esc(desc)}</span>` : ''}</div>`
+          }).join('')
+          const status = bound
+            ? `<span class="conn-health ${health.cls}">${health.label}</span>`
+            : `<span class="conn-health is-offline">未连接</span>`
+          const desc = String(conn.description || '').trim()
+          const emptyNote = tools.length === 0 && !desc ? '<div class="conn-tool-desc">暂无可调用工具</div>' : ''
+          const canRevoke = conn.type === 'oauth' && bound && accounts.length > 0
+          const accountRows = accounts.map((account) => {
+            const accCls = account.status === 'active' ? health.cls : 'is-degraded'
+            const accLabel = account.status === 'active' ? '已连接' : '已过期'
+            return `<div class="conn-account">
+              <span class="conn-account-name">${esc(account.externalAccountName || account.externalAccountId)}</span>
+              <span class="conn-health ${accCls}">${accLabel}</span>
+              <button type="button" class="conn-revoke" data-conn-revoke data-connector-id="${esc(conn.id)}" data-account-id="${esc(account.id)}">解绑</button>
             </div>`
-          })
-          .join('')
-        return `<div class="conn-group">
-          <div class="conn-group-head">
-            <span class="conn-group-left">
-              <span class="conn-group-name">${esc(conn.name)}</span>
-              <span class="conn-kind">${kind.label}</span>
-            </span>
-            <span class="conn-health ${health.cls}">${health.label}</span>
-          </div>
-          ${toolsHtml || '<div class="conn-tool-desc">暂无可调用工具</div>'}
-        </div>`
+          }).join('')
+          const canConnect = conn.type === 'oauth' && !bound
+          const connectBtn = canConnect
+            ? `<button type="button" class="conn-connect" data-conn-connect data-id="${esc(conn.id)}">连接</button>`
+            : ''
+          return `<div class="conn-group">
+            <div class="conn-group-head">
+              <span class="conn-group-left">
+                <span class="conn-icon" aria-hidden="true">${meta?.icon || ''}</span>
+                <span class="conn-group-name">${esc(conn.name)}</span>
+                <span class="conn-kind">${meta?.label || g.fallback}</span>
+              </span>
+              <span class="conn-group-right">${status}${connectBtn}</span>
+            </div>
+            ${desc ? `<div class="conn-tool-desc">${esc(desc)}</div>` : ''}
+            ${toolsHtml}${emptyNote}
+            ${accountRows}
+          </div>`
+        }).join('')
+        return `<div class="expert-group-title">${esc(key)}</div>${itemsHtml}`
+      }).join('')
+      panel.innerHTML = `${searchHtml}${tabHtml}${groupsHtml}`
+    }
+
+    panel.querySelectorAll('[data-conn-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.connectorTab = btn.dataset.connTab
+        renderConnectorMenu()
       })
-      .join('')
+    })
+    const connSearch = panel.querySelector('#conn-search')
+    if (connSearch) {
+      connSearch.addEventListener('input', (e) => {
+        state.connectorQuery = String(e.target.value || '')
+        renderConnectorMenu()
+        const next = panel.querySelector('#conn-search')
+        if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length) }
+      })
+    }
+    panel.querySelectorAll('[data-conn-revoke]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const conn = state.connectors.find((c) => c.id === btn.dataset.connectorId)
+        if (conn) void revokeConnector(conn, btn.dataset.accountId || '')
+      })
+    })
+    panel.querySelectorAll('[data-conn-connect]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const conn = state.connectors.find((c) => c.id === btn.dataset.id)
+        if (conn) void connectConnector(conn)
+      })
+    })
+  }
+
+  /** 发起 OAuth 授权：取授权页地址后新窗打开，回调 302 回到 /chat 并由入口检测刷新目录 */
+  async function connectConnector(conn) {
+    try {
+      const data = await api(`/api/connector-connections/oauth/authorize?connectorId=${encodeURIComponent(conn.id)}&returnTo=${encodeURIComponent('/chat')}`)
+      const authorizeUrl = data?.authorizeUrl
+      if (!authorizeUrl) { banner('未取得授权地址', 'err'); return }
+      window.open(authorizeUrl, '_blank', 'noopener')
+      banner('请在授权页完成连接', 'ok')
+    } catch (err) {
+      banner(err?.message || '发起连接失败', 'err')
+    }
+  }
+
+  /** 解绑本人名下一条 OAuth 连接；确认后调 DELETE，成功重拉目录，失败内部消化 */
+  async function revokeConnector(conn, accountId) {
+    if (!accountId) return
+    const confirmed = await openConfirmCard({
+      eyebrow: '解绑连接器',
+      title: '解绑后断开当前连接',
+      targetLabel: '连接器',
+      target: conn.name || '未命名',
+      message: '解绑后当前账号不再使用该连接器，需要时可重新连接。',
+      confirmText: '解绑',
+      cancelText: '取消',
+    })
+    if (!confirmed) return
+    try {
+      await api(`/api/connector-connections/${encodeURIComponent(accountId)}`, { method: 'DELETE' })
+      banner('已解绑', 'ok')
+      state.connectorsLoaded = false
+      await ensureConnectorPanel()
+    } catch (err) {
+      banner(err?.message || '解绑失败', 'err')
+    }
   }
 
   async function ensureExpertPanel() {
@@ -47013,7 +47270,7 @@ watchAnswerFilePeeks()
             const desc = String(role.description || '').trim().slice(0, 42)
             const skills = Array.isArray(role.skills) ? role.skills.join('、') : ''
             return `<button class="add-menu-sub skill-menu-item${active ? ' is-active' : ''}" type="button" data-role-key="${esc(role.agentKey)}" data-role-name="${esc(role.name)}" aria-pressed="${active}">
-              <span class="skill-menu-check" aria-hidden="true">${active ? '✓' : ''}</span>
+              <span class="skill-menu-check" aria-hidden="true">${active ? ICON_CHECK : ''}</span>
               <span class="skill-menu-text">
                 <span class="skill-menu-name">${esc(role.name)}</span>
                 ${desc ? `<span class="skill-menu-desc">${esc(desc)}</span>` : ''}

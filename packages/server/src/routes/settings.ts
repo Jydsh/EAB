@@ -17,7 +17,7 @@ import { ok } from '../http.js'
 import { isConsoleRequest } from '../console/console-auth.js'
 import { assertChatPrimaryWritable } from '../chat/chat-primary-guard.js'
 import { effectiveNetwork } from '../network-settings.js'
-import { runRetention } from '../retention.js'
+import { runRetention } from '../runtime/retention.js'
 import { pruneWorkspaceRecycle, workspaceRootFor } from '../workspace/workspace-recycle.js'
 import { pickSystemDirectory } from '../directory/directory-picker.js'
 import { listServerDirectories } from '../directory/directory-browser.js'
@@ -35,7 +35,7 @@ import {
   type StorageSettingKey,
   type ConsoleSettings,
 } from '../settings.js'
-import { deleteSecret, secretConfigured, storeSecret } from '../secrets.js'
+import { deleteSecret, secretConfigured, storeSecret } from '../auth/secrets.js'
 import { sendMail } from '../mailer.js'
 import {
   agentTeamSettingsView,

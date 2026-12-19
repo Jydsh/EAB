@@ -25,6 +25,7 @@ export default function LoginPage(props: LoginPageProps) {
   const [mode, setMode] = useState<'qr' | 'password'>('password')
   const [provider, setProvider] = useState<SsoProvider>('dingtalk')
   const [qrImage, setQrImage] = useState('')
+  const [qrEmbed, setQrEmbed] = useState('')
   const [qrUrl, setQrUrl] = useState('')
   const [qrStatus, setQrStatus] = useState('正在读取扫码登录配置…')
   const [qrBusy, setQrBusy] = useState(false)
@@ -99,6 +100,7 @@ export default function LoginPage(props: LoginPageProps) {
     setQrBusy(true)
     setQrError('')
     setQrImage('')
+    setQrEmbed('')
     setQrUrl('')
     setQrStatus('正在生成二维码…')
     // 自动拉二维码不能清掉“登录已过期”等原因；只有用户主动刷新/切换时才清。
@@ -106,7 +108,13 @@ export default function LoginPage(props: LoginPageProps) {
     try {
       const started = await client.startSsoQr(item.provider)
       if (seq !== qrSeq.current) return
-      setQrImage(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(started.qrSvg)}`)
+      if (started.embedUrl) {
+        // 内嵌扫码：二维码在登录页自己的 iframe 里渲染，手机只在钉钉里确认，
+        // 不需要手机回连 EAB。
+        setQrEmbed(client.resolveUrl(started.embedUrl))
+      } else {
+        setQrImage(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(started.qrSvg)}`)
+      }
       setQrUrl(started.url)
       setQrStatus(PROVIDER_HINT[item.provider])
       setQrBusy(false)
@@ -261,21 +269,27 @@ export default function LoginPage(props: LoginPageProps) {
             )}
 
             <div className="login-qr-frame">
-              {qrImage ? <img src={qrImage} alt={`${activeLabel}登录二维码`} /> : <div className="login-qr-placeholder"><span className="spinner" /></div>}
-              {qrBusy && qrImage && <div className="login-qr-mask">正在完成登录…</div>}
+              {qrEmbed ? (
+                <iframe className="login-qr-embed" src={qrEmbed} title={`${activeLabel}扫码登录`} />
+              ) : qrImage ? (
+                <img src={qrImage} alt={`${activeLabel}登录二维码`} />
+              ) : (
+                <div className="login-qr-placeholder"><span className="spinner" /></div>
+              )}
+              {qrBusy && (qrImage || qrEmbed) && <div className="login-qr-mask">正在完成登录…</div>}
             </div>
             <p className="login-qr-status">{qrStatus}</p>
             <div className="login-qr-actions">
               <button type="button" className="text-button" disabled={qrBusy} onClick={() => active && void startQr(active, true)}>
                 刷新二维码
               </button>
-              {qrUrl && (
+              {qrUrl && !qrEmbed && (
                 <button type="button" className="text-button" onClick={openQrInBrowser}>
                   在浏览器中打开
                 </button>
               )}
             </div>
-            <p className="login-qr-foot">二维码由 EAB 服务生成；扫码只用于身份确认，不会把密码发送到手机。</p>
+            
           </div>
         ) : (
           <form className="login-password-pane" onSubmit={submitPassword}>

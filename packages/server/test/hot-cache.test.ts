@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { MemoryCache } from '../src/backends/cache.js'
 import { setBackendRuntimeForTest } from '../src/backends/runtime.js'
-import { bumpHotVersion, hotRead, hotReadVersioned, invalidateHotEverywhere, hotCacheStatus } from '../src/hot-cache.js'
+import { bumpHotVersion, hotRead, hotReadVersioned, invalidateHotEverywhere, hotCacheStatus } from '../src/runtime/hot-cache.js'
 
 afterEach(() => {
   setBackendRuntimeForTest(undefined)

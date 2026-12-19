@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { EC } from '@eab/domain'
-import { getWeather, weatherCodeText } from '../src/weather.js'
+import { getWeather, weatherCodeText } from '../src/connector/weather.js'
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {

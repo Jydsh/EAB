@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import ffmpegStatic from 'ffmpeg-static'
 import { migrate, openDatabase, type Db } from '@eab/storage'
-import { analyzeVideoBuffer, renderVideoReport } from '../src/video-analysis.js'
+import { analyzeVideoBuffer, renderVideoReport } from '../src/tool/video-analysis.js'
 
 const dirs: string[] = []
 const dbs: Db[] = []

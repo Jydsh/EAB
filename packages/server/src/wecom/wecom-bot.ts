@@ -13,7 +13,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { appendAudit, type Db } from '@eab/storage'
-import { actorFor, findActivePerson, type RequestActor } from '../session.js'
+import { actorFor, findActivePerson, type RequestActor } from '../auth/session.js'
 import { channelDesktopTurn } from '../channel/channel-desktop-turn.js'
 import {
   CHANNEL_STOP_IDLE_TEXT,
@@ -34,9 +34,9 @@ import {
   takeChannelConfirmIntent,
 } from '../channel/channel-confirm.js'
 import type { ServerDeps } from '../deps.js'
-import { resolveSecret } from '../secrets.js'
+import { resolveSecret } from '../auth/secrets.js'
 import type { ChatMessage as LlmMessage } from '../llm.js'
-import { shouldAutoRetrieveKb } from '../intent.js'
+import { shouldAutoRetrieveKb } from '../runtime/intent.js'
 import {
   acquireTurn,
   buildSystemPrompt,
@@ -51,7 +51,7 @@ import {
   visibleModelsFor,
   type AgentTurnResult,
 } from '../routes/chat.js'
-import { assertChatQuota } from '../quota.js'
+import { assertChatQuota } from '../billing/quota.js'
 import { chatWriteStoreOf } from '../chat/chat-write.js'
 import { memoryQueryForTurn, recentMessageIds, searchChatMemoryForDeps, shouldRecallPastConversations } from '../chat/chat-memory.js'
 import { refreshSessionSummary, sessionSummaryForPrompt } from '../chat/chat-summary.js'

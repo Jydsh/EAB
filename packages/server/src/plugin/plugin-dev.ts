@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { join } from 'node:path'
 import { EC, EabError } from '@eab/domain'
 import type { Db } from '@eab/storage'
-import { installPluginPackage, type InstallPluginResult, type PluginRecord } from '../plugins.js'
+import { installPluginPackage, type InstallPluginResult, type PluginRecord } from './plugins.js'
 
 /** 员工工作区里放自开发插件的默认目录，和普通文件一样可以被 workspace 工具编辑。 */
 export const PLUGIN_DEV_DIR = '.eab-plugins'

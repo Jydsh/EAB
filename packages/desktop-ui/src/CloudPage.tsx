@@ -24,7 +24,7 @@ interface FolderNode {
 }
 
 interface NameDialog {
-  kind: 'folder' | 'rename-file' | 'rename-folder'
+  kind: 'folder' | 'file' | 'rename-file' | 'rename-folder'
   title: string
   value: string
   targetId?: string
@@ -79,7 +79,12 @@ export function CloudPage(props: CloudPageProps) {
     restoreOverlayTrigger(nameDialogTriggerRef.current)
   }
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null)
-  const [rowMenu, setRowMenu] = useState('')
+  /** 网页端云空间没有行内「⋯」，是行上右键在光标处弹菜单；这里存 id 与光标坐标。 */
+  const [rowMenu, setRowMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  const [blankMenu, setBlankMenu] = useState<{ x: number; y: number } | null>(null)
+  const [editor, setEditor] = useState<{ id: string; text: string } | null>(null)
+  const editRequestRef = useRef<string | null>(null)
+  const [quotaOpen, setQuotaOpen] = useState(false)
   const [dragging, setDragging] = useState(false)
   const uploadRef = useRef<HTMLInputElement | null>(null)
   const dragDepthRef = useRef(0)
@@ -124,15 +129,26 @@ export function CloudPage(props: CloudPageProps) {
   }, [])
 
   useEffect(() => {
-    if (!rowMenu) return
+    if (!rowMenu && !blankMenu) return
     const close = (event: globalThis.MouseEvent) => {
       const target = event.target as HTMLElement
       if (target.closest('.cloud-row-menu')) return
-      setRowMenu('')
+      setRowMenu(null)
+      setBlankMenu(null)
+    }
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setRowMenu(null)
+        setBlankMenu(null)
+      }
     }
     window.addEventListener('mousedown', close)
-    return () => window.removeEventListener('mousedown', close)
-  }, [rowMenu])
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', close)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [rowMenu, blankMenu])
 
   useEffect(() => {
     let cancelled = false
@@ -169,6 +185,10 @@ export function CloudPage(props: CloudPageProps) {
           text: content.slice(0, 30000),
           truncated: content.length > 30000,
         })
+        if (editRequestRef.current === selected.id) {
+          editRequestRef.current = null
+          setEditor({ id: selected.id, text: content })
+        }
       } catch (failed) {
         if (!cancelled) setPreview({ kind: 'none', error: (failed as Error).message || '预览失败' })
       }
@@ -229,11 +249,21 @@ export function CloudPage(props: CloudPageProps) {
     setError('')
     try {
       if (nameDialog.kind === 'folder') {
-        const target = path ? `${path}/${value}` : value
+        const parent = nameDialog.targetPath ?? path
+        const target = parent ? `${parent}/${value}` : value
         await props.client.createWorkspaceFolder(target)
         setNotice(`已新建文件夹「${value}」`)
         closeNameDialog()
         await loadAll()
+        if (nameDialog.targetPath && nameDialog.targetPath !== path) setPath(nameDialog.targetPath)
+      } else if (nameDialog.kind === 'file') {
+        const parent = nameDialog.targetPath ?? path
+        const target = parent ? `${parent}/${value}` : value
+        await props.client.createWorkspaceTextFile(target, '')
+        setNotice(`已新建文件「${value}」`)
+        closeNameDialog()
+        await loadAll()
+        if (nameDialog.targetPath && nameDialog.targetPath !== path) setPath(nameDialog.targetPath)
       } else if (nameDialog.kind === 'rename-folder' && nameDialog.targetPath) {
         await props.client.renameWorkspaceFolder(nameDialog.targetPath, value)
         setNotice('文件夹已重命名')
@@ -335,6 +365,73 @@ export function CloudPage(props: CloudPageProps) {
     }
   }
 
+  /** 行菜单里的「发送到钉钉」：不走选中态，直接按这一行发。 */
+  async function sendFileToDingTalk(file: WorkspaceFileEntry) {
+    setBusy(true)
+    try {
+      await props.client.sendWorkspaceFileToDingTalk(file.id)
+      setNotice(`已发送「${file.name}」到钉钉`)
+    } catch (failed) {
+      setError((failed as Error).message || '发送钉钉失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 复制到我的云空间：沿用网页端行为，落在当前目录。 */
+  async function copyFileHere(file: WorkspaceFileEntry) {
+    setBusy(true)
+    try {
+      const copied = await props.client.copyWorkspaceFile(file.id, path)
+      setNotice(`已复制为「${copied.name}」`)
+      await loadAll(copied.id)
+    } catch (failed) {
+      setError((failed as Error).message || '复制失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 编辑：照网页端 editWorkspaceFile，先打开预览，文本落定后进编辑态。 */
+  function openEditor(file: WorkspaceFileEntry) {
+    setError('')
+    if (!isTextFile(file)) {
+      setError('这个文件类型不支持在线编辑，请下载后编辑。')
+      return
+    }
+    if (Number(file.size) > 5 * 1024 * 1024) {
+      setError('文本文件超过 5 MB，请下载后编辑。')
+      return
+    }
+    if (selected?.id === file.id && preview?.kind === 'text') {
+      setEditor({ id: file.id, text: preview.text || '' })
+      return
+    }
+    editRequestRef.current = file.id
+    setSelected(file)
+  }
+
+  function cancelEditor() {
+    setEditor(null)
+  }
+
+  async function saveEditor() {
+    if (!selected || !editor) return
+    setBusy(true)
+    setError('')
+    try {
+      await props.client.saveWorkspaceText(selected.relPath, editor.text, selected.mime || undefined)
+      setPreview({ kind: 'text', text: editor.text, truncated: false })
+      setEditor(null)
+      setNotice('文件内容已保存')
+      await loadAll(selected.id)
+    } catch (failed) {
+      setError((failed as Error).message || '保存失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function restoreRecycle(item: WorkspaceRecycleItem) {
     setBusy(true)
     try {
@@ -350,10 +447,61 @@ export function CloudPage(props: CloudPageProps) {
   }
 
   function openRowMenu(id: string, event: ReactMouseEvent) {
+    event.preventDefault()
     event.stopPropagation()
-    // 菜单项点完会消失，回焦目标记在这颗常驻的行内按钮上。
+    // 菜单项点完会消失，回焦目标记在这条行上。
     nameDialogTriggerRef.current = (event.currentTarget as HTMLElement) || null
-    setRowMenu((current) => current === id ? '' : id)
+    setRowMenu({ id, x: event.clientX, y: event.clientY })
+  }
+
+  /** 行右键菜单：照网页端 #file-menu（标题行 + 菜单项 + 可选提示），贴着光标弹出并夹在窗口内。 */
+  function renderMenu(
+    at: { x: number; y: number },
+    title: string,
+    items: Array<{ label: string; danger?: boolean; disabled?: boolean; title?: string; run: () => void }>,
+    hint?: string,
+  ) {
+    const width = 168
+    const height = items.length * 32 + 38 + (hint ? 54 : 0)
+    const left = Math.max(8, Math.min(at.x, window.innerWidth - width - 8))
+    const top = Math.max(8, Math.min(at.y, window.innerHeight - height - 8))
+    return (
+      <div
+        className="cloud-row-menu"
+        role="menu"
+        style={{ left, top }}
+        onClick={(event) => event.stopPropagation()}
+        onContextMenu={(event) => { event.preventDefault(); event.stopPropagation() }}
+      >
+        <div className="cloud-row-menu-title">{title}</div>
+        {items.map((item) => (
+          <button
+            key={item.label}
+            type="button"
+            role="menuitem"
+            className={item.danger ? 'is-danger' : undefined}
+            disabled={item.disabled}
+            title={item.title}
+            onClick={() => {
+              if (item.disabled) return
+              setRowMenu(null)
+              setBlankMenu(null)
+              item.run()
+            }}
+          >{item.label}</button>
+        ))}
+        {hint ? <div className="cloud-row-menu-hint">{hint}</div> : null}
+      </div>
+    )
+  }
+
+  function renderRowMenu(
+    title: string,
+    items: Array<{ label: string; danger?: boolean; disabled?: boolean; title?: string; run: () => void }>,
+    hint?: string,
+  ) {
+    if (!rowMenu) return null
+    return renderMenu(rowMenu, title, items, hint)
   }
 
   if (loading) {
@@ -364,74 +512,103 @@ export function CloudPage(props: CloudPageProps) {
 
   return (
     <section className={`workbench-page cloud-page${props.embedded ? ' is-embedded' : ''}`} aria-label="云空间">
-      <header className="wb-head">
+      <header className="cloud-pane-head">
         {!props.embedded && (
-          <div className="wb-head-left">
-            <button type="button" className="icon-button" title="返回对话" onClick={props.onClose}>
-              <Icon name="back" />
-            </button>
-            <div>
-              <h1>云空间</h1>
-            </div>
-          </div>
-        )}
-        <div className="wb-head-right">
-          {(error || notice) && (
-            <span className={`wb-banner${error ? ' is-error' : ''}`} role={error ? 'alert' : 'status'}>
-              {error || notice}
-            </span>
-          )}
-          <div className="cloud-quota">
-            <span>云空间</span>
-            <div className="cloud-quota-bar"><i style={{ width: `${Math.min(100, quota?.percent || 0)}%` }} /></div>
-            <small>{quota ? `${quota.percent}% · ${formatSize(quota.user.used)} / ${formatSize(quota.user.limit)}` : '容量读取中'}</small>
-          </div>
-          <button type="button" className="wb-text-button" onClick={() => { setRecycleOpen(false); setPath(''); setSelected(null); void loadAll() }}>
-            <Icon name="refresh" />刷新
+          <button type="button" className="page-stage-back" onClick={props.onClose}>
+            <Icon name="back" />返回
           </button>
-          <button type="button" className={`wb-text-button${recycleOpen ? ' is-active' : ''}`} onClick={() => {
+        )}
+        <div className="cloud-page-crumb">
+          <span className="cloud-page-crumb-icon" aria-hidden="true"><Icon name="cloud" /></span>
+          <nav className="cloud-pane-path" aria-label="云空间路径">
+            <span className="cloud-crumb-root">云空间</span>
+            <span className="cloud-crumb-sep" aria-hidden="true">/</span>
+            <button type="button" onClick={() => { setRecycleOpen(false); setPath(''); setSelected(null) }}>全部文件</button>
+            {!recycleOpen && crumbs.map((crumb, index) => {
+              const crumbPath = crumbs.slice(0, index + 1).join('/')
+              return (
+                <span key={crumbPath}>
+                  <span className="cloud-crumb-sep" aria-hidden="true">/</span>
+                  <button type="button" onClick={() => { setPath(crumbPath); setSelected(null) }}>{crumb}</button>
+                </span>
+              )
+            })}
+            {recycleOpen && (
+              <span>
+                <span className="cloud-crumb-sep" aria-hidden="true">/</span>
+                <span className="cloud-crumb-current">回收区</span>
+              </span>
+            )}
+          </nav>
+        </div>
+        <div className="cloud-page-quota">
+          <button
+            type="button"
+            className="cloud-quota-badge"
+            aria-label="查看云空间容量"
+            aria-haspopup="dialog"
+            aria-expanded={quotaOpen}
+            title={quota ? `${quota.percent}% · ${formatSize(quota.user.used)} / ${formatSize(quota.user.limit)}` : '容量读取中'}
+            onClick={() => setQuotaOpen((current) => !current)}
+          >?</button>
+          {quotaOpen && (
+            <div className="cloud-quota-popover" role="dialog" aria-label="云空间容量">
+              <div className="ws-quota-head">
+                <span className="ws-quota-label">云空间容量</span>
+                <span className="ws-quota-value">
+                  <strong>{quota ? formatSize(quota.user.used) : '—'}</strong>
+                  <span className="ws-quota-sep">/</span>
+                  {quota ? formatSize(quota.user.limit) : '—'}
+                </span>
+              </div>
+              <div
+                className="ws-quota-bar"
+                role="progressbar"
+                aria-label="云空间已用空间"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(quota?.percent || 0)}
+                title={quota ? `已用 ${formatSize(quota.user.used)}，最大 ${formatSize(quota.user.limit)}` : '容量读取中'}
+              >
+                <span
+                  className={`ws-quota-fill${(quota?.percent || 0) > 0 ? ' has-usage' : ''}`}
+                  style={{ width: `${Math.min(100, quota?.percent || 0)}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+        <div className="cloud-pane-actions">
+          {!recycleOpen && (
+            <>
+              <button type="button" className="cloud-action" title="新建文件夹" onClick={() => openNameDialog({ kind: 'folder', title: '新建文件夹', value: '' })}>
+                <Icon name="folder" /><span>新建文件夹</span>
+              </button>
+              <button type="button" className="cloud-action" title="上传文件" onClick={() => uploadRef.current?.click()}>
+                <Icon name="upload" /><span>上传</span>
+              </button>
+            </>
+          )}
+          <button type="button" className={`cloud-icon-btn${recycleOpen ? ' is-active' : ''}`} title="回收区" aria-label="回收区" onClick={() => {
             const next = !recycleOpen
             setRecycleOpen(next)
             setSelected(null)
             if (next) void loadRecycle()
             else void loadAll()
           }}>
-            <Icon name="trash" />回收区
+            <Icon name="trash" />
+          </button>
+          <button type="button" className="cloud-icon-btn" title="刷新" aria-label="刷新" onClick={() => { setRecycleOpen(false); setPath(''); setSelected(null); void loadAll() }}>
+            <Icon name="refresh" />
           </button>
         </div>
       </header>
 
-      <div className="cloud-toolbar">
-        <nav className="cloud-crumbs" aria-label="云空间路径">
-          <button type="button" className={path ? '' : 'is-current'} onClick={() => { setPath(''); setSelected(null) }}>
-            <Icon name="cloud" />云空间
-          </button>
-          {crumbs.map((crumb, index) => {
-            const crumbPath = crumbs.slice(0, index + 1).join('/')
-            return (
-              <span key={crumbPath}>
-                <i aria-hidden="true">/</i>
-                <button type="button" className={index === crumbs.length - 1 ? 'is-current' : ''} onClick={() => { setPath(crumbPath); setSelected(null) }}>
-                  {crumb}
-                </button>
-              </span>
-            )
-          })}
-        </nav>
-        <div className="cloud-tools">
-          <label className="cloud-search">
-            <Icon name="search" />
-            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索当前目录" aria-label="搜索当前目录" />
-          </label>
-          {pathToolbar(path, {
-            onCreateFolder: () => openNameDialog({ kind: 'folder', title: '新建文件夹', value: '' }),
-            onRename: () => openNameDialog({ kind: 'rename-folder', title: '重命名文件夹', value: crumbName(path), targetPath: path }),
-            onDelete: () => setDeleteTarget({ kind: 'folder', path, name: crumbName(path) }),
-            onUpload: () => uploadRef.current?.click(),
-            onRefresh: () => void loadAll(),
-          })}
-        </div>
-      </div>
+      {(error || notice) && (
+        <span className={`wb-banner cloud-pane-banner${error ? ' is-error' : ''}`} role={error ? 'alert' : 'status'}>
+          {error || notice}
+        </span>
+      )}
 
       <input
         ref={uploadRef}
@@ -479,14 +656,18 @@ export function CloudPage(props: CloudPageProps) {
                   {uploading > 0 ? `正在上传 ${uploading} 个文件…` : '正在处理…'}
                 </div>
               )}
-              <div className="cloud-list" role="table" aria-label={`${path || '云空间'}文件列表`}>
-                <div className="cloud-list-head" role="row">
-                  <span role="columnheader">名称</span>
-                  <span role="columnheader">大小</span>
-                  <span role="columnheader">更新时间</span>
-                  <span role="columnheader">来源</span>
-                  <span aria-hidden="true" />
-                </div>
+              <div
+                className="cloud-list"
+                role="list"
+                aria-label={`${path || '云空间'}文件列表`}
+                onContextMenu={(event) => {
+                  if ((event.target as HTMLElement).closest('.cloud-row')) return
+                  event.preventDefault()
+                  nameDialogTriggerRef.current = event.currentTarget as HTMLElement
+                  setRowMenu(null)
+                  setBlankMenu({ x: event.clientX, y: event.clientY })
+                }}
+              >
                 {visibleFolders.map((folder) => (
                   <div className="cloud-row-wrap" key={folder.path}>
                     <div
@@ -494,6 +675,7 @@ export function CloudPage(props: CloudPageProps) {
                       role="row"
                       tabIndex={0}
                       onClick={() => { setPath(folder.path); setSelected(null); setQuery('') }}
+                      onContextMenu={(event) => openRowMenu(folder.path, event)}
                       onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
                         if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault()
@@ -503,25 +685,31 @@ export function CloudPage(props: CloudPageProps) {
                         }
                       }}
                     >
-                      <span className="cloud-name" role="cell">
-                        <span className="cloud-file-icon is-folder"><Icon name="folder" /></span>
-                        <span><strong>{folder.name}</strong><small>{folder.fileCount} 个文件</small></span>
+                      <span className="cloud-file-icon is-folder"><Icon name="folder" /></span>
+                      <span className="cloud-row-main">
+                        <span className="cloud-row-name">{folder.name}</span>
+                        <span className="cloud-row-meta">{folder.fileCount ? `${folder.fileCount} 个文件` : '空文件夹'}</span>
                       </span>
-                      <span role="cell">—</span>
-                      <span role="cell">{formatDate(folder.updatedAt)}</span>
-                      <span role="cell">{folder.shared ? '共享' : '我的'}</span>
-                      <span className="cloud-row-actions" onClick={(event) => event.stopPropagation()}>
-                        <button type="button" className="icon-button" aria-label={`${folder.name}更多操作`} onClick={(event) => openRowMenu(folder.path, event)}>
-                          <Icon name="more" />
-                        </button>
-                      </span>
+                      <span className="cloud-row-tail" aria-hidden="true">›</span>
+                      {rowMenu?.id === folder.path && renderRowMenu(folder.name, [
+                        { label: '打开', run: () => { setPath(folder.path); setSelected(null); setQuery('') } },
+                        { label: '新建子文件夹', run: () => openNameDialog({ kind: 'folder', title: '新建子文件夹', value: '', targetPath: folder.path }) },
+                        { label: '新建文件', run: () => openNameDialog({ kind: 'file', title: '新建文件', value: '', targetPath: folder.path }) },
+                        {
+                          label: '重命名',
+                          disabled: folder.shared,
+                          title: folder.shared ? '文件夹含他人共享文件' : undefined,
+                          run: () => openNameDialog({ kind: 'rename-folder', title: '重命名文件夹', value: folder.name, targetPath: folder.path }),
+                        },
+                        {
+                          label: '删除',
+                          danger: true,
+                          disabled: folder.shared,
+                          title: folder.shared ? '文件夹含他人共享文件' : undefined,
+                          run: () => setDeleteTarget({ kind: 'folder', path: folder.path, name: folder.name }),
+                        },
+                      ], folder.shared ? '文件夹里有其他成员共享的文件，暂不支持整体重命名或删除。' : undefined)}
                     </div>
-                    {rowMenu === folder.path && (
-                      <div className="cloud-row-menu" role="menu">
-                        <button type="button" role="menuitem" onClick={() => { setRowMenu(''); openNameDialog({ kind: 'rename-folder', title: '重命名文件夹', value: folder.name, targetPath: folder.path }) }}><Icon name="rename" />重命名</button>
-                        <button type="button" role="menuitem" className="is-danger" onClick={() => { setRowMenu(''); setDeleteTarget({ kind: 'folder', path: folder.path, name: folder.name }) }}><Icon name="trash" />删除文件夹</button>
-                      </div>
-                    )}
                   </div>
                 ))}
                 {visibleFiles.map((file) => (
@@ -531,6 +719,7 @@ export function CloudPage(props: CloudPageProps) {
                       role="row"
                       tabIndex={0}
                       onClick={() => setSelected(file)}
+                      onContextMenu={(event) => openRowMenu(file.id, event)}
                       onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
                         if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault()
@@ -538,42 +727,45 @@ export function CloudPage(props: CloudPageProps) {
                         }
                       }}
                     >
-                      <span className="cloud-name" role="cell">
-                        <span className={`cloud-file-icon ${isImageFile(file) ? 'is-image' : isTextFile(file) ? 'is-text' : ''}`}>
-                          <Icon name={isImageFile(file) ? 'image' : isTextFile(file) ? 'text' : 'file'} />
+                      <span className={`cloud-file-icon ${isImageFile(file) ? 'is-image' : isTextFile(file) ? 'is-text' : ''}`}>
+                        <Icon name={isImageFile(file) ? 'image' : isTextFile(file) ? 'text' : 'file'} />
+                      </span>
+                      <span className="cloud-row-main">
+                        <span className="cloud-row-name">
+                          {file.name}
+                          {file.shared && <span className="cloud-row-badge">共享</span>}
                         </span>
-                        <span><strong>{file.name}</strong><small>{typeLabel(file)}</small></span>
+                        <span className="cloud-row-meta">{formatSize(file.size)} · 更新于 {formatDate(file.updatedAt)}</span>
                       </span>
-                      <span role="cell">{formatSize(file.size)}</span>
-                      <span role="cell">{formatDate(file.updatedAt)}</span>
-                      <span role="cell">{file.shared ? '共享' : '我的'}</span>
-                      <span className="cloud-row-actions" onClick={(event) => event.stopPropagation()}>
-                        <button type="button" className="icon-button" aria-label={`${file.name}更多操作`} onClick={(event) => openRowMenu(file.id, event)}>
-                          <Icon name="more" />
-                        </button>
-                      </span>
+                      <span className="cloud-row-tail is-open">打开</span>
+                      {rowMenu?.id === file.id && renderRowMenu(file.name, [
+                        { label: '打开', run: () => setSelected(file) },
+                        { label: '下载', run: () => { setSelected(file); void downloadBlob(props.client, file, setError, setNotice) } },
+                        { label: '复制到我的云空间', run: () => { void copyFileHere(file) } },
+                        ...(!file.shared
+                          ? [
+                              { label: '重命名', run: () => openNameDialog({ kind: 'rename-file', title: '重命名文件', value: file.name, targetId: file.id }) },
+                              { label: '编辑', run: () => openEditor(file) },
+                              { label: '发送到钉钉', run: () => { void sendFileToDingTalk(file) } },
+                              { label: '删除', danger: true, run: () => setDeleteTarget({ kind: 'file', id: file.id, name: file.name }) },
+                            ]
+                          : [{ label: '发送到钉钉', run: () => { void sendFileToDingTalk(file) } }]),
+                      ])}
                     </div>
-                    {rowMenu === file.id && (
-                      <div className="cloud-row-menu" role="menu">
-                        <button type="button" role="menuitem" onClick={() => { setRowMenu(''); setSelected(file); void downloadBlob(props.client, file, setError, setNotice) }}><Icon name="download" />下载</button>
-                        {!file.shared && (
-                          <>
-                            <button type="button" role="menuitem" onClick={() => { setRowMenu(''); setSelected(file); openNameDialog({ kind: 'rename-file', title: '重命名文件', value: file.name, targetId: file.id }) }}><Icon name="rename" />重命名</button>
-                            <button type="button" role="menuitem" className="is-danger" onClick={() => { setRowMenu(''); setDeleteTarget({ kind: 'file', id: file.id, name: file.name }) }}><Icon name="trash" />删除</button>
-                          </>
-                        )}
-                      </div>
-                    )}
                   </div>
                 ))}
                 {visibleFolders.length === 0 && visibleFiles.length === 0 && (
                   <div className="cloud-empty">
                     <span className="cloud-empty-icon"><Icon name="cloud" /></span>
                     <strong>{query ? '没有匹配的文件' : '这个文件夹还是空的'}</strong>
-                    <p>{query ? '换个关键词，或清空搜索后再看。' : '把文件拖到这里，或点右上角“上传”。'}</p>
                     {!query && <button type="button" className="wb-detail-actions-primary" onClick={() => uploadRef.current?.click()}>上传文件</button>}
                   </div>
                 )}
+                {blankMenu && renderMenu(blankMenu, path ? `云空间 / ${path.split('/').join(' / ')}` : '云空间根目录', [
+                  { label: '新建文件夹', run: () => openNameDialog({ kind: 'folder', title: '新建文件夹', value: '', targetPath: path }) },
+                  { label: '新建文件', run: () => openNameDialog({ kind: 'file', title: '新建文件', value: '', targetPath: path }) },
+                  { label: '上传文件', run: () => uploadRef.current?.click() },
+                ])}
                 <div className="cloud-drop-layer" aria-hidden="true">
                   <Icon name="upload" />
                   <strong>松开即可上传到{path ? `「${crumbName(path)}」` : '云空间'}</strong>
@@ -611,13 +803,29 @@ export function CloudPage(props: CloudPageProps) {
                     </a>
                   )}
                   {preview?.kind === 'text' && (
-                    <pre className="cloud-text-preview">{preview.text}{preview.truncated ? '\n\n… 内容较长，仅显示前 30000 字' : ''}</pre>
+                    editor && editor.id === selected.id ? (
+                      <textarea
+                        className="cloud-text-editor"
+                        value={editor.text}
+                        autoFocus
+                        spellCheck={false}
+                        onChange={(event) => setEditor({ id: editor.id, text: event.target.value })}
+                        onKeyDown={(event) => {
+                          if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+                            event.preventDefault()
+                            if (!busy) void saveEditor()
+                          }
+                        }}
+                      />
+                    ) : (
+                      <pre className="cloud-text-preview">{preview.text}{preview.truncated ? '\n\n… 内容较长，仅显示前 30000 字' : ''}</pre>
+                    )
                   )}
                   {preview?.kind === 'none' && (
                     <div className="cloud-preview-fallback">
                       <span><Icon name="file" /></span>
                       <strong>{preview.error || '这个文件不支持内联预览'}</strong>
-                      <p>下载后用本地应用打开，文件仍在云空间里，其他端也能看到。</p>
+                      
                     </div>
                   )}
                   {!preview && <div className="cloud-preview-loading"><span className="spinner" /><p>正在读取预览…</p></div>}
@@ -630,12 +838,24 @@ export function CloudPage(props: CloudPageProps) {
                   <div className="is-wide"><span>路径</span><strong title={selected.relPath}>{selected.relPath}</strong></div>
                 </div>
                 <footer className="cloud-preview-actions">
-                  <button type="button" className="primary" disabled={busy} onClick={() => void downloadSelected()}><Icon name="download" />下载</button>
-                  <button type="button" disabled={busy} onClick={() => void sendToDingTalk()}><Icon name="send" />发送钉钉</button>
-                  {!selected.shared && (
+                  {editor && editor.id === selected.id ? (
                     <>
-                      <button type="button" disabled={busy} onClick={() => openNameDialog({ kind: 'rename-file', title: '重命名文件', value: selected.name, targetId: selected.id })}><Icon name="rename" />重命名</button>
-                      <button type="button" className="is-danger" disabled={busy} onClick={() => setDeleteTarget({ kind: 'file', id: selected.id, name: selected.name })}><Icon name="trash" />删除</button>
+                      <button type="button" disabled={busy} onClick={cancelEditor}>取消</button>
+                      <button type="button" className="primary" disabled={busy} onClick={() => void saveEditor()}>{busy ? '保存中…' : '保存'}</button>
+                    </>
+                  ) : (
+                    <>
+                      {isTextFile(selected) && !selected.shared && (
+                        <button type="button" disabled={busy} onClick={() => openEditor(selected)}><Icon name="text" />编辑</button>
+                      )}
+                      <button type="button" className="primary" disabled={busy} onClick={() => void downloadSelected()}><Icon name="download" />下载</button>
+                      <button type="button" disabled={busy} onClick={() => void sendToDingTalk()}><Icon name="send" />发送钉钉</button>
+                      {!selected.shared && (
+                        <>
+                          <button type="button" disabled={busy} onClick={() => openNameDialog({ kind: 'rename-file', title: '重命名文件', value: selected.name, targetId: selected.id })}><Icon name="rename" />重命名</button>
+                          <button type="button" className="is-danger" disabled={busy} onClick={() => setDeleteTarget({ kind: 'file', id: selected.id, name: selected.name })}><Icon name="trash" />删除</button>
+                        </>
+                      )}
                     </>
                   )}
                 </footer>
@@ -649,13 +869,15 @@ export function CloudPage(props: CloudPageProps) {
         <div className="eab-dialog-layer" role="dialog" aria-modal="true" aria-labelledby="cloud-name-dialog-title" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) closeNameDialog() }} onKeyDown={(event) => { if (!busy && closeOverlayOnEscape(event, closeNameDialog, nameDialogTriggerRef.current)) return; trapOverlayTab(event, event.currentTarget) }}>
           <form className="cloud-name-dialog" onSubmit={(event) => { event.preventDefault(); void submitNameDialog() }}>
             <h2 id="cloud-name-dialog-title">{nameDialog.title}</h2>
-            <p>{nameDialog.kind === 'folder' ? `新建到${path ? `「${crumbName(path)}」` : '云空间根目录'}` : '保存后会同步到所有终端。'}</p>
+            <p>{nameDialog.kind === 'folder' || nameDialog.kind === 'file'
+              ? `新建到${(nameDialog.targetPath ?? path) ? `「${crumbName(nameDialog.targetPath ?? path)}」` : '云空间根目录'}`
+              : '保存后会同步到所有终端。'}</p>
             <input
               autoFocus
               value={nameDialog.value}
               onChange={(event) => setNameDialog({ ...nameDialog, value: event.target.value })}
               maxLength={120}
-              placeholder={nameDialog.kind === 'folder' ? '文件夹名称' : '新名称'}
+              placeholder={nameDialog.kind === 'folder' ? '文件夹名称' : nameDialog.kind === 'file' ? '未命名.txt' : '新名称'}
             />
             <div className="cloud-dialog-actions">
               <button type="button" disabled={busy} onClick={() => closeNameDialog()}>取消</button>
@@ -681,31 +903,6 @@ export function CloudPage(props: CloudPageProps) {
   )
 }
 
-function pathToolbar(
-  path: string,
-  handlers: {
-    onCreateFolder: () => void
-    onRename: () => void
-    onDelete: () => void
-    onUpload: () => void
-    onRefresh: () => void
-  },
-) {
-  return (
-    <>
-      <button type="button" className="wb-text-button" onClick={handlers.onUpload}><Icon name="upload" />上传</button>
-      <button type="button" className="wb-text-button" onClick={handlers.onCreateFolder}><Icon name="plus" />新建文件夹</button>
-      <button type="button" className="wb-text-button" onClick={handlers.onRefresh} title="刷新"><Icon name="refresh" /></button>
-      {path && (
-        <span className="cloud-current-actions">
-          <button type="button" className="wb-text-button" onClick={handlers.onRename}><Icon name="rename" />重命名</button>
-          <button type="button" className="wb-text-button is-danger" onClick={handlers.onDelete}><Icon name="trash" />删除</button>
-        </span>
-      )}
-    </>
-  )
-}
-
 function RecycleList(props: {
   items: WorkspaceRecycleItem[]
   busy: boolean
@@ -725,7 +922,6 @@ function RecycleList(props: {
         <div className="cloud-empty">
           <span className="cloud-empty-icon"><Icon name="trash" /></span>
           <strong>回收区是空的</strong>
-          <p>删除的文件会先放到这里，随时可以还原。</p>
         </div>
       ) : (
         <div className="cloud-recycle-list">

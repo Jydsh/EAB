@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { appendAudit, migrate, openDatabase, verifyAuditChain } from '@eab/storage'
-import { runRetention } from '../src/retention.js'
+import { runRetention } from '../src/runtime/retention.js'
 
 describe('保留清理：审计', () => {
   it('按独立审计天数剪掉最老记录，链仍完整', () => {

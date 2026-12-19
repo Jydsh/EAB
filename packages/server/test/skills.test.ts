@@ -37,7 +37,7 @@ import {
   uninstallCompanySkill,
   uninstallPersonalSkill,
   validateSkillToolArguments,
-} from '../src/skills.js'
+} from '../src/skill/skills.js'
 
 const SAFE_MANIFEST = {
   id: 'fixed-field-edit',

@@ -13,12 +13,12 @@ import { ALL_SCOPES, EC, EabError, SCOPE_REGISTRY, isKnownScope } from '@eab/dom
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok, parseList, parseObject } from '../http.js'
-import { resolveActor, CONSOLE_OPERATOR_ID, consoleActor, findActivePerson, actorFor, type RequestActor } from '../session.js'
+import { resolveActor, CONSOLE_OPERATOR_ID, consoleActor, findActivePerson, actorFor, type RequestActor } from '../auth/session.js'
 import { getDocAsset, listDocAssetSummaries } from '../kb/kb-assets.js'
 import { effectiveNetwork } from '../network-settings.js'
-import { readSecurePayload } from '../secure-login.js'
+import { readSecurePayload } from '../auth/secure-login.js'
 import { requestIsSecure } from '../security-headers.js'
-import { resolveSecret, secretConfigured, storeSecret } from '../secrets.js'
+import { resolveSecret, secretConfigured, storeSecret } from '../auth/secrets.js'
 import {
   DEFAULT_COMPANY_QUOTA,
   defaultWorkspaceQuota,
@@ -33,10 +33,10 @@ import { workspaceRootOf, workspaceStoragePoolFor } from './workspace.js'
 import { resolveLogDir } from '../log/log-sink.js'
 import { queryLocalLogs, queryLokiLogs } from '../log/log-query.js'
 import { applyOrgSync, fetchChannelOrg, fetchDingTalkTenant, mapRemoteOrg, pollFeishuScanNative, pollWecomScan, startFeishuScanNative, startWecomScan, verifyFeishuApp } from '@eab/channel'
-import { resolveOrgSyncIntervalMs, syncChannelOrg, type ChannelProvider } from '../org-sync-scheduler.js'
+import { resolveOrgSyncIntervalMs, syncChannelOrg, type ChannelProvider } from '../org/org-sync-scheduler.js'
 import { dispatchPluginRpc } from '../plugin/plugin-host.js'
 import { hitRate, runAsLeader } from '../backends/coordination.js'
-import { bumpHotVersion } from '../hot-cache.js'
+import { bumpHotVersion } from '../runtime/hot-cache.js'
 import { orgCatalogChanged } from '../org/org-catalog.js'
 import {
   grantRoles,
@@ -61,7 +61,7 @@ import {
   publishApprovalWorkflow,
   saveApprovalWorkflow,
   validateWorkflowFlow,
-} from '../approval-workflows.js'
+} from '../permission/approval-workflows.js'
 import {
   cancelTaskGraphRun,
   createTaskGraphRun,
@@ -79,7 +79,7 @@ import {
   saveTaskGraph,
   validateTaskGraph,
   type TaskGraphExecutor,
-} from '../task-graph.js'
+} from '../work/task-graph.js'
 import { executeTool } from './tools.js'
 import { runAgentTurn } from './chat.js'
 import { publishChatEvent } from '../chat/chat-events.js'
@@ -95,7 +95,7 @@ import {
 } from '../tool/tool-role-access.js'
 import { TOOLS } from './tools.js'
 import { filterHealthyModels, hydrateModelHealth } from '../model/model-health.js'
-import { JOB_KINDS, JOB_WORKER_LEADER_KEY, cancelJob, getJob, jobQueueStats, listJobs, submitJob } from '../job-queue.js'
+import { JOB_KINDS, JOB_WORKER_LEADER_KEY, cancelJob, getJob, jobQueueStats, listJobs, submitJob } from '../runtime/job-queue.js'
 import { relationalStoreFor } from '../backends/relational-store.js'
 import { readLeaderOwner } from '../backends/coordination.js'
 import {
@@ -104,14 +104,12 @@ import {
   loadPluginModelSettingsMap,
   savePluginModelSettings,
 } from '../plugin/plugin-model-settings.js'
-import { loadPlugins } from '../plugins.js'
+import { loadPlugins } from '../plugin/plugins.js'
 import { KB_SOURCE_LABEL, listExternalDocs, probeExternalCollection, syncObsidianCollection } from '../kb/kb-external.js'
 import {
   MODEL_CAPABILITIES,
   MODEL_ENDPOINT_KINDS,
   MODEL_ROUTE_PURPOSES,
-  DEFAULT_MODEL_MAX_CONTEXT,
-  DEFAULT_MODEL_MAX_OUTPUT,
   capabilitiesOf,
   explainModelRoute,
   findModelById,
@@ -120,6 +118,15 @@ import {
   normalizeCapability,
   type ModelProfileSuggestion,
 } from '../model/model-registry.js'
+import {
+  assertModelTokenLimits,
+  normalizeModelConfig,
+  nonNegativeIntField,
+  optionalIntField,
+  stringArrayField,
+  validateCapabilityList,
+  validateEndpointKind,
+} from '../model/model-config.js'
 import { collectionVectorStats, latestKbIndexJob, startKbIndexJob } from '../kb/kb-vector.js'
 import {
   createKbUploadDocument,
@@ -134,7 +141,7 @@ import { splitKbBlocks } from '../kb/kb-splitter.js'
 import { retrieveKbCore, type KbRetrievalMode } from '../kb/kb-retrieval.js'
 import { pruneKbTestRuns, startKbTestRetentionWorker } from '../kb/kb-testing.js'
 import { callModel } from '../llm.js'
-import { readThinkingConfig, storedThinkingConfig, thinkingConfigOf } from '../thinking.js'
+import { thinkingConfigOf } from '../runtime/thinking.js'
 import { createModelStressState, modelStressSnapshot, runModelStress, type ModelStressState } from '../model/model-stress.js'
 import {
   clearMemberSessionCookie,
@@ -161,7 +168,7 @@ import {
   readConsoleRolePagePermissions,
   saveConsoleRolePagePermissions,
 } from '../console/console-permissions.js'
-import { findPerson } from '../session.js'
+import { findPerson } from '../auth/session.js'
 
 /** 模型目录变更：清掉原始目录缓存，并把“目录已变化”推给同公司的网页工作台。 */
 async function modelCatalogChanged(companyId: string): Promise<void> {
@@ -235,80 +242,6 @@ interface ModelRow {
 }
 
 /** 保存前把思考配置收敛成稳定结构；未开启时直接删掉这个字段。 */
-function normalizeModelConfig(config: Record<string, unknown>): Record<string, unknown> {
-  const next = { ...config }
-  const thinking = readThinkingConfig(next.thinking)
-  const stored = storedThinkingConfig(thinking)
-  if (stored) next.thinking = stored
-  else delete next.thinking
-  return next
-}
-
-function stringArrayField(value: unknown, field: string): string[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value)) throw new EabError(EC.VALIDATION, `${field} 必须是数组`)
-  return value.map(String)
-}
-
-function optionalIntField(value: unknown, field: string): number | null | undefined {
-  if (value === undefined) return undefined
-  if (value === null || value === '') return null
-  const number = Number(value)
-  if (!Number.isFinite(number) || number <= 0) throw new EabError(EC.VALIDATION, `${field} 必须是正整数`)
-  return Math.trunc(number)
-}
-
-/** 单价允许 0（表示未配置）；负数和非整数一律拒绝，避免页面填出负数成本。 */
-function nonNegativeIntField(value: unknown, field: string): number | undefined {
-  if (value === undefined) return undefined
-  if (value === null || value === '') return 0
-  const number = Number(value)
-  if (!Number.isFinite(number) || !Number.isInteger(number) || number < 0) {
-    throw new EabError(EC.VALIDATION, `${field} 必须是 0 或正整数`)
-  }
-  return number
-}
-
-/**
- * 对话模型留空时按 32K / 4K 默认值参与预算，因此校验也要按生效值比较；
- * 非对话端点只在两个值都填写时沿用原来的比较。
- */
-function assertModelTokenLimits(
-  maxContext: number | null,
-  maxOutputTokens: number | null,
-  endpointKind: string,
-): void {
-  const effectiveMaxContext = maxContext ?? DEFAULT_MODEL_MAX_CONTEXT
-  const effectiveMaxOutput = maxOutputTokens ?? DEFAULT_MODEL_MAX_OUTPUT
-  const bothConfigured = maxContext !== null && maxOutputTokens !== null
-  const chatLike = endpointKind === 'chat' || endpointKind === 'systemone'
-  if (
-    (bothConfigured && maxOutputTokens >= maxContext) ||
-    (chatLike && effectiveMaxOutput >= effectiveMaxContext)
-  ) {
-    throw new EabError(EC.VALIDATION, '输出上限必须小于上下文上限', {
-      hint: '上下文上限包含输入与输出；留空时上下文按 32768、输出按 4096 计算。',
-    })
-  }
-}
-
-function validateEndpointKind(value: unknown): string | undefined {
-  if (value === undefined) return undefined
-  const kind = String(value)
-  if (!(MODEL_ENDPOINT_KINDS as readonly string[]).includes(kind)) {
-    throw new EabError(EC.VALIDATION, `endpointKind 只能是 ${MODEL_ENDPOINT_KINDS.join(' / ')}`)
-  }
-  return kind
-}
-
-function validateCapabilityList(value: unknown): string[] | undefined {
-  const list = stringArrayField(value, 'capabilities')
-  if (list === undefined) return undefined
-  const unknown = list.filter((item) => !(MODEL_CAPABILITIES as readonly string[]).includes(item))
-  if (unknown.length > 0) throw new EabError(EC.VALIDATION, `未知能力：${unknown.join('、')}`)
-  return list
-}
-
 function companyOf(req: FastifyRequest, deps: ServerDeps): string {
   const { subject } = resolveActor(deps.db, deps.config, req, deps.companyId)
   return subject.companyId
@@ -5339,7 +5272,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
       .catch(() => null)
     // 飞书也是主动连开放平台的长连接；绑定成功但事件订阅/权限没配时，
     // 控制台必须能看到“已连接但 0 条事件”，而不是只显示已绑定。
-    const feishuBot = await import('../feishu-bot.js').catch(() => null)
+    const feishuBot = await import('../feishu/feishu-bot.js').catch(() => null)
     const feishuStream = feishuBot?.feishuStreamStatus() ?? null
     // 动态读取开放平台真实订阅/权限，长连接正常也不代表会收到消息事件。
     const feishuCheck =
@@ -5519,7 +5452,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
 
     if (provider === 'feishu') {
       // 改 App ID/Secret 后不重启进程也能切换长连接；失败不阻塞保存结果。
-      void import('../feishu-bot.js')
+      void import('../feishu/feishu-bot.js')
         .then((bot) => bot.refreshFeishuStream(deps))
         .catch((error) => console.warn('[eab] 保存飞书配置后启动长连接失败：', (error as Error).message))
     }
@@ -5769,7 +5702,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
           existing.id,
         )
       if (input.provider === 'feishu') {
-        void import('../feishu-bot.js')
+        void import('../feishu/feishu-bot.js')
           .then((bot) => bot.refreshFeishuStream(deps))
           .catch((error) => console.warn('[eab] 飞书绑定后启动长连接失败：', (error as Error).message))
       }
@@ -5803,7 +5736,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
         now,
       )
     if (input.provider === 'feishu') {
-      void import('../feishu-bot.js')
+      void import('../feishu/feishu-bot.js')
         .then((bot) => bot.refreshFeishuStream(deps))
         .catch((error) => console.warn('[eab] 飞书绑定后启动长连接失败：', (error as Error).message))
     }
@@ -7002,7 +6935,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
          * 飞书要求回调 3 秒内返回，模型回答不能在这里同步等；
          * 先 ack，再后台复用长连接同一份 handleFeishuEvent 处理并用开放平台 API 回复。
          */
-        void import('../feishu-bot.js')
+        void import('../feishu/feishu-bot.js')
           .then((bot) =>
             bot.handleFeishuEvent(deps, body as never, {
               eventKey,

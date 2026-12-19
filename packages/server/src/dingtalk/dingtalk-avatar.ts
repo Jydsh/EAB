@@ -10,7 +10,7 @@
  * 接口失败时保留库里已有值，不把已抓到的地址清空。
  */
 import type { Db } from '@eab/storage'
-import { resolveSecret } from '../secrets.js'
+import { resolveSecret } from '../auth/secrets.js'
 
 const DINGTALK_API = 'https://api.dingtalk.com'
 const DINGTALK_OAPI = 'https://oapi.dingtalk.com'

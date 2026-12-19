@@ -4,8 +4,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { openDatabase } from '@eab/storage'
 import type { ServerDeps } from '../src/deps.js'
-import { checkFeishuSetup } from '../src/feishu-bot.js'
-import { storeSecret } from '../src/secrets.js'
+import { checkFeishuSetup } from '../src/feishu/feishu-bot.js'
+import { storeSecret } from '../src/auth/secrets.js'
 
 const roots: string[] = []
 const databases: Array<{ close: () => void }> = []

@@ -9,7 +9,7 @@ import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { SqliteChatStore } from '../src/backends/sqlite-chat-store.js'
 import type { BackendRuntime } from '../src/backends/runtime.js'
-import { actorFor, findActivePerson } from '../src/session.js'
+import { actorFor, findActivePerson } from '../src/auth/session.js'
 import { ensureChannelSession } from '../src/routes/chat.js'
 
 const dirs: string[] = []

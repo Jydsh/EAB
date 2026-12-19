@@ -11,7 +11,7 @@
  */
 import { EC, EabError } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
-import { resolveSecret } from '../secrets.js'
+import { resolveSecret } from '../auth/secrets.js'
 import { DingTalkAICardStream, dingTalkAccessToken, type DingTalkRichCardState } from './dingtalk-card.js'
 
 /** 钉钉媒体上传官方上限 20 MB；个人云空间单文件上限 50 MB，出站时按钉钉侧收窄。 */

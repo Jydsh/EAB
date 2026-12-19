@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { openDatabase, migrate } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import type { RequestActor } from '../src/session.js'
+import type { RequestActor } from '../src/auth/session.js'
 import { saveUserWorkspaceFile, readUserWorkspaceFile, editUserWorkspaceFile, listWorkspaceFileVersions, createWorkspaceFileSnapshot, restoreWorkspaceFileVersion, copyUserWorkspaceFile } from '../src/routes/workspace.js'
 
 const dirs: string[] = []

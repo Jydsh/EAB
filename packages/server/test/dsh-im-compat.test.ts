@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { openDatabase } from '@eab/storage'
-import { botIdFor, prepareDshImCompat, syncDshImSession } from '../src/dsh-im-compat.js'
+import { botIdFor, prepareDshImCompat, syncDshImSession } from '../src/channel/dsh-im-compat.js'
 
 const roots: string[] = []
 const databases: Array<{ close: () => void }> = []

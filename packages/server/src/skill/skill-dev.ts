@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { join } from 'node:path'
 import { EC, EabError, SC } from '@eab/domain'
 import type { Db } from '@eab/storage'
-import { installSkillPackage, type SkillInstallResult, type SkillRecord } from '../skills.js'
+import { installSkillPackage, type SkillInstallResult, type SkillRecord } from './skills.js'
 
 /** 员工工作区里放自开发技能的默认目录，和普通文件一样可以被 workspace 工具编辑。 */
 export const SKILL_DEV_DIR = '.eab-skills'

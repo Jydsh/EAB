@@ -70,7 +70,6 @@ export function WorkspacePage(props: WorkspacePageProps) {
       .slice(0, 6),
     [props.sessions],
   )
-  const greeting = useMemo(() => workspaceGreeting(props.personName), [props.personName])
   const today = useMemo(workspaceTodayDate, [])
 
   async function refresh() {
@@ -89,31 +88,27 @@ export function WorkspacePage(props: WorkspacePageProps) {
 
   return (
     <section className="workbench-page workspace-page" aria-label="工作台">
-      <header className="wb-head">
-        <div className="wb-head-left">
-          <button type="button" className="icon-button" title="返回对话" onClick={props.onClose}>
-            <Icon name="back" />
-          </button>
-          <div>
-            <h1>工作台</h1>
-            <small>个人空间 · 项目、对话与能力</small>
-          </div>
+      <header className="page-stage-head">
+        <button type="button" className="page-stage-back" onClick={props.onClose}>
+          <Icon name="back" />返回
+        </button>
+        <div className="page-stage-copy">
+          <span className="page-stage-title">工作台</span>
+          
         </div>
-        <div className="wb-head-right">
-          {(error) && <span className="wb-banner is-error" role="alert">{error}</span>}
-          <button type="button" className="wb-text-button" disabled={refreshing} onClick={() => void refresh()}>
-            <Icon name="refresh" />{refreshing ? '刷新中' : '刷新'}
-          </button>
-        </div>
+        <span className="page-stage-spacer" />
+        {(error) && <span className="wb-banner is-error" role="alert">{error}</span>}
+        <button type="button" className="page-stage-refresh" disabled={refreshing} onClick={() => void refresh()}>
+          <Icon name="refresh" />{refreshing ? '刷新中' : '刷新'}
+        </button>
       </header>
 
       <div className="workspace-page-body">
         <div className="workspace-home">
           <section className="workspace-home-hero">
             <div className="workspace-home-hero-copy">
-              <span className="workspace-home-kicker">PERSONAL WORKSPACE</span>
-              <h1>{greeting}</h1>
-              <p>从这里继续最近的项目和对话，或者直接开始一件新任务。</p>
+              <h1>工作台</h1>
+              
               <div className="workspace-home-actions">
                 <button type="button" className="workspace-home-primary" onClick={props.onNewTask}>
                   新工作任务<span aria-hidden="true">→</span>
@@ -140,14 +135,14 @@ export function WorkspacePage(props: WorkspacePageProps) {
                 <div className="workspace-home-block-head">
                   <div>
                     <h2>我的项目</h2>
-                    <span>{props.projects.length ? `${props.projects.length} 个可用项目` : '还没有项目'}</span>
+                    <span>{props.projects.length ? `${props.projects.length} 个项目` : '还没有项目'}</span>
                   </div>
                   <button type="button" className="workspace-home-link" onClick={props.onCreateProject}>新建项目</button>
                 </div>
                 {props.projects.length === 0 ? (
                   <div className="workspace-home-empty">
                     <strong>还没有项目</strong>
-                    <span>把本机目录绑定成项目，文件、对话和工作任务会归到一起。</span>
+                    
                     <button type="button" className="workspace-home-empty-action" onClick={props.onCreateProject}>创建第一个项目</button>
                   </div>
                 ) : (
@@ -176,14 +171,13 @@ export function WorkspacePage(props: WorkspacePageProps) {
                 <div className="workspace-home-block-head">
                   <div>
                     <h2>最近对话</h2>
-                    <span>{recent.length ? `最近 ${recent.length} 条会话` : '还没有对话'}</span>
                   </div>
                   <button type="button" className="workspace-home-link" onClick={props.onNewChat}>新建对话</button>
                 </div>
                 {recent.length === 0 ? (
                   <div className="workspace-home-empty">
                     <strong>还没有对话</strong>
-                    <span>开一个新对话，或者从工作任务开始。</span>
+                    
                     <button type="button" className="workspace-home-empty-action" onClick={props.onNewChat}>开始对话</button>
                   </div>
                 ) : (
@@ -213,29 +207,23 @@ export function WorkspacePage(props: WorkspacePageProps) {
                 <div className="workspace-home-block-head">
                   <div>
                     <h2>快捷入口</h2>
-                    <span>常用空间与设置</span>
-                  </div>
+</div>
                 </div>
                 <div className="workspace-home-quick-grid">
                   <button type="button" className="workspace-home-quick-card" onClick={props.onOpenCloud}>
                     <span className="workspace-home-quick-icon"><Icon name="cloud" /></span>
                     <strong>云空间</strong>
-                    <span>文件与附件</span>
+                    
                   </button>
                   <button type="button" className="workspace-home-quick-card" onClick={props.onOpenSchedules}>
                     <span className="workspace-home-quick-icon"><Icon name="clock" /></span>
                     <strong>定时任务</strong>
                     <span>{activeSchedules} 个进行中</span>
                   </button>
-                  <button type="button" className="workspace-home-quick-card" onClick={props.onOpenPlugins}>
-                    <span className="workspace-home-quick-icon"><Icon name="layers" /></span>
-                    <strong>插件与技能</strong>
-                    <span>{plugins.length} 个插件 · {skills.length} 个技能</span>
-                  </button>
                   <button type="button" className="workspace-home-quick-card" onClick={props.onOpenSettings}>
                     <span className="workspace-home-quick-icon"><Icon name="gear" /></span>
                     <strong>设置</strong>
-                    <span>账户与偏好</span>
+                    
                   </button>
                 </div>
               </section>
@@ -244,7 +232,7 @@ export function WorkspacePage(props: WorkspacePageProps) {
                 <div className="workspace-home-block-head">
                   <div>
                     <h2>个人能力</h2>
-                    <span>只统计你自己安装的能力</span>
+                    
                   </div>
                 </div>
                 <div className="workspace-home-capability-stats">
@@ -262,13 +250,6 @@ export function WorkspacePage(props: WorkspacePageProps) {
       </div>
     </section>
   )
-}
-
-function workspaceGreeting(name?: string) {
-  const hour = new Date().getHours()
-  const prefix = hour < 6 ? '夜深了' : hour < 12 ? '上午好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好'
-  const display = String(name || '').trim()
-  return display ? `${prefix}，${display}` : prefix
 }
 
 function workspaceTodayDate() {

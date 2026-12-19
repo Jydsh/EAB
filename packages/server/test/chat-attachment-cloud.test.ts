@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { openDatabase, migrate } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import type { RequestActor } from '../src/session.js'
-import type { AttachmentObjectStore } from '../src/object-storage.js'
+import type { RequestActor } from '../src/auth/session.js'
+import type { AttachmentObjectStore } from '../src/backends/object-storage.js'
 import {
   chatAttachmentKindOf,
   chatImageMimeOf,

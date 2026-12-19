@@ -52,7 +52,7 @@ function deptRow(channelDeptId: string) {
 function userRow(channelUserId: string) {
   return db
     .prepare(
-      `SELECT u.id, u.name, u.mobile, u.avatar, u.dept_id, u.dept_path, u.status, u.missing_runs, u.recycled_at
+      `SELECT u.id, u.name, u.mobile, u.avatar, u.dept_id, u.dept_path, u.status, u.missing_runs, u.recycled_at, u.disabled_at
          FROM users u JOIN user_identities i ON i.user_id = u.id
         WHERE i.provider = ? AND i.external_user_id = ?`,
     )
@@ -66,6 +66,7 @@ function userRow(channelUserId: string) {
     status: string
     missing_runs: number
     recycled_at: number | null
+    disabled_at: number | null
   }
 }
 
@@ -311,6 +312,7 @@ describe('applyOrgSync：缺失不误删', () => {
     expect(outcome.stats.deptsRecycled).toBe(1)
     expect(userRow('fs_su').status).toBe('disabled')
     expect(userRow('fs_su').recycled_at).not.toBeNull()
+    expect(userRow('fs_su').disabled_at).not.toBeNull()
     expect(deptRow('od-hr-rc').deleted_at).not.toBeNull()
   })
 
@@ -326,8 +328,21 @@ describe('applyOrgSync：缺失不误删', () => {
     expect(userRow('fs_su').status).toBe('active')
     expect(userRow('fs_su').missing_runs).toBe(0)
     expect(userRow('fs_su').recycled_at).toBeNull()
+    expect(userRow('fs_su').disabled_at).toBeNull()
     expect(deptRow('od-hr-rc').deleted_at).toBeNull()
     expect(deptRow('od-hr-rc').missing_runs).toBe(0)
+  })
+
+  it('被管理员停用的成员回到通讯录：恢复 active 并清空 disabled_at', () => {
+    sync(1)
+    const su = userRow('fs_su')
+    db.prepare('UPDATE users SET status = ?, disabled_at = ? WHERE id = ?').run('disabled', NOW, su.id)
+
+    const rebound = sync(1)
+    expect(rebound.stats.usersRestored).toBe(1)
+    const back = userRow('fs_su')
+    expect(back.status).toBe('active')
+    expect(back.disabled_at).toBeNull()
   })
 
   it('空通讯录直接拒绝，避免把整家公司判成缺失', () => {

@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { resolveAdminPassword } from '../src/admin-credentials.js'
+import { resolveAdminPassword } from '../src/auth/admin-credentials.js'
 
 const dirs: string[] = []
 function tempPath(): string {

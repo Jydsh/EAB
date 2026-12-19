@@ -5,7 +5,7 @@
  * 纯过滤、打分与返回对象构造，不碰 DB、模块级 Map 或全局状态；速度统计复用 model-speed 纯排序。
  */
 import { pickFastestModel, type ModelSpeedStat } from '../model/model-speed.js'
-import type { ThinkingConfig } from '../thinking.js'
+import type { ThinkingConfig } from '../runtime/thinking.js'
 import type { SubAgentModelChoice, SubAgentTask } from './chat-agent-types.js'
 
 /** 对话目录里的一个候选模型；健康检查与插件配置由调用层先过滤。 */

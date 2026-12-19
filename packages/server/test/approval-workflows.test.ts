@@ -8,7 +8,7 @@ import {
   publishApprovalWorkflow,
   saveApprovalWorkflow,
   validateWorkflowFlow,
-} from '../src/approval-workflows.js'
+} from '../src/permission/approval-workflows.js'
 
 const dbs: Db[] = []
 

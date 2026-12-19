@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { Db } from '@eab/storage'
 import type { TeamFormationDecision } from './agent-team-formation.js'
 import { toolSlowThresholdMs } from '../tool/tool-metrics.js'
-import { KeyedMutex } from '../concurrency.js'
+import { KeyedMutex } from '../runtime/concurrency.js'
 import { SqliteChatStore } from '../backends/sqlite-chat-store.js'
 import type { ChatTxStore } from '../chat/chat-tx-store.js'
 import {

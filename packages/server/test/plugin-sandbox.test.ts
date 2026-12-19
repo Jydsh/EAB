@@ -9,7 +9,7 @@ import { pluginSandboxPolicyForRecord, pluginSandboxPolicyObservation } from '..
 import { windowsJobWrapperPath, windowsPowerShellPath } from '../src/plugin/plugin-sandbox-job.js'
 import { clearPluginContributions, executePluginTool, pluginToolRegistration } from '../src/plugin/plugin-tools.js'
 import { makeContext, startPluginHostForSandbox, stopPluginHosts, type HostInstance } from '../src/plugin/plugin-host.js'
-import type { PluginRecord } from '../src/plugins.js'
+import type { PluginRecord } from '../src/plugin/plugins.js'
 
 const roots: string[] = []
 

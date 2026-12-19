@@ -14,7 +14,7 @@ import { companyScope, pluginInstanceKey, type PluginScope } from './plugin-scop
 import {
   thinkingConfigFromDeclaredReasoning,
   type ThinkingConfig,
-} from '../thinking.js'
+} from '../runtime/thinking.js'
 
 interface PluginAdapterLike {
   listModels?: (provider: string) => unknown | Promise<unknown>

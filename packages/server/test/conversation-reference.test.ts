@@ -4,7 +4,7 @@ import {
   prefetchConversationReferenceDetails,
   readChatConversationMessages,
   readChatConversationReference,
-} from '../src/conversation-reference.js'
+} from '../src/chat/conversation-reference.js'
 
 function setup() {
   const db = openDatabase({ path: ':memory:' })

@@ -35,4 +35,61 @@ describe('工具完成后空正文的事实化回退', () => {
       summary: JSON.stringify({ items: [{ name: 'x' }] }),
     })).toBeNull()
   })
+
+  it('summary 为空或纯空白时返回 null', () => {
+    expect(describeCompletedToolCall({ name: 'x', summary: '' })).toBeNull()
+    expect(describeCompletedToolCall({ name: 'x', summary: '   ' })).toBeNull()
+  })
+
+  it('office.replace 多替换处补「共替换 N 处」，未保存不带已保存', () => {
+    const text = describeCompletedToolCall({
+      name: '局部替换',
+      toolId: 'office.replace',
+      summary: JSON.stringify({ elementId: 'p1', previousText: '旧', nextText: '新', replacements: 3, saved: false }),
+    })
+    expect(text).toContain('共替换 3 处')
+    expect(text).not.toContain('文件已保存')
+  })
+
+  it('office.replace 缺元素名时兜底「目标元素」', () => {
+    const text = describeCompletedToolCall({
+      name: '局部替换',
+      toolId: 'office.replace',
+      summary: JSON.stringify({ previousText: '旧', nextText: '新' }),
+    })
+    expect(text).toContain('目标元素')
+  })
+
+  it('wrote 为真的文件写入压成完成句并带目标路径', () => {
+    const text = describeCompletedToolCall({
+      name: '写入文档',
+      toolId: 'workspace.write',
+      summary: JSON.stringify({ wrote: true, relPath: 'a.md' }),
+    })
+    expect(text).toBe('已完成「写入文档」：a.md，文件已写入并保存。')
+  })
+
+  it('office.find 按匹配处计数并回首个位置', () => {
+    const hit = describeCompletedToolCall({
+      name: '查找文本',
+      toolId: 'office.find',
+      summary: JSON.stringify({ matches: [{ elementId: 'p2' }, { elementId: 'p5' }] }),
+    })
+    expect(hit).toBe('已找到 2 处，首个位置为 p2。')
+
+    const empty = describeCompletedToolCall({
+      name: '查找文本',
+      toolId: 'office.find',
+      summary: JSON.stringify({ matches: [] }),
+    })
+    expect(empty).toBe('已找到 0 处。')
+  })
+
+  it('形似 JSON 但解析失败时不编造结论', () => {
+    expect(describeCompletedToolCall({
+      name: 'x',
+      toolId: 'office.replace',
+      summary: '{ broken',
+    })).toBeNull()
+  })
 })

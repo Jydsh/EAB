@@ -9,7 +9,7 @@
  */
 import { EC, EabError } from '@eab/domain'
 import { readConsoleSettings, writeConsoleSettings, type WebSearchSettings } from '../settings.js'
-import { deleteSecret, resolveSecret, secretConfigured, storeSecret } from '../secrets.js'
+import { deleteSecret, resolveSecret, secretConfigured, storeSecret } from '../auth/secrets.js'
 import {
   clearWebSearchCache,
   searchWeb,

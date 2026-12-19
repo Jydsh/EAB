@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import type { LibraryInstallInput, MyExpert, MyPlugin, MyPluginPage, MySkill, PluginTool, PluginToolProperty } from './api'
+import type { LibraryInstallInput, MyConnector, MyExpert, MyPlugin, MyPluginPage, MySkill, PluginTool, PluginToolProperty } from './api'
 import { createClient } from './api'
 import { desktopBridge } from './desktop'
 import { Icon } from './Icons'
@@ -9,7 +9,7 @@ import { tablistKeyDown } from './tablist'
 import { captureOverlayTrigger, closeOverlayOnEscape, restoreOverlayTrigger, trapOverlayTab } from './overlayTrap'
 
 type Client = ReturnType<typeof createClient>
-type LibraryKind = 'plugin' | 'skill' | 'expert'
+type LibraryKind = 'plugin' | 'skill' | 'expert' | 'connector'
 type PluginTab = 'overview' | 'pages' | 'tools' | 'versions' | 'settings'
 type InstallSource = 'browser-dir' | 'npm' | 'github' | 'url'
 
@@ -59,6 +59,10 @@ export function LibraryPage(props: LibraryPageProps) {
   const [skills, setSkills] = useState<MySkill[]>([])
   const [internalExperts, setInternalExperts] = useState<MyExpert[]>([])
   const [remoteExperts, setRemoteExperts] = useState<MyExpert[]>([])
+  const [connectors, setConnectors] = useState<MyConnector[]>([])
+  const [selectedConnectorKey, setSelectedConnectorKey] = useState('')
+  const [revokeTarget, setRevokeTarget] = useState<{ connector: MyConnector; accountId: string } | null>(null)
+  const [revokeBusy, setRevokeBusy] = useState(false)
   const [pluginStats, setPluginStats] = useState({ installed: 0, enabled: 0, tools: 0 })
   const [skillStats, setSkillStats] = useState({ installed: 0, enabled: 0, valid: 0, blocked: 0 })
   const [companyId, setCompanyId] = useState('')
@@ -125,6 +129,7 @@ export function LibraryPage(props: LibraryPageProps) {
       props.client.listMyPlugins(),
       props.client.listMySkills(),
       props.client.listExperts(),
+      props.client.listConnectors(),
     ])
     const failures: string[] = []
     if (results[0].status === 'fulfilled') {
@@ -156,12 +161,32 @@ export function LibraryPage(props: LibraryPageProps) {
       setInternalExperts(data.experts?.internal || [])
       setRemoteExperts(data.experts?.remote || [])
     } else failures.push(`伙伴：${(results[2].reason as Error).message}`)
+    if (results[3].status === 'fulfilled') {
+      const data = results[3].value
+      setConnectors(data.connectors || [])
+    } else failures.push(`连接器：${(results[3].reason as Error).message}`)
     setError(failures.join(' · '))
     setLoading(false)
   }
 
   useEffect(() => {
     void load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 连接器 OAuth 经 eab:// 自定义协议回跳壳内：connected 刷新目录并提示，error 展示失败原因。
+  useEffect(() => {
+    const bridge = desktopBridge()
+    if (!bridge?.onConnectorOauth) return
+    const off = bridge.onConnectorOauth((payload) => {
+      if (payload.status === 'connected') {
+        setNotice('连接成功')
+        void load()
+      } else if (payload.status === 'error') {
+        setError(payload.msg || '授权连接失败')
+      }
+    })
+    return off
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -189,6 +214,10 @@ export function LibraryPage(props: LibraryPageProps) {
     if (!experts.length) return null
     return experts.find((item) => (item.agentKey || item.id || item.name) === selectedExpertKey) || experts[0]
   }, [experts, selectedExpertKey])
+  const connector = useMemo(() => {
+    if (!connectors.length) return null
+    return connectors.find((item) => item.id === selectedConnectorKey) || connectors[0]
+  }, [connectors, selectedConnectorKey])
 
   function switchKind(next: LibraryKind) {
     setKind(next)
@@ -553,6 +582,42 @@ export function LibraryPage(props: LibraryPageProps) {
     }
   }
 
+  function closeRevoke() {
+    setRevokeTarget(null)
+  }
+
+  async function confirmRevokeConnector() {
+    if (!revokeTarget || !revokeTarget.accountId || revokeBusy) return
+    setRevokeBusy(true)
+    setError('')
+    try {
+      await props.client.revokeConnectorConnection(revokeTarget.accountId)
+      const data = await props.client.listConnectors()
+      setConnectors(data.connectors || [])
+      setNotice('已解绑')
+      closeRevoke()
+    } catch (failed) {
+      setError((failed as Error).message || '解绑失败')
+    } finally {
+      setRevokeBusy(false)
+    }
+  }
+
+  async function connectConnector(connector: MyConnector) {
+    setError('')
+    try {
+      const data = await props.client.authorizeConnector(connector.id)
+      const url = data?.authorizeUrl
+      if (!url) { setError('未取得授权地址'); return }
+      const bridge = desktopBridge()
+      if (bridge) void bridge.open(url)
+      else window.open(url, '_blank', 'noopener')
+      setNotice('请在授权页完成连接')
+    } catch (failed) {
+      setError((failed as Error).message || '发起连接失败')
+    }
+  }
+
   const inlineSource = inlinePage
     ? plugins.find((item) => item.id === inlinePage.pluginId) || null
     : null
@@ -567,7 +632,7 @@ export function LibraryPage(props: LibraryPageProps) {
       : <section className="workbench-page page-hold" aria-busy="true" aria-label="正在加载个人能力" />
   }
 
-  const activeKindLabel = kind === 'plugin' ? '插件' : kind === 'skill' ? '技能' : '伙伴'
+  const activeKindLabel = kind === 'plugin' ? '插件' : kind === 'skill' ? '技能' : kind === 'connector' ? '连接器' : '伙伴'
   const installAllowed = installKind === 'plugin' ? pluginPermissions.install : skillPermissions.install
 
   return (
@@ -578,7 +643,6 @@ export function LibraryPage(props: LibraryPageProps) {
         </button>
         <div className="page-stage-copy">
           <span className="page-stage-title">插件 · 技能 · 伙伴</span>
-          <span className="page-stage-sub">个人安装的能力 · 只影响我自己</span>
         </div>
         <span className="page-stage-spacer" />
         {(error || notice) && <span className={`plugins-alert${error ? ' is-error' : ''}`}>{error || notice}</span>}
@@ -595,10 +659,11 @@ export function LibraryPage(props: LibraryPageProps) {
             </div>
             <div className="plugins-switch" role="tablist" aria-label="能力类型" ref={kindTabsRef} onKeyDown={(event) => tablistKeyDown(event, kindTabsRef.current)}>
               {([
-                ['plugin', '插件', plugins.length],
-                ['skill', '技能', skills.length],
-                ['expert', '伙伴', experts.length],
-              ] as Array<[LibraryKind, string, number]>).map(([value, label, count]) => (
+                ['plugin', '插件'],
+                ['skill', '技能'],
+                ['expert', '伙伴'],
+                ['connector', '连接器'],
+              ] as Array<[LibraryKind, string]>).map(([value, label]) => (
                 <button
                   key={value}
                   type="button"
@@ -608,7 +673,7 @@ export function LibraryPage(props: LibraryPageProps) {
                   className={`plugins-switch-btn${kind === value ? ' is-active' : ''}`}
                   onClick={() => switchKind(value)}
                 >
-                  {label}<span>{count}</span>
+                  {label}
                 </button>
               ))}
             </div>
@@ -622,7 +687,7 @@ export function LibraryPage(props: LibraryPageProps) {
                 <Icon name="clock" />运行记录
               </button>
               {kind !== 'expert' && (
-                <span className="workspace-scope-badge" title="只显示你自己安装的能力；启停、卸载和打开页面都只影响你本人">
+                <span className="workspace-scope-badge" >
                   仅本人可见
                 </span>
               )}
@@ -650,6 +715,12 @@ export function LibraryPage(props: LibraryPageProps) {
                   canInstall={skillPermissions.install}
                   onInstall={() => openInstall('skill')}
                   onSelect={setSelectedSkillId}
+                />
+              ) : kind === 'connector' ? (
+                <ConnectorRail
+                  connectors={connectors}
+                  selectedKey={connector ? connector.id : ''}
+                  onSelect={setSelectedConnectorKey}
                 />
               ) : (
                 <ExpertRail
@@ -714,6 +785,9 @@ export function LibraryPage(props: LibraryPageProps) {
               {kind === 'expert' && (
                 expert ? <ExpertDetail expert={expert} isRemote={remoteExperts.includes(expert)} /> : <ExpertWelcome />
               )}
+              {kind === 'connector' && (
+                connector ? <ConnectorDetail connector={connector} onRevokeAccount={(accountId) => setRevokeTarget({ connector, accountId })} onConnect={() => void connectConnector(connector)} /> : <ConnectorWelcome />
+              )}
             </main>
           </div>
         </div>
@@ -734,7 +808,7 @@ export function LibraryPage(props: LibraryPageProps) {
                 <span className="install-eyebrow">个人{installKind === 'plugin' ? '插件' : '技能'}</span>
                 <div className="install-title-row">
                   <h3 id="plugin-install-title">安装个人{installKind === 'plugin' ? '插件' : '技能'}</h3>
-                  <span className="install-badge" title="个人安装只记在你名下：同事看不到、不会被公司启用；卸载也只移除你这一份。">仅自己可见</span>
+                  <span className="install-badge" >仅自己可见</span>
                 </div>
                 <p className="install-sub">装到「{props.personName || '个人空间'}」的个人工作台 · 已装 {installKind === 'plugin' ? plugins.length : skills.length} 个</p>
               </div>
@@ -890,7 +964,7 @@ export function LibraryPage(props: LibraryPageProps) {
               <div className="plugin-uninstall-head"><span className="plugin-uninstall-icon">!</span><strong>确认从个人工作台卸载？</strong><span className="plugin-uninstall-scope">仅本人</span></div>
               <div className="plugin-uninstall-grid">
                 <div className="plugin-uninstall-row"><span className="plugin-uninstall-key">影响范围</span><p className="plugin-uninstall-copy">{uninstallTarget.kind === 'plugin' ? '插件' : '技能'}文件不会被删除，公司级安装和别人的工作台不受影响；之后可以重新安装。</p></div>
-                <div className="plugin-uninstall-row"><span className="plugin-uninstall-key">恢复方式</span><p className="plugin-uninstall-copy">重新安装同一来源即可恢复，个人配置会重新生成。</p></div>
+                <div className="plugin-uninstall-row"><span className="plugin-uninstall-key">恢复方式</span><p className="plugin-uninstall-copy">重新安装同一来源即可恢复</p></div>
               </div>
             </div>
             {uninstallBusy && <div className="install-progress" aria-live="polite"><div className="install-progress-track"><span /></div><span>正在卸载…</span></div>}
@@ -898,6 +972,40 @@ export function LibraryPage(props: LibraryPageProps) {
             <div className="plugin-modal-actions">
               <button className="plugin-btn ghost" type="button" autoFocus disabled={uninstallBusy} onClick={() => closeUninstall()}>取消</button>
               <button className="plugin-btn danger" type="button" disabled={uninstallBusy} onClick={() => void confirmUninstall()}>{uninstallBusy ? '卸载中…' : '卸载'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {revokeTarget && (
+        <div
+          className="plugin-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="connector-revoke-title"
+          onMouseDown={(event) => { if (event.target === event.currentTarget && !revokeBusy) closeRevoke() }}
+          onKeyDown={(event) => { if (!revokeBusy && closeOverlayOnEscape(event, closeRevoke)) return; trapOverlayTab(event, event.currentTarget) }}
+        >
+          <div className="plugin-modal plugin-uninstall-modal">
+            <div className="plugin-modal-head">
+              <div>
+                <h3 id="connector-revoke-title">解绑「{revokeTarget.connector.name}」</h3>
+                <p className="install-sub">只解除你自己的连接</p>
+              </div>
+              <button className="plugin-modal-x" type="button" aria-label="关闭" disabled={revokeBusy} onClick={() => closeRevoke()}>×</button>
+            </div>
+            <div className="plugin-uninstall-note">
+              <div className="plugin-uninstall-head"><span className="plugin-uninstall-icon">!</span><strong>确认解绑当前连接？</strong><span className="plugin-uninstall-scope">仅本人</span></div>
+              <div className="plugin-uninstall-grid">
+                <div className="plugin-uninstall-row"><span className="plugin-uninstall-key">影响范围</span><p className="plugin-uninstall-copy">解绑后当前账号不再使用该连接器，公司级配置和其他人的连接不受影响。</p></div>
+                <div className="plugin-uninstall-row"><span className="plugin-uninstall-key">恢复方式</span><p className="plugin-uninstall-copy">需要时可重新发起连接</p></div>
+              </div>
+            </div>
+            {revokeBusy && <div className="install-progress" aria-live="polite"><div className="install-progress-track"><span /></div><span>正在解绑…</span></div>}
+            {error && <div className="plugin-inline-error" role="alert">{error}</div>}
+            <div className="plugin-modal-actions">
+              <button className="plugin-btn ghost" type="button" autoFocus disabled={revokeBusy} onClick={() => closeRevoke()}>取消</button>
+              <button className="plugin-btn danger" type="button" disabled={revokeBusy} onClick={() => void confirmRevokeConnector()}>{revokeBusy ? '解绑中…' : '解绑'}</button>
             </div>
           </div>
         </div>
@@ -1257,7 +1365,7 @@ function PluginOverviewBody(props: { plugin: MyPlugin; pages: MyPluginPage[]; to
           <div><span>工具执行</span><strong>{props.toolExecution}</strong></div>
           {plugin.host?.toolExecution === 'process' && <div><span>执行边界</span><strong>继承服务权限 · 仅项目命令走 OS 沙箱</strong></div>}
         </div>
-        <div className="plugin-note">停用或卸载个人安装后，这个插件由个人安装贡献的工具会从你的工具列表移除；如果公司也安装并启用了同一插件，公司那份仍可能对全员可用。插件工具默认继承服务账号权限，只有桌面端本机项目命令会进入 OS 沙箱。</div>
+        
       </section>
     </div>
   )
@@ -1281,7 +1389,7 @@ function PluginPagesBody(props: {
     return (
       <>
         <div className="plugin-page-blocked">
-          <div><strong>插件已停用</strong><span>启用后才能在个人工作台里打开页面。</span></div>
+          <div><strong>插件已停用</strong></div>
           <button className="plugin-btn primary sm" type="button" disabled={props.busy || !props.permissions.configure} onClick={props.onToggle}>启用插件</button>
         </div>
         {!props.permissions.configure && <PermissionNote actions={['启停个人插件']} />}
@@ -1289,7 +1397,7 @@ function PluginPagesBody(props: {
     )
   }
   if (!pages.length) {
-    return <div className="plugin-note">这个插件没有声明页面，只提供工具或后台能力。</div>
+    return 
   }
   const active = props.activePage || pages[0]
   return (
@@ -1365,7 +1473,7 @@ function PluginToolsBody(props: { client: Client; plugin: MyPlugin; permissions:
     return (
       <>
         <div className="plugin-page-blocked">
-          <div><strong>插件已停用</strong><span>启用后，插件注册的工具才会出现在对话模型的工具列表里。</span></div>
+          <div><strong>插件已停用</strong></div>
           <button className="plugin-btn primary sm" type="button" disabled={props.busy || !props.permissions.configure} onClick={props.onEnable}>启用插件</button>
         </div>
         {!props.permissions.configure && <PermissionNote actions={['启停个人插件']} />}
@@ -1373,11 +1481,11 @@ function PluginToolsBody(props: { client: Client; plugin: MyPlugin; permissions:
     )
   }
   if (!tools.length) {
-    return <div className="plugin-note">这个插件没有注册工具；它的能力可能在页面里，或者只提供宿主通道。</div>
+    return 
   }
   return (
     <>
-      <div className="plugin-note">这些工具由你个人安装的插件注册，只出现在你的工具集。停用或卸载个人安装后移除；公司级安装的同一插件不受影响。</div>
+      
       {!props.permissions.invokeTools && <PermissionNote actions={['调用插件工具']} />}
       <div className="ws-tool-list">
         {tools.map((tool, index) => {
@@ -3453,7 +3561,7 @@ function PluginVersionsBody({ plugin }: { plugin: MyPlugin }) {
           <div><span>校验和</span><span className="plugin-mono">{install.checksum || plugin.checksum || '—'}</span></div>
           <div><span>生命周期</span><strong>{plugin.lifecycle || (plugin.enabled ? 'enabled' : 'disabled')}</strong></div>
         </div>
-        <div className="plugin-note">个人卸载只会解除你自己的安装，不会删除插件文件，也不影响公司和同事。</div>
+        
       </section>
     </>
   )
@@ -3471,7 +3579,7 @@ function PluginSettingsBody(props: {
   return (
     <>
       <div className="plugin-setting-row">
-        <div><strong>个人启用</strong><span>只影响你自己；停用后个人安装的页面入口和工具会收起，公司安装的同一插件不受影响。</span></div>
+        <div><strong>个人启用</strong></div>
         <button className={`plugin-btn ${props.plugin.enabled ? 'ghost' : 'primary'} sm`} type="button" disabled={props.busy || !props.permissions.configure} onClick={props.onToggle}>{props.plugin.enabled ? '停用' : '启用'}</button>
       </div>
       {!props.permissions.configure && <PermissionNote actions={['启停个人插件']} />}
@@ -3486,11 +3594,9 @@ function PluginSettingsBody(props: {
           </div>
           <button className="plugin-btn ghost sm" type="button" disabled={props.busy} onClick={props.onRefreshHost}>刷新宿主状态</button>
         </div>
-      ) : (
-        <div className="plugin-note">这是静态页面插件，不需要 DSH 宿主。</div>
-      )}
+      ) : null}
       <div className="plugin-danger-zone">
-        <div><strong>卸载个人插件</strong><span>只解除你自己的安装。公司级安装和别人的工作台不受影响。</span></div>
+        <div><strong>卸载个人插件</strong></div>
         <button className="plugin-btn ghost sm danger-text" type="button" disabled={props.busy || !props.permissions.uninstall} onClick={props.onUninstall}>卸载…</button>
       </div>
       {!props.permissions.uninstall && <PermissionNote actions={['卸载个人插件']} />}
@@ -3580,7 +3686,7 @@ function SkillDetail(props: { skill: MySkill; permissions: SkillPermissions; bus
           <div className="plugin-block">
             <h3>技能说明 <span className="plugin-muted plugin-doc-count">{skill.instructionChars || preview.length} 字符</span></h3>
             <pre className="my-skill-doc">{preview}</pre>
-            <div className="plugin-note">这是安装后的实际 SKILL.md 内容；改完文件再安装，刷新或稍等即可看到新版本。</div>
+            
           </div>
         )}
         <div className="plugin-block">
@@ -3607,9 +3713,7 @@ function SkillDetail(props: { skill: MySkill; permissions: SkillPermissions; bus
                 </article>
               ))}
             </div>
-          ) : (
-            <div className="plugin-note">安装扫描、启用检查和文件指纹校验均通过；技能只注入业务说明，不执行脚本。</div>
-          )}
+          ) : null}
         </div>
         <div className="plugin-block">
           <h3>引用文件</h3>
@@ -3623,10 +3727,10 @@ function SkillDetail(props: { skill: MySkill; permissions: SkillPermissions; bus
           <div className="plugin-kv">
             <div><span>启用状态</span><strong>{status.label}</strong></div>
             <div><span>对话注入</span><strong>{skill.valid && skill.enabled ? '已注入业务说明' : '未注入'}</strong></div>
-            <div><span>工具调用</span><strong>仍受 agent:tool:invoke 与工具白名单约束</strong></div>
+            <div><span>工具调用</span><strong>白名单内</strong></div>
           </div>
           <div className="plugin-danger-zone">
-            <div><strong>卸载个人技能</strong><span>只解除你自己的安装，不删除技能目录、审计和隔离记录。</span></div>
+            <div><strong>卸载个人技能</strong></div>
             <button className="plugin-btn ghost sm danger-text" type="button" disabled={props.busy || !props.permissions.uninstall} onClick={props.onUninstall}>卸载…</button>
           </div>
         </div>
@@ -3698,7 +3802,189 @@ function ExpertWelcome() {
     <div className="plugin-welcome">
       <div className="plugin-welcome-mark">A</div>
       <h2>还没有可协作伙伴</h2>
-      <p>企业内置 Agent 伙伴与远程 A2A 伙伴会在这里出现。</p>
+      
+    </div>
+  )
+}
+
+const CONNECTOR_TYPE_LABEL: Record<string, string> = {
+  mcp: 'MCP 工具服务',
+  bot: '远程专家',
+  im: 'IM 渠道',
+  rest: 'REST 服务',
+  oauth: 'OAuth 授权',
+  context: '企业上下文',
+}
+
+const CONNECTOR_TYPE_ICON: Record<string, string> = {
+  mcp: 'grid',
+  bot: 'chat',
+  im: 'chat',
+  rest: 'link',
+  oauth: 'shield',
+  context: 'book',
+}
+
+function connectorHealthy(health: string): boolean {
+  return health === 'healthy' || health === 'online'
+}
+
+function ConnectorRail(props: { connectors: MyConnector[]; selectedKey: string; onSelect: (key: string) => void }) {
+  const [tab, setTab] = useState<'market' | 'installed'>('market')
+  const [query, setQuery] = useState('')
+  const installed = props.connectors.filter((item) => item.connected === true)
+  const q = query.trim().toLowerCase()
+  const matches = (item: MyConnector) => {
+    if (!q) return true
+    const label = CONNECTOR_TYPE_LABEL[item.type] || item.type
+    return [item.name, item.description, item.category, item.transport, item.id, label]
+      .some((f) => String(f || '').toLowerCase().includes(q))
+  }
+  const list = (tab === 'installed' ? installed : props.connectors).filter(matches)
+
+  const groups = new Map<string, MyConnector[]>()
+  for (const item of list) {
+    const key = item.category || CONNECTOR_TYPE_LABEL[item.type] || item.type
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key)!.push(item)
+  }
+  const order = ['mcp', 'bot', 'rest', 'im', 'oauth', 'context']
+  const rank = (key: string) => {
+    const first = groups.get(key)?.[0]
+    return first ? order.indexOf(first.type) : order.length
+  }
+
+  return (
+    <>
+      <div className="plugin-rail-top">
+        <div className="plugin-scope-block">
+          <span className="plugin-scope-eyebrow">外部连接器</span>
+          <strong>已接入服务</strong>
+          <small>由企业统一发现，对话中按需调用</small>
+        </div>
+        <div className="plugin-rail-metrics">
+          <div><strong>{props.connectors.length}</strong><span>连接器</span></div>
+          <div><strong>{installed.length}</strong><span>已连接</span></div>
+        </div>
+      </div>
+      <div className="plugins-history-search conn-searchbar">
+        <Icon name="search" />
+        <input
+          value={query}
+          aria-label="搜索连接器"
+          placeholder="搜索连接器"
+          onChange={(event) => setQuery(event.target.value)}
+        />
+        {query && (
+          <button className="plugins-history-search-clear" type="button" aria-label="清空搜索" title="清空搜索" onClick={() => setQuery('')}>
+            <Icon name="close" />
+          </button>
+        )}
+      </div>
+      <div className="conn-rail-tabs">
+        <button type="button" className={tab === 'market' ? 'is-on' : ''} onClick={() => setTab('market')}>市场 {props.connectors.length}</button>
+        <button type="button" className={tab === 'installed' ? 'is-on' : ''} onClick={() => setTab('installed')}>已安装 {installed.length}</button>
+      </div>
+      <div className="plugin-rail-list">
+        {list.length ? [...groups.keys()].sort((a, b) => rank(a) - rank(b)).map((key) => (
+          <div key={key} className="conn-rail-group">
+            <div className="conn-rail-group-title">{key}</div>
+            {groups.get(key)!.map((item) => {
+              const healthy = connectorHealthy(item.health)
+              const iconName = CONNECTOR_TYPE_ICON[item.type] || 'grid'
+              return (
+                <button key={item.id} type="button" className={`plugin-rail-item${item.id === props.selectedKey ? ' is-active' : ''}`} onClick={() => props.onSelect(item.id)}>
+                  <span className={`plugin-rail-avatar${healthy ? '' : ' ghost'}`}><Icon name={iconName} /></span>
+                  <span className="plugin-rail-text">
+                    <strong>{item.name}</strong>
+                    <small>{healthy ? '在线' : '降级'} · {item.tools.length} 项工具</small>
+                  </span>
+                  <span className={`plugin-rail-dot ${healthy ? 'ok' : 'warn'}`} aria-hidden="true" />
+                </button>
+              )
+            })}
+          </div>
+        )) : <div className="plugin-empty">{q ? '没有匹配的连接器' : tab === 'installed' ? '还没有已连接的连接器' : '还没有接入的连接器'}</div>}
+      </div>
+    </>
+  )
+}
+
+function ConnectorDetail({ connector, onRevokeAccount, onConnect }: { connector: MyConnector; onRevokeAccount?: (accountId: string) => void; onConnect?: () => void }) {
+  const healthy = connectorHealthy(connector.health)
+  const typeLabel = CONNECTOR_TYPE_LABEL[connector.type] || connector.type
+  const iconName = CONNECTOR_TYPE_ICON[connector.type] || 'grid'
+  const accounts = connector.accounts ?? []
+  const canRevoke = connector.type === 'oauth' && connector.connected === true && accounts.length > 0
+  const canConnect = connector.type === 'oauth' && connector.connected !== true && accounts.length === 0
+  return (
+    <section className="plugin-detail">
+      <div className="plugin-detail-head">
+        <div className="plugin-title">
+          <span className={`plugin-avatar${healthy ? '' : ' ghost'}`}><Icon name={iconName} /></span>
+          <div className="plugin-title-text">
+            <div className="plugin-title-row">
+              <h2>{connector.name}</h2>
+              <span className={`plugin-pill ${healthy ? 'ok' : 'warn'}`}>{healthLabel(connector.health)}</span>
+            </div>
+            <div className="plugin-subline"><span>{typeLabel}</span><span>{connector.tools.length} 项工具</span></div>
+          </div>
+        </div>
+      </div>
+      <div className="plugin-tab-body">
+        <div className="plugin-block">
+          <h3>连接器概况</h3>
+          <div className="plugin-kv">
+            <div><span>标识</span><strong className="plugin-mono">{connector.id}</strong></div>
+            <div><span>类型</span><strong>{typeLabel}</strong></div>
+            <div><span>分类</span><strong>{connector.category || '—'}</strong></div>
+            <div><span>健康状态</span><strong>{healthLabel(connector.health)}</strong></div>
+            <div><span>工具数量</span><strong>{connector.tools.length}</strong></div>
+          </div>
+          {connector.description ? <div className="plugin-note">{connector.description}</div> : null}
+          {canConnect && (
+            <div className="conn-detail-actions">
+              <button className="plugin-btn primary" type="button" onClick={onConnect}>连接</button>
+            </div>
+          )}
+        </div>
+        {canRevoke && (
+          <div className="plugin-block">
+            <h3>已绑定账号</h3>
+            <div className="conn-account-list">
+              {accounts.map((account) => (
+                <div className="conn-account-row" key={account.id}>
+                  <div className="conn-account-main">
+                    <span className="conn-account-name">{account.externalAccountName || account.externalAccountId}</span>
+                    <span className={`plugin-pill ${account.status === 'active' ? 'ok' : 'warn'}`}>{account.status === 'active' ? '已连接' : '已过期'}</span>
+                  </div>
+                  <button className="plugin-btn danger" type="button" onClick={() => onRevokeAccount?.(account.id)}>解绑</button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="plugin-block">
+          <h3>可调用工具</h3>
+          <div className="plugin-page-list">
+            <div>
+              {connector.tools.length ? connector.tools.map((tool) => (
+                <span className="plugin-chip" key={tool.toolId} title={tool.description}>{tool.name}</span>
+              )) : <span className="plugin-muted">没有登记可调用工具</span>}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  )
+}
+
+function ConnectorWelcome() {
+  return (
+    <div className="plugin-welcome">
+      <div className="plugin-welcome-mark">C</div>
+      <h2>还没有接入的连接器</h2>
+      
     </div>
   )
 }

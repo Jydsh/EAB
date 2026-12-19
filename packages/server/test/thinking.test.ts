@@ -9,7 +9,7 @@ import {
   thinkingConfigFromDeclaredReasoning,
   thinkingConfigOf,
   storedThinkingConfig,
-} from '../src/thinking.js'
+} from '../src/runtime/thinking.js'
 
 describe('思考档位配置', () => {
   it('默认三档是精简 / 均衡 / 深思，非法默认档位回落到第一档', () => {

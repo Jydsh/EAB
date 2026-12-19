@@ -35,15 +35,16 @@ import {
 } from '@eab/channel'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import { isConsoleRequest } from '../console/console-auth.js'
-import { deriveClientVerifier, hashClientVerifier } from '../password.js'
-import { revokeAllSessions } from '../employee-session.js'
-import { resolveSecret, storeSecret } from '../secrets.js'
-import { companyAssistantView, resolveAssistantDataDir, saveCompanyAssistant } from '../company-assistant.js'
+import { deriveClientVerifier, hashClientVerifier } from '../auth/password.js'
+import { revokeAllSessions } from '../auth/employee-session.js'
+import { revokeConsoleMemberSessionsForUser } from '../console/console-member-session.js'
+import { resolveSecret, storeSecret } from '../auth/secrets.js'
+import { companyAssistantView, resolveAssistantDataDir, saveCompanyAssistant } from '../agent/company-assistant.js'
 import { refreshDingTalkStream } from '../dingtalk/dingtalk-bot.js'
 import { createRuntimeBackup } from '../runtime/runtime-backup.js'
-import { recordSkillApprovalDecision } from '../skills.js'
+import { recordSkillApprovalDecision } from '../skill/skills.js'
 import { publishChatEvent } from '../chat/chat-events.js'
 import { syncToolApprovalToDingTalk } from '../tool/tool-approval-dingtalk.js'
 
@@ -793,6 +794,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
     })
     if (status === 'disabled') {
       revokeAllSessions(deps.db, user.id)
+      revokeConsoleMemberSessionsForUser(deps.db, companyId, user.id)
       // WS-06：离职/停用后工作区转只读（归档标记），文件不删
       deps.db
         .prepare('UPDATE workspace_files SET archived_at = ? WHERE owner_user_id = ? AND deleted_at IS NULL AND archived_at IS NULL')
@@ -820,6 +822,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
       .prepare('UPDATE workspace_files SET archived_at = ? WHERE owner_user_id = ? AND deleted_at IS NULL')
       .run(now, user.id)
     const revoked = revokeAllSessions(deps.db, user.id)
+    revokeConsoleMemberSessionsForUser(deps.db, companyId, user.id)
     audit(deps, req, companyId, 'org.member.delete', 'user', user.id, { name: user.name, revoked })
     await orgCatalogChanged()
     return ok({ deleted: true, revoked })
@@ -880,7 +883,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
   app.get<{ Params: { id: string } }>('/api/console/members/:id/sessions', async (req) => {
     requireConsole(req, deps)
     const companyId = companyOf(req, deps)
-    const rows = deps.db
+    const employeeRows = deps.db
       .prepare(
         `SELECT s.id, s.created_at, s.last_seen_at, s.last_ip, s.user_agent, s.revoked_at
            FROM sessions s JOIN users u ON u.id = s.user_id
@@ -888,29 +891,60 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ServerDeps): voi
           ORDER BY s.last_seen_at DESC LIMIT 50`,
       )
       .all(req.params.id, companyId) as unknown as Array<Record<string, unknown>>
+    const consoleRows = deps.db
+      .prepare(
+        `SELECT c.id, c.created_at, c.last_seen_at, c.last_ip, c.user_agent, c.revoked_at
+           FROM console_member_sessions c
+          WHERE c.user_id = ? AND c.company_id = ?
+          ORDER BY c.last_seen_at DESC LIMIT 50`,
+      )
+      .all(req.params.id, companyId) as unknown as Array<Record<string, unknown>>
+    const project = (row: Record<string, unknown>, kind: 'employee' | 'console') => ({
+      id: row.id,
+      kind,
+      createdAt: new Date(Number(row.created_at)).toISOString(),
+      lastSeenAt: new Date(Number(row.last_seen_at)).toISOString(),
+      lastIp: row.last_ip,
+      userAgent: row.user_agent,
+      revoked: row.revoked_at !== null,
+    })
     return ok({
-      sessions: rows.map((row) => ({
-        id: row.id,
-        createdAt: new Date(Number(row.created_at)).toISOString(),
-        lastSeenAt: new Date(Number(row.last_seen_at)).toISOString(),
-        lastIp: row.last_ip,
-        userAgent: row.user_agent,
-        revoked: row.revoked_at !== null,
-      })),
+      sessions: [
+        ...employeeRows.map((row) => project(row, 'employee')),
+        ...consoleRows.map((row) => project(row, 'console')),
+      ],
     })
   })
 
-  app.delete<{ Params: { id: string } }>('/api/console/members/:id/sessions', async (req) => {
-    requireConsole(req, deps)
-    const companyId = companyOf(req, deps)
-    const user = deps.db
-      .prepare('SELECT id FROM users WHERE id = ? AND company_id = ? AND deleted_at IS NULL')
-      .get(req.params.id, companyId)
-    if (!user) throw new EabError(EC.NOT_FOUND, '成员不存在')
-    const revoked = revokeAllSessions(deps.db, req.params.id)
-    audit(deps, req, companyId, 'auth.session.revoke_all', 'user', req.params.id, { revoked })
-    return ok({ revoked })
-  })
+  app.delete<{ Params: { id: string }; Body: { sessionIds?: string[] } }>(
+    '/api/console/members/:id/sessions',
+    async (req) => {
+      requireConsole(req, deps)
+      const companyId = companyOf(req, deps)
+      const user = deps.db
+        .prepare('SELECT id FROM users WHERE id = ? AND company_id = ? AND deleted_at IS NULL')
+        .get(req.params.id, companyId)
+      if (!user) throw new EabError(EC.NOT_FOUND, '成员不存在')
+      const sessionIds = Array.isArray(req.body?.sessionIds)
+        ? [...new Set(req.body.sessionIds.map(String))].filter(Boolean)
+        : []
+      let revoked: number
+      if (sessionIds.length > 0) {
+        const placeholders = sessionIds.map(() => '?').join(', ')
+        const result = deps.db
+          .prepare(
+            `UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id IN (${placeholders}) AND revoked_at IS NULL`,
+          )
+          .run(Date.now(), req.params.id, ...sessionIds)
+        revoked = Number(result.changes)
+      } else {
+        revoked = revokeAllSessions(deps.db, req.params.id)
+        revokeConsoleMemberSessionsForUser(deps.db, companyId, req.params.id)
+      }
+      audit(deps, req, companyId, 'auth.session.revoke_all', 'user', req.params.id, { revoked, selected: sessionIds.length })
+      return ok({ revoked })
+    },
+  )
 
   /* ---------------- 临时授权 / 显式例外（PERM-05） ---------------- */
 

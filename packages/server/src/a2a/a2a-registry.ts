@@ -10,7 +10,7 @@
  */
 import { EC, EabError, SC, ulid } from '@eab/domain'
 import { appendAudit, type Db } from '@eab/storage'
-import { deleteSecret, resolveSecret, secretConfigured, storeSecret } from '../secrets.js'
+import { deleteSecret, resolveSecret, secretConfigured, storeSecret } from '../auth/secrets.js'
 import {
   a2aCardUrl,
   cancelA2ATask,

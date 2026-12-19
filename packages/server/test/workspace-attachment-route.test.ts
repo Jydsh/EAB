@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os'
 import { openDatabase, migrate } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import type { AttachmentObjectStore } from '../src/object-storage.js'
+import type { AttachmentObjectStore } from '../src/backends/object-storage.js'
 import { buildApp } from '../src/app.js'
-import { EICAR_SIGNATURE } from '../src/attachment-security.js'
+import { EICAR_SIGNATURE } from '../src/chat/attachment-security.js'
 
 const dirs: string[] = []
 const apps: Array<ReturnType<typeof buildApp>> = []

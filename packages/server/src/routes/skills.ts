@@ -16,7 +16,7 @@ import { EC, EabError, SC } from '@eab/domain'
 import { isConsoleRequest } from '../console/console-auth.js'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import {
   companySkillPolicy,
   ensureSkillInstallApproval,
@@ -39,7 +39,7 @@ import {
   uninstallCompanySkill,
   uninstallPersonalSkill,
   type SkillRecord,
-} from '../skills.js'
+} from '../skill/skills.js'
 import { stageSkillFromArchive, stageSkillFromGithub } from '../skill/skill-network.js'
 
 function ensureConsole(req: FastifyRequest, deps: ServerDeps): void {

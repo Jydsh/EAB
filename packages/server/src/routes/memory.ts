@@ -18,7 +18,7 @@ import { EC, EabError, SC, scopeAllows } from '@eab/domain'
 import { appendAudit, withTransaction } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import {
   MEMORY_TYPES,
   MEMORY_TYPE_LABELS,

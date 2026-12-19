@@ -33,7 +33,7 @@ const PLATFORM_ONLY: readonly RegExp[] = [
   /^\/api\/console\/dingtalk\/onboard(?:\/|$)/,
 ]
 
-/** 无需页面权限的引导接口：登录、退出、看自己是谁、看权限、公司列表。 */
+/** 无需页面权限的引导接口：登录、退出、看自己是谁、看权限、公司列表，以及登录前的 SSO 扫码链路。 */
 const BOOTSTRAP: readonly RegExp[] = [
   /^\/api\/console\/login$/,
   /^\/api\/console\/member\/login$/,
@@ -41,6 +41,10 @@ const BOOTSTRAP: readonly RegExp[] = [
   /^\/api\/console\/session$/,
   /^\/api\/console\/account$/,
   /^\/api\/console\/access$/,
+  /^\/api\/console\/unified-login$/,
+  /^\/api\/console\/entry(?:\/|$)/,
+  /^\/api\/console\/member\/(?:sso|dingtalk|feishu|wecom)(?:\/|$)/,
+  /^\/api\/console\/auth\/[^/]+\/callback(?:\/|$)/,
 ]
 
 /** 只是探测/查询/导出，不改业务数据的 POST。 */
@@ -200,6 +204,10 @@ export function consoleApiRuleFor(method: string, path: string): ConsoleApiRule 
   if (/^\/api\/console\/(?:settings|system|backends)(?:\/|$)/.test(path)) {
     return { pages: P('system'), section: 'data', actions }
   }
+  // 邮件服务（验证码 SMTP）配置面板挂在「系统 → 系统与运维」。
+  if (/^\/api\/console\/mail(?:\/|$)/.test(path)) {
+    return { pages: P('system'), section: 'data', actions }
+  }
   if (/^\/api\/console\/concurrency(?:\/|$)/.test(path)) {
     return { pages: P('system'), section: 'concurrency', actions }
   }
@@ -215,6 +223,10 @@ export function consoleApiRuleFor(method: string, path: string): ConsoleApiRule 
   }
   // MCP Server 与 A2A Peer / 入站端点都放在「Agent 管理」页，按该二级页可见放行。
   if (/^\/api\/console\/(?:mcp|a2a)(?:\/|$)/.test(path)) {
+    return { pages: P('system'), section: 'agents', actions }
+  }
+  // 远程专家与 REST/OAuth 连接器同属「Agent 管理」区块，按该二级页可见放行。
+  if (/^\/api\/console\/(?:remote-bots|connectors)(?:\/|$)/.test(path)) {
     return { pages: P('system'), section: 'agents', actions }
   }
   if (/^\/api\/console\/jobs(?:\/|$)/.test(path)) {

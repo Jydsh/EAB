@@ -54,10 +54,95 @@ if ($killed.Count -gt 0) {
   }
 }
 
+# 宿主每次启动应用都会记一行 <pid>\t<进程名>；宿主自己被强杀时 finally 跑不到，
+# 这里按清单把残留进程收掉（进程名对不上就跳过，避免 PID 复用误杀）。
+$pidFile = Join-Path $env:LOCALAPPDATA ("EAB\virtual-desktops\" + $target + ".pids")
+$reclaimed = @()
+if (Test-Path -LiteralPath $pidFile) {
+  foreach ($line in @(Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue)) {
+    $parts = ([string]$line) -split "`t"
+    $recorded = 0
+    if (-not [int]::TryParse($parts[0], [ref]$recorded)) { continue }
+    if ($recorded -le 0 -or $recorded -eq $PID) { continue }
+    if ($killed -contains $recorded) { continue }
+    $expectName = if ($parts.Count -gt 1) { ([string]$parts[1]).Trim() } else { '' }
+    $proc = Get-Process -Id $recorded -ErrorAction SilentlyContinue
+    if (-not $proc) { continue }
+    if ($expectName -and $proc.ProcessName -ne $expectName) { continue }
+    try {
+      $proc.Kill()
+      $reclaimed += $recorded
+    } catch {
+      $errors += "回收进程 $recorded 失败：$($_.Exception.Message)"
+    }
+  }
+  try { Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue } catch { }
+}
+
+if (-not ('EabVdReclaim' -as [type])) {
+  Add-Type -Namespace '' -Name 'EabVdReclaim' -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern IntPtr OpenDesktop(string name, uint flags, bool inherit, uint access);
+[DllImport("user32.dll", SetLastError = true)]
+public static extern bool CloseDesktop(IntPtr desk);
+[DllImport("user32.dll", SetLastError = true)]
+public static extern bool EnumDesktopWindows(IntPtr desk, EnumProc callback, IntPtr param);
+[DllImport("user32.dll", SetLastError = true)]
+public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool TerminateProcess(IntPtr proc, uint code);
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool CloseHandle(IntPtr handle);
+public delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+public const uint DESKTOP_READOBJECTS = 0x0001;
+public const uint DESKTOP_ENUMERATE = 0x0040;
+public const uint PROCESS_TERMINATE = 0x0001;
+public static System.Collections.Generic.List<int> Pids(IntPtr desk) {
+  var list = new System.Collections.Generic.List<int>();
+  EnumDesktopWindows(desk, delegate(IntPtr hwnd, IntPtr param) {
+    uint pid = 0;
+    GetWindowThreadProcessId(hwnd, out pid);
+    if (pid > 0 && !list.Contains((int)pid)) list.Add((int)pid);
+    return true;
+  }, IntPtr.Zero);
+  return list;
+}
+public static bool Kill(int pid) {
+  IntPtr handle = OpenProcess(PROCESS_TERMINATE, false, pid);
+  if (handle == IntPtr.Zero) return false;
+  bool ok = TerminateProcess(handle, 1);
+  CloseHandle(handle);
+  return ok;
+}
+'@
+}
+
+# 桌面还开着的时候（宿主没被强杀、只是 Job 没兜住）直接按桌面枚举窗口收一遍。
+try {
+  $desk = [EabVdReclaim]::OpenDesktop($target, 0, $false, ([EabVdReclaim]::DESKTOP_READOBJECTS -bor [EabVdReclaim]::DESKTOP_ENUMERATE))
+  if ($desk -ne [IntPtr]::Zero) {
+    try {
+      foreach ($pidValue in [EabVdReclaim]::Pids($desk)) {
+        if ([int]$pidValue -eq $PID) { continue }
+        if ($killed -contains [int]$pidValue) { continue }
+        if ([EabVdReclaim]::Kill([int]$pidValue)) { $reclaimed += [int]$pidValue }
+      }
+    } finally {
+      [void][EabVdReclaim]::CloseDesktop($desk)
+    }
+  }
+} catch {
+  $errors += "回收隐藏桌面进程失败：$($_.Exception.Message)"
+}
+
 [ordered]@{
   ok = ($errors.Count -eq 0)
   desktopName = $target
   killed = @($killed)
   count = $killed.Count
+  reclaimed = @($reclaimed)
+  reclaimedCount = $reclaimed.Count
   errors = @($errors)
 } | ConvertTo-Json -Compress

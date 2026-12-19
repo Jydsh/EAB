@@ -10,15 +10,19 @@ interface ScheduleDialogProps {
   activeSessionId?: string
   busy: boolean
   error: string
+  /** dialog = 弹层（保留给旧入口）；inline = 网页版那种常驻在右列的「新建定时任务」卡片。 */
+  variant?: 'dialog' | 'inline'
+  /** edit 才会走更新；copy 只是把已有任务的字段填进来，提交仍是新建。 */
+  mode?: 'create' | 'edit' | 'copy'
   onClose: () => void
   onSubmit: (draft: ScheduleDraft) => void
 }
 
-const MODES: Array<{ id: ScheduleMode; label: string; hint: string }> = [
-  { id: 'once', label: '单次', hint: '只在指定时刻执行一次' },
-  { id: 'daily', label: '每天', hint: '每天固定时刻执行' },
-  { id: 'weekly', label: '每周', hint: '每周指定几天执行' },
-  { id: 'interval', label: '固定间隔', hint: '从创建后开始按间隔重复' },
+const MODES: Array<{ id: ScheduleMode; label: string }> = [
+  { id: 'once', label: '单次' },
+  { id: 'daily', label: '每天' },
+  { id: 'weekly', label: '每周' },
+  { id: 'interval', label: '固定间隔' },
 ]
 
 const WEEKDAYS = [
@@ -40,20 +44,22 @@ const INTERVAL_UNITS: Array<{ id: ScheduleIntervalUnit; label: string }> = [
 export function ScheduleDialog(props: ScheduleDialogProps) {
   const cardRef = useRef<HTMLElement | null>(null)
 
-  const existing = props.schedule
-  const rule = existing?.rule || {}
-  const [title, setTitle] = useState(existing?.title || '')
-  const [prompt, setPrompt] = useState(existing?.prompt || '')
-  const [mode, setMode] = useState<ScheduleMode>(existing?.mode || 'daily')
+  const source = props.schedule
+  const existing = props.mode === 'edit' ? props.schedule : null
+  const rule = source?.rule || {}
+  const [title, setTitle] = useState(source?.title || '')
+  const [prompt, setPrompt] = useState(source?.prompt || '')
+  const [mode, setMode] = useState<ScheduleMode>(source?.mode || 'daily')
   const modeTabsRef = useRef<HTMLDivElement | null>(null)
-  const [onceAt, setOnceAt] = useState(initialOnceAt(existing))
+  const [onceAt, setOnceAt] = useState(initialOnceAt(source))
   const [time, setTime] = useState(typeof rule.time === 'string' && rule.time ? rule.time : '09:00')
-  const [days, setDays] = useState<number[]>(existingDays(existing))
+  const [days, setDays] = useState<number[]>(existingDays(source))
   const [intervalValue, setIntervalValue] = useState(String(rule.intervalValue ?? rule.intervalMinutes ?? 30))
-  const [intervalUnit, setIntervalUnit] = useState<ScheduleIntervalUnit>(existingIntervalUnit(existing))
-  const [channel, setChannel] = useState<'web' | 'dingtalk'>(existing?.channel === 'dingtalk' ? 'dingtalk' : 'web')
-  const [webTarget, setWebTarget] = useState(existing?.sessionId || 'new')
+  const [intervalUnit, setIntervalUnit] = useState<ScheduleIntervalUnit>(existingIntervalUnit(source))
+  const [channel, setChannel] = useState<'web' | 'dingtalk'>(source?.channel === 'dingtalk' ? 'dingtalk' : 'web')
+  const [webTarget, setWebTarget] = useState(source?.sessionId || 'new')
   const [formError, setFormError] = useState('')
+  const inline = props.variant === 'inline'
 
   const activeSession = props.sessions.find((item) => item.id === props.activeSessionId)
   const listedSessions = activeSession
@@ -100,7 +106,7 @@ export function ScheduleDialog(props: ScheduleDialogProps) {
       title: title.trim(),
       prompt: cleanPrompt,
       mode,
-      timezone: existing?.timezone || browserTimeZone(),
+      timezone: source?.timezone || browserTimeZone(),
       channel,
       sessionId: channel === 'web' && webTarget !== 'new' ? webTarget : null,
       activate: terminal,
@@ -115,44 +121,16 @@ export function ScheduleDialog(props: ScheduleDialogProps) {
     props.onSubmit(draft)
   }
 
-  return (
-    <div
-      className="eab-dialog-layer"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="schedule-dialog-title"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !props.busy) props.onClose()
-      }}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape' && !props.busy) {
-          props.onClose()
-          return
-        }
-        // aria-modal 的对话框把 Tab 关在层里；层内没有可用控件（提交中全部禁用）时不接管。
-        trapOverlayTab(event, cardRef.current)
-      }}
-    >
-      <section className="eab-dialog schedule-dialog" ref={cardRef}>
-        <header className="eab-dialog-head">
-          <div>
-            <span className="eab-dialog-kicker">SCHEDULE</span>
-            <h2 id="schedule-dialog-title">{existing ? '编辑定时任务' : '新建定时任务'}</h2>
-            <p>任务会按规则触发 Agent，结果写入所选网页会话或发送到钉钉。</p>
-          </div>
-          <button type="button" className="icon-button" aria-label="关闭" disabled={props.busy} onClick={props.onClose}>
-            <Icon name="close" />
-          </button>
-        </header>
 
-        <div className="eab-dialog-body">
-          <label className="schedule-field">
+  // 表单字段：弹层与右列常驻卡片共用同一套。
+  const fields = (
+    <>          <label className="schedule-field">
             <span>标题 <em>可选</em></span>
             <input
               value={title}
               maxLength={40}
               placeholder="例如：每早汇总待办"
-              autoFocus
+              autoFocus={!inline}
               onChange={(event) => { setFormError(''); setTitle(event.target.value) }}
             />
             <small>{title.length}/40</small>
@@ -187,14 +165,12 @@ export function ScheduleDialog(props: ScheduleDialogProps) {
                 </button>
               ))}
             </div>
-            <small>{MODES.find((item) => item.id === mode)?.hint}</small>
           </div>
 
           {mode === 'once' && (
             <label className="schedule-field">
               <span>执行时间</span>
               <input type="datetime-local" value={onceAt} min={nextMinuteValue()} onChange={(event) => { setFormError(''); setOnceAt(event.target.value) }} />
-              <small>按 {existing?.timezone || browserTimeZone()} 时间执行，必须晚于当前时间。</small>
             </label>
           )}
 
@@ -202,7 +178,6 @@ export function ScheduleDialog(props: ScheduleDialogProps) {
             <label className="schedule-field schedule-time-field">
               <span>执行时刻</span>
               <input type="time" value={time} onChange={(event) => { setFormError(''); setTime(event.target.value) }} />
-              <small>按 {existing?.timezone || browserTimeZone()} 时间执行。</small>
             </label>
           )}
 
@@ -245,7 +220,7 @@ export function ScheduleDialog(props: ScheduleDialogProps) {
                 </select>
                 <span>执行一次</span>
               </div>
-              <small>创建后按间隔自动顺延；秒级任务调度精度为 15 秒。</small>
+              
             </div>
           )}
 
@@ -271,7 +246,6 @@ export function ScheduleDialog(props: ScheduleDialogProps) {
                 钉钉
               </button>
             </div>
-            <small>{channel === 'web' ? '执行结果会写进网页会话，网页、手机和桌面端都能继续对话。' : '执行结果会发送到已绑定的钉钉机器人或接收人。'}</small>
           </div>
 
           {channel === 'web' ? (
@@ -286,33 +260,87 @@ export function ScheduleDialog(props: ScheduleDialogProps) {
                 ))}
                 {detachedTarget && <option value={webTarget}>原会话（不在最近列表）</option>}
               </select>
-              <small>{webTarget === 'new' ? '每次到点都会创建一条新对话，再插入本次结果。' : '后续每次执行都追加到这个对话，手机和网页端同步可见。'}</small>
             </label>
           ) : (
             <div className="schedule-target-note">
               <Icon name="share" />
               <div>
                 <strong>发送到钉钉</strong>
-                <span>沿用企业已配置的钉钉通道；任务结果不会新建网页对话。</span>
+                <span>企业钉钉通道</span>
               </div>
             </div>
           )}
 
           {(formError || props.error) && <div className="schedule-form-error" role="alert">{formError || props.error}</div>}
+    </>
+  )
+
+  const submitButton = (
+    <button type="button" className="primary" disabled={props.busy} onClick={submit}>
+      {props.busy && <span className="spinner small" />}
+      {props.busy ? '保存中…' : submitLabel}
+    </button>
+  )
+  const formTitle = existing ? '编辑定时任务' : source ? '复制任务到表单' : '新建定时任务'
+
+  // 网页版这一列是常驻的「新建定时任务」卡片，不是弹窗：选中任务只是把字段填进来。
+  if (inline) {
+    return (
+      <aside className="schedules-compose" aria-labelledby="schedule-compose-title">
+        <div className="schedules-compose-head">
+          <h2 id="schedule-compose-title">{formTitle}</h2>
+          {source && (
+            <button type="button" className="schedules-compose-reset" disabled={props.busy} onClick={props.onClose}>
+              换一条
+            </button>
+          )}
         </div>
+        <div className="schedules-form">{fields}</div>
+        <div className="schedules-form-foot">{submitButton}</div>
+      </aside>
+    )
+  }
+
+  return (
+    <div
+      className="eab-dialog-layer"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="schedule-dialog-title"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !props.busy) props.onClose()
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && !props.busy) {
+          props.onClose()
+          return
+        }
+        // aria-modal 的对话框把 Tab 关在层里；层内没有可用控件（提交中全部禁用）时不接管。
+        trapOverlayTab(event, cardRef.current)
+      }}
+    >
+      <section className="eab-dialog schedule-dialog" ref={cardRef}>
+        <header className="eab-dialog-head">
+          <div>
+            <span className="eab-dialog-kicker">SCHEDULE</span>
+            <h2 id="schedule-dialog-title">{formTitle}</h2>
+            
+          </div>
+          <button type="button" className="icon-button" aria-label="关闭" disabled={props.busy} onClick={props.onClose}>
+            <Icon name="close" />
+          </button>
+        </header>
+
+        <div className="eab-dialog-body">{fields}</div>
 
         <footer className="eab-dialog-foot">
           <button type="button" disabled={props.busy} onClick={props.onClose}>取消</button>
-          <button type="button" className="primary" disabled={props.busy} onClick={submit}>
-            {props.busy && <span className="spinner small" />}
-            {props.busy ? '保存中…' : submitLabel}
-          </button>
+          {submitButton}
         </footer>
       </section>
     </div>
   )
 }
-
 function initialOnceAt(schedule: ScheduleView | null): string {
   const raw = typeof schedule?.rule.at === 'string' ? schedule.rule.at : ''
   if (raw) {

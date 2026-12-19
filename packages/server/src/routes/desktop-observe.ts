@@ -9,7 +9,7 @@ import { EC, EabError, SC } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import { assertDesktopOrigin } from '../desktop/desktop-bridge.js'
 import {
   createDesktopObserveHub,

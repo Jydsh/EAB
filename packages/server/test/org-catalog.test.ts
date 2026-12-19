@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { hotVersionOf } from '../src/hot-cache.js'
+import { hotVersionOf } from '../src/runtime/hot-cache.js'
 import { orgCatalogChanged } from '../src/org/org-catalog.js'
 
 describe('orgCatalogChanged', () => {

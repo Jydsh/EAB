@@ -6,7 +6,7 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { loadPersonalSkills, setSkillRoot } from '../src/skills.js'
+import { loadPersonalSkills, setSkillRoot } from '../src/skill/skills.js'
 
 /**
  * 安装前预览：浏览器文件夹先暂存扫一遍就删，只回清单、风险与文件统计，

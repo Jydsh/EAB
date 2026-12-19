@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { scheduleCountMismatches } from '../src/chat/chat-data-turn.js'
-import type { RowStats } from '../src/batch-results.js'
+import type { RowStats } from '../src/tool/batch-results.js'
 
 const stats: RowStats = {
   rows: 110,

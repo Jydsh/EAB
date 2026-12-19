@@ -8,7 +8,7 @@ import { EC, EabError, SC, scopeAllows } from '@eab/domain'
 import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import { activeShareOf, clampShareDays, ensureShare, listActiveShares, recordShareView, revokeShares, shareViewOf, SHARE_MAX_DAYS } from '../chat/chat-share.js'
 import { shareDeadPageHtml, sharePageHtml } from '../chat/chat-share-page.js'
 

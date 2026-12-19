@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { summarizeRowStats } from '../src/batch-results.js'
+import { summarizeRowStats } from '../src/tool/batch-results.js'
 
 /** 与 DSH「客维班次排班」返回同形状：数字是字符串，姓名/部门是文本。 */
 function dshPayload(rows: Array<Record<string, unknown>>) {

@@ -12,7 +12,7 @@ import { appendAudit } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok } from '../http.js'
 import { isConsoleRequest } from '../console/console-auth.js'
-import { deleteSecret, storeSecret } from '../secrets.js'
+import { deleteSecret, storeSecret } from '../auth/secrets.js'
 import { readConsoleSettings, writeConsoleSettings } from '../settings.js'
 import { resolveOnlyOffice } from '../onlyoffice/onlyoffice-runtime.js'
 

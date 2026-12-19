@@ -30,6 +30,7 @@ import {
 import type { ChatStore } from '../chat/chat-store.js'
 import { PostgresChatMirror } from './postgres-chat.js'
 import { PostgresChatStore } from './postgres-chat-store.js'
+import { PostgresChatSyncLog } from './postgres-chat-sync.js'
 import { SqliteChatStore } from './sqlite-chat-store.js'
 import type { ChatTxStore } from '../chat/chat-tx-store.js'
 import { ChatTxOutbox } from '../chat/chat-tx-outbox.js'
@@ -55,6 +56,8 @@ export interface BackendRuntime {
   readonly chatMirror?: PostgresChatMirror
   /** PostgreSQL 会话/消息正式表；P4b-3 起可作为核心读源 */
   readonly chatStore?: PostgresChatStore
+  /** PG 侧增量日志（§214）：PG 读源用它出游标，缺省说明没建起来，按整份刷新处理 */
+  readonly chatSync?: PostgresChatSyncLog
   /** P4g-2 已迁移业务域的统一异步仓储；未配置 PG 时为空，域内回退 SQLite */
   readonly relationalStore?: RelationalStore
   /** 当前业务写仓储：sqlite/shadow 为 SQLite；postgres 为 SQLite+PG 双写 */
@@ -266,6 +269,7 @@ async function connectPostgres(
   mirror?: PostgresAuditMirror
   chat?: PostgresChatMirror
   chatStore?: PostgresChatStore
+  chatSync?: PostgresChatSyncLog
   chatStoreFailure?: BackendStatus
   relationalStore?: RelationalStore
   failure?: BackendStatus
@@ -370,13 +374,24 @@ async function connectPostgres(
     }
     // 正式表是 P4b-1 新增能力，建表失败不能反过来打断审计镜像或会话镜像。
     let chatStore: PostgresChatStore | undefined
+    let chatSync: PostgresChatSyncLog | undefined
     let chatStoreFailure: BackendStatus | undefined
     try {
       chatStore = new PostgresChatStore(pool as unknown as PgPool)
       await chatStore.init()
       log(`PostgreSQL 会话/消息正式表已就绪${sourceText}（写模式 EAB_CHAT_WRITE=${config.chatWrite}）`)
+      // 日志跟正式表同源；建不起来只让手机端退回整份刷新，不能让主表陪着失败
+      try {
+        const syncLog = new PostgresChatSyncLog(pool as unknown as PgPool)
+        await syncLog.init()
+        chatSync = syncLog
+        log(`PostgreSQL 增量同步日志已就绪${sourceText}`)
+      } catch (error) {
+        log(`PostgreSQL 增量同步日志建不起来，手机端退回整份刷新：${safeMessage(error, postgresUrl)}`)
+      }
     } catch (error) {
       chatStore = undefined
+      chatSync = undefined
       const message = safeMessage(error, postgresUrl)
       chatStoreFailure = {
         id: 'postgres-chat-primary',
@@ -403,7 +418,7 @@ async function connectPostgres(
     const relationalStore = new PostgresRelationalStore(pool as unknown as PgTransactionalPool)
     log(`PostgreSQL 统一关系仓储已就绪${sourceText}（EAB_RELATIONAL_STORE=${config.relationalStore}）`)
     log(`PostgreSQL 审计镜像、会话镜像与消息镜像已接入${sourceText}`)
-    return { mirror, chat, chatStore, chatStoreFailure, relationalStore }
+    return { mirror, chat, chatStore, chatSync, chatStoreFailure, relationalStore }
   } catch (error) {
     // 审计主写和镜像都必须停，避免继续碰已关闭的连接池。
     setAuditPrimary(null)
@@ -422,6 +437,7 @@ interface RuntimeState {
   postgres?: PostgresAuditMirror
   chatMirror?: PostgresChatMirror
   chatStore?: PostgresChatStore
+  chatSync?: PostgresChatSyncLog
   chatStoreFailure?: BackendStatus
   relationalStore?: RelationalStore
   chatWriteStore: ChatStore
@@ -669,6 +685,7 @@ export async function initBackends(config: ServerConfig, db: Db): Promise<Backen
     mirror: postgres,
     chat: chatMirror,
     chatStore,
+    chatSync,
     chatStoreFailure,
     relationalStore,
     failure: postgresFailure,
@@ -703,6 +720,7 @@ export async function initBackends(config: ServerConfig, db: Db): Promise<Backen
     postgres,
     chatMirror,
     chatStore,
+    chatSync,
     chatStoreFailure,
     relationalStore: config.relationalStore === 'postgres' ? relationalStore : undefined,
     chatWriteStore: fallbackChatStore,
@@ -758,6 +776,9 @@ export async function initBackends(config: ServerConfig, db: Db): Promise<Backen
     },
     get chatStore() {
       return runtimeState?.chatStore
+    },
+    get chatSync() {
+      return runtimeState?.chatSync
     },
     get relationalStore() {
       return runtimeState?.relationalStore
@@ -844,12 +865,13 @@ export async function reloadBackends(config: ServerConfig, db: Db): Promise<bool
         cacheFailure = connected.failure
       }
 
-      let { postgres, chatMirror, chatStore, chatStoreFailure, postgresFailure } = current
+      let { postgres, chatMirror, chatStore, chatSync, chatStoreFailure, postgresFailure } = current
       if (postgresChanged) {
         const connected = await connectPostgres(config, db, urls.postgresUrl, urls.postgresSource)
         postgres = connected.mirror
         chatMirror = connected.chat
         chatStore = connected.chatStore
+        chatSync = connected.chatSync
         chatStoreFailure = connected.chatStoreFailure
         postgresFailure = connected.failure
       }
@@ -861,6 +883,7 @@ export async function reloadBackends(config: ServerConfig, db: Db): Promise<bool
         postgres,
         chatMirror,
         chatStore,
+        chatSync,
         chatStoreFailure,
         chatWriteStore: fallbackChatStore,
         chatTxStore: fallbackChatStore,

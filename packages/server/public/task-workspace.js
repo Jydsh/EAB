@@ -308,7 +308,7 @@
       </div>
       ${items.length === 0 ? '<div class="task-empty">还没有验收标准。计划步骤写入 acceptance 后，这里会逐条核对。</div>' : `<ul>
         ${items.map((item) => `<li class="is-${esc(item.status)}">
-          <span class="task-accept-mark" aria-hidden="true">${item.status === 'passed' ? '✓' : item.status === 'unmet' ? '!' : '·'}</span>
+          <span class="task-accept-mark" aria-hidden="true">${item.status === 'passed' ? '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg>' : item.status === 'unmet' ? '!' : '·'}</span>
           <span><strong>${esc(item.label || item.key || '验收项')}</strong>${item.evidence?.length ? `<small>${esc(item.evidence.map((line) => shortText(line, 70)).join('；'))}</small>` : '<small>缺少证据</small>'}</span>
         </li>`).join('')}
       </ul>`}

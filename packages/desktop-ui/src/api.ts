@@ -291,6 +291,15 @@ export interface SkillFinding {
   excerpt?: string
 }
 
+/** 输入区技能选择用到的精简目录项（/api/skills）。 */
+export interface SkillCatalogItem {
+  id: string
+  name: string
+  description?: string
+  enabled?: boolean
+  valid?: boolean
+}
+
 export interface MySkill {
   id: string
   name: string
@@ -342,6 +351,37 @@ export interface MyExpert {
   enabled?: boolean
 }
 
+export interface MyConnectorTool {
+  toolId: string
+  name: string
+  description: string
+}
+
+export interface MyConnectorAccount {
+  id: string
+  externalAccountId: string
+  externalAccountName: string
+  status: string
+  health: string
+}
+
+export interface MyConnector {
+  id: string
+  type: string
+  name: string
+  description?: string
+  category?: string
+  icon?: string
+  provider?: string
+  health: string
+  connected: boolean
+  installed: boolean
+  transport: string
+  connectionId?: string | null
+  accounts: MyConnectorAccount[]
+  tools: MyConnectorTool[]
+}
+
 export interface PermissionPolicyView {
   id: string | null
   isDefault: boolean
@@ -361,8 +401,21 @@ export interface PermissionScopeView {
   reason: string
 }
 
-export interface PermissionCurrentRoleView {
-  code: string
+/** 记忆条目（GET /api/memories）：设置页「我的记忆」用得到的最小字段集合。 */
+export interface MemoryItemView {
+  id: string
+  scopeType: string
+  scopeId: string
+  content: string
+  memoryType: string
+  memoryTypeLabel: string
+  confirmed: boolean
+  status: string
+  createdAt: string
+  recallCount?: number
+}
+
+export interface PermissionCurrentRoleView {  code: string
   name: string
   policy: PermissionPolicyView | null
 }
@@ -682,8 +735,17 @@ export interface ChatMessageMeta {
   tokens?: { prompt?: number; completion?: number }
   /** 整轮计时：服务端在 done 与消息 meta 上写 wallMs，桌面端消息头「已完成，用时 X」读它。 */
   timing?: { ttftMs?: number; genMs?: number; wallMs?: number; startedAt?: number; stages?: Record<string, number> }
+  /** 本轮最终态：done / failed / waiting_children。回合头状态文案按它区分，失败轮不再写「已完成」。 */
+  turnState?: 'done' | 'failed' | 'waiting_children' | string
+  /** 本轮被步数/时长/预算等上限截断，文案按「未完成」处理。 */
+  partial?: boolean
+  stopReason?: string | null
   runStartedAt?: number
   runFinishedAt?: number
+  /** 本轮召回的长程记忆轨迹：网页版据此渲染回答下的「参考的记忆」与右栏相关记忆。 */
+  longTermMemoryRecall?: Array<{ id?: string; excerpt?: string; title?: string; score?: number; reason?: string; [key: string]: unknown }>
+  memoryHits?: Array<Record<string, unknown>>
+  memoryScope?: 'off' | 'session' | 'history'
   /** 后台子 Agent 的进度快照；服务端只把它并进所属回合，不单独成气泡。 */
   teamProgress?: Record<string, unknown> | null
   backgroundWake?: boolean
@@ -815,6 +877,8 @@ export interface ContactView {
 export interface MeView {
   person: PersonView
   company: { id: string; name: string }
+  /** 账号里配的助手形象与名字，语音唤醒跟着这个名字走。 */
+  assistant?: { name?: string; avatarUrl?: string }
   roles: string[]
   dataScope?: string
   capabilities?: Array<{ id: string; label?: string; description?: string }>
@@ -877,6 +941,8 @@ export interface SsoQrStart {
   label: string
   url: string
   callback: string
+  /** 钉钉专用：内嵌扫码页地址，二维码在页面自己的 iframe 里渲染，不依赖手机回连 EAB。 */
+  embedUrl?: string
   qrSvg: string
   expiresAt: number
   expiresIn: number
@@ -926,7 +992,21 @@ export class ApiError extends Error {
   }
 }
 
-const clientVersion = '2026.12.16'
+const clientVersion = '2026.12.19'
+
+/** 允许远程执行：服务端 assertDesktopOrigin 认 `x-eab-desktop`，设备 id 决定改的是哪台机器。 */
+export interface RemoteExecState {
+  enabled: boolean
+  deviceId?: string
+  updatedAt?: number
+}
+
+function desktopDeviceHeaders(deviceId: string): Record<string, string> {
+  const headers: Record<string, string> = { 'x-eab-desktop': '1' }
+  const id = String(deviceId || '').trim()
+  if (id) headers['x-eab-desktop-device'] = id
+  return headers
+}
 
 /**
  * 桌面端唯一的服务端入口。
@@ -1099,6 +1179,45 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
       if (data.token) currentToken = data.token
       return { changed: data.changed, firstSet: data.firstSet }
     },
+    /** 登录账号绑定：手机号 / 邮箱 / 身份证号，改任何一项都要当前密码确认。 */
+    saveContact(input: {
+      verifier: string
+      phone?: string
+      email?: string
+      nationalId?: string
+      clearPhone?: boolean
+      clearEmail?: boolean
+      clearNationalId?: boolean
+    }): Promise<{ contact: ContactView }> {
+      return request('/api/me/contact', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      })
+    },
+    /** 绑定邮箱前先发验证码，服务端只认最近一次发到该邮箱的码。 */
+    sendEmailCode(email: string): Promise<{ sent?: boolean }> {
+      return request('/api/auth/email/code', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      })
+    },
+    verifyEmailCode(email: string, code: string): Promise<{ verified?: boolean }> {
+      return request('/api/auth/email/verify', {
+        method: 'POST',
+        body: JSON.stringify({ email, code }),
+      })
+    },
+    /** 允许远程执行：设备侧授权，只有桌面客户端能读改自己这台设备（服务端要 x-eab-desktop 标记 + 设备 id）。 */
+    getRemoteExec(deviceId: string): Promise<{ state: RemoteExecState }> {
+      return request('/api/desktop/remote-exec', { headers: desktopDeviceHeaders(deviceId) })
+    },
+    setRemoteExec(deviceId: string, enabled: boolean): Promise<{ state: RemoteExecState }> {
+      return request('/api/desktop/remote-exec', {
+        method: 'POST',
+        headers: desktopDeviceHeaders(deviceId),
+        body: JSON.stringify({ enabled }),
+      })
+    },
     models(): Promise<ModelCatalog> {
       return request('/api/chat/models')
     },
@@ -1151,6 +1270,10 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
       const params = new URLSearchParams()
       params.set('limit', String(limit))
       return request(`/api/work-tasks/${encodeURIComponent(taskId)}/files?${params.toString()}`)
+    },
+    /** 对话页「管理后台」入口的可见性：网页版靠同一个接口决定菜单项是否露出。 */
+    getConsoleEntry(): Promise<{ visible: boolean; href?: string }> {
+      return request('/api/me/console-entry')
     },
     /** 撤回本轮文件写入；服务端会按 opIds 逆序执行，部分失败也如实返回。 */
     undoChatFiles(sessionId: string, opIds: string[]): Promise<{
@@ -1242,9 +1365,6 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
     resumeSchedule(scheduleId: string): Promise<{ schedule: ScheduleView }> {
       return request(`/api/schedules/${encodeURIComponent(scheduleId)}/resume`, { method: 'POST' })
     },
-    cancelSchedule(scheduleId: string): Promise<{ schedule: ScheduleView }> {
-      return request(`/api/schedules/${encodeURIComponent(scheduleId)}/cancel`, { method: 'POST' })
-    },
     deleteSchedule(scheduleId: string): Promise<{ id: string; deleted: true }> {
       return request(`/api/schedules/${encodeURIComponent(scheduleId)}`, { method: 'DELETE' })
     },
@@ -1294,6 +1414,11 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
     }> {
       return request('/api/my/skills')
     },
+    /** 输入区「＋ → 技能」用的技能目录，和网页版同一个接口。 */
+    async listSkillCatalog(): Promise<SkillCatalogItem[]> {
+      const data = await request<{ skills?: SkillCatalogItem[] }>('/api/skills')
+      return Array.isArray(data?.skills) ? data.skills : []
+    },
     setSkillEnabled(skillId: string, enabled: boolean): Promise<{ id: string; enabled: boolean; skill: MySkill | null }> {
       return request(`/api/my/skills/${encodeURIComponent(skillId)}/state`, {
         method: 'POST',
@@ -1318,8 +1443,20 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
     listExperts(): Promise<{ experts: { internal: MyExpert[]; remote: MyExpert[] } }> {
       return request('/api/experts')
     },
+    listConnectors(): Promise<{ connectors: MyConnector[] }> {
+      return request('/api/connectors')
+    },
+    revokeConnectorConnection(connectionId: string): Promise<unknown> {
+      return request(`/api/connector-connections/${encodeURIComponent(connectionId)}`, { method: 'DELETE' })
+    },
+    authorizeConnector(connectorId: string): Promise<{ authorizeUrl: string; state?: string; provider?: string }> {
+      return request(`/api/connector-connections/oauth/authorize?connectorId=${encodeURIComponent(connectorId)}`)
+    },
     permissionConfig(): Promise<PermissionConfigView> {
       return request('/api/permissions/config')
+    },
+    memories(status: 'active' | 'pending' | 'conflict' | 'all' = 'active'): Promise<{ memories: MemoryItemView[] }> {
+      return request(`/api/memories?status=${status}`)
     },
     listPermissionRequests(mode: 'mine' | 'todo'): Promise<{ mode: string; requests: PermissionRequestView[] }> {
       return request(`/api/permissions/requests?mode=${mode}`)
@@ -1408,7 +1545,28 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
     sendWorkspaceFileToDingTalk(fileId: string): Promise<Record<string, unknown>> {
       return request(`/api/workspace/files/${encodeURIComponent(fileId)}/send-dingtalk`, { method: 'POST' })
     },
-    /** 带 Bearer 取云端文件：图片缩略图走 preview，其它文件走 download。 */
+    /** 复制到我的云空间：服务端按 parentPath 决定落点，不传则与原文件同目录。 */
+    copyWorkspaceFile(fileId: string, parentPath?: string): Promise<{ id: string; name: string; relPath: string }> {
+      return request(`/api/workspace/files/${encodeURIComponent(fileId)}/copy`, {
+        method: 'POST',
+        body: JSON.stringify({ parentPath: parentPath || '' }),
+      })
+    },
+    /** 新建文本文件：网页端「新建文件」走的同一条 POST /api/workspace/files（path + text）。 */
+    createWorkspaceTextFile(path: string, text = ''): Promise<{ id: string; name: string; relPath: string }> {
+      return request('/api/workspace/files', {
+        method: 'POST',
+        body: JSON.stringify({ path, text }),
+      })
+    },
+    /** 覆盖保存文本内容：网页端内联编辑走同一条 POST（path + text + mime + baseVersion）。 */
+  saveWorkspaceText(path: string, text: string, mime?: string, baseVersion?: string): Promise<{ id: string; name: string; relPath: string }> {
+    return request('/api/workspace/files', {
+      method: 'POST',
+      body: JSON.stringify({ path, text, mime: mime || 'text/plain; charset=utf-8', baseVersion }),
+    })
+  },
+  /** 带 Bearer 取云端文件：图片缩略图走 preview，其它文件走 download。 */
     workspaceFileBlob(fileId: string, mode: 'preview' | 'download'): Promise<WorkspaceFileBlob> {
       return blobRequest(`/api/workspace/files/${encodeURIComponent(fileId)}/${mode}`)
     },
@@ -1529,10 +1687,10 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
         body: JSON.stringify({ modelId, reasoningEffort }),
       })
     },
-    async exportSession(sessionId: string): Promise<{ filename: string; text: string; contentType: string }> {
+    async exportSession(sessionId: string, format: 'md' | 'json' = 'md'): Promise<{ filename: string; text: string; contentType: string }> {
       const headers = new Headers({ accept: 'text/markdown, application/json;q=0.8' })
       if (currentToken) headers.set('authorization', `Bearer ${currentToken}`)
-      const response = await fetch(new URL(`/api/chat/sessions/${encodeURIComponent(sessionId)}/export?format=md`, origin), { headers })
+      const response = await fetch(new URL(`/api/chat/sessions/${encodeURIComponent(sessionId)}/export?format=${format}`, origin), { headers })
       if (!response.ok) throw new ApiError(response.status, `导出失败（HTTP ${response.status}）`)
       const text = await response.text()
       const disposition = response.headers.get('content-disposition') || ''
@@ -1623,6 +1781,7 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
       signal?: AbortSignal,
       clientMessageId?: string,
       reasoningEffort?: string,
+      skillIds?: string[],
     ): Promise<void> {
       const headers = new Headers({
         accept: 'text/event-stream',
@@ -1634,7 +1793,15 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
       const response = await fetch(new URL('/api/chat/messages', origin), {
         method: 'POST',
         headers,
-        body: JSON.stringify({ sessionId, text, stream: true, attachments, clientMessageId, reasoningEffort: reasoningEffort || null }),
+        body: JSON.stringify({
+          sessionId,
+          text,
+          stream: true,
+          attachments,
+          clientMessageId,
+          reasoningEffort: reasoningEffort || null,
+          ...(skillIds && skillIds.length > 0 ? { skillIds } : {}),
+        }),
         signal,
       })
       if (!response.ok) {
@@ -1653,6 +1820,14 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
         throw new ApiError(response.status, '服务端没有返回流式响应')
       }
       await readSse(response, onEvent)
+    },
+    /** 把服务端返回的相对地址补成绝对地址（登录页内嵌扫码如果要用绝对 src）。 */
+    resolveUrl(path: string): string {
+      return new URL(path, origin).href
+    },
+    /** 管理后台一次性入口：服务端按权限签发短时票据，票据只能换一次后台会话。 */
+    consoleEntryTicket(): Promise<{ url: string }> {
+      return request('/api/me/console-entry/ticket', { method: 'POST' })
     },
   }
 }

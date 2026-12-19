@@ -17,7 +17,7 @@ import {
   executeMcpToolForActor,
   mcpToolFunctionName,
 } from '../src/mcp/mcp-registry.js'
-import { resolveSecret } from '../src/secrets.js'
+import { resolveSecret } from '../src/auth/secrets.js'
 
 interface Fixture {
   db: Db

@@ -4,8 +4,9 @@ import type { ChatCapacity } from './chat/chat-capacity.js'
 import type { NetworkApplyResult, NetworkTarget } from './network-settings.js'
 import type { StorageApplyPlan, StorageApplyResult } from './settings.js'
 import type { BackendRuntime } from './backends/runtime.js'
-import type { AttachmentObjectStore } from './object-storage.js'
+import type { AttachmentObjectStore } from './backends/object-storage.js'
 import type { DesktopBridgeHub } from './desktop/desktop-bridge.js'
+import type { FetchFn } from './connector/oauth-flow.js'
 
 export interface ServerDeps {
   readonly db: Db
@@ -31,4 +32,6 @@ export interface ServerDeps {
    * 测试可注入内存替身，不依赖真实 MinIO。
    */
   readonly attachmentObjectStore?: AttachmentObjectStore | null
+  /** OAuth 换令牌/拉资料的可选 HTTP 接缝；生产缺省时走全局 fetch，测试可注入替身。 */
+  readonly oauthFetch?: FetchFn
 }

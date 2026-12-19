@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { issuePreviewTicket, verifyPreviewTicket } from '../src/preview-ticket.js'
+import { issuePreviewTicket, verifyPreviewTicket } from '../src/project/preview-ticket.js'
 
 const dirs: string[] = []
 function dbPathOf(): string {

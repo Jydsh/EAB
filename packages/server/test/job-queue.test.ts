@@ -13,7 +13,7 @@ import {
   recoverStaleJobs,
   startJobWorker,
   submitJob,
-} from '../src/job-queue.js'
+} from '../src/runtime/job-queue.js'
 
 function testStore() {
   const db = openDatabase({ path: ':memory:' })

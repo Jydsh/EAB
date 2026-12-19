@@ -7,7 +7,7 @@
  * - 复用 dingtalk-card 的 access_token 缓存与机器人单聊消息接口。
  */
 import type { Db } from '@eab/storage'
-import { resolveSecret } from '../secrets.js'
+import { resolveSecret } from '../auth/secrets.js'
 import { dingTalkAccessToken } from './dingtalk-card.js'
 
 interface DingTalkConfigRow {

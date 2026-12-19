@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ServerDeps } from '../src/deps.js'
 import { callLocalRefOp, readProjectText } from '../src/project/project-files.js'
-import { localRefLocalProject, localRefProjectFromAttachments, localRefActiveSpace, resolveSessionLocalProject } from '../src/local-project.js'
+import { localRefLocalProject, localRefProjectFromAttachments, localRefActiveSpace, resolveSessionLocalProject } from '../src/project/local-project.js'
 
 function fakeBridge() {
   const calls: Array<{ op: string; projectId: string; args: Record<string, unknown> }> = []

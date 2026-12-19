@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { storeSecret } from '../src/secrets.js'
+import { storeSecret } from '../src/auth/secrets.js'
 import { handleWeComTextMessage, loadWeComConfig, resolveWeComActor } from '../src/wecom/wecom-bot.js'
 
 const dirs: string[] = []

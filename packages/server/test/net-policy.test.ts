@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
 import { EC } from '@eab/domain'
-import { isInternalNetworkAddress, isPrivateAddress, fetchJson, proxyForUrl, safeGet, assertPublicHttpUrl } from '../src/net-policy.js'
+import { isInternalNetworkAddress, isPrivateAddress, fetchJson, proxyForUrl, safeGet, assertPublicHttpUrl } from '../src/runtime/net-policy.js'
 
 const servers: Server[] = []
 

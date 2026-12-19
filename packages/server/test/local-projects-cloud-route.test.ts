@@ -10,9 +10,9 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import { buildApp } from '../src/app.js'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { createLocalProject } from '../src/local-project.js'
+import { createLocalProject } from '../src/project/local-project.js'
 import { subscribeChatEvents } from '../src/chat/chat-events.js'
-import type { RequestActor } from '../src/session.js'
+import type { RequestActor } from '../src/auth/session.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

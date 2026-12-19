@@ -28,15 +28,15 @@ import { appendAudit, type Db, withTransaction } from '@eab/storage'
 import { normalizeRelativePath, safeJoin, toSlug } from '@eab/workspace'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor, type RequestActor } from '../session.js'
+import { resolveActor, type RequestActor } from '../auth/session.js'
 import { TEXT_EXTENSIONS, isTextEditableFile } from '../workspace/workspace-text.js'
 export { isTextEditableFile }
 import { deleteWorkspaceFileMetadata } from '../workspace/workspace-recycle.js'
-import { inspectChatAttachment, isChatAttachmentRelPath } from '../attachment-security.js'
+import { inspectChatAttachment, isChatAttachmentRelPath } from '../chat/attachment-security.js'
 import {
   createAttachmentObjectStore,
   type AttachmentObjectStore,
-} from '../object-storage.js'
+} from '../backends/object-storage.js'
 import { createS3StoragePool } from '../backends/s3-storage-pool.js'
 import { LocalStoragePool, type StoragePool } from '../backends/storage-pool.js'
 import {
@@ -59,7 +59,7 @@ import {
   verifyOfficeJwt,
   type OfficeMode,
   type OfficeTokenPayload,
-} from '../onlyoffice.js'
+} from '../onlyoffice/onlyoffice.js'
 import { resolveOnlyOffice } from '../onlyoffice/onlyoffice-runtime.js'
 import {
   NATIVE_OFFICE_MAX_BYTES,

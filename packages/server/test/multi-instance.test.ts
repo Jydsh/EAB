@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import { loadConfig } from '../src/config.js'
 import { SqliteCoordinationCache } from '../src/backends/coordination.js'
-import { claimJob, completeJob, getJob, recoverStaleJobs, submitJob } from '../src/job-queue.js'
+import { claimJob, completeJob, getJob, recoverStaleJobs, submitJob } from '../src/runtime/job-queue.js'
 import { relationalStoreFor } from '../src/backends/relational-store.js'
 
 const dirs: string[] = []

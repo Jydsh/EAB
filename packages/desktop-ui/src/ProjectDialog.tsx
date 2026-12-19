@@ -146,7 +146,7 @@ export function ProjectDialog(props: ProjectDialogProps) {
                   {picking ? '选择中…' : '选择文件夹'}
                 </button>
               </div>
-              <small>只登记这台电脑上的目录，不会上传到服务器；目录是否存在、能否读写由桌面端校验。</small>
+              
             </div>
           )}
 
@@ -156,7 +156,7 @@ export function ProjectDialog(props: ProjectDialogProps) {
               value={instructions}
               rows={4}
               maxLength={8000}
-              placeholder="告诉 Agent 这个项目的长期规则、技术栈、交付标准或偏好。项目内所有对话和工作任务都会遵守。"
+              placeholder="项目规则"
               onChange={(event) => setInstructions(event.target.value)}
             />
           </label>

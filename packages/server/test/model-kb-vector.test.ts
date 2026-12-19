@@ -21,7 +21,7 @@ import {
 } from '../src/kb/kb-vector.js'
 import { retrieveKb } from '../src/routes/chat.js'
 import { callRerank } from '../src/llm.js'
-import type { RequestActor } from '../src/session.js'
+import type { RequestActor } from '../src/auth/session.js'
 
 function seededDb() {
   const db = openDatabase({ path: ':memory:' })

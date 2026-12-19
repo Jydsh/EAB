@@ -4,8 +4,8 @@ import { clearWebSearchCache, searchWeb, webSearchStatus } from '../src/web/web-
 
 beforeEach(() => clearWebSearchCache())
 
-function mockJson(value: unknown): typeof import('../src/net-policy.js').fetchJson {
-  return (async () => value) as typeof import('../src/net-policy.js').fetchJson
+function mockJson(value: unknown): typeof import('../src/runtime/net-policy.js').fetchJson {
+  return (async () => value) as typeof import('../src/runtime/net-policy.js').fetchJson
 }
 
 describe('互联网搜索', () => {
@@ -55,7 +55,7 @@ describe('互联网搜索', () => {
       return endpoint.searchParams.has('time_range')
         ? { results: [] }
         : { results: [{ title: '放宽结果', url: 'https://example.com/news', content: '摘要' }] }
-    }) as unknown as typeof import('../src/net-policy.js').fetchJson
+    }) as unknown as typeof import('../src/runtime/net-policy.js').fetchJson
     const result = await searchWeb(
       { query: '今天新闻', count: 1, freshness: 'day' },
       { env: { EAB_WEB_SEARCH_PROVIDER: 'searxng', EAB_SEARXNG_URL: 'http://127.0.0.1:8080' }, fetchJsonImpl: request },
@@ -108,7 +108,7 @@ describe('互联网搜索', () => {
     const request = (async () => {
       const error = new Error('boom')
       throw Object.assign(error, { code: EC.UPSTREAM })
-    }) as unknown as typeof import('../src/net-policy.js').fetchJson
+    }) as unknown as typeof import('../src/runtime/net-policy.js').fetchJson
 
     await expect(
       searchWeb(

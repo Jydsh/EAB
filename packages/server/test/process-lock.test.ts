@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { acquireProcessLock, ProcessLockError } from '../src/process-lock.js'
+import { acquireProcessLock, ProcessLockError } from '../src/runtime/process-lock.js'
 
 const dirs: string[] = []
 

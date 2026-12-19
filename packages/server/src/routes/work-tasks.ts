@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify'
 import { EabError, EC, SC } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import {
   activateWorkTask,
   createWorkTask,
@@ -28,7 +28,7 @@ import {
   softDeleteWorkTask,
   type WorkTaskStatus,
 } from '../work/work-tasks.js'
-import { getLocalProject } from '../local-project.js'
+import { getLocalProject } from '../project/local-project.js'
 import { assertChatPrimaryWritable } from '../chat/chat-primary-guard.js'
 import { relationalStoreFor } from '../backends/relational-store.js'
 import {

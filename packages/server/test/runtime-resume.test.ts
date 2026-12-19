@@ -53,4 +53,74 @@ describe('检查点续跑消息整理', () => {
     expect(messages).toHaveLength(1)
     expect(messages[0]?.role).toBe('user')
   })
+
+  it('messages 不是数组时只返回继续指令', () => {
+    for (const state of [{ messages: 'x' }, {}, { messages: null }, { messages: {} }]) {
+      const messages = resumeMessagesFromCheckpoint(state)
+      expect(messages).toHaveLength(1)
+      expect(messages[0]?.role).toBe('user')
+    }
+  })
+
+  it('非法 role 的整条消息被跳过', () => {
+    const messages = resumeMessagesFromCheckpoint({
+      messages: [
+        { role: 'function', content: '不该出现' },
+        { role: 'admin', content: '不该出现' },
+        { role: '', content: '不该出现' },
+        { role: 'user', content: '合法提问' },
+      ],
+    })
+    expect(messages.map((m) => m.role)).toEqual(['user', 'user'])
+    expect(messages[0]?.content).toBe('合法提问')
+  })
+
+  it('tool_calls 缺 id 或缺 function.name 的条目被跳过', () => {
+    const messages = resumeMessagesFromCheckpoint({
+      messages: [
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { function: { name: 'workspace.read', arguments: '{}' } },
+            { id: 'call-x', function: { arguments: '{}' } },
+            { id: 'call-ok', function: { name: 'workspace.write', arguments: '{}' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'call-ok', content: 'ok' },
+      ],
+    })
+    const assistant = messages.find((m) => m.role === 'assistant')
+    expect(assistant?.tool_calls?.length).toBe(1)
+    expect(assistant?.tool_calls?.[0]?.id).toBe('call-ok')
+  })
+
+  it('合法 JSON 参数被规范化为紧凑序列化，非法参数降级空对象', () => {
+    const messages = resumeMessagesFromCheckpoint({
+      messages: [
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 'call-1', function: { name: 'kb.search', arguments: '{ "q": "折旧", "n": 3 }' } },
+            { id: 'call-2', function: { name: 'kb.search', arguments: '{ broken' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'call-1', content: 'r1' },
+        { role: 'tool', tool_call_id: 'call-2', content: 'r2' },
+      ],
+    })
+    const calls = messages.find((m) => m.role === 'assistant')?.tool_calls ?? []
+    expect(calls[0]?.function.arguments).toBe('{"q":"折旧","n":3}')
+    expect(calls[1]?.function.arguments).toBe('{}')
+  })
+
+  it('tool_call_id 与 content 原样投影', () => {
+    const messages = resumeMessagesFromCheckpoint({
+      messages: [{ role: 'tool', tool_call_id: 'call-1', content: '读到 3 行' }],
+    })
+    const tool = messages.find((m) => m.role === 'tool')
+    expect(tool?.tool_call_id).toBe('call-1')
+    expect(tool?.content).toBe('读到 3 行')
+  })
 })

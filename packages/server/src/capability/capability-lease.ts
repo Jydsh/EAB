@@ -10,7 +10,7 @@
  */
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { SC, scopeAllows, type Scope, type Subject } from '@eab/domain'
-import { ensureSecret } from '../secrets.js'
+import { ensureSecret } from '../auth/secrets.js'
 
 /** 桌面端可被租约约束的七类本地能力 */
 export const DESKTOP_CAPABILITIES = [

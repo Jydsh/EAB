@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chooseSourceAsset, isNewerVersion, normalizeVersion, type ReleaseAsset } from '../src/update.js'
+import { chooseSourceAsset, isNewerVersion, normalizeVersion, type ReleaseAsset } from '../src/runtime/update.js'
 
 function asset(name: string, digest: string | null = null): ReleaseAsset {
   return {

@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto'
 import { EC, EabError } from '@eab/domain'
 import { withTransaction, type Db } from '@eab/storage'
-import { deleteSecret, resolveSecret, secretConfigured, storeSecret } from '../secrets.js'
+import { deleteSecret, resolveSecret, secretConfigured, storeSecret } from '../auth/secrets.js'
 import {
   DATABASE_DRIVERS,
   databaseDriver,

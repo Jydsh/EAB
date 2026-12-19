@@ -7,7 +7,7 @@ import { SC } from '@eab/domain'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
 import { buildApp } from '../src/app.js'
-import { bumpHotVersion } from '../src/hot-cache.js'
+import { bumpHotVersion } from '../src/runtime/hot-cache.js'
 
 const dirs: string[] = []
 const handles: Db[] = []
@@ -309,5 +309,68 @@ describe('成员 CRUD 路由级对账', () => {
     expect(members.statusCode).toBe(200)
     const list = members.json().data.members as Array<{ id: string }>
     expect(list.find((m) => m.id === uid)).toBeUndefined()
+  })
+
+  it('成员会话清单同时列出员工会话与控制台会话，可勾选吊销或全部吊销', async () => {
+    const { chatApp, consoleApp, db } = makeApps()
+    await chatApp.ready()
+    await consoleApp.ready()
+
+    const create = await consoleApp.inject({
+      method: 'POST',
+      url: '/api/console/members',
+      headers: CONSOLE_HEADERS,
+      payload: { name: '会话成员', deptId: 'd1' },
+    })
+    expect(create.statusCode).toBe(200)
+    const uid = create.json().data.id as string
+    const now = Date.now()
+
+    db.prepare(
+      'INSERT INTO sessions (id, user_id, refresh_hash, user_agent, last_ip, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run('sess_e1', uid, 'h1', 'agent', '127.0.0.1', now, now, now + 7_200_000)
+    db.prepare(
+      'INSERT INTO sessions (id, user_id, refresh_hash, user_agent, last_ip, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run('sess_e2', uid, 'h2', 'agent', '127.0.0.1', now, now, now + 7_200_000)
+    db.prepare(
+      'INSERT INTO console_member_sessions (id, company_id, user_id, token_hash, created_at, expires_at, last_seen_at, user_agent, last_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run('sess_c1', 'c1', uid, 'ch1', now, now + 7_200_000, now, 'console', '127.0.0.1')
+
+    const listed = await consoleApp.inject({
+      method: 'GET',
+      url: `/api/console/members/${uid}/sessions`,
+      headers: CONSOLE_HEADERS,
+    })
+    expect(listed.statusCode).toBe(200)
+    const sessions = listed.json().data.sessions as Array<{ id: string; kind: string; revoked: boolean }>
+    const kinds = sessions.map((s) => `${s.id}:${s.kind}`).sort()
+    expect(kinds).toEqual(['sess_c1:console', 'sess_e1:employee', 'sess_e2:employee'])
+
+    // 勾选只吊销指定员工会话，其余会话保留
+    const partial = await consoleApp.inject({
+      method: 'DELETE',
+      url: `/api/console/members/${uid}/sessions`,
+      headers: CONSOLE_HEADERS,
+      payload: { sessionIds: ['sess_e1'] },
+    })
+    expect(partial.statusCode).toBe(200)
+    expect(partial.json().data.revoked).toBe(1)
+    const e2 = db.prepare('SELECT revoked_at FROM sessions WHERE id = ?').get('sess_e2') as { revoked_at: number | null }
+    const c1 = db.prepare('SELECT revoked_at FROM console_member_sessions WHERE id = ?').get('sess_c1') as { revoked_at: number | null }
+    expect(e2.revoked_at).toBeNull()
+    expect(c1.revoked_at).toBeNull()
+
+    // 不传会话清单则吊销全部员工会话与控制台会话
+    const all = await consoleApp.inject({
+      method: 'DELETE',
+      url: `/api/console/members/${uid}/sessions`,
+      headers: CONSOLE_HEADERS,
+    })
+    expect(all.statusCode).toBe(200)
+    expect(all.json().data.revoked).toBe(1)
+    const e2After = db.prepare('SELECT revoked_at FROM sessions WHERE id = ?').get('sess_e2') as { revoked_at: number | null }
+    const c1After = db.prepare('SELECT revoked_at FROM console_member_sessions WHERE id = ?').get('sess_c1') as { revoked_at: number | null }
+    expect(e2After.revoked_at).not.toBeNull()
+    expect(c1After.revoked_at).not.toBeNull()
   })
 })

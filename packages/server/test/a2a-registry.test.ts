@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import { SC } from '@eab/domain'
 import { listAgentCards } from '../src/agent/agent-capability-registry.js'
-import { resolveSecret } from '../src/secrets.js'
+import { resolveSecret } from '../src/auth/secrets.js'
 import {
   a2aPeerBrief,
   cancelA2ADelegation,

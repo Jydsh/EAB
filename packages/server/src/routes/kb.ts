@@ -13,9 +13,9 @@ import {
 import { loadKbCollectionAcls } from '@eab/storage'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import { KB_SOURCE_LABEL } from '../kb/kb-external.js'
-import { hotReadVersioned } from '../hot-cache.js'
+import { hotReadVersioned } from '../runtime/hot-cache.js'
 
 interface CollectionRow {
   id: string

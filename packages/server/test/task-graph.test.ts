@@ -16,7 +16,7 @@ import {
   validateTaskGraph,
   type TaskGraphDefinition,
   type TaskGraphExecutor,
-} from '../src/task-graph.js'
+} from '../src/work/task-graph.js'
 
 const dbs: Db[] = []
 

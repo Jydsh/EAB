@@ -1,6 +1,6 @@
 import { EC, EabError } from '@eab/domain'
 import { KbParseError, parseKbFile } from '../kb/kb-parsers.js'
-import { safeGet, type SafeFetchOptions } from '../net-policy.js'
+import { safeGet, type SafeFetchOptions } from '../runtime/net-policy.js'
 
 /**
  * 通用网页读取适配器。

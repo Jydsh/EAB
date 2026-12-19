@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { FastifyRequest } from 'fastify'
-import { clientKindOf, wantsSessionToken, type ClientKind } from '../src/client-auth.js'
+import { clientKindOf, wantsSessionToken, type ClientKind } from '../src/auth/client-auth.js'
 
 /**
  * 客户端识别：只看 `x-eab-client` 请求头，不参与身份校验。

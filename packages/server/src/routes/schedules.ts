@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify'
 import { SC } from '@eab/domain'
 import type { ServerDeps } from '../deps.js'
 import { ok, requireScope } from '../http.js'
-import { resolveActor } from '../session.js'
+import { resolveActor } from '../auth/session.js'
 import {
   cancelSchedule,
   createSchedule,
@@ -17,7 +17,7 @@ import {
   setSchedulePaused,
   updateSchedule,
   type ScheduleInput,
-} from '../schedule.js'
+} from '../work/schedule.js'
 
 function scheduleInputFromBody(body: Record<string, unknown>): ScheduleInput {
   return {

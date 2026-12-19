@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { createCanvas, loadImage } from '@napi-rs/canvas'
-import { releasePdfPreview, renderPdfPage } from '../src/pdf-preview.js'
+import { releasePdfPreview, renderPdfPage } from '../src/office/pdf-preview.js'
 
 /** 最小可用 PDF：每页一段英文文本，xref 偏移按实际字节算。 */
 function makePdf(pageTexts: string[]): Buffer {

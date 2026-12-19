@@ -94,7 +94,7 @@ export function AgentTeamPane(props: AgentTeamPaneProps) {
         <div className="agent-team-empty">
           <span className="agent-team-empty-icon"><Icon name="layers" /></span>
           <strong>还没有子 Agent</strong>
-          <p>当任务可以拆开并行做（同时查几份资料、分别改几个文件、多模型各出一版），主 Agent 会在这里注册子 Agent，每个子 Agent 有一个独立的对话窗口。</p>
+          
         </div>
       ) : (
         <div className="agent-team-body" ref={bodyRef}>

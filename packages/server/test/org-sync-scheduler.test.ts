@@ -2,8 +2,8 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import type { FastifyRequest } from 'fastify'
 import { migrate, openDatabase, type Db } from '@eab/storage'
 import type { RemoteOrg } from '@eab/channel'
-import { createEmployeeSession, readSessionUserId } from '../src/employee-session.js'
-import { syncBoundChannels, syncChannelOrg } from '../src/org-sync-scheduler.js'
+import { createEmployeeSession, readSessionUserId } from '../src/auth/employee-session.js'
+import { syncBoundChannels, syncChannelOrg } from '../src/org/org-sync-scheduler.js'
 import type { ServerConfig } from '../src/config.js'
 
 const NOW = 1_800_000_000_000

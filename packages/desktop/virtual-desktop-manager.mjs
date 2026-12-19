@@ -386,8 +386,13 @@ export function createVirtualDesktopManager(options = {}) {
   }
 
   function terminateEntry(entry) {
-    try { entry.child.stdin.write(`${JSON.stringify({ cmd: 'quit' })}\n`) } catch { /* 管道已断 */ }
-    try { entry.child.kill() } catch { /* 已退出 */ }
+    const child = entry.child
+    // 先让宿主自己走 finally（关 Job、按 PID 兜底杀隐藏桌面里的应用），
+    // 立刻 kill 会跳过清理，把记事本/浏览器这些留在系统里。
+    try { child.stdin.write(`${JSON.stringify({ cmd: 'quit' })}\n`) } catch { /* 管道已断 */ }
+    try { child.stdin.end() } catch { /* 管道已断 */ }
+    const timer = setTimeout(() => { try { child.kill() } catch { /* 已退出 */ } }, 2500)
+    if (typeof timer.unref === 'function') timer.unref()
     drop(entry)
   }
 

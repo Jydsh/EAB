@@ -10,7 +10,7 @@ import { migrate, openDatabase, type Db } from '@eab/storage'
 import { buildApp } from '../src/app.js'
 import type { ServerConfig } from '../src/config.js'
 import type { ServerDeps } from '../src/deps.js'
-import { createCloudProject } from '../src/local-project.js'
+import { createCloudProject } from '../src/project/local-project.js'
 
 const dirs: string[] = []
 const handles: Db[] = []

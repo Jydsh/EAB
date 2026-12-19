@@ -8,14 +8,14 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { networkInterfaces } from 'node:os'
 import type { FastifyInstance } from 'fastify'
-import { resolveAdminPassword } from './admin-credentials.js'
+import { resolveAdminPassword } from './auth/admin-credentials.js'
 import { migrate } from '@eab/storage'
 import { EC, EabError } from '@eab/domain'
 import { buildApp } from './app.js'
 import { recoverInterruptedDingTalkTurns, refreshDingTalkStream, releaseDingTalkStreamLeadership, startDingTalkStreamMonitor, stopDingTalkStream } from './dingtalk/dingtalk-bot.js'
 import { pingLiveDingTalkCards } from './dingtalk/dingtalk-card.js'
 import { startPermissionApprovalCardRetry } from './permission/permission-approval-dingtalk.js'
-import { refreshFeishuStream, startFeishuStreamMonitor, stopFeishuStream } from './feishu-bot.js'
+import { refreshFeishuStream, startFeishuStreamMonitor, stopFeishuStream } from './feishu/feishu-bot.js'
 import { cleanupTemp } from './routes/workspace.js'
 import { loadConfig } from './config.js'
 import { closeProcessLogSinks, installConsoleLogBridge, resolveLogDir } from './log/log-sink.js'
@@ -31,29 +31,30 @@ import {
   type StorageApplyPlan,
   SETTINGS_PATH,
 } from './settings.js'
-import { LiveDatabase } from './live-db.js'
-import { startRetention } from './retention.js'
+import { LiveDatabase } from './runtime/live-db.js'
+import { startRetention } from './runtime/retention.js'
 import { pruneWorkspaceRecycle, workspaceRootFor } from './workspace/workspace-recycle.js'
 import { sweepOrphanAgentRuns, sweepSuspendedRuns } from './agent/agent-runtime.js'
 import { recoverInterruptedAgentTasks } from './agent/agent-team.js'
 import { resumeInterruptedChatRuns, startRestartTaskWakeRecovery } from './routes/chat.js'
-import { startScheduleWorker } from './schedule.js'
-import { startOrgSyncScheduler } from './org-sync-scheduler.js'
+import { startScheduleWorker } from './work/schedule.js'
+import { startOrgSyncScheduler } from './org/org-sync-scheduler.js'
+import { startOAuthRefreshScheduler } from './connector/oauth-refresh.js'
 import { startMemoryMaintenance } from './memory/memory-maintenance.js'
-import { cleanupSkillTempDirs } from './skills.js'
+import { cleanupSkillTempDirs } from './skill/skills.js'
 import { purgeExpiredChannelTickets } from './channel/channel-exec-ticket.js'
 import { purgeExpiredChannelConfirmIntents } from './channel/channel-confirm.js'
 import { startModelHealthMonitor, isModelHealthy, probeUnverifiedPluginModels, forgetModelHealth, probePluginChannelModels } from './model/model-health.js'
-import { JOB_KINDS, recoverStaleJobs, startJobWorker } from './job-queue.js'
+import { JOB_KINDS, recoverStaleJobs, startJobWorker } from './runtime/job-queue.js'
 import { relationalStoreFor } from './backends/relational-store.js'
 import { refreshPluginChannel } from './plugin/plugin-models.js'
 import { reloadPluginHosts } from './plugin/plugin-host.js'
 import { setPluginModelVisibilityResolver, setPluginModelsChangedListener, startPluginModelCatalogSync } from './plugin/plugin-models.js'
-import { setPluginRoot } from './plugins.js'
+import { setPluginRoot } from './plugin/plugins.js'
 import { startPluginToolSpecsCacheInvalidation } from './plugin/plugin-tools.js'
 import { pluginSandboxCapacitySummary } from './plugin/plugin-sandbox-capacity.js'
-import { checkForUpdate } from './update.js'
-import { acquireProcessLock, type ProcessLock } from './process-lock.js'
+import { checkForUpdate } from './runtime/update.js'
+import { acquireProcessLock, type ProcessLock } from './runtime/process-lock.js'
 import { applyNetworkToConfig, type NetworkTarget } from './network-settings.js'
 import { initBackends, closeBackends } from './backends/runtime.js'
 import { useDatabaseCoordination } from './backends/coordination.js'
@@ -622,6 +623,9 @@ const stopPluginModelCatalogSync = backgroundWorker ? startPluginModelCatalogSyn
  */
 const stopOrgSyncScheduler = backgroundWorker ? startOrgSyncScheduler(db, config, config.companyId) : () => {}
 
+/** 个人 OAuth 连接令牌自动刷新：临近/已过期且持有刷新令牌的条目定时续期，多实例选主。 */
+const stopOAuthRefreshScheduler = backgroundWorker ? startOAuthRefreshScheduler(deps) : () => {}
+
 /** 记忆维护：情景聚类 + 归档；worker 角色启动，20 小时内不重复跑。 */
 const stopMemoryMaintenance = backgroundWorker ? startMemoryMaintenance(db, config.companyId) : () => {}
 
@@ -739,6 +743,7 @@ async function shutdown(): Promise<void> {
   stopModelHealthMonitor()
   stopPluginModelCatalogSync()
   stopOrgSyncScheduler()
+  stopOAuthRefreshScheduler()
   stopMemoryMaintenance()
   stopDingTalkStreamMonitor()
   stopPermissionApprovalCardRetry()

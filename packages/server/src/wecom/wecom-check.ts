@@ -8,7 +8,7 @@
  * 自检只读不写：不发主动消息、不改配置；网络探测有 8 秒超时，结果缓存 60 秒。
  */
 import type { ServerDeps } from '../deps.js'
-import { resolveSecret } from '../secrets.js'
+import { resolveSecret } from '../auth/secrets.js'
 import { decodeEncodingAesKey } from './wecom-crypt.js'
 
 export interface WeComCheckItem {

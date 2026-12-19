@@ -1,5 +1,10 @@
 /* EAB 控制台前端（无构建步骤：直接读盘，改完刷新即可） */
 
+const ICON_CHECK = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg>'
+const ICON_X = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>'
+const ICON_EDIT = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>'
+const ICON_EXPAND = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>'
+
 const ROLE_LABEL = {
   super_admin: '平台超管',
   company_admin: '公司管理员',
@@ -160,6 +165,8 @@ const state = {
   databaseDrivers: [],
   deptFilter: null,
   memberSearch: '',
+  /** 成员状态筛选：all / active / disabled */
+  memberStatusFilter: 'all',
   /** 成员表客户端分页：服务端一次返回全部成员，翻页只切当前可见行 */
   memberPage: 0,
   memberPageSize: 10,
@@ -2552,7 +2559,7 @@ async function openKbUploadDocModal(docId, collectionId) {
       const state = stageState(index)
       const active = index === stepIndex ? ' is-current' : ''
       const icon =
-        state === 'done' ? '✓' : state === 'warn' ? '!' : state === 'error' ? '×' : state === 'active' ? '' : index + 1
+        state === 'done' ? ICON_CHECK : state === 'warn' ? '!' : state === 'error' ? ICON_X : state === 'active' ? '' : index + 1
       const eta = stepEtaText(index, state)
       return `<button class="kb-flow-step is-${state}${active}" type="button" data-flow-step="${index}" ${
         index === stepIndex ? 'aria-current="step"' : ''
@@ -2707,7 +2714,7 @@ async function openKbUploadDocModal(docId, collectionId) {
         <span class="kb-flow-state is-${state}">${stateLabel(state)}</span>
         ${
           !editing && canManualEdit(step) && step.key !== 'chunk'
-            ? `<button class="btn kb-flow-edit-btn" type="button" data-kb-edit="${step.key}">✎ 手动修正</button>`
+            ? `<button class="btn kb-flow-edit-btn" type="button" data-kb-edit="${step.key}">${ICON_EDIT} 手动修正</button>`
             : editing
               ? '<span class="kb-flow-editing-tag">手动修正中</span>'
               : ''
@@ -3264,7 +3271,7 @@ function openKbBatchPipeline(files, collectionId, failed = []) {
     return 'pending'
   }
   const stepIcon = (state, index) =>
-    state === 'done' ? '✓' : state === 'warn' ? '!' : state === 'error' ? '×' : state === 'active' ? '' : index + 1
+    state === 'done' ? ICON_CHECK : state === 'warn' ? '!' : state === 'error' ? ICON_X : state === 'active' ? '' : index + 1
   const activeCopy = (status) => {
     if (!status) return '读取状态中…'
     if (status.pipelineStage === 'needs_config') return status.pipelineError || '缺少 OCR 或兼容解析组件，等待配置'
@@ -3717,7 +3724,7 @@ async function loadDocs(collectionId, options = {}) {
                   (size) => `<button class="kb-page-size-option" type="button" role="option"
                     data-kb-page-size-option="${size}" aria-selected="${pagination.pageSize === size}">
                     <span>${size} 条</span><span class="kb-page-size-check" aria-hidden="true">${
-                      pagination.pageSize === size ? '✓' : ''
+                      pagination.pageSize === size ? ICON_CHECK : ''
                     }</span>
                   </button>`,
                 )
@@ -4157,7 +4164,7 @@ async function loadMembers(container) {
           })
           .join('')
         const titleLine = m.title ? `<div class="desc">${esc(m.title)}</div>` : ''
-        return `<tr data-member-search="${esc(searchTextOf(m))}">
+        return `<tr data-member-search="${esc(searchTextOf(m))}" data-member-status="${esc(m.status)}">
         <td class="name-cell"><strong>${esc(m.name)}</strong>${titleLine}${identityRows}</td>
         <td>${esc(m.deptName)}<div class="desc mono member-dept-path">${esc(m.deptPath)}</div></td>
         <td>${(m.roles || []).map((r) => `<span class="chip accent">${esc(ROLE_LABEL[r.code] || r.code)}</span>`).join(' ')}</td>
@@ -4207,6 +4214,11 @@ async function loadMembers(container) {
             <label class="inline-field member-dept-field"><span>部门</span><select id="org-dept-filter">${deptSelectOptions(
               state.deptFilter,
             )}</select></label>
+            <label class="inline-field member-status-field"><span>状态</span><select id="member-status-filter">
+              <option value="all"${state.memberStatusFilter === 'all' ? ' selected' : ''}>全部</option>
+              <option value="active"${state.memberStatusFilter === 'active' ? ' selected' : ''}>在职</option>
+              <option value="disabled"${state.memberStatusFilter === 'disabled' ? ' selected' : ''}>已停用</option>
+            </select></label>
             <label class="inline-field member-search-field"><span>搜索</span><input id="member-search" type="search" placeholder="姓名 / 工号 / 部门 / 角色" value="${esc(
               state.memberSearch,
             )}" autocomplete="off" /></label>
@@ -4269,11 +4281,13 @@ async function loadMembers(container) {
     const applyMemberSearch = () => {
       const query = state.memberSearch.trim().toLowerCase()
       const tokens = query.split(/\s+/).filter(Boolean)
+      const statusFilter = state.memberStatusFilter
       const dataRows = [...host.querySelectorAll('.member-table tbody tr[data-member-search]')]
       const matchedRows = []
       for (const row of dataRows) {
+        const statusOk = statusFilter === 'all' || row.dataset.memberStatus === statusFilter
         const haystack = row.dataset.memberSearch || ''
-        const matched = tokens.length === 0 || tokens.every((token) => haystack.includes(token))
+        const matched = statusOk && (tokens.length === 0 || tokens.every((token) => haystack.includes(token)))
         if (matched) matchedRows.push(row)
         else row.hidden = true
       }
@@ -4333,6 +4347,14 @@ async function loadMembers(container) {
         state.deptFilter = option?.dataset.path || null
         state.memberPage = 0
         loadMembers(host)
+      })
+    }
+    const statusSelect = host.querySelector('#member-status-filter')
+    if (statusSelect) {
+      statusSelect.addEventListener('change', () => {
+        state.memberStatusFilter = statusSelect.value
+        state.memberPage = 0
+        applyMemberSearch()
       })
     }
     host.querySelectorAll('[data-member-roles]').forEach((button) => {
@@ -4421,6 +4443,7 @@ function showMemberMenu(member, host, x, y) {
     <div class="ctx-menu-head">${esc(member.name)} · 成员操作</div>
     <button type="button" data-member-act="edit">编辑资料</button>
     <button type="button" data-member-act="quota">存储配额</button>
+    <button type="button" data-member-act="sessions">登录会话</button>
     <button type="button" data-member-act="override">临时授权</button>
     <button type="button" data-member-act="password">重置密码</button>
     <button type="button" data-member-act="toggle" class="${disabled ? 'accent' : ''}">${disabled ? '启用成员' : '停用成员'}</button>
@@ -4437,6 +4460,7 @@ function showMemberMenu(member, host, x, y) {
     hideMemberMenu()
     if (action === 'edit') openMemberEdit(member)
     if (action === 'quota') openMemberQuota(member, host)
+    if (action === 'sessions') openMemberSessions(member, host)
     if (action === 'override') openOverrideModal(member)
     if (action === 'password') openMemberPassword(member)
     if (action === 'toggle') toggleMemberStatus(member, host)
@@ -4576,6 +4600,80 @@ async function openMemberQuota(member, host) {  let data
       stateEl.className = 'modal-state bad'
       stateEl.textContent = err.message || '保存失败'
     }
+  })
+}
+
+async function openMemberSessions(member, host) {
+  let sessions
+  try {
+    const data = await api(`/api/console/members/${encodeURIComponent(member.id)}/sessions`)
+    sessions = Array.isArray(data.sessions) ? data.sessions : []
+  } catch (err) {
+    alert(err.message || '读取登录会话失败')
+    return
+  }
+  const fmtTime = (iso) => (iso ? new Date(iso).toLocaleString('zh-CN', { hour12: false }) : '—')
+  const kindLabel = (kind) => (kind === 'console' ? '后台' : '员工')
+  const rows = sessions
+    .map((s) => {
+      const revoked = Boolean(s.revoked)
+      const ua = String(s.userAgent || '').slice(0, 60)
+      return `<div class="member-session-row">
+      <label class="member-session-check"><input type="checkbox" data-session-id="${esc(s.id)}"${revoked ? ' disabled' : ''} /></label>
+      <span class="pill ${revoked ? 'danger' : 'ok'}">${kindLabel(s.kind)}</span>
+      <div class="member-session-meta">
+        <div class="member-session-time">${esc(fmtTime(s.lastSeenAt))}</div>
+        <div class="desc mono">${esc(s.lastIp || '—')}${ua ? ` · ${esc(ua)}` : ''}</div>
+      </div>
+      <span class="pill ${revoked ? 'warn' : 'ok'}">${revoked ? '已吊销' : '有效'}</span>
+    </div>`
+    })
+    .join('')
+
+  const overlay = modelModal(`
+    <div class="modal-head"><h3>登录会话 · ${esc(member.name)}</h3><button class="modal-x" type="button">×</button></div>
+    <div class="member-session-list" id="ms-list">${rows || '<div class="modal-state muted">暂无登录会话</div>'}</div>
+    <div class="modal-actions">
+      <span class="desc" id="ms-count"></span>
+      <button class="btn ghost danger" type="button" id="ms-revoke-all">吊销全部</button>
+      <button class="btn primary" type="button" id="ms-revoke-selected" disabled>吊销所选</button>
+    </div>`)
+  const close = () => overlay.remove()
+  overlay.querySelector('.modal-x').addEventListener('click', close)
+
+  const activeBoxes = () => [...overlay.querySelectorAll('input[data-session-id]:not(:disabled)')]
+  const syncCount = () => {
+    const checked = activeBoxes().filter((b) => b.checked)
+    const count = overlay.querySelector('#ms-count')
+    if (count) count.textContent = checked.length ? `已选 ${checked.length} 项` : ''
+    const btn = overlay.querySelector('#ms-revoke-selected')
+    if (btn) btn.disabled = checked.length === 0
+  }
+  activeBoxes().forEach((box) => box.addEventListener('change', syncCount))
+  syncCount()
+
+  const reload = async () => {
+    close()
+    await openMemberSessions(member, host)
+  }
+  overlay.querySelector('#ms-revoke-selected').addEventListener('click', async () => {
+    const ids = activeBoxes().filter((b) => b.checked).map((b) => b.dataset.sessionId)
+    if (!ids.length) return
+    await apiSend('DELETE', `/api/console/members/${encodeURIComponent(member.id)}/sessions`, { sessionIds: ids })
+    loadMembers(host)
+    reload()
+  })
+  overlay.querySelector('#ms-revoke-all').addEventListener('click', async () => {
+    const confirmed = await confirmCard({
+      title: '吊销全部会话？',
+      message: `吊销「${member.name}」的全部登录会话。`,
+      confirmText: '吊销全部',
+      tone: 'warning',
+    })
+    if (!confirmed) return
+    await apiSend('DELETE', `/api/console/members/${encodeURIComponent(member.id)}/sessions`)
+    loadMembers(host)
+    reload()
   })
 }
 
@@ -8530,7 +8628,7 @@ function approvalOpenCanvasMenu(template, shell, event) {
     ${node && node.kind !== 'start' && node.kind !== 'end' ? '<div class="wf-menu-sep"></div><button type="button" class="wf-menu-item is-danger" data-wf-menu-delete="1"><i class="wf-menu-icon">×</i><span><strong>删除节点</strong><small>同时清理关联连线</small></span></button>' : ''}
     <div class="wf-menu-sep"></div>
     <button type="button" class="wf-menu-item" data-wf-menu-action="layout"><i class="wf-menu-icon">⌗</i><span><strong>自动布局</strong><small>按连线层级重新排布</small></span></button>
-    <button type="button" class="wf-menu-item" data-wf-menu-action="fit"><i class="wf-menu-icon">⛶</i><span><strong>适应画布</strong><small>让全部节点回到视野</small></span></button>`
+    <button type="button" class="wf-menu-item" data-wf-menu-action="fit"><i class="wf-menu-icon">${ICON_EXPAND}</i><span><strong>适应画布</strong><small>让全部节点回到视野</small></span></button>`
   viewport.append(menu)
   const rect = viewport.getBoundingClientRect()
   let left = event.clientX - rect.left
@@ -9574,7 +9672,7 @@ function approvalDesignHtml() {
           </select>
           <button type="button" class="btn ghost" data-wf-add>添加节点</button>
           <button type="button" class="btn ghost wf-tool-btn" data-wf-layout title="按连线关系自动分层布局"><span class="wf-tool-icon">⌗</span>自动布局</button>
-          <button type="button" class="btn ghost wf-tool-btn" data-wf-check><span class="wf-tool-icon">✓</span>校验</button>
+          <button type="button" class="btn ghost wf-tool-btn" data-wf-check><span class="wf-tool-icon">${ICON_CHECK}</span>校验</button>
           <button type="button" class="btn ghost wf-tool-btn${state.approvalFocus ? ' is-active' : ''}" data-wf-focus title="${state.approvalFocus ? '退出专注画布' : '隐藏两侧栏，专注画布'}"><span class="wf-tool-icon">⤢</span>${state.approvalFocus ? '退出专注' : '专注画布'}</button>
         </div>
       </div>
@@ -9587,7 +9685,7 @@ function approvalDesignHtml() {
             <span data-wf-zoom-label>100%</span>
             <button type="button" class="wf-zoom-btn" data-wf-zoom="in" title="放大画布" aria-label="放大画布">＋</button>
             <span class="wf-zoom-divider"></span>
-            <button type="button" class="wf-zoom-btn" data-wf-zoom="fit" title="适应画布" aria-label="适应画布">⛶</button>
+            <button type="button" class="wf-zoom-btn" data-wf-zoom="fit" title="适应画布" aria-label="适应画布">${ICON_EXPAND}</button>
           </div>
         </div>
       </div>
@@ -14655,6 +14753,7 @@ async function loadSys() {
     const agentRuns = await optional('Agent 运行', '/api/console/agent-runs?limit=50')
     const mcp = await optional('MCP 工具', '/api/console/mcp')
     const bots = await optional('远程专家', '/api/console/remote-bots')
+    const restConns = await optional('REST 连接器', '/api/console/connectors')
     const a2a = await optional('A2A 任务', '/api/console/a2a')
     const jobs = await optional('后台作业', '/api/console/jobs?limit=30')
     const jobRows = jobs?.jobs ?? []
@@ -14722,6 +14821,11 @@ async function loadSys() {
     const mcpEditor = state.mcpEditor ?? null
     const remoteBots = Array.isArray(bots?.bots) ? bots.bots : []
     const botEditor = state.botEditor ?? null
+    const allConnectors = Array.isArray(restConns?.connectors) ? restConns.connectors : []
+    const restConnectors = allConnectors.filter((conn) => conn.type !== 'oauth')
+    const oauthConnectors = allConnectors.filter((conn) => conn.type === 'oauth')
+    const restEditor = state.restEditor ?? null
+    const oauthEditor = state.oauthEditor ?? null
     const a2aHealthLabel = { healthy: '健康', degraded: '降级', offline: '已停用', unknown: '未同步' }
     const a2aStateLabel = { submitted: '已提交', working: '执行中', 'input-required': '等输入', 'auth-required': '等授权', completed: '已完成', canceled: '已取消', failed: '失败', rejected: '已拒绝', unknown: '未知' }
     const a2aPeers = Array.isArray(a2a?.peers) ? a2a.peers : []
@@ -15081,6 +15185,137 @@ async function loadSys() {
                     </tr>`
                   }).join('')
                   : '<tr><td colspan="6" class="muted">还没有远程专家；登记后模型可在对话中通过 tool_search 调用</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="agent-manage-block">
+          <div class="panel-head">
+            <div class="panel-title-line"><h3 class="agent-manage-subtitle">REST 服务</h3>${hintBadge('REST 说明', '公司级登记外部 REST / LBS 服务，按动作（action）编排请求方法、路径、参数映射与结果路径；登记启用后由模型在对话中通过 tool_search 按需调用。')}${hintBadge('配置边界', '凭证只存引用不落明文；GET 走 query、其余方法走 body；连续失败熔断 60 秒。')}</div>
+            <div class="panel-actions">
+              <span class="pill ${restConnectors.some((conn) => conn.health === 'healthy') ? 'ok' : 'warn'}">${restConnectors.length} 个服务</span>
+              <button class="btn sm primary" type="button" id="rest-new">登记 REST</button>
+            </div>
+          </div>
+          ${restEditor ? `<div style="border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px;background:var(--panel-2)">
+            <div class="panel-head" style="margin-bottom:10px">
+              <div><h3 class="agent-manage-subtitle">${restEditor.id ? '编辑 REST 服务' : '登记 REST 服务'}</h3></div>
+              <button class="btn sm ghost" type="button" id="rest-cancel">取消</button>
+            </div>
+            <div class="kv-grid kv-2">
+              <label class="field"><span>名称</span><input id="rest-name" value="${esc(restEditor.name ?? '')}" placeholder="例如：地点服务" autocomplete="off" /></label>
+              <label class="field"><span>分类</span><input id="rest-category" value="${esc(restEditor.category ?? '')}" placeholder="例如：生活服务" autocomplete="off" /></label>
+            </div>
+            <label class="field" style="margin-top:10px"><span>服务说明</span><input id="rest-description" value="${esc(restEditor.description ?? '')}" placeholder="一句话说明这个服务提供什么能力" autocomplete="off" /></label>
+            <label class="field" style="margin-top:10px"><span>基址端点</span><input id="rest-endpoint" value="${esc(restEditor.endpoint ?? '')}" placeholder="https://api.example.com" autocomplete="off" /></label>
+            <div class="kv-grid kv-2" style="margin-top:10px">
+              <label class="field"><span>鉴权</span><select id="rest-auth">
+                <option value="none"${(restEditor.authType ?? 'none') === 'none' ? ' selected' : ''}>无</option>
+                <option value="bearer"${restEditor.authType === 'bearer' ? ' selected' : ''}>Bearer Token</option>
+                <option value="header"${restEditor.authType === 'header' ? ' selected' : ''}>自定义 Header</option>
+              </select></label>
+              <label class="field"><span>密钥${restEditor.id ? '（留空保持不变）' : ''}</span><input id="rest-secret" type="password" placeholder="${restEditor.id && restEditor.secretConfigured ? '已配置，留空不变' : 'Bearer 填 Token；Header 填「Header-Name: 值」'}" autocomplete="off" /></label>
+            </div>
+            <label class="field" style="margin-top:10px"><span>动作编排（JSON 数组）</span><textarea id="rest-actions" rows="5" placeholder='[{"id":"poi-search","name":"地点搜索","method":"GET","url":"/v3/place/text","params":{"keyword":"keyword","city":"city"},"resultPath":"pois","timeoutMs":10000}]'>${esc(restEditor.actionsJson ?? '')}</textarea></label>
+            <div class="panel-actions" style="margin-top:10px;justify-content:flex-start">
+              <label style="display:flex;align-items:center;gap:6px"><input id="rest-enabled" type="checkbox"${restEditor.enabled === false ? '' : ' checked'} /> 启用</label>
+              ${restEditor.id ? `<label style="display:flex;align-items:center;gap:6px"><input id="rest-clear-secret" type="checkbox" /> 清除已保存密钥</label>` : ''}
+              <button class="btn sm primary" type="button" id="rest-save">保存</button>
+            </div>
+          </div>` : ''}
+          <div class="table-scroll">
+            <table class="data">
+              <thead><tr><th>名称 / 说明</th><th>端点</th><th>鉴权</th><th>动作</th><th>健康</th><th>最近调用</th><th>操作</th></tr></thead>
+              <tbody>
+                ${restConnectors.length
+                  ? restConnectors.map((conn) => {
+                    const healthClass = conn.health === 'healthy' ? 'ok' : 'warn'
+                    const authText = conn.authType === 'none' ? '无' : conn.authType === 'bearer' ? 'Bearer' : 'Header'
+                    const actionNames = (conn.actions ?? []).map((action) => action.name).join(' / ')
+                    return `<tr>
+                      <td><strong>${esc(conn.name)}</strong><div class="desc">${esc(conn.description || 'REST 服务')}</div></td>
+                      <td class="mono" style="max-width:240px;white-space:normal">${esc(conn.endpoint)}</td>
+                      <td>${authText}<div class="desc">${conn.secretConfigured ? '已配置' : '未配置'}</div></td>
+                      <td>${(conn.actions ?? []).length}<div class="desc">${esc(actionNames)}</div></td>
+                      <td><span class="pill ${healthClass}">${esc(conn.health === 'healthy' ? '健康' : conn.health === 'degraded' ? '降级' : conn.health === 'offline' ? '已停用' : '未知')}</span>${conn.lastError ? `<div class="desc" title="${esc(conn.lastError)}">${esc(conn.lastError.slice(0, 70))}</div>` : ''}</td>
+                      <td>失败 ${conn.failureCount ?? 0} 次${conn.cooldownUntil ? ` · 冷却至 ${fmtDateTime(conn.cooldownUntil)}` : ''}</td>
+                      <td style="white-space:nowrap">
+                        <button class="btn sm ghost" type="button" data-rest-edit="${esc(conn.id)}">编辑</button>
+                        <button class="btn sm ghost" type="button" data-rest-delete="${esc(conn.id)}">删除</button>
+                      </td>
+                    </tr>`
+                  }).join('')
+                  : '<tr><td colspan="7" class="muted">还没有 REST 服务；登记后模型可在对话中通过 tool_search 调用</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="agent-manage-block">
+          <div class="panel-head">
+            <div class="panel-title-line"><h3 class="agent-manage-subtitle">OAuth 账号连接</h3>${hintBadge('OAuth 说明', '登记走标准授权码流程的外部账号服务；员工在前端自助授权绑定个人账号，令牌到期由后台自动续期。')}${hintBadge('配置边界', 'clientSecret 只存引用不落明文；授权/令牌/资料地址必须为 http/https；作用域按逗号分隔。')}</div>
+            <div class="panel-actions">
+              <span class="pill ${oauthConnectors.some((conn) => conn.health === 'healthy') ? 'ok' : 'warn'}">${oauthConnectors.length} 个提供方</span>
+              <button class="btn sm primary" type="button" id="oauth-new">登记 OAuth</button>
+            </div>
+          </div>
+          ${oauthEditor ? `<div style="border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px;background:var(--panel-2)">
+            <div class="panel-head" style="margin-bottom:10px">
+              <div><h3 class="agent-manage-subtitle">${oauthEditor.id ? '编辑 OAuth 提供方' : '登记 OAuth 提供方'}</h3></div>
+              <button class="btn sm ghost" type="button" id="oauth-cancel">取消</button>
+            </div>
+            <div class="kv-grid kv-2">
+              <label class="field"><span>名称</span><input id="oauth-name" value="${esc(oauthEditor.name ?? '')}" placeholder="例如：高德地图" autocomplete="off" /></label>
+              <label class="field"><span>分类</span><input id="oauth-category" value="${esc(oauthEditor.category ?? '')}" placeholder="例如：生活服务" autocomplete="off" /></label>
+            </div>
+            <label class="field" style="margin-top:10px"><span>服务说明</span><input id="oauth-description" value="${esc(oauthEditor.description ?? '')}" placeholder="一句话说明这个提供方提供什么能力" autocomplete="off" /></label>
+            <div class="kv-grid kv-2" style="margin-top:10px">
+              <label class="field"><span>提供方标识</span><input id="oauth-provider" value="${esc(oauthEditor.provider ?? '')}" placeholder="amap / wecom / dingtalk" autocomplete="off" /></label>
+              <label class="field"><span>凭证样式</span><select id="oauth-auth-style">
+                <option value="body"${(oauthEditor.authStyle ?? 'body') === 'body' ? ' selected' : ''}>表单 body</option>
+                <option value="basic"${oauthEditor.authStyle === 'basic' ? ' selected' : ''}>Authorization Basic</option>
+              </select></label>
+            </div>
+            <label class="field" style="margin-top:10px"><span>授权地址</span><input id="oauth-authorize-url" value="${esc(oauthEditor.authorizeUrl ?? '')}" placeholder="https://auth.example.com/oauth/authorize" autocomplete="off" /></label>
+            <div class="kv-grid kv-2" style="margin-top:10px">
+              <label class="field"><span>令牌地址</span><input id="oauth-token-url" value="${esc(oauthEditor.tokenUrl ?? '')}" placeholder="https://auth.example.com/oauth/token" autocomplete="off" /></label>
+              <label class="field"><span>资料地址（可选）</span><input id="oauth-profile-url" value="${esc(oauthEditor.profileUrl ?? '')}" placeholder="https://auth.example.com/oauth/me" autocomplete="off" /></label>
+            </div>
+            <div class="kv-grid kv-2" style="margin-top:10px">
+              <label class="field"><span>Client ID</span><input id="oauth-client-id" value="${esc(oauthEditor.clientId ?? '')}" autocomplete="off" /></label>
+              <label class="field"><span>作用域（逗号分隔）</span><input id="oauth-scopes" value="${esc((oauthEditor.scopes ?? []).join(', '))}" placeholder="geo:read, poi:read" autocomplete="off" /></label>
+            </div>
+            <div class="kv-grid kv-2" style="margin-top:10px">
+              <label class="field"><span>账号 ID 字段</span><input id="oauth-account-id-field" value="${esc(oauthEditor.accountIdField ?? '')}" placeholder="uid" autocomplete="off" /></label>
+              <label class="field"><span>账号名称字段（可选）</span><input id="oauth-account-name-field" value="${esc(oauthEditor.accountNameField ?? '')}" placeholder="name" autocomplete="off" /></label>
+            </div>
+            <label class="field" style="margin-top:10px"><span>Client Secret${oauthEditor.id ? '（留空保持不变）' : ''}</span><input id="oauth-secret" type="password" placeholder="${oauthEditor.id && oauthEditor.secretConfigured ? '已配置，留空不变' : '应用凭证密钥'}" autocomplete="off" /></label>
+            <div class="panel-actions" style="margin-top:10px;justify-content:flex-start">
+              <label style="display:flex;align-items:center;gap:6px"><input id="oauth-enabled" type="checkbox"${oauthEditor.enabled === false ? '' : ' checked'} /> 启用</label>
+              ${oauthEditor.id ? `<label style="display:flex;align-items:center;gap:6px"><input id="oauth-clear-secret" type="checkbox" /> 清除已保存密钥</label>` : ''}
+              <button class="btn sm primary" type="button" id="oauth-save">保存</button>
+            </div>
+          </div>` : ''}
+          <div class="table-scroll">
+            <table class="data">
+              <thead><tr><th>提供方 / 说明</th><th>Client ID</th><th>凭证</th><th>作用域</th><th>健康</th><th>操作</th></tr></thead>
+              <tbody>
+                ${oauthConnectors.length
+                  ? oauthConnectors.map((conn) => {
+                    const healthClass = conn.health === 'healthy' ? 'ok' : 'warn'
+                    const styleText = conn.authStyle === 'basic' ? 'Basic' : '表单'
+                    return `<tr>
+                      <td><strong>${esc(conn.name)}</strong><div class="desc">${esc(conn.description || 'OAuth 提供方')}</div><div class="desc mono">provider=${esc(conn.provider || conn.id)}</div></td>
+                      <td class="mono" style="max-width:200px;white-space:normal">${esc(conn.clientId)}</td>
+                      <td>${styleText}<div class="desc">${conn.secretConfigured ? '已配置' : '未配置'}</div></td>
+                      <td>${esc((conn.scopes ?? []).join('、') || '—')}</td>
+                      <td><span class="pill ${healthClass}">${esc(conn.health === 'healthy' ? '健康' : conn.health === 'degraded' ? '降级' : conn.health === 'offline' ? '已停用' : '未知')}</span></td>
+                      <td style="white-space:nowrap">
+                        <button class="btn sm ghost" type="button" data-oauth-edit="${esc(conn.id)}">编辑</button>
+                        <button class="btn sm ghost" type="button" data-oauth-delete="${esc(conn.id)}">删除</button>
+                      </td>
+                    </tr>`
+                  }).join('')
+                  : '<tr><td colspan="6" class="muted">还没有 OAuth 提供方；登记后员工可在前端自助授权绑定</td></tr>'}
               </tbody>
             </table>
           </div>
@@ -16067,6 +16302,205 @@ async function loadSys() {
           showTopToast(err.message || '远程专家保存失败', { tone: 'warn' })
           save.disabled = false
           save.textContent = '保存'
+        }
+      })
+    }
+    const restNew = $('#rest-new')
+    if (restNew) {
+      restNew.addEventListener('click', () => {
+        state.restEditor = { id: '', name: '', category: '', description: '', endpoint: '', authType: 'none', actionsJson: '', enabled: true, secretConfigured: false }
+        PAGES.system.render()
+      })
+      const restCancel = $('#rest-cancel')
+      restCancel?.addEventListener('click', () => {
+        delete state.restEditor
+        PAGES.system.render()
+      })
+      view.querySelectorAll('[data-rest-edit]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const conn = restConnectors.find((row) => row.id === button.dataset.restEdit)
+          if (!conn) return
+          state.restEditor = {
+            id: conn.id,
+            name: conn.name,
+            category: conn.category,
+            description: conn.description,
+            endpoint: conn.endpoint,
+            authType: conn.authType,
+            actionsJson: JSON.stringify(conn.actions ?? [], null, 2),
+            enabled: conn.enabled,
+            secretConfigured: conn.secretConfigured,
+          }
+          PAGES.system.render()
+        })
+      })
+      view.querySelectorAll('[data-rest-delete]').forEach((button) => {
+        button.addEventListener('click', async () => {
+          const conn = restConnectors.find((row) => row.id === button.dataset.restDelete)
+          if (!conn) return
+          const okDeleteRest = await confirmCard({
+            title: `删除 REST 服务「${conn.name}」？`,
+            message: '已保存密钥会一起删除。',
+            detail: '模型将不再能调用这个 REST 服务。',
+            confirmText: '删除服务',
+          })
+          if (!okDeleteRest) return
+          button.disabled = true
+          try {
+            await apiSend('DELETE', `/api/console/connectors/${encodeURIComponent(conn.id)}`)
+            showTopToast('REST 服务已删除')
+            await PAGES.system.render()
+          } catch (err) {
+            showTopToast(err.message || '删除失败', { tone: 'warn' })
+            button.disabled = false
+          }
+        })
+      })
+      const restSave = $('#rest-save')
+      restSave?.addEventListener('click', async () => {
+        const name = String($('#rest-name')?.value ?? '').trim()
+        const endpoint = String($('#rest-endpoint')?.value ?? '').trim()
+        if (!name) return showTopToast('请填写 REST 服务名称', { tone: 'warn' })
+        if (!endpoint) return showTopToast('请填写基址端点', { tone: 'warn' })
+        let actions = []
+        const actionsRaw = String($('#rest-actions')?.value ?? '').trim()
+        if (actionsRaw) {
+          try {
+            actions = JSON.parse(actionsRaw)
+            if (!Array.isArray(actions)) throw new Error('动作编排必须是数组')
+          } catch (err) {
+            return showTopToast(err.message || '动作编排不是合法 JSON 数组', { tone: 'warn' })
+          }
+        }
+        const body = {
+          name,
+          category: String($('#rest-category')?.value ?? '').trim(),
+          description: String($('#rest-description')?.value ?? '').trim(),
+          endpoint,
+          authType: String($('#rest-auth')?.value ?? 'none'),
+          actions,
+          enabled: Boolean($('#rest-enabled')?.checked),
+        }
+        const secret = String($('#rest-secret')?.value ?? '').trim()
+        if (secret) body.secret = secret
+        if ($('#rest-clear-secret')?.checked) body.clearSecret = true
+        restSave.disabled = true
+        restSave.textContent = '保存中…'
+        try {
+          const result = restEditor.id
+            ? await apiSend('PATCH', `/api/console/connectors/${encodeURIComponent(restEditor.id)}`, body)
+            : await apiPost('/api/console/connectors', body)
+          showTopToast(`REST 服务已保存：${result?.connector?.name ?? name}`, { tone: 'ok' })
+          delete state.restEditor
+          await PAGES.system.render()
+        } catch (err) {
+          showTopToast(err.message || 'REST 服务保存失败', { tone: 'warn' })
+          restSave.disabled = false
+          restSave.textContent = '保存'
+        }
+      })
+    }
+    const oauthNew = $('#oauth-new')
+    if (oauthNew) {
+      oauthNew.addEventListener('click', () => {
+        state.oauthEditor = { id: '', name: '', category: '', description: '', provider: '', authorizeUrl: '', tokenUrl: '', profileUrl: '', clientId: '', accountIdField: '', accountNameField: '', authStyle: 'body', scopes: [], enabled: true, secretConfigured: false }
+        PAGES.system.render()
+      })
+      const oauthCancel = $('#oauth-cancel')
+      oauthCancel?.addEventListener('click', () => {
+        delete state.oauthEditor
+        PAGES.system.render()
+      })
+      view.querySelectorAll('[data-oauth-edit]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const conn = oauthConnectors.find((row) => row.id === button.dataset.oauthEdit)
+          if (!conn) return
+          state.oauthEditor = {
+            id: conn.id,
+            name: conn.name,
+            category: conn.category,
+            description: conn.description,
+            provider: conn.provider,
+            authorizeUrl: conn.authorizeUrl,
+            tokenUrl: conn.tokenUrl,
+            profileUrl: conn.profileUrl,
+            clientId: conn.clientId,
+            accountIdField: conn.accountIdField,
+            accountNameField: conn.accountNameField,
+            authStyle: conn.authStyle,
+            scopes: conn.scopes ?? [],
+            enabled: conn.enabled,
+            secretConfigured: conn.secretConfigured,
+          }
+          PAGES.system.render()
+        })
+      })
+      view.querySelectorAll('[data-oauth-delete]').forEach((button) => {
+        button.addEventListener('click', async () => {
+          const conn = oauthConnectors.find((row) => row.id === button.dataset.oauthDelete)
+          if (!conn) return
+          const okDeleteOauth = await confirmCard({
+            title: `删除 OAuth 提供方「${conn.name}」？`,
+            message: '已保存密钥会一起删除。',
+            detail: '员工将不再能绑定这个提供方。',
+            confirmText: '删除提供方',
+          })
+          if (!okDeleteOauth) return
+          button.disabled = true
+          try {
+            await apiSend('DELETE', `/api/console/connectors/${encodeURIComponent(conn.id)}`)
+            showTopToast('OAuth 提供方已删除')
+            await PAGES.system.render()
+          } catch (err) {
+            showTopToast(err.message || '删除失败', { tone: 'warn' })
+            button.disabled = false
+          }
+        })
+      })
+      const oauthSave = $('#oauth-save')
+      oauthSave?.addEventListener('click', async () => {
+        const name = String($('#oauth-name')?.value ?? '').trim()
+        const authorizeUrl = String($('#oauth-authorize-url')?.value ?? '').trim()
+        const tokenUrl = String($('#oauth-token-url')?.value ?? '').trim()
+        const clientId = String($('#oauth-client-id')?.value ?? '').trim()
+        const accountIdField = String($('#oauth-account-id-field')?.value ?? '').trim()
+        if (!name) return showTopToast('请填写名称', { tone: 'warn' })
+        if (!authorizeUrl) return showTopToast('请填写授权地址', { tone: 'warn' })
+        if (!tokenUrl) return showTopToast('请填写令牌地址', { tone: 'warn' })
+        if (!clientId) return showTopToast('请填写 Client ID', { tone: 'warn' })
+        if (!accountIdField) return showTopToast('请填写账号 ID 字段', { tone: 'warn' })
+        const scopes = String($('#oauth-scopes')?.value ?? '').split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+        const body = {
+          name,
+          category: String($('#oauth-category')?.value ?? '').trim(),
+          description: String($('#oauth-description')?.value ?? '').trim(),
+          provider: String($('#oauth-provider')?.value ?? '').trim(),
+          authorizeUrl,
+          tokenUrl,
+          profileUrl: String($('#oauth-profile-url')?.value ?? '').trim(),
+          clientId,
+          accountIdField,
+          accountNameField: String($('#oauth-account-name-field')?.value ?? '').trim(),
+          authStyle: String($('#oauth-auth-style')?.value ?? 'body'),
+          scopes,
+          enabled: Boolean($('#oauth-enabled')?.checked),
+        }
+        const secret = String($('#oauth-secret')?.value ?? '').trim()
+        if (secret) body.secret = secret
+        if ($('#oauth-clear-secret')?.checked) body.clearSecret = true
+        oauthSave.disabled = true
+        oauthSave.textContent = '保存中…'
+        try {
+          const result = oauthEditor.id
+            ? await apiSend('PATCH', `/api/console/connectors/${encodeURIComponent(oauthEditor.id)}`, body)
+            : await apiPost('/api/console/connectors', { type: 'oauth', ...body })
+          showTopToast(`OAuth 提供方已保存：${result?.connector?.name ?? name}`, { tone: 'ok' })
+          delete state.oauthEditor
+          await PAGES.system.render()
+        } catch (err) {
+          showTopToast(err.message || 'OAuth 提供方保存失败', { tone: 'warn' })
+          oauthSave.disabled = false
+          oauthSave.textContent = '保存'
         }
       })
     }
@@ -19309,7 +19743,7 @@ function openConnectionWizard(settings, initialKind = null) {
         <button class="modal-x" type="button" aria-label="关闭">×</button>
       </div>
       <div class="conn-wizard-steps" aria-label="接入步骤">
-        <span class="conn-wizard-step is-done"><b>✓</b>选择类型</span>
+        <span class="conn-wizard-step is-done"><b>${ICON_CHECK}</b>选择类型</span>
         <span class="conn-wizard-line is-done" aria-hidden="true"></span>
         <span class="conn-wizard-step is-active"><b>2</b>配置连接</span>
       </div>
@@ -19891,7 +20325,7 @@ async function loadOnlyOffice() {
           </div>
         </div>
         <div class="oo-status ${configured ? 'is-on' : data.url ? 'is-warn' : 'is-off'}">
-          <span class="oo-status-mark">${configured ? '✓' : data.url ? '!' : '○'}</span>
+          <span class="oo-status-mark">${configured ? ICON_CHECK : data.url ? '!' : '○'}</span>
           <div class="oo-status-copy">
             <strong>${statusTitle}</strong>
             <p>${statusText}</p>
@@ -20360,7 +20794,7 @@ function openDatabaseModal(item = null, options = {}) {
             <button class="modal-x" type="button" aria-label="关闭">×</button>
           </div>
           <div class="conn-wizard-steps" aria-label="接入步骤">
-            <span class="conn-wizard-step is-done"><b>✓</b>选择类型</span>
+            <span class="conn-wizard-step is-done"><b>${ICON_CHECK}</b>选择类型</span>
             <span class="conn-wizard-line is-done" aria-hidden="true"></span>
             <span class="conn-wizard-step is-active"><b>2</b>配置连接</span>
           </div>`
@@ -22991,7 +23425,7 @@ function renderSync(channels, data, bindings) {
         if (check?.items?.length) {
           const failed = check.items.filter((item) => !item.ok)
           box.innerHTML = check.ok
-            ? `<div class="wecom-check"><div class="wecom-check-title">✓ ${esc(check.message)}${
+            ? `<div class="wecom-check"><div class="wecom-check-title">${ICON_CHECK} ${esc(check.message)}${
                 check.boundMembers ? `，已绑定 ${check.boundMembers} 人` : ''
               }</div></div>`
             : `<div class="wecom-check is-bad">

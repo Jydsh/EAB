@@ -19,7 +19,7 @@ import {
   type ScheduleEventRow,
   type ScheduleRow,
   type ScheduleRule,
-} from '../schedule.js'
+} from '../work/schedule.js'
 
 export const COMPANY_SCHEDULE_STATUSES = [
   'active',

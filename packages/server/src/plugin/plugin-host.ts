@@ -29,8 +29,8 @@ import {
   loadPlugins,
   readPluginForInstance,
   type PluginRecord,
-} from '../plugins.js'
-import { dshCompatRoot, dshImCredentials, prepareDshImCompat, type DshImOptions } from '../dsh-im-compat.js'
+} from './plugins.js'
+import { dshCompatRoot, dshImCredentials, prepareDshImCompat, type DshImOptions } from '../channel/dsh-im-compat.js'
 import { appendLogLine } from '../log/log-sink.js'
 import { clearPluginContributions, registerPluginPrompt, registerPluginTool, unregisterPluginTool } from './plugin-tools.js'
 import type { PluginToolSandboxSpec } from './plugin-sandbox.js'
