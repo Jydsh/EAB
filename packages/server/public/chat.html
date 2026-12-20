@@ -28,7 +28,7 @@
     <script src="/brand.js?v=20261115c" defer></script>
     <link rel="stylesheet" href="/vendor/xterm/xterm.css?v=20261128term1" />
     <link rel="stylesheet" href="/app.css?v=20261210pwd17" />
-    <link rel="stylesheet" href="/chat.css?v=20261213search1" />
+    <link rel="stylesheet" href="/chat.css?v=20261220mkt4" />
     <link rel="stylesheet" href="/theme.css?v=20261204dark1" />
     <link rel="stylesheet" href="/ui-motion.css?v=20261124motionE" />
     <link rel="stylesheet" href="/ui-overlay.css?v=20261125uiP28A" />
@@ -1016,11 +1016,6 @@
                 <span>技能</span>
                 <span class="add-menu-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="m4.2 2.6 3.6 3.4-3.6 3.4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
               </button>
-              <button class="add-menu-item" type="button" role="menuitem" data-add-panel="connector" aria-haspopup="menu" aria-expanded="false">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6.5h6M9 17.5h6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><rect x="7" y="3.5" width="10" height="5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="7" y="15.5" width="10" height="5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
-                <span>连接器</span>
-                <span class="add-menu-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="m4.2 2.6 3.6 3.4-3.6 3.4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-              </button>
             </div>
             <div class="add-menu-flyout" id="add-menu-flyout" hidden>
               <div class="add-menu-flyout-list" id="add-panel-file" hidden>
@@ -1047,9 +1042,6 @@
               </div>
               <div class="add-menu-flyout-list" id="add-panel-skill" hidden>
                 <div class="add-menu-empty">加载技能中…</div>
-              </div>
-              <div class="add-menu-flyout-list" id="add-panel-connector" hidden>
-                <div class="add-menu-empty">暂无已接入的连接器；外部工具由企业在后台统一配置</div>
               </div>
             </div>
           </div>
@@ -1446,6 +1438,7 @@
             <div class="chat-mode-switch" id="workspace-kind-switch" role="tablist" aria-label="能力类型">
               <button class="chat-mode-btn is-active" type="button" data-workspace-kind="plugins" role="tab" aria-selected="true">插件</button>
               <button class="chat-mode-btn" type="button" data-workspace-kind="skills" role="tab" aria-selected="false">技能</button>
+              <button class="chat-mode-btn" type="button" data-workspace-kind="connectors" role="tab" aria-selected="false">连接器</button>
             </div>
             <span class="workspace-scope-badge hint-badge" id="workspace-scope-badge" data-tip="只显示你自己安装的插件。启停、卸载、查看详情和打开插件页面都只影响你本人，不会碰公司和别人的安装。" tabindex="0" aria-label="个人工作台插件范围说明">仅本人可见</span>
           </div>
@@ -2088,7 +2081,7 @@
     <script src="/vendor/xterm/xterm.js?v=20261128term1" defer></script>
     <script src="/vendor/xterm/addon-fit.js?v=20261128term1" defer></script>
     <script src="/vendor/pbkdf2-sha256.js?v=20261210kdf1" defer></script>
-    <script src="/chat.js?v=20261213search1" defer></script>
+    <script src="/chat.js?v=20261220mkt4" defer></script>
     <script src="/task-workspace.js?v=20261210b2" defer></script>
     <script>
       // D17 手机版：窄屏把长段占位提示换成一句短语，并让手机键盘的回车键显示“发送”。

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import type { LibraryInstallInput, MyConnector, MyExpert, MyPlugin, MyPluginPage, MySkill, PluginTool, PluginToolProperty } from './api'
+import type { LibraryInstallInput, MarketItem, MyConnector, MyExpert, MyPlugin, MyPluginPage, MySkill, PluginTool, PluginToolProperty } from './api'
 import { createClient } from './api'
 import { desktopBridge } from './desktop'
 import { Icon } from './Icons'
@@ -110,6 +110,9 @@ export function LibraryPage(props: LibraryPageProps) {
   const [installBusy, setInstallBusy] = useState(false)
   const folderInputRef = useRef<HTMLInputElement | null>(null)
   const [uninstallTarget, setUninstallTarget] = useState<{ kind: 'plugin' | 'skill'; id: string; name: string } | null>(null)
+  const [marketItems, setMarketItems] = useState<MarketItem[]>([])
+  const [marketQuery, setMarketQuery] = useState('')
+  const [marketLoading, setMarketLoading] = useState(false)
   const installTriggerRef = useRef<HTMLElement | null>(null)
   const uninstallTriggerRef = useRef<HTMLElement | null>(null)
 
@@ -223,6 +226,8 @@ export function LibraryPage(props: LibraryPageProps) {
     setKind(next)
     setNotice('')
     setError('')
+    setMarketItems([])
+    setMarketQuery('')
     if (next === 'plugin') setPluginTab('overview')
   }
 
@@ -397,6 +402,51 @@ export function LibraryPage(props: LibraryPageProps) {
     setFolderFiles([])
     setFolderName('')
     setInstallError('')
+    installTriggerRef.current = captureOverlayTrigger()
+    setInstallOpen(true)
+  }
+
+  async function searchMarket(keyword: string) {
+    if (kind === 'expert') return
+    setMarketQuery(keyword)
+    const q = keyword.trim()
+    if (!q) {
+      setMarketItems([])
+      return
+    }
+    setMarketLoading(true)
+    try {
+      const marketKind = kind === 'connector' ? 'connector' : kind
+      const data = await props.client.listMarket(marketKind, q)
+      setMarketItems(data.items || [])
+    } catch {
+      setMarketItems([])
+    } finally {
+      setMarketLoading(false)
+    }
+  }
+
+  function installFromMarket(item: MarketItem) {
+    if (item.kind === 'connector') return
+    setInstallKind(item.kind)
+    setInstallRepo('')
+    setInstallRef('')
+    setInstallSubdir('')
+    setNpmName('')
+    setNpmVersion('')
+    setNpmRegistry('')
+    setInstallUrl('')
+    setInstallOverwrite(false)
+    setFolderFiles([])
+    setFolderName('')
+    setInstallError('')
+    if (item.source === 'npm') {
+      setSource('npm')
+      setNpmName(item.sourceRef)
+    } else if (item.source === 'github') {
+      setSource('github')
+      setInstallRepo(item.sourceRef)
+    }
     installTriggerRef.current = captureOverlayTrigger()
     setInstallOpen(true)
   }
@@ -728,6 +778,16 @@ export function LibraryPage(props: LibraryPageProps) {
                   experts={experts}
                   selectedKey={expert ? expertKey(expert) : ''}
                   onSelect={setSelectedExpertKey}
+                />
+              )}
+              {kind !== 'expert' && (
+                <MarketRail
+                  items={marketItems}
+                  loading={marketLoading}
+                  query={marketQuery}
+                  canInstall={kind === 'connector' ? true : pluginPermissions.install || skillPermissions.install}
+                  onSearch={searchMarket}
+                  onInstall={installFromMarket}
                 />
               )}
             </aside>
@@ -3907,6 +3967,61 @@ function ConnectorRail(props: { connectors: MyConnector[]; selectedKey: string; 
         )) : <div className="plugin-empty">{q ? '没有匹配的连接器' : tab === 'installed' ? '还没有已连接的连接器' : '还没有接入的连接器'}</div>}
       </div>
     </>
+  )
+}
+
+const MARKET_SOURCE_LABEL: Record<MarketItem['source'], string> = {
+  npm: 'npm',
+  github: 'GitHub',
+  'mcp-registry': 'MCP',
+}
+
+function MarketRail(props: {
+  items: MarketItem[]
+  loading: boolean
+  query: string
+  canInstall: boolean
+  onSearch: (q: string) => void
+  onInstall: (item: MarketItem) => void
+}) {
+  return (
+    <div className="market-rail">
+      <div className="plugins-history-search conn-searchbar">
+        <Icon name="search" />
+        <input
+          value={props.query}
+          aria-label="搜索市场"
+          placeholder="搜索市场"
+          onChange={(event) => props.onSearch(event.target.value)}
+        />
+      </div>
+      {props.loading ? (
+        <div className="plugin-empty">搜索中…</div>
+      ) : props.items.length ? (
+        <div className="plugin-rail-list">
+          {props.items.map((item) => (
+            <div key={item.id} className={`plugin-rail-item market-item${item.installed ? ' is-muted' : ''}`}>
+              <span className="plugin-rail-avatar ghost">{(item.title || item.name || item.id).slice(0, 1).toUpperCase()}</span>
+              <span className="plugin-rail-text">
+                <strong>{item.title || item.name}</strong>
+                <small>{MARKET_SOURCE_LABEL[item.source]}{item.version ? ` · v${item.version}` : ''}</small>
+              </span>
+              {item.installed ? (
+                <span className="market-installed">已装</span>
+              ) : item.source === 'mcp-registry' ? (
+                item.websiteUrl ? (
+                  <a className="plugin-btn ghost sm" href={item.websiteUrl} target="_blank" rel="noreferrer">官网</a>
+                ) : null
+              ) : (
+                <button className="plugin-btn primary sm" type="button" disabled={!props.canInstall} onClick={() => props.onInstall(item)}>安装</button>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : props.query.trim() ? (
+        <div className="plugin-empty">没有匹配结果</div>
+      ) : null}
+    </div>
   )
 }
 

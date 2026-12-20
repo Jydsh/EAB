@@ -38,10 +38,10 @@
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0;
   margin-bottom: 16px;
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
   overflow: hidden;
 }
 
@@ -88,10 +88,10 @@
 
 #view .overview-grid > .panel,
 #view .overview-side > .panel {
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 #view .overview-side > .panel:last-child {
@@ -127,6 +127,7 @@
   border-radius: 999px;
   background: var(--surface-2);
   color: var(--muted);
+  font-size: 12px;
   font-weight: 500;
 }
 
@@ -134,6 +135,7 @@
   border: 0;
   background: var(--surface-2);
   color: var(--muted);
+  font-size: 12px;
 }
 
 /* 可访问配置：外框、行线都退到很低，状态标签不再六个橙色一起抢眼 */
@@ -174,6 +176,7 @@
 
 #view .overview-tasks .setup-main span {
   color: var(--muted);
+  font-size: 12px;
 }
 
 #view .overview-tasks .setup-row .btn {
@@ -226,6 +229,7 @@
 
 #view .overview-side .quick-link small {
   color: var(--muted);
+  font-size: 12px;
 }
 
 #view .overview-side .quick-link i {
@@ -270,12 +274,12 @@
  * 状态标签降饱和，只保留每页一个主操作作为焦点。
  * ------------------------------------------------------------ */
 
-/* 通用面板：所有管理页统一到柔面和极浅落影 */
+/* 通用面板：淡线分层，不投阴影 */
 #view .panel {
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 #view .panel-head {
@@ -329,6 +333,15 @@
 
 #view table.data td {
   border-bottom: 1px solid color-mix(in srgb, var(--line) 42%, transparent);
+  font-size: 12px;
+}
+
+#view table.data td.name-cell strong {
+  font-size: 14px;
+}
+
+#view table.data .row-actions {
+  font-size: 12px;
 }
 
 #view table.data tbody tr:hover td {
@@ -506,10 +519,10 @@
 
 /* 角色页：左侧列表、总览 hero、流程与配置边界都退成柔面 */
 #view .role-rail {
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 #view .role-rail-head {
@@ -570,10 +583,10 @@
 
 #view .role-overview-hero {
   padding: 24px;
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 #view .role-overview-copy h2 {
@@ -619,10 +632,10 @@
 }
 
 #view .role-detail-head {
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 #view .role-meta-chip {
@@ -766,6 +779,7 @@
 
 #view .pill {
   border: 0;
+  font-size: 12px;
 }
 
 #view .pill.ok {
@@ -808,7 +822,7 @@
 #view .ap-tabs.is-main .ap-tab.is-active {
   background: var(--surface);
   color: var(--accent);
-  box-shadow: 0 1px 2px rgba(16, 24, 40, .06);
+  box-shadow: none;
 }
 
 #view .ap-tabs.is-main .ap-tab.is-active span {
@@ -819,10 +833,10 @@
 #view .wf-rail,
 #view .wf-canvas,
 #view .wf-inspector {
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 #view .wf-rail-head span,
@@ -845,8 +859,13 @@
 #view .wf-rail-foot,
 #view .wf-inspector-foot .muted,
 #view .wf-rule span,
-#view .wf-edge-target {
+#view .wf-edge-target,
+#view .wf-field-label,
+#view .wf-readonly,
+#view .wf-mode-badge,
+#view .ap-status {
   color: var(--muted);
+  font-size: 12px;
 }
 
 #view .wf-rail-head,
@@ -864,6 +883,39 @@
 #view .wf-inspector-foot {
   border-top: 0;
   background: transparent;
+}
+
+/* 工作流：按钮与模板标题归入字号阶梯 */
+#view .approval-top-actions .btn,
+#view [data-wf-add],
+#view .wf-tool-btn,
+#view .wf-add-select {
+  font-size: 12px;
+}
+
+#view .wf-template-top strong,
+#view .wf-canvas-title strong {
+  font-size: 14px;
+}
+
+#view .wf-rail-head span {
+  font-size: 12px;
+}
+
+/* 工作流：线性 SVG 图标统一尺寸与对齐 */
+#view .wf-node-icon svg { width: 16px; height: 16px; }
+#view .wf-menu-icon svg { width: 15px; height: 15px; }
+#view .wf-tool-icon { display: inline-flex; align-items: center; justify-content: center; line-height: 0; }
+#view .wf-tool-icon svg { width: 15px; height: 15px; display: block; }
+#view .wf-node-grip svg { display: block; }
+#view .wf-icon-btn svg,
+#view .wf-template-del svg { width: 15px; height: 15px; }
+
+#view .wf-canvas-hint,
+#view .wf-canvas-hint strong,
+#view .wf-canvas-hint span,
+#view .wf-zoom-group [data-wf-zoom-label] {
+  font-size: 12px;
 }
 
 #view .wf-icon-btn {
@@ -933,7 +985,7 @@
   border: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
   background: var(--surface);
   color: var(--text);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 #view .wf-node.is-start {
@@ -948,22 +1000,22 @@
 
 #view .wf-node:hover {
   border-color: color-mix(in srgb, var(--accent) 28%, transparent);
-  box-shadow: 0 3px 10px rgba(15, 118, 110, .08);
+  box-shadow: none;
 }
 
 #view .wf-node.is-selected {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-sm);
+  box-shadow: none;
 }
 
 #view .wf-node.is-drop-target {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  box-shadow: none;
 }
 
 #view .wf-node.is-drop-invalid {
   border-color: var(--deny);
-  box-shadow: 0 0 0 2px var(--deny-soft);
+  box-shadow: none;
 }
 
 #view .wf-node-icon {
@@ -1054,6 +1106,10 @@
   border: 0;
   background: var(--surface-2);
   color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
 }
 
 #view .wf-tool-btn.is-active {
@@ -1090,10 +1146,10 @@
 #view .ap-records-main,
 #view .ap-detail,
 #view .ap-catalog {
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 #view .ap-stat-row {
@@ -1395,14 +1451,15 @@
   border: 0;
   background: var(--surface-2);
   color: var(--muted);
+  font-size: 12px;
 }
 
 /* 模型接入 */
 #view .models-overview {
-  border: 0;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: 16px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 #view .models-eyebrow {
@@ -2230,7 +2287,7 @@
   border-color: transparent;
   background: var(--surface);
   color: var(--accent);
-  box-shadow: 0 1px 2px rgba(16, 24, 40, .06);
+  box-shadow: none;
 }
 
 #view .role-matrix-search {
@@ -2334,14 +2391,12 @@
  * 聚焦只换品牌边框色，不画 outline 或外圈光晕。
  * ========================================================================== */
 
-/* 卡片：更柔和的分层阴影，圆角保持 */
+/* 卡片：淡线分层，不投阴影（阴影只用于弹窗等浮层） */
 #view .panel {
   border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: var(--r-lg);
   background: var(--surface);
-  box-shadow:
-    0 1px 2px rgba(17, 34, 30, 0.05),
-    0 10px 28px rgba(17, 34, 30, 0.06);
+  box-shadow: none;
 }
 
 #view .panel-head {

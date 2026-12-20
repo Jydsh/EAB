@@ -382,6 +382,24 @@ export interface MyConnector {
   tools: MyConnectorTool[]
 }
 
+export type MarketKind = 'plugin' | 'connector' | 'skill'
+
+/** 外部市场条目：服务端代理现成 registry 检索结果；安装仍走既有安装链路。 */
+export interface MarketItem {
+  id: string
+  kind: MarketKind
+  name: string
+  title: string
+  description: string
+  version: string
+  author: string
+  icon: string
+  websiteUrl: string
+  source: 'npm' | 'github' | 'mcp-registry'
+  sourceRef: string
+  installed: boolean
+}
+
 export interface PermissionPolicyView {
   id: string | null
   isDefault: boolean
@@ -703,6 +721,13 @@ export interface ChatTimelineItem {
   text?: string
   toolId?: string
   name?: string
+  /** 澄清节点：pending 表示 AI 在这里停下来等作答，answered 表示用户已答。 */
+  state?: 'pending' | 'answered' | string
+  answer?: string
+  step?: number
+  total?: number
+  mode?: string
+  label?: string
 }
 
 export interface ChatMessageAttachment {
@@ -751,6 +776,7 @@ export interface ChatMessageMeta {
   backgroundWake?: boolean
   progress?: boolean
   clarifyFlowId?: string | null
+  clarifyRootMessageId?: string | null
   clarifyStep?: number | null
 }
 
@@ -992,7 +1018,7 @@ export class ApiError extends Error {
   }
 }
 
-const clientVersion = '2026.12.19'
+const clientVersion = '2026.12.20'
 
 /** 允许远程执行：服务端 assertDesktopOrigin 认 `x-eab-desktop`，设备 id 决定改的是哪台机器。 */
 export interface RemoteExecState {
@@ -1446,6 +1472,13 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
     listConnectors(): Promise<{ connectors: MyConnector[] }> {
       return request('/api/connectors')
     },
+    /** 外部市场检索：按类别查现成 registry，返回条目与当前主体安装态。 */
+    listMarket(kind: MarketKind, q?: string): Promise<{ items: MarketItem[] }> {
+      const query = new URLSearchParams({ kind })
+      const keyword = (q ?? '').trim()
+      if (keyword) query.set('q', keyword)
+      return request(`/api/my/market?${query.toString()}`)
+    },
     revokeConnectorConnection(connectionId: string): Promise<unknown> {
       return request(`/api/connector-connections/${encodeURIComponent(connectionId)}`, { method: 'DELETE' })
     },
@@ -1782,6 +1815,7 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
       clientMessageId?: string,
       reasoningEffort?: string,
       skillIds?: string[],
+      clarify?: { flowId?: string; step?: number; rootMessageId?: string },
     ): Promise<void> {
       const headers = new Headers({
         accept: 'text/event-stream',
@@ -1801,6 +1835,11 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
           clientMessageId,
           reasoningEffort: reasoningEffort || null,
           ...(skillIds && skillIds.length > 0 ? { skillIds } : {}),
+          // 澄清作答要和网页端带同一组字段，服务端据此把 pending 的 clarify 节点
+          // 标成 answered、复用根 assistant 消息，并广播给其他端。
+          ...(clarify?.flowId ? { clarifyFlowId: clarify.flowId } : {}),
+          ...(clarify?.step ? { clarifyStep: clarify.step } : {}),
+          ...(clarify?.rootMessageId ? { clarifyRootMessageId: clarify.rootMessageId } : {}),
         }),
         signal,
       })

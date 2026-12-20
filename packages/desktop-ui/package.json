@@ -1,6 +1,6 @@
 {
   "name": "@eab/desktop-ui",
-  "version": "2026.12.19",
+  "version": "2026.12.20",
   "private": true,
   "type": "module",
   "description": "EAB 桌面端本机渲染层：只调服务端 API，不加载远端页面",

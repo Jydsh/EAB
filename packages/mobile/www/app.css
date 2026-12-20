@@ -2544,6 +2544,57 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 }
 .sheet-gap { height: 6px; background: var(--bg); }
 
+/* 浮动卡（会话长按，豆包那一版）：白卡浮在压暗的页面上，动作分组靠留白分开，
+   一行一图标一文字，删除走红；「更多」点开就在卡里往下长。
+   §267：在抽屉里长按时卡片压在抽屉之上（抽屉的透明接招层是 45），遮罩只轻压暗 + 轻模糊，
+   后面的抽屉列表要还能认出是哪几条 —— 原来的 blur(20px) 把背景糊成一片，等于跳到了另一页。 */
+.sheet-mask.is-float {
+  align-items: center;
+  justify-content: center;
+  padding: 0 24px;
+  z-index: 46;
+  background: rgba(11, 18, 16, 0.12);
+  backdrop-filter: blur(1px);
+  -webkit-backdrop-filter: blur(1px);
+}
+.sheet.is-float {
+  width: 100%;
+  max-width: 320px;
+  max-height: 74vh;
+  padding: 4px 0;
+  border-radius: 16px;
+  box-shadow: 0 24px 60px rgba(16, 24, 22, 0.18), 0 2px 8px rgba(16, 24, 22, 0.08);
+  animation: pop 0.16s cubic-bezier(0.22, 0.68, 0.3, 1);
+}
+.sheet.is-float .sheet-item {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 52px;
+  height: 52px;
+  padding: 0 20px;
+  font-size: var(--fs-title);
+}
+.sheet.is-float .sheet-item + .sheet-item { border-top: 0.5px solid var(--line); }
+.sheet.is-float .sheet-gap { height: 8px; background: var(--surface-2); }
+.sheet.is-float .sheet-gap + .sheet-item { border-top: 0; }
+.sheet.is-float .sheet-item-ico { flex: 0 0 22px; width: 22px; height: 22px; }
+.sheet.is-float .sheet-item-label { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sheet-item-tail {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin-left: auto;
+  color: var(--muted-2);
+  transition: transform 0.16s ease;
+}
+.sheet-item-tail svg { width: 16px; height: 16px; display: block; }
+.sheet-item.is-open .sheet-item-tail { transform: rotate(180deg); }
+.sheet-sub[hidden] { display: none; }
+.sheet.is-float .sheet-sub .sheet-item.is-sub { height: 52px; min-height: 52px; color: var(--text-2); }
+.sheet.is-float .sheet-sub .sheet-item.is-sub:first-child { border-top: 0.5px solid var(--line); }
+@keyframes pop { from { transform: scale(0.97); opacity: 0; } to { transform: none; opacity: 1; } }
+
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes rise { from { transform: translateY(16px); opacity: 0.7; } to { transform: none; opacity: 1; } }
 
@@ -2739,6 +2790,18 @@ body.drawer-open .drawer-mask { visibility: visible; }
 }
 .drawer-row.is-on { background: rgba(16, 24, 22, 0.05); }
 .drawer-row.is-on .drawer-row-t { color: var(--text); font-weight: 500; }
+/* 正在回复的那一条：行尾一颗转圈（豆包同一处也挂这个，一眼知道谁在跑） */
+.drawer-row-spin {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  color: var(--muted-2);
+  display: grid;
+  place-items: center;
+}
+.drawer-row-spin svg { width: 16px; height: 16px; display: block; animation: drawer-spin 0.9s linear infinite; }
+.drawer-row-spin svg circle { stroke-width: 2; }
+@keyframes drawer-spin { to { transform: rotate(360deg); } }
 .drawer-empty { padding: 8px 24px 0px; font-size: var(--fs-sub); color: var(--muted-2); }
 
 .drawer-me {
@@ -3855,6 +3918,10 @@ button.sp-row {
 }
 .conn-searchbar svg { width: 18px; height: 18px; flex: 0 0 18px; color: var(--muted); }
 .conn-searchbar .drawer-find { height: 36px; }
+.market-pane { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.market-pane .conn-searchbar { padding-top: 0; }
+.arch-act { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; min-height: 32px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; font-size: var(--fs-micro); text-decoration: none; color: var(--text); background: var(--surface); }
+.arch-act.btn-primary { border-color: transparent; color: #fff; background: var(--brand); }
 .page-seg { display: flex; flex: 0 0 auto; gap: 8px; padding: 8px 16px; }
 .page-seg button {
   flex: 1;
@@ -4838,3 +4905,158 @@ body { touch-action: pan-x pan-y; }
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.2px;
 }
+
+/* ─────────────────────────── §263 题卡是思维链里的一步（对齐网页端 run-flow-item is-clarify）
+   同一步里先写状态词与问句，再接一列能点的方向；答完这一步就收成「你的选择」一行。
+   不套卡片、不加说明文字，选项只是时间轴里的一列边框行。 */
+.pi.is-ask { cursor: default; }
+.pi.is-ask::before { background: var(--brand); }
+.pi.is-ask.is-answered::before,
+.pi.is-ask.is-cancelled::before { background: var(--line-strong); }
+.pi-ask-hd { display: flex; align-items: baseline; gap: 8px; }
+.pi-ask-hd .pi-at { margin-left: auto; }
+.pi-ask-state {
+  flex: 0 0 auto;
+  font-weight: 500;
+  color: var(--brand-ink);
+}
+.pi.is-ask.is-answered .pi-ask-state,
+.pi.is-ask.is-cancelled .pi-ask-state { color: var(--muted); font-weight: 400; }
+.pi-ask-q0 {
+  margin-top: 2px;
+  font-size: var(--fs-sub);
+  color: var(--text);
+  word-break: break-word;
+}
+/* ── 时间线这一步只留状态、问句和「去选择」：选项一律从底部弹（§264） */
+.pi-ask-body { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 8px; }
+.pi-ask-go {
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: var(--fs-sub);
+  color: var(--brand-ink);
+}
+.pi-ask-go:active { background: var(--surface-2); }
+.pi-ask-pick { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-sub); }
+.pi-ask-pick .pi-ask-k { flex: 0 0 auto; color: var(--muted-2); }
+.pi-ask-pick .pi-ask-v { flex: 1 1 auto; min-width: 0; color: var(--text); word-break: break-word; }
+
+/* ─────────────────────────── §264 题型面板：从底部弹出
+   绝对定位在 .app 里，所以键盘顶上来时它跟着输入区一起抬，不会被键盘盖住。
+   面板自己滚，遮罩只负责点掉；上圆角 16，不加标题栏、不加说明字。 */
+.ask-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 64;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  background: rgba(11, 18, 16, 0.32);
+  animation: fade 0.16s ease;
+}
+.ask-mask[hidden] { display: none; }
+.ask {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: 72%;
+  padding: 16px 16px calc(16px + var(--safe-b));
+  background: var(--surface);
+  border-radius: 16px 16px 0 0;
+  animation: ask-in 0.22s cubic-bezier(0.22, 0.68, 0.3, 1);
+}
+@keyframes ask-in { from { transform: translateY(100%); } to { transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .ask-mask, .ask { animation: none; }
+}
+.ask-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  overflow: hidden;
+}
+/* 多题：左上角序号 +「发送」，下面一题一页横排（§265） */
+.ask-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+.ask-n {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-micro);
+  color: var(--muted-2);
+}
+.ask-track {
+  display: flex;
+  min-height: 0;
+  transition: transform 0.24s cubic-bezier(0.22, 0.68, 0.3, 1), height 0.24s cubic-bezier(0.22, 0.68, 0.3, 1);
+  touch-action: pan-y;
+  will-change: transform;
+}
+.ask-page {
+  flex: 0 0 100%;
+  min-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+.ask-q { font-size: var(--fs-title); color: var(--text); word-break: break-word; }
+.ask-opts { display: flex; flex-direction: column; gap: 8px; }
+.ask-opt {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  text-align: left;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.ask-opt:active { background: var(--surface-2); }
+.ask-l { flex: 1 1 auto; min-width: 0; font-size: var(--fs-title); color: var(--text); }
+.ask-d { flex: 1 1 100%; order: 2; font-size: var(--fs-sub); color: var(--muted-2); }
+.ask-rec { flex: 0 0 auto; margin-left: auto; font-size: var(--fs-micro); color: var(--brand-ink); }
+.ask-opt.is-picked { border-color: var(--brand); background: var(--brand-soft); }
+.ask-opt.is-picked .ask-l { color: var(--brand-ink); font-weight: 500; }
+.ask-row { display: flex; }
+.ask-input {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  font: inherit;
+  font-size: var(--fs-title);
+  color: var(--text);
+  outline: none;
+}
+.ask-input:focus { border-color: var(--brand); }
+.ask-send {
+  flex: 0 0 auto;
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 999px;
+  background: var(--brand);
+  color: var(--on-brand);
+  font-size: var(--fs-sub);
+}
+.ask-send:disabled { opacity: 0.4; }
+[data-theme="dark"] .ask,
+[data-theme="dark"] .ask-opt,
+[data-theme="dark"] .ask-input,
+[data-theme="dark"] .pi-ask-go { background: var(--surface); border-color: var(--line-strong); }

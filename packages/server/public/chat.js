@@ -2380,6 +2380,8 @@ const state = {
   connectorTab: 'market',
   /** 连接器市场本地搜索词（名称/描述/分类过滤，不重新拉目录）。 */
   connectorQuery: '',
+  /** 外部 MCP 市场条目（独立于既有连接器目录，官网外链为主）。 */
+  connectorMarket: [],
   /** 本轮对话框显式勾选的优先编队岗位（多选）：{ agentKey, name }；发送时取 agentKey 数组带给后端。 */
   selectedRoles: [],
   /** /api/experts 专家目录缓存（内部岗位 + A2A 远端只读），懒加载。 */
@@ -2500,6 +2502,8 @@ const state = {
   pluginTab: 'overview',
   pluginPageKey: null,
   workspaceKind: 'plugins',
+  market: { plugin: [], skill: [] },
+  marketQuery: { plugin: '', skill: '' },
   /** 工作台总览的聚合数据；只在独立工作台页打开时刷新。 */
   workspaceSummary: { loaded: false, plugins: 0, skills: 0, activeSchedules: 0 },
   workspaceSummaryLoading: false,
@@ -2929,7 +2933,7 @@ function persistChatLocation() {
         sessionId: state.sessionId || '',
         view: state.view || 'chat',
         mode: state.mode === 'workspace' ? 'workspace' : 'chat',
-        kind: state.workspaceKind === 'skills' ? 'skills' : 'plugins',
+        kind: state.workspaceKind === 'skills' || state.workspaceKind === 'connectors' ? state.workspaceKind : 'plugins',
       }),
     )
   } catch {
@@ -7045,8 +7049,12 @@ function openPluginsPage(kind = 'plugins', trigger) {
   playPaneEnter(stage)
   state.view = 'plugins'
   markStandaloneNav('plugins')
-  const next = kind === 'skills' ? 'skills' : 'plugins'
+  const next = kind === 'skills' ? 'skills' : kind === 'connectors' ? 'connectors' : 'plugins'
   state.workspaceKind = next
+  state.market.plugin = []
+  state.market.skill = []
+  state.marketQuery.plugin = ''
+  state.marketQuery.skill = ''
   syncWorkspaceKindChrome()
   loadWorkspaceKindContent()
   $('.plugins-stage-body')?.scrollTo({ top: 0 })
@@ -7069,6 +7077,7 @@ function closePluginsPage(options = {}) {
 
 function loadWorkspaceKindContent() {
   if (state.workspaceKind === 'skills') void loadMySkills()
+  else if (state.workspaceKind === 'connectors') void loadMyConnectors()
   else void loadMyPlugins()
 }
 
@@ -29289,6 +29298,131 @@ function setChatMode(mode) {
   persistChatLocation()
 }
 
+function marketKind() {
+  return state.workspaceKind === 'skills' ? 'skill' : 'plugin'
+}
+
+function marketSourceLabel(source) {
+  return source === 'github' ? 'GitHub' : source === 'mcp-registry' ? 'MCP' : 'npm'
+}
+
+async function searchMarket(q) {
+  const kind = marketKind()
+  const keyword = String(q || '').trim()
+  state.marketQuery[kind] = keyword
+  if (!keyword) {
+    state.market[kind] = []
+    renderMarket()
+    return
+  }
+  try {
+    const data = await api(`/api/my/market?kind=${kind}&q=${encodeURIComponent(keyword)}`)
+    state.market[kind] = Array.isArray(data?.items) ? data.items : []
+  } catch {
+    state.market[kind] = []
+  }
+  renderMarket()
+}
+
+function renderMarket() {
+  const list = $('#my-market-list')
+  if (!list) return
+  const kind = marketKind()
+  const items = state.market[kind]
+  list.innerHTML = ''
+  if (!items.length) return
+  for (const item of items) {
+    const row = document.createElement('div')
+    row.className = 'plugin-market-row'
+    const main = document.createElement('button')
+    main.type = 'button'
+    main.className = 'plugin-market-main'
+    const t = document.createElement('strong')
+    t.textContent = item.title || item.name
+    const m = document.createElement('span')
+    m.className = 'muted'
+    m.textContent = [marketSourceLabel(item.source), item.version ? `v${item.version}` : ''].filter(Boolean).join(' · ')
+    main.append(t, m)
+    row.append(main)
+    if (item.installed) {
+      const tag = document.createElement('span')
+      tag.className = 'pill ok'
+      tag.textContent = '已装'
+      row.append(tag)
+    } else if (item.source === 'mcp-registry') {
+      if (item.websiteUrl) {
+        const a = document.createElement('a')
+        a.className = 'btn ghost sm'
+        a.href = item.websiteUrl
+        a.target = '_blank'
+        a.rel = 'noreferrer'
+        a.textContent = '官网'
+        row.append(a)
+      }
+    } else {
+      const act = document.createElement('button')
+      act.className = 'btn primary sm'
+      act.type = 'button'
+      act.textContent = '安装'
+      act.onclick = () => installFromMarket(item)
+      row.append(act)
+    }
+    list.append(row)
+  }
+}
+
+function bindMarketSearch() {
+  const el = $('#my-market-search')
+  if (!el) return
+  el.value = state.marketQuery[marketKind()] || ''
+  el.oninput = (e) => void searchMarket(e.target.value)
+}
+
+function installFromMarket(item) {
+  if (item.kind === 'connector') return
+  if (item.kind === 'skill') {
+    if (item.source === 'github') showSkillInstall({ source: 'github', ref: item.sourceRef })
+    return
+  }
+  if (item.source === 'npm') showPluginInstall({ source: 'npm', ref: item.sourceRef })
+  else if (item.source === 'github') showPluginInstall({ source: 'github', ref: item.sourceRef })
+}
+
+async function searchConnectorMarket(q) {
+  const keyword = String(q || '').trim()
+  if (!keyword) {
+    state.connectorMarket = []
+    return
+  }
+  try {
+    const data = await api(`/api/my/market?kind=connector&q=${encodeURIComponent(keyword)}`)
+    state.connectorMarket = Array.isArray(data?.items) ? data.items : []
+  } catch {
+    state.connectorMarket = []
+  }
+}
+
+function connectorMarketHtml() {
+  if (state.connectorTab === 'installed' || !state.connectorMarket.length) return ''
+  const items = state.connectorMarket.map((item) => {
+    const tag = item.source === 'mcp-registry' ? 'MCP' : item.source
+    const link = item.websiteUrl
+      ? `<a class="conn-connect" href="${esc(item.websiteUrl)}" target="_blank" rel="noreferrer">官网</a>`
+      : ''
+    return `<div class="conn-group">
+      <div class="conn-group-head">
+        <span class="conn-group-left">
+          <span class="conn-group-name">${esc(item.title || item.name)}</span>
+          <span class="conn-kind">${tag}</span>
+        </span>
+        <span class="conn-group-right">${link}</span>
+      </div>
+      ${item.description ? `<div class="conn-tool-desc">${esc(item.description)}</div>` : ''}
+    </div>`
+  }).join('')
+  return `<div class="expert-group-title">外部服务</div>${items}`
+}
+
 async function loadMyPlugins() {
   const rail = $('#my-plugin-rail')
   const detail = $('#my-plugin-detail')
@@ -29476,7 +29610,12 @@ function myPluginRailHtml(data) {
     <div class="plugin-rail-head">已安装 <span class="muted">${plugins.length}</span><span class="plugin-rail-head-hint" title="点击卡片切换下方详情" aria-label="点击卡片切换下方详情"><svg aria-hidden="true" width="10" height="10" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.2"/><path d="M8 7.4v3.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="8" cy="4.6" r=".9" fill="currentColor"/></svg></span></div>
     <div class="plugin-rail-list">
       ${plugins.length ? plugins.map(myPluginRailItem).join('') : '<div class="plugin-empty">还没有个人插件</div>'}
-    </div>`
+    </div>
+    <div class="plugin-rail-head">市场</div>
+    <div class="market-search-row">
+      <input id="my-market-search" type="search" placeholder="搜索插件市场" autocomplete="off" aria-label="搜索插件市场" />
+    </div>
+    <div id="my-market-list" class="plugin-rail-list"></div>`
 }
 
 function myPluginOverviewBody(data, plugin) {
@@ -29925,6 +30064,7 @@ function bindMyPluginWorkspace() {
   for (const button of document.querySelectorAll('[data-my-plugin-install]')) {
     button.onclick = showPluginInstall
   }
+  bindMarketSearch()
   for (const button of document.querySelectorAll('[data-my-plugin-refresh]')) {
     button.onclick = () => loadMyPlugins()
   }
@@ -30014,7 +30154,12 @@ function mySkillRailHtml(data) {
     <div class="plugin-rail-head">已安装 <span class="muted">${skills.length}</span><span class="plugin-rail-head-hint" title="点击卡片切换下方详情" aria-label="点击卡片切换下方详情"><svg aria-hidden="true" width="10" height="10" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.2"/><path d="M8 7.4v3.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="8" cy="4.6" r=".9" fill="currentColor"/></svg></span></div>
     <div class="plugin-rail-list">
       ${skills.length ? skills.map(mySkillRailItem).join('') : '<div class="plugin-empty">还没有个人技能</div>'}
-    </div>`
+    </div>
+    <div class="plugin-rail-head">市场</div>
+    <div class="market-search-row">
+      <input id="my-market-search" type="search" placeholder="搜索技能市场" autocomplete="off" aria-label="搜索技能市场" />
+    </div>
+    <div id="my-market-list" class="plugin-rail-list"></div>`
 }
 
 function mySkillFindingsHtml(skill) {
@@ -30198,6 +30343,209 @@ async function loadMySkills() {
   }
 }
 
+/** 读取并清理回调 302 带回的连接器授权标记；非标记路径返回 null，避免刷新重复触发 */
+function consumeConnectorReturnQuery() {
+  const params = new URLSearchParams(location.search)
+  const status = params.get('connector-oauth')
+  if (status !== 'connected' && status !== 'error') return null
+  const result = { status, provider: params.get('provider') || '', msg: params.get('msg') || '' }
+  params.delete('connector-oauth')
+  params.delete('provider')
+  params.delete('msg')
+  const qs = params.toString()
+  history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : ''))
+  return result
+}
+
+async function loadMyConnectors() {
+  const rail = $('#my-plugin-rail')
+  const detail = $('#my-plugin-detail')
+  if (!rail || !detail) return
+  const returned = consumeConnectorReturnQuery()
+  if (returned?.status === 'connected') state.connectorsLoaded = false
+  if (!state.connectorsLoaded) {
+    rail.innerHTML = '<div class="plugin-empty muted">加载连接器中…</div>'
+    try {
+      const data = await api('/api/connectors')
+      state.connectors = Array.isArray(data?.connectors) ? data.connectors : []
+    } catch {
+      state.connectors = []
+    }
+    state.connectorsLoaded = true
+  }
+  detail.innerHTML = ''
+  renderConnectorMenu()
+  if (returned) {
+    if (returned.status === 'connected') banner(returned.provider ? `已连接 ${returned.provider}` : '已连接', 'ok')
+    else banner(returned.msg || '连接失败', 'err')
+  }
+}
+
+function renderConnectorMenu() {
+  const panel = $('#my-plugin-rail')
+  if (!panel) return
+  const healthMeta = {
+    healthy: { cls: 'is-healthy', label: '在线' },
+    degraded: { cls: 'is-degraded', label: '降级' },
+    offline: { cls: 'is-offline', label: '离线' },
+    unknown: { cls: 'is-offline', label: '未知' },
+  }
+  const all = state.connectors
+  const installed = all.filter((conn) => conn.connected === true)
+  const tab = state.connectorTab === 'installed' ? 'installed' : 'market'
+  const q = state.connectorQuery.trim().toLowerCase()
+  const matches = (conn) => {
+    if (!q) return true
+    const label = CONNECTOR_TYPE_META[conn.type]?.label || conn.type || ''
+    return [conn.name, conn.description, conn.category, conn.transport, conn.id, label]
+      .some((f) => String(f || '').toLowerCase().includes(q))
+  }
+  const list = (tab === 'installed' ? installed : all).filter(matches)
+
+  const groupOrder = ['mcp', 'bot', 'rest', 'im', 'oauth', 'context']
+  const groups = new Map()
+  for (const conn of list) {
+    const type = conn.type || conn.kind || 'other'
+    const meta = CONNECTOR_TYPE_META[type]
+    const fallback = meta?.label || type
+    const key = conn.category || fallback
+    if (!groups.has(key)) groups.set(key, { type, fallback, items: [] })
+    groups.get(key).items.push(conn)
+  }
+  const rank = (key) => {
+    const g = groups.get(key)
+    const i = groupOrder.indexOf(g.type)
+    return i === -1 ? groupOrder.length : i
+  }
+
+  const tabBtn = (key, label) => `<button type="button" class="conn-tab${tab === key ? ' is-on' : ''}" data-conn-tab="${key}">${label}</button>`
+  const searchHtml = `<div class="conn-searchbar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg><input id="conn-search" type="search" placeholder="搜索连接器" autocomplete="off" aria-label="搜索连接器" value="${esc(state.connectorQuery)}" /></div>`
+  const tabHtml = `<div class="conn-tabs">${tabBtn('market', `市场 ${all.length}`)}${tabBtn('installed', `已安装 ${installed.length}`)}</div>`
+  const emptyText = q ? '没有匹配的连接器' : tab === 'installed' ? '还没有已连接的连接器' : '暂无可用连接器'
+
+  if (list.length === 0) {
+    panel.innerHTML = `${searchHtml}${tabHtml}${connectorMarketHtml() || `<div class="add-menu-empty">${emptyText}</div>`}`
+  } else {
+    const groupsHtml = [...groups.keys()].sort((a, b) => rank(a) - rank(b)).map((key) => {
+      const g = groups.get(key)
+      const meta = CONNECTOR_TYPE_META[g.type]
+      const itemsHtml = g.items.map((conn) => {
+        const health = healthMeta[conn.health] ?? healthMeta.unknown
+        const bound = conn.connected === true
+        const tools = Array.isArray(conn.tools) ? conn.tools : []
+        const accounts = Array.isArray(conn.accounts) ? conn.accounts : []
+        const toolsHtml = tools.map((tool) => {
+          const desc = String(tool.description || '').trim().slice(0, 42)
+          return `<div class="conn-tool"><span class="conn-tool-name">${esc(tool.name)}</span>${desc ? `<span class="conn-tool-desc">${esc(desc)}</span>` : ''}</div>`
+        }).join('')
+        const status = bound
+          ? `<span class="conn-health ${health.cls}">${health.label}</span>`
+          : `<span class="conn-health is-offline">未连接</span>`
+        const desc = String(conn.description || '').trim()
+        const emptyNote = tools.length === 0 && !desc ? '<div class="conn-tool-desc">暂无可调用工具</div>' : ''
+        const accountRows = accounts.map((account) => {
+          const accCls = account.status === 'active' ? health.cls : 'is-degraded'
+          const accLabel = account.status === 'active' ? '已连接' : '已过期'
+          return `<div class="conn-account">
+            <span class="conn-account-name">${esc(account.externalAccountName || account.externalAccountId)}</span>
+            <span class="conn-health ${accCls}">${accLabel}</span>
+            <button type="button" class="conn-revoke" data-conn-revoke data-connector-id="${esc(conn.id)}" data-account-id="${esc(account.id)}">解绑</button>
+          </div>`
+        }).join('')
+        const canConnect = conn.type === 'oauth' && !bound
+        const connectBtn = canConnect
+          ? `<button type="button" class="conn-connect" data-conn-connect data-id="${esc(conn.id)}">连接</button>`
+          : ''
+        return `<div class="conn-group">
+          <div class="conn-group-head">
+            <span class="conn-group-left">
+              <span class="conn-icon" aria-hidden="true">${meta?.icon || ''}</span>
+              <span class="conn-group-name">${esc(conn.name)}</span>
+              <span class="conn-kind">${meta?.label || g.fallback}</span>
+            </span>
+            <span class="conn-group-right">${status}${connectBtn}</span>
+          </div>
+          ${desc ? `<div class="conn-tool-desc">${esc(desc)}</div>` : ''}
+          ${toolsHtml}${emptyNote}
+          ${accountRows}
+        </div>`
+      }).join('')
+      return `<div class="expert-group-title">${esc(key)}</div>${itemsHtml}`
+    }).join('')
+    panel.innerHTML = `${searchHtml}${tabHtml}${groupsHtml}${connectorMarketHtml()}`
+  }
+
+  panel.querySelectorAll('[data-conn-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.connectorTab = btn.dataset.connTab
+      renderConnectorMenu()
+    })
+  })
+  const connSearch = panel.querySelector('#conn-search')
+  if (connSearch) {
+    connSearch.addEventListener('input', (e) => {
+      state.connectorQuery = String(e.target.value || '')
+      renderConnectorMenu()
+      const next = panel.querySelector('#conn-search')
+      if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length) }
+      void (async () => {
+        await searchConnectorMarket(state.connectorQuery)
+        renderConnectorMenu()
+        const after = panel.querySelector('#conn-search')
+        if (after) { after.focus(); after.setSelectionRange(after.value.length, after.value.length) }
+      })()
+    })
+  }
+  panel.querySelectorAll('[data-conn-revoke]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const conn = state.connectors.find((c) => c.id === btn.dataset.connectorId)
+      if (conn) void revokeConnector(conn, btn.dataset.accountId || '')
+    })
+  })
+  panel.querySelectorAll('[data-conn-connect]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const conn = state.connectors.find((c) => c.id === btn.dataset.id)
+      if (conn) void connectConnector(conn)
+    })
+  })
+}
+
+/** 发起 OAuth 授权：取授权页地址后新窗打开，回调 302 回到 /chat 并由入口检测刷新目录 */
+async function connectConnector(conn) {
+  try {
+    const data = await api(`/api/connector-connections/oauth/authorize?connectorId=${encodeURIComponent(conn.id)}&returnTo=${encodeURIComponent('/chat')}`)
+    const authorizeUrl = data?.authorizeUrl
+    if (!authorizeUrl) { banner('未取得授权地址', 'err'); return }
+    window.open(authorizeUrl, '_blank', 'noopener')
+    banner('请在授权页完成连接', 'ok')
+  } catch (err) {
+    banner(err?.message || '发起连接失败', 'err')
+  }
+}
+
+/** 解绑本人名下一条 OAuth 连接；确认后调 DELETE，成功重拉目录，失败内部消化 */
+async function revokeConnector(conn, accountId) {
+  if (!accountId) return
+  const confirmed = await openConfirmCard({
+    eyebrow: '解绑连接器',
+    title: '解绑后断开当前连接',
+    targetLabel: '连接器',
+    target: conn.name || '未命名',
+    message: '解绑后当前账号不再使用该连接器，需要时可重新连接。',
+    confirmText: '解绑',
+    cancelText: '取消',
+  })
+  if (!confirmed) return
+  try {
+    await api(`/api/connector-connections/${encodeURIComponent(accountId)}`, { method: 'DELETE' })
+    banner('已解绑', 'ok')
+    state.connectorsLoaded = false
+    await loadMyConnectors()
+  } catch (err) {
+    banner(err?.message || '解绑失败', 'err')
+  }
+}
+
 function openMySkillUninstall(skill) {
   const overlay = document.createElement('div')
   overlay.className = 'modal-overlay'
@@ -30235,7 +30583,7 @@ function openMySkillUninstall(skill) {
   })
 }
 
-function showSkillInstall() {
+function showSkillInstall(preset) {
   const overlay = document.createElement('div')
   overlay.className = 'modal-overlay'
   overlay.innerHTML = `<div class="modal plugin-install-modal">
@@ -30330,7 +30678,7 @@ function showSkillInstall() {
   const tabs = Array.from(overlay.querySelectorAll('[data-si-source]'))
   const panels = Array.from(overlay.querySelectorAll('[data-si-panel]'))
   let entries = []
-  let source = 'browser-dir'
+  let source = preset?.source === 'github' ? 'git' : preset?.source === 'http' ? 'http' : 'browser-dir'
   let progressTimer = null
   let progressStartedAt = 0
   let previewData = null
@@ -30482,6 +30830,7 @@ function showSkillInstall() {
     apply(files.map((file) => ({ rel: file.name, file })), files[0]?.name || '提示词文件')
   })
   syncSource(source)
+  if (preset?.source === 'github') overlay.querySelector('#si-git-repo').value = preset.ref || ''
   bindHintTips(overlay)
 
   const runPreview = async () => {
@@ -30610,6 +30959,7 @@ function bindMySkillWorkspace() {
     }
   }
   for (const button of document.querySelectorAll('[data-my-skill-install]')) button.onclick = showSkillInstall
+  bindMarketSearch()
   for (const button of document.querySelectorAll('[data-my-skill-refresh]')) button.onclick = () => loadMySkills()
   for (const button of document.querySelectorAll('[data-my-skill-uninstall]')) {
     button.onclick = () => {
@@ -30620,7 +30970,7 @@ function bindMySkillWorkspace() {
 }
 
 function syncWorkspaceKindChrome() {
-  const next = state.workspaceKind === 'skills' ? 'skills' : 'plugins'
+  const next = state.workspaceKind === 'skills' ? 'skills' : state.workspaceKind === 'connectors' ? 'connectors' : 'plugins'
   for (const button of document.querySelectorAll('#workspace-kind-switch [data-workspace-kind]')) {
     const active = button.dataset.workspaceKind === next
     button.classList.toggle('is-active', active)
@@ -30629,19 +30979,26 @@ function syncWorkspaceKindChrome() {
   const eyebrow = $('#workspace-eyebrow')
   const title = $('#workspace-title')
   const badge = $('#workspace-scope-badge')
-  if (eyebrow) eyebrow.textContent = next === 'skills' ? '个人技能工作区' : '个人插件工作区'
-  if (title) title.textContent = next === 'skills' ? '技能' : '插件'
+  const copyMap = {
+    skills: { eyebrow: '个人技能工作区', title: '技能', badge: '仅本人技能', tip: '只显示你自己安装的技能。安装、启停、卸载和风险详情都只影响你本人；高风险包会被拦截并写入隔离记录。' },
+    connectors: { eyebrow: '个人连接器工作区', title: '连接器', badge: '已连接账号', tip: '管理你本人连接的外部服务账号。连接、解绑和健康状态只影响你自己；外部工具由企业在后台统一登记。' },
+    plugins: { eyebrow: '个人插件工作区', title: '插件', badge: '仅本人可见', tip: '只显示你自己安装的插件。启停、卸载、查看详情和打开插件页面都只影响你本人，不会碰公司和别人的安装。' },
+  }
+  const copy = copyMap[next]
+  if (eyebrow) eyebrow.textContent = copy.eyebrow
+  if (title) title.textContent = copy.title
   if (badge) {
-    badge.textContent = next === 'skills' ? '仅本人技能' : '仅本人可见'
-    badge.dataset.tip =
-      next === 'skills'
-        ? '只显示你自己安装的技能。安装、启停、卸载和风险详情都只影响你本人；高风险包会被拦截并写入隔离记录。'
-        : '只显示你自己安装的插件。启停、卸载、查看详情和打开插件页面都只影响你本人，不会碰公司和别人的安装。'
+    badge.textContent = copy.badge
+    badge.dataset.tip = copy.tip
   }
 }
 
 function setWorkspaceKind(kind) {
-  state.workspaceKind = kind === 'skills' ? 'skills' : 'plugins'
+  state.workspaceKind = kind === 'skills' || kind === 'connectors' ? kind : 'plugins'
+  state.market.plugin = []
+  state.market.skill = []
+  state.marketQuery.plugin = ''
+  state.marketQuery.skill = ''
   syncWorkspaceKindChrome()
   if (state.view === 'plugins') {
     loadWorkspaceKindContent()
@@ -30874,7 +31231,7 @@ async function readPluginFolderFiles(entries) {
   return out
 }
 
-function showPluginInstall() {
+function showPluginInstall(preset) {
   const installedCount = state.plugins?.length || 0
   const who = state.me?.person?.name || '你'
   const overlay = document.createElement('div')
@@ -31017,7 +31374,7 @@ function showPluginInstall() {
   const pathStatus = overlay.querySelector('#pi-path-status')
   let selectedFolderEntries = []
   let selectedFolderName = ''
-  let source = 'browser-dir'
+  let source = preset?.source === 'npm' || preset?.source === 'github' ? preset.source : 'browser-dir'
 
   const sourceNotes = {
     'browser-dir': '本机文件夹：浏览器选中你电脑上的插件文件夹，把文件副本上传给服务端校验后安装；适合自己开发和离线安装。',
@@ -31083,6 +31440,8 @@ function showPluginInstall() {
     applyFolderSelection(files.map((file) => ({ rel: String(file.webkitRelativePath || file.name), file })))
   })
   syncSource(source)
+  if (preset?.source === 'npm') overlay.querySelector('#pi-npm-name').value = preset.ref || ''
+  if (preset?.source === 'github') overlay.querySelector('#pi-github-repo').value = preset.ref || ''
 
   const submit = overlay.querySelector('#pi-submit')
   submit.addEventListener('click', async () => {
@@ -46961,7 +47320,6 @@ watchAnswerFilePeeks()
     addFlyout.hidden = false
     positionAddFlyout(row)
     if (panel === 'skill') void ensureSkillPanel()
-    if (panel === 'connector') void ensureConnectorPanel()
     if (panel === 'expert') void ensureExpertPanel()
   }
 
@@ -47033,201 +47391,6 @@ watchAnswerFilePeeks()
     })
   }
 
-  /** 读取并清理回调 302 带回的连接器授权标记；非标记路径返回 null，避免刷新重复触发 */
-  function consumeConnectorReturnQuery() {
-    const params = new URLSearchParams(location.search)
-    const status = params.get('connector-oauth')
-    if (status !== 'connected' && status !== 'error') return null
-    const result = { status, provider: params.get('provider') || '', msg: params.get('msg') || '' }
-    params.delete('connector-oauth')
-    params.delete('provider')
-    params.delete('msg')
-    const qs = params.toString()
-    history.replaceState(null, '', location.pathname + (qs ? `?${qs}` : ''))
-    return result
-  }
-
-  async function ensureConnectorPanel() {
-    const panel = $('#add-panel-connector')
-    if (!panel) return
-    const returned = consumeConnectorReturnQuery()
-    if (returned?.status === 'connected') state.connectorsLoaded = false
-    if (!state.connectorsLoaded) {
-      panel.innerHTML = '<div class="add-menu-empty">加载连接器中…</div>'
-      try {
-        const data = await api('/api/connectors')
-        state.connectors = Array.isArray(data?.connectors) ? data.connectors : []
-      } catch {
-        state.connectors = []
-      }
-      state.connectorsLoaded = true
-    }
-    renderConnectorMenu()
-    if (returned) {
-      if (returned.status === 'connected') banner(returned.provider ? `已连接 ${returned.provider}` : '已连接', 'ok')
-      else banner(returned.msg || '连接失败', 'err')
-    }
-  }
-
-  function renderConnectorMenu() {
-    const panel = $('#add-panel-connector')
-    if (!panel) return
-    const healthMeta = {
-      healthy: { cls: 'is-healthy', label: '在线' },
-      degraded: { cls: 'is-degraded', label: '降级' },
-      offline: { cls: 'is-offline', label: '离线' },
-      unknown: { cls: 'is-offline', label: '未知' },
-    }
-    const all = state.connectors
-    const installed = all.filter((conn) => conn.connected === true)
-    const tab = state.connectorTab === 'installed' ? 'installed' : 'market'
-    const q = state.connectorQuery.trim().toLowerCase()
-    const matches = (conn) => {
-      if (!q) return true
-      const label = CONNECTOR_TYPE_META[conn.type]?.label || conn.type || ''
-      return [conn.name, conn.description, conn.category, conn.transport, conn.id, label]
-        .some((f) => String(f || '').toLowerCase().includes(q))
-    }
-    const list = (tab === 'installed' ? installed : all).filter(matches)
-
-    const groupOrder = ['mcp', 'bot', 'rest', 'im', 'oauth', 'context']
-    const groups = new Map()
-    for (const conn of list) {
-      const type = conn.type || conn.kind || 'other'
-      const meta = CONNECTOR_TYPE_META[type]
-      const fallback = meta?.label || type
-      const key = conn.category || fallback
-      if (!groups.has(key)) groups.set(key, { type, fallback, items: [] })
-      groups.get(key).items.push(conn)
-    }
-    const rank = (key) => {
-      const g = groups.get(key)
-      const i = groupOrder.indexOf(g.type)
-      return i === -1 ? groupOrder.length : i
-    }
-
-    const tabBtn = (key, label) => `<button type="button" class="conn-tab${tab === key ? ' is-on' : ''}" data-conn-tab="${key}">${label}</button>`
-    const searchHtml = `<div class="conn-searchbar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg><input id="conn-search" type="search" placeholder="搜索连接器" autocomplete="off" aria-label="搜索连接器" value="${esc(state.connectorQuery)}" /></div>`
-    const tabHtml = `<div class="conn-tabs">${tabBtn('market', `市场 ${all.length}`)}${tabBtn('installed', `已安装 ${installed.length}`)}</div>`
-    const emptyText = q ? '没有匹配的连接器' : tab === 'installed' ? '还没有已连接的连接器' : '暂无可用连接器'
-
-    if (list.length === 0) {
-      panel.innerHTML = `${searchHtml}${tabHtml}<div class="add-menu-empty">${emptyText}</div>`
-    } else {
-      const groupsHtml = [...groups.keys()].sort((a, b) => rank(a) - rank(b)).map((key) => {
-        const g = groups.get(key)
-        const meta = CONNECTOR_TYPE_META[g.type]
-        const itemsHtml = g.items.map((conn) => {
-          const health = healthMeta[conn.health] ?? healthMeta.unknown
-          const bound = conn.connected === true
-          const tools = Array.isArray(conn.tools) ? conn.tools : []
-          const accounts = Array.isArray(conn.accounts) ? conn.accounts : []
-          const toolsHtml = tools.map((tool) => {
-            const desc = String(tool.description || '').trim().slice(0, 42)
-            return `<div class="conn-tool"><span class="conn-tool-name">${esc(tool.name)}</span>${desc ? `<span class="conn-tool-desc">${esc(desc)}</span>` : ''}</div>`
-          }).join('')
-          const status = bound
-            ? `<span class="conn-health ${health.cls}">${health.label}</span>`
-            : `<span class="conn-health is-offline">未连接</span>`
-          const desc = String(conn.description || '').trim()
-          const emptyNote = tools.length === 0 && !desc ? '<div class="conn-tool-desc">暂无可调用工具</div>' : ''
-          const canRevoke = conn.type === 'oauth' && bound && accounts.length > 0
-          const accountRows = accounts.map((account) => {
-            const accCls = account.status === 'active' ? health.cls : 'is-degraded'
-            const accLabel = account.status === 'active' ? '已连接' : '已过期'
-            return `<div class="conn-account">
-              <span class="conn-account-name">${esc(account.externalAccountName || account.externalAccountId)}</span>
-              <span class="conn-health ${accCls}">${accLabel}</span>
-              <button type="button" class="conn-revoke" data-conn-revoke data-connector-id="${esc(conn.id)}" data-account-id="${esc(account.id)}">解绑</button>
-            </div>`
-          }).join('')
-          const canConnect = conn.type === 'oauth' && !bound
-          const connectBtn = canConnect
-            ? `<button type="button" class="conn-connect" data-conn-connect data-id="${esc(conn.id)}">连接</button>`
-            : ''
-          return `<div class="conn-group">
-            <div class="conn-group-head">
-              <span class="conn-group-left">
-                <span class="conn-icon" aria-hidden="true">${meta?.icon || ''}</span>
-                <span class="conn-group-name">${esc(conn.name)}</span>
-                <span class="conn-kind">${meta?.label || g.fallback}</span>
-              </span>
-              <span class="conn-group-right">${status}${connectBtn}</span>
-            </div>
-            ${desc ? `<div class="conn-tool-desc">${esc(desc)}</div>` : ''}
-            ${toolsHtml}${emptyNote}
-            ${accountRows}
-          </div>`
-        }).join('')
-        return `<div class="expert-group-title">${esc(key)}</div>${itemsHtml}`
-      }).join('')
-      panel.innerHTML = `${searchHtml}${tabHtml}${groupsHtml}`
-    }
-
-    panel.querySelectorAll('[data-conn-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.connectorTab = btn.dataset.connTab
-        renderConnectorMenu()
-      })
-    })
-    const connSearch = panel.querySelector('#conn-search')
-    if (connSearch) {
-      connSearch.addEventListener('input', (e) => {
-        state.connectorQuery = String(e.target.value || '')
-        renderConnectorMenu()
-        const next = panel.querySelector('#conn-search')
-        if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length) }
-      })
-    }
-    panel.querySelectorAll('[data-conn-revoke]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const conn = state.connectors.find((c) => c.id === btn.dataset.connectorId)
-        if (conn) void revokeConnector(conn, btn.dataset.accountId || '')
-      })
-    })
-    panel.querySelectorAll('[data-conn-connect]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const conn = state.connectors.find((c) => c.id === btn.dataset.id)
-        if (conn) void connectConnector(conn)
-      })
-    })
-  }
-
-  /** 发起 OAuth 授权：取授权页地址后新窗打开，回调 302 回到 /chat 并由入口检测刷新目录 */
-  async function connectConnector(conn) {
-    try {
-      const data = await api(`/api/connector-connections/oauth/authorize?connectorId=${encodeURIComponent(conn.id)}&returnTo=${encodeURIComponent('/chat')}`)
-      const authorizeUrl = data?.authorizeUrl
-      if (!authorizeUrl) { banner('未取得授权地址', 'err'); return }
-      window.open(authorizeUrl, '_blank', 'noopener')
-      banner('请在授权页完成连接', 'ok')
-    } catch (err) {
-      banner(err?.message || '发起连接失败', 'err')
-    }
-  }
-
-  /** 解绑本人名下一条 OAuth 连接；确认后调 DELETE，成功重拉目录，失败内部消化 */
-  async function revokeConnector(conn, accountId) {
-    if (!accountId) return
-    const confirmed = await openConfirmCard({
-      eyebrow: '解绑连接器',
-      title: '解绑后断开当前连接',
-      targetLabel: '连接器',
-      target: conn.name || '未命名',
-      message: '解绑后当前账号不再使用该连接器，需要时可重新连接。',
-      confirmText: '解绑',
-      cancelText: '取消',
-    })
-    if (!confirmed) return
-    try {
-      await api(`/api/connector-connections/${encodeURIComponent(accountId)}`, { method: 'DELETE' })
-      banner('已解绑', 'ok')
-      state.connectorsLoaded = false
-      await ensureConnectorPanel()
-    } catch (err) {
-      banner(err?.message || '解绑失败', 'err')
-    }
-  }
 
   async function ensureExpertPanel() {
     const panel = $('#add-panel-expert')
@@ -47352,7 +47515,12 @@ watchAnswerFilePeeks()
   }
 
   document.addEventListener('click', (event) => {
-    if (!event.target.closest('#pick-add') && !event.target.closest('#add-menu')) hideAddMenu()
+    // 用 composedPath（派发时快照的路径）判定是否在菜单/触发器内：
+    // 面板内按钮点击会同步重绘 innerHTML，旧事件目标节点被销毁后，
+    // 后续冒泡到 document 时 target.closest 沿已脱离文档的节点链会失效，误判为外部点击而关闭菜单。
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target]
+    const inside = path.some((el) => el === addMenu || el === addTrigger || (el && el.id === 'add-menu') || (el && el.id === 'pick-add'))
+    if (!inside) hideAddMenu()
   })
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && addMenu && !addMenu.hidden) {

@@ -876,6 +876,44 @@ function clearFails(db: ServerDeps['db'], key: string): void {
 }
 
 /**
+ * 钉钉授权地址的唯一口径：网页扫码、管理台跳转、手机 App 深链全都走这里。
+ *
+ * 钉钉官方只支持两种 scope（`openid` / `openid corpid`）。配了企业 corpId 时一并要组织：
+ * 授权页会锁到这家企业，回调换 token 也带回 corpId；不配就只取用户身份。
+ * 两端口径必须一致 —— 否则同一家公司在网页端要「组织授权」、在手机端只认「用户身份」，
+ * 授权页长得不一样，后续想用组织信息时手机端的授权还不够用。
+ */
+export const DINGTALK_AUTH_ENDPOINT = 'https://login.dingtalk.com/oauth2/auth'
+/** scope 含 corpid 时钉钉要求同时给 org_type 与 corpId；线上一直是这个值（钉钉按内部组织处理） */
+export const DINGTALK_ORG_TYPE = 'internal'
+
+export function dingtalkAuthorizeScope(corpId: string | null | undefined): string {
+  return String(corpId ?? '').trim() ? 'openid corpid' : 'openid'
+}
+
+export function dingtalkAuthorizeUrl(input: {
+  appId: string
+  corpId?: string | null
+  callback: string
+  state: string
+}): string {
+  const corpId = String(input.corpId ?? '').trim()
+  const url = new URL(DINGTALK_AUTH_ENDPOINT)
+  url.searchParams.set('redirect_uri', input.callback)
+  url.searchParams.set('response_type', 'code')
+  url.searchParams.set('client_id', input.appId)
+  url.searchParams.set('scope', dingtalkAuthorizeScope(corpId))
+  url.searchParams.set('state', input.state)
+  url.searchParams.set('prompt', 'consent')
+  if (corpId) {
+    url.searchParams.set('corpId', corpId)
+    url.searchParams.set('org_type', DINGTALK_ORG_TYPE)
+  }
+  // searchParams 把空格编成 +，钉钉那边按 %20 认得更稳
+  return url.toString().replace('scope=openid+corpid', 'scope=openid%20corpid')
+}
+
+/**
  * 生成一次扫码登录的 state 与授权地址。
  *
  * 抽出来给两个入口共用：/start（管理台跳转）和 /qr（直接出二维码图片）。
@@ -929,13 +967,8 @@ function beginDingTalkLogin(
     .run(companyId, companyId)
 
   const callback = `${callbackBaseUrl || publicBaseUrl(req, deps)}${callbackPath}`
-  const url = new URL('https://login.dingtalk.com/oauth2/auth')
-  url.searchParams.set('redirect_uri', callback)
-  url.searchParams.set('response_type', 'code')
-  url.searchParams.set('client_id', app.appId)
-  url.searchParams.set('scope', 'openid')
-  url.searchParams.set('state', state)
-  url.searchParams.set('prompt', 'consent')
+  const corpId = String(app.tenantId ?? '').trim()
+  const url = dingtalkAuthorizeUrl({ appId: app.appId, corpId, callback, state })
 
   return {
     url: url.toString(),
@@ -1128,6 +1161,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       appId: payload.appId,
       corpId: payload.corpId ?? '',
       callback: payload.callback,
+      // 与手机 App 的授权地址共用同一口径（见 dingtalkAuthorizeScope）
+      scope: dingtalkAuthorizeScope(payload.corpId),
+      orgType: DINGTALK_ORG_TYPE,
     }).replace(/</g, '\\u003c')
     return (
       `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" />` +
@@ -1145,8 +1181,8 @@ export function registerAuthRoutes(app: FastifyInstance, deps: ServerDeps): void
       `function submit(authCode){fetch('/api/auth/dingtalk/exchange',{method:'POST',headers:{'content-type':'application/json'},credentials:'same-origin',body:JSON.stringify({authCode:authCode,state:config.state})}).then(function(res){return res.json().catch(function(){return null}).then(function(body){if(!res.ok||!body||body.ok!==true){throw new Error((body&&body.error&&body.error.message)||(body&&body.message)||'钉钉登录没有完成')}return body})}).then(finish).catch(function(err){show((err&&err.message)||'钉钉登录没有完成')})}` +
       `function loadSdk(){var s=document.createElement('script');s.src='https://g.alicdn.com/dingding/h5-dingtalk-login/0.21.0/ddlogin.js';s.async=true;` +
       `s.onload=function(){if(typeof window.DTFrameLogin!=='function'){show('钉钉扫码组件没有加载成功');return}` +
-      `var params={redirect_uri:encodeURIComponent(config.callback),client_id:config.appId,scope:config.corpId?'openid corpid':'openid',response_type:'code',state:config.state,prompt:'consent'};` +
-      `if(config.corpId){params.corpId=config.corpId;params.org_type='internal'}` +
+      `var params={redirect_uri:encodeURIComponent(config.callback),client_id:config.appId,scope:config.scope,response_type:'code',state:config.state,prompt:'consent'};` +
+      `if(config.corpId){params.corpId=config.corpId;params.org_type=config.orgType}` +
       `box.innerHTML='';var size=Math.max(180,Math.min(window.innerWidth||260,window.innerHeight||260));` +
       `window.DTFrameLogin({id:'qr',width:size,height:size},params,` +
       `function(result){if(!result||!result.authCode){show('没有拿到钉钉授权码，请重新扫码');return}submit(result.authCode)},` +

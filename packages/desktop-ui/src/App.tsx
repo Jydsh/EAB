@@ -95,10 +95,14 @@ function mergeDoneMeta(meta: ChatMessageMeta | null | undefined, data: Record<st
   return next
 }
 
-/** 多页澄清的中间轮只喂 Agent 上下文，服务端不把它们画成消息。 */
+/**
+ * 澄清的作答行（user 带 clarifyFlowId）只喂 Agent 上下文，不画成用户气泡：
+ * 答案会作为 answered 记录回到根 assistant 的时序里。
+ * 反过来，带 clarify 的 assistant 行必须保留——桌面端没有网页那样的实时浮层，
+ * 澄清卡片就长在这一行的 meta.clarify 上，过滤掉就整张卡消失。
+ */
 function isHiddenClarifyStep(message: ChatMessage) {
-  if (message.role === 'user') return Boolean(message.meta?.clarifyFlowId)
-  return message.role === 'assistant' && Boolean(message.meta?.clarify)
+  return message.role === 'user' && Boolean(message.meta?.clarifyFlowId)
 }
 
 /**
@@ -336,6 +340,9 @@ export default function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [activeId, setActiveId] = useState('')
   const [messages, setMessages] = useState<UiMessage[]>([])
+  // deliver 里要判断「当前是否挂着一张待答澄清卡」，用 ref 读最新一版消息。
+  const messagesRef = useRef<UiMessage[]>([])
+  useEffect(() => { messagesRef.current = messages }, [messages])
   const [messagesLoading, setMessagesLoading] = useState(false)
   const [sessionsLoading, setSessionsLoading] = useState(false)
   const conversationSkeleton = useDelayedLoading(messagesLoading, 180)
@@ -1506,6 +1513,21 @@ export default function App() {
               }
               return
             }
+            if (type === 'clarify') {
+              // 另一端作答后，本端挂着的同一张题卡立刻收起，不等防抖重取。
+              const action = String(data.action || '')
+              const flowId = String(data.flowId || '')
+              const rootId = String(data.rootMessageId || data.messageId || '')
+              if (action === 'answered' && (flowId || rootId) && (!sessionId || sessionId === activeIdRef.current)) {
+                setMessages((current) => current.map((item) => {
+                  if (item.role !== 'assistant' || !item.meta?.clarify) return item
+                  const itemFlow = String(item.meta.clarifyFlowId || '')
+                  const itemRoot = String(item.meta.clarifyRootMessageId || item.id)
+                  const hit = (flowId && itemFlow === flowId) || (rootId && (itemRoot === rootId || item.id === rootId))
+                  return hit ? { ...item, meta: { ...item.meta, clarify: null } } : item
+                }))
+              }
+            }
             if (type !== 'message' && type !== 'delta' && type !== 'tool' && type !== 'plan'
               && type !== 'approval' && type !== 'clarify' && type !== 'subflow'
               && type !== 'team_stream' && type !== 'team_reasoning' && type !== 'team_progress') return
@@ -1580,7 +1602,12 @@ export default function App() {
       await client?.logout()
     } finally {
       await bridge?.clearClientSession()
-      clientRef.current = null
+      // 退出登录后必须留一个「未登录」客户端：登录页要靠它调 /api/auth/methods 才知道
+      // 这台服务器配了哪些扫码渠道。置空会让登录页拉不到配置，只剩账号密码表单。
+      const keepUrl = server?.serverUrl || client?.serverOrigin()
+      clientRef.current = keepUrl
+        ? createClient(keepUrl, '', { onUnauthorized: handleUnauthorized })
+        : null
       setPerson(null)
       setSessions([])
       setMessages([])
@@ -3314,12 +3341,24 @@ export default function App() {
   async function deliver(
     textOverride = '',
     fileOverride?: ChatAttachmentInput[],
-    options: { preserveComposer?: boolean; replaceMessageId?: string } = {},
+    options: {
+      preserveComposer?: boolean
+      replaceMessageId?: string
+      clarify?: { flowId?: string; step?: number; rootMessageId?: string }
+    } = {},
   ) {
     const client = clientRef.current
     if (!client) return
     const preserveComposer = Boolean(options.preserveComposer)
     const replaceMessageId = options.replaceMessageId
+    const clarifyAnswer = options.clarify
+    // 卡片还挂着时，输入框里发出去的话就是这次澄清的答案（网页端同一行为）：
+    // 不带这三个字段，服务端会当成普通新问题，卡片永远停在待答。
+    const inferredClarify = clarifyAnswer || replaceMessageId ? null : pendingClarifyTarget(messagesRef.current)
+    const clarifyForTurn = clarifyAnswer
+      || (inferredClarify
+        ? { flowId: inferredClarify.flowId, step: inferredClarify.step, rootMessageId: inferredClarify.rootId }
+        : undefined)
     const text = textOverride.trim()
     const composerFiles = attachments
     if (!fileOverride) {
@@ -3517,7 +3556,19 @@ export default function App() {
         pending: true,
         meta: {},
       }
-      setMessages((current) => [...current, userMessage, assistantMessage])
+      if (inferredClarify) {
+        // 用输入框作答：本端先把卡片收起，等 done 重取后时序节点会变成 answered。
+        setMessages((current) => current.map((item) => (
+          item.id === inferredClarify.messageId ? { ...item, meta: { ...(item.meta || {}), clarify: null } } : item
+        )))
+      }
+      setMessages((current) => (
+        clarifyForTurn
+          // 澄清作答：答案会作为 answered 记录回到根消息的时序里，
+          // 不额外的用户气泡（与网页端同一口径），只在末尾挂待回复行。
+          ? [...current, assistantMessage]
+          : [...current, userMessage, assistantMessage]
+      ))
       setSelectedMessageId(assistantId)
       streamingRef.current = true
       remoteRunRef.current = null
@@ -3664,7 +3715,7 @@ export default function App() {
           setStatusText('')
           fail(String(data.message || '回答生成失败'))
         }
-      }, controller.signal, clientMessageId, turnReasoningEffort, pinnedSkillIds)
+      }, controller.signal, clientMessageId, turnReasoningEffort, pinnedSkillIds, clarifyForTurn)
     } catch (error) {
       if ((error as Error).name === 'AbortError') {
         setStatusText('已停止')
@@ -3695,6 +3746,49 @@ export default function App() {
         }
       }
     }
+  }
+
+  /**
+   * 当前还挂着的一张待答澄清卡：桌面端没有网页的浮层坞，
+   * 直接看消息流里最后一条带 clarify 的助手消息，并且时序里仍有 pending 节点。
+   */
+  function pendingClarifyTarget(list: UiMessage[]) {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const item = list[i]
+      if (item.role !== 'assistant' || !item.meta?.clarify) continue
+      const nodes = (item.meta.timeline || []).filter((node) => node.kind === 'clarify')
+      const pending = nodes.length === 0 || nodes.some((node) => node.state === 'pending')
+      if (!pending) continue
+      return {
+        messageId: item.id,
+        flowId: String(item.meta.clarifyFlowId || (item.id ? `cf_${item.id}` : '')),
+        rootId: String(item.meta.clarifyRootMessageId || item.id),
+        step: Math.max(1, Number(item.meta.clarifyStep) || 1) + 1,
+      }
+    }
+    return null
+  }
+
+  /**
+   * 澄清作答：卡片长在根 assistant 消息的 meta.clarify 上，
+   * 提交时先在本端把卡片收起（避免重复点击），再带
+   * clarifyFlowId / clarifyStep / clarifyRootMessageId 发一轮——
+   * 服务端据此把时序里的 pending 节点标成 answered，并广播给其他端。
+   */
+  function answerClarify(message: UiMessage, text: string) {
+    const answer = text.trim()
+    if (!answer) return
+    const flowId = String(message.meta?.clarifyFlowId || (message.id ? `cf_${message.id}` : ''))
+    const rootMessageId = String(message.meta?.clarifyRootMessageId || message.id)
+    const step = Math.max(1, Number(message.meta?.clarifyStep) || 1) + 1
+    setMessages((current) => current.map((item) => (
+      item.id === message.id
+        ? { ...item, meta: { ...(item.meta || {}), clarify: null } }
+        : item
+    )))
+    void deliver(answer, [], {
+      clarify: { flowId: flowId || undefined, step, rootMessageId: rootMessageId || undefined },
+    })
   }
 
   function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -4080,9 +4174,9 @@ export default function App() {
                           last={index === messages.length - 1}
                           answering={answering && index === messages.length - 1}
                           liveStatus={index === messages.length - 1 && answering ? (remoteRun ? '另一端正在回答…' : statusText || '正在生成回答…') : ''}
-                          canAnswer={index === messages.length - 1 && !answering && Boolean(message.meta?.clarify)}
+                          canAnswer={!answering && Boolean(message.meta?.clarify)}
                           client={clientRef.current!}
-                          onAnswer={(text) => void deliver(text, [])}
+                          onAnswer={(text) => answerClarify(message, text)}
                           onOpenProcess={(id) => { setSelectedMessageId(id); setRailOpen(true) }}
                           onPreviewImage={openImagePreview}
                           onDownloadAttachment={(attachment) => void handleDownloadAttachment(attachment)}

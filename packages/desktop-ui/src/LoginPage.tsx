@@ -21,7 +21,9 @@ const PROVIDER_HINT: Record<SsoProvider, string> = {
 
 export default function LoginPage(props: LoginPageProps) {
   const [methods, setMethods] = useState<AuthMethods | null>(null)
+  const [ssoKnown, setSsoKnown] = useState(false)
   const [methodsError, setMethodsError] = useState('')
+  const [methodsTick, setMethodsTick] = useState(0)
   const [mode, setMode] = useState<'qr' | 'password'>('password')
   const [provider, setProvider] = useState<SsoProvider>('dingtalk')
   const [qrImage, setQrImage] = useState('')
@@ -35,6 +37,7 @@ export default function LoginPage(props: LoginPageProps) {
   const pollTimer = useRef<number | null>(null)
   const qrSeq = useRef(0)
   const qrStartedFor = useRef('')
+  const autoRetried = useRef(false)
   const modeTabsRef = useRef<HTMLDivElement | null>(null)
   const providerTabsRef = useRef<HTMLDivElement | null>(null)
 
@@ -44,7 +47,10 @@ export default function LoginPage(props: LoginPageProps) {
   )
   const active = providers.find((item) => item.provider === provider) || providers[0] || null
   const canQr = providers.length > 0
-  const shownError = qrError || methodsError || props.error
+  // 是否把扫码登录页签露出来：读到过登录方式就露（哪怕当前没配渠道），读失败也露，
+  // 否则用户会在扫码失败时被静默锁进账号密码表单，连重试入口都没有。
+  const showSsoTab = ssoKnown || Boolean(methodsError)
+  const shownError = qrError || (mode === 'password' ? methodsError : '') || props.error
 
   function clearTimers() {
     if (pollTimer.current) window.clearTimeout(pollTimer.current)
@@ -60,21 +66,33 @@ export default function LoginPage(props: LoginPageProps) {
         const data = await client.authMethods()
         if (cancelled) return
         setMethods(data)
+        setSsoKnown(true)
+        setMethodsError('')
         const first = data.providers.find((item) => item.configured)
         if (first) {
           setProvider(first.provider)
           setMode('qr')
-        } else {
+        } else if (methodsTick === 0) {
+          // 首次读取时没有配扫码渠道才落到账号密码；用户手动重试时保持当前页签。
           setMode('password')
+        }
+        // 服务器偶发读不到渠道配置（重启、配置刚写入）时自动再抓一次，别让用户以为只能用密码登录。
+        if (!first && !autoRetried.current) {
+          autoRetried.current = true
+          window.setTimeout(() => setMethodsTick((value) => value + 1), 1200)
         }
       } catch (error) {
         if (cancelled) return
         setMethodsError((error as Error).message || '读取扫码登录配置失败')
         setMode('password')
+        if (!autoRetried.current) {
+          autoRetried.current = true
+          window.setTimeout(() => setMethodsTick((value) => value + 1), 1200)
+        }
       }
     })()
     return () => { cancelled = true }
-  }, [props.client])
+  }, [props.client, methodsTick])
 
   useEffect(() => {
     clearTimers()
@@ -169,12 +187,16 @@ export default function LoginPage(props: LoginPageProps) {
   }
 
   function selectMode(next: 'qr' | 'password') {
-    if (next === 'qr' && !canQr) return
+    // 没配渠道也允许切到扫码页签：那里有原因说明和重试入口，比直接吞掉点击清楚。
     setMode(next)
     setQrError('')
     props.onClearError()
     if (next === 'qr' && active) {
       qrStartedFor.current = ''
+    }
+    if (next === 'qr' && !active && methodsError) {
+      setMethodsError('')
+      setMethodsTick((value) => value + 1)
     }
   }
 
@@ -208,7 +230,7 @@ export default function LoginPage(props: LoginPageProps) {
           </div>
         </div>
 
-        {canQr && (
+        {showSsoTab && (
           <div
             ref={modeTabsRef}
             className="login-mode-tabs"
@@ -241,9 +263,25 @@ export default function LoginPage(props: LoginPageProps) {
 
         {shownError && <div className="inline-error" role="alert">{shownError}</div>}
 
-        {mode === 'qr' && canQr ? (
+        {mode === 'qr' ? (
           <div className="login-qr-pane" aria-live="polite">
-            {providers.length > 1 && (
+            {!active ? (
+              <div className="login-qr-empty">
+                <p>{methodsError || '当前服务器还没有配置扫码登录渠道，请改用账号密码登录，或联系管理员开启钉钉扫码。'}</p>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => {
+                    setMethodsError('')
+                    setMethodsTick((value) => value + 1)
+                  }}
+                >
+                  重新读取扫码配置
+                </button>
+              </div>
+            ) : (
+              <>
+                {providers.length > 1 && (
               <div
                 ref={providerTabsRef}
                 className="login-provider-tabs"
@@ -289,7 +327,8 @@ export default function LoginPage(props: LoginPageProps) {
                 </button>
               )}
             </div>
-            
+              </>
+            )}
           </div>
         ) : (
           <form className="login-password-pane" onSubmit={submitPassword}>

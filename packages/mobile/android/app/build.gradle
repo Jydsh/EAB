@@ -19,8 +19,8 @@ android {
         // 版本号口径：versionCode 用日期数字，便于比较；versionName 的正式值由项目负责人按
         // v年月日 约定给出后再改（当前是调试包，带 -dev 后缀，不参与正式分发）。
         // 打包脚本可以用 -PeabVersionName / -PeabVersionCode 覆盖，不必改这份文件。
-        versionCode project.hasProperty('eabVersionCode') ? project.eabVersionCode.toInteger() : 20261219
-        versionName project.hasProperty('eabVersionName') ? project.eabVersionName : "2026.12.19"
+        versionCode project.hasProperty('eabVersionCode') ? project.eabVersionCode.toInteger() : 20261220
+        versionName project.hasProperty('eabVersionName') ? project.eabVersionName : "2026.12.20"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

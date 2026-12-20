@@ -113,7 +113,21 @@ export function MessageCard(props: MessageCardProps) {
   const plan = message.meta?.plan || null
   const clarify = message.meta?.clarify || null
   const attachments = message.meta?.attachments || []
-  const clarifyQuestion = clarify && typeof clarify === 'object' ? String((clarify as Record<string, unknown>).question || '') : ''
+  const clarifyQuestion = clarify && typeof clarify === 'object'
+    ? String(
+        (clarify as Record<string, unknown>).question
+        || (Array.isArray((clarify as { questions?: unknown }).questions)
+          ? String(((clarify as { questions: Array<{ question?: unknown }> }).questions[0] || {}).question || '')
+          : '')
+        || '',
+      )
+    : ''
+  // 待答判定照网页端口径：时序里有 clarify 节点就看有没有 pending，
+  // 老数据把 meta.clarify 一直挂在根气泡上，不能再弹一次已经答过的卡。
+  const clarifyTimeline = timeline.filter((item) => item.kind === 'clarify')
+  const clarifyPending = Boolean(clarifyQuestion) && (clarifyTimeline.length > 0
+    ? clarifyTimeline.some((item) => item.state === 'pending')
+    : true)
   const [feedback, setFeedback] = useState(message.feedback || null)
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [feedbackReason, setFeedbackReason] = useState('不准确')
@@ -425,10 +439,18 @@ export function MessageCard(props: MessageCardProps) {
   const hasRunBody = tools.length > 0 || processTimeline.length > 0
   // 展开头只写动作类别（网页端 runProcessTitle：执行了命令 / 修改了文件 / 已调用工具…）。
   const chainLabel = runProcessTitle(tools) || '已完成分析'
-  const notes = useMemo(
-    () => timeline.filter((item) => item.kind !== 'reasoning' && item.kind !== 'tool'),
-    [timeline],
-  )
+  const notes = useMemo(() => {
+    // 多步澄清续跑时同一节点会重复落到时序里，同一句「已答 …」只留一条。
+    const seen = new Set<string>()
+    return timeline
+      .filter((item) => item.kind !== 'reasoning' && item.kind !== 'tool')
+      .filter((item) => {
+        const label = timelineLabel(item)
+        if (!label || seen.has(label)) return false
+        seen.add(label)
+        return true
+      })
+  }, [timeline])
   const runStateText = runStateTextOf(message, Boolean(props.answering))
   const runFailed = !message.pending && (message.meta?.turnState === 'failed' || Boolean(message.meta?.partial))
   const planTitle = String(message.meta?.plan?.title || '').trim()
@@ -559,10 +581,11 @@ export function MessageCard(props: MessageCardProps) {
           <div className="assistant-model-foot">{message.modelName}</div>
         )}
 
-        {clarifyQuestion && props.canAnswer && (
+        {clarifyPending && props.canAnswer && (
           <ClarifyCard
             clarify={clarify as Record<string, unknown>}
-            onAnswer={props.onAnswer}
+            hideQuestion={String(message.text || '').trim() === clarifyQuestion}
+            onSubmit={props.onAnswer}
           />
         )}
 
@@ -1045,6 +1068,19 @@ function RunStep({ tool }: { tool: ChatToolCall }) {
 }
 
 function timelineLabel(item: ChatTimelineItem): string {
+  // 澄清节点在时序里要读得懂：「已答：选项」比原始题面更有信息量。
+  if (item.kind === 'clarify') {
+    const answer = String(item.answer || '').trim().replace(/\s+/g, ' ')
+    const question = String(item.text || '').trim()
+    if (item.state === 'answered') {
+      // 多题一次提交时答案是整段汇总，压成项数；单题才回显选了什么。
+      const items = String(item.answer || '').split('\n').filter((line) => line.trim().startsWith('-')).length
+      if (items > 1) return `已答 ${items} 项`
+      const shortAnswer = answer.length > 24 ? `${answer.slice(0, 24)}…` : answer
+      return shortAnswer ? `已答：${shortAnswer}` : '已答'
+    }
+    return question || '等待作答'
+  }
   const text = String(item.text || item.name || item.toolId || item.kind || '').trim()
   if (text.length > 24 && !/[\u4e00-\u9fa5\s]/.test(text)) return '外部工具调用'
   return text
@@ -1085,45 +1121,119 @@ function toolSummaryLabel(tool: ChatToolCall): string {
 
 interface ClarifyOption { id?: string; label: string; description?: string; recommended?: boolean }
 
-function ClarifyCard({ clarify, onAnswer }: { clarify: Record<string, unknown>; onAnswer: (text: string) => void }) {
-  const intro = String(clarify.intro || '')
-  const question = String(clarify.question || '')
-  const kind = String(clarify.kind || 'single')
-  const allowCustom = Boolean(clarify.allowCustom)
-  const rawOptions = Array.isArray(clarify.options) ? clarify.options as ClarifyOption[] : []
-  const [selected, setSelected] = useState<string[]>([])
-  const [custom, setCustom] = useState('')
+interface ClarifyQuestionView {
+  id?: string
+  question: string
+  options?: ClarifyOption[]
+  allowCustom?: boolean
+  kind?: string
+  placeholder?: string
+}
 
-  function submit() {
-    if (kind === 'text') {
-      if (custom.trim()) onAnswer(custom.trim())
+/**
+ * 服务端 ask_user 的卡片：单题（单选 / 多选 / 填空，可补充自定义）与多题题组
+ * （guide 逐步、quiz 逐题，答完全部页再一次性提交，按网页端同一文案）。
+ */
+function ClarifyCard({
+  clarify,
+  hideQuestion,
+  onSubmit,
+}: {
+  clarify: Record<string, unknown>
+  hideQuestion?: boolean
+  onSubmit: (text: string) => void
+ }) {
+  const intro = String(clarify.intro || '')
+  const unit = clarify.mode === 'quiz' ? '题' : '步'
+  const questions = Array.isArray(clarify.questions)
+    ? (clarify.questions as ClarifyQuestionView[]).filter((item) => item && String(item.question || '').trim())
+    : []
+  const total = questions.length
+  const [page, setPage] = useState(0)
+  const [drafts, setDrafts] = useState<Record<number, { selected: string[]; text: string }>>({})
+  // 选中与翻页可能发生在同一帧（连点选项马上点「下一步」），
+  // 状态更新还没重渲染，读 state 会拿到上一版草稿；以 ref 为准。
+  const draftsRef = useRef<Record<number, { selected: string[]; text: string }>>({})
+  const [warn, setWarn] = useState('')
+
+  const single: ClarifyQuestionView = {
+    question: String(clarify.question || ''),
+    options: Array.isArray(clarify.options) ? clarify.options as ClarifyOption[] : [],
+    allowCustom: clarify.allowCustom === undefined ? true : clarify.allowCustom !== false,
+    kind: String(clarify.kind || 'single'),
+    placeholder: String(clarify.placeholder || ''),
+  }
+  const index = total > 0 ? Math.min(page, total - 1) : 0
+  const current = total > 0 ? questions[index] : single
+  const kind = current.kind === 'multiple' || current.kind === 'text' ? current.kind : 'single'
+  const options = Array.isArray(current.options) ? current.options.slice(0, 4) : []
+  const allowCustom = current.allowCustom === undefined ? true : current.allowCustom !== false
+  const draft = drafts[index] || { selected: [], text: '' }
+
+  const isBlank = (item?: { selected: string[]; text: string }) => {
+    if (!item) return true
+    return item.selected.length === 0 && !item.text.trim()
+  }
+
+  function save(next: { selected: string[]; text: string }) {
+    setWarn('')
+    draftsRef.current = { ...draftsRef.current, [index]: next }
+    setDrafts(draftsRef.current)
+  }
+
+  function submitAll() {
+    const answers = draftsRef.current
+    const missing = questions.findIndex((_question, questionIndex) => isBlank(answers[questionIndex]))
+    if (missing >= 0) {
+      setPage(missing)
+      setWarn('这一步还没选，补上就能提交')
       return
     }
-    if (selected.length === 0) return
-    onAnswer(selected.join('、'))
+    const lines = questions.map((question, questionIndex) => {
+      const item = answers[questionIndex] || { selected: [], text: '' }
+      const value = [item.selected.join('、'), item.text.trim()].filter(Boolean).join('；')
+      return `- 第${questionIndex + 1}${unit}（${String(question.question || '').trim()}）：${value}`
+    })
+    onSubmit(`我确认了以下信息：\n${lines.join('\n')}`)
   }
 
   return (
-    <section className="clarify-card" aria-label="需要你确认">
+    <section className="clarify-card" aria-label={kind === 'text' ? '需要你填写答案' : '需要你确认'}>
+      {total > 0 && (
+        <div className="clarify-stepline">
+          <span className="clarify-step">第 {index + 1} / {total} {unit}</span>
+        </div>
+      )}
       {intro && <p className="clarify-intro">{intro}</p>}
-      <h3>{question || '需要你确认下一步'}</h3>
-      {kind !== 'text' && rawOptions.length > 0 && (
+      {(!hideQuestion || total > 1) && <h3>{current.question || '需要你确认下一步'}</h3>}
+      {kind !== 'text' && options.length > 0 && (
         <div className={`clarify-options${kind === 'multiple' ? ' is-multiple' : ''}`}>
-          {rawOptions.map((option) => {
-            const checked = selected.includes(option.label)
+          {options.map((option) => {
+            const checked = draft.selected.includes(option.label)
             return (
               <button
                 type="button"
                 key={option.id || option.label}
                 className={`clarify-option${checked ? ' is-selected' : ''}`}
+                aria-pressed={checked}
                 onClick={() => {
+                  const picked = draftsRef.current[index] || { selected: [], text: '' }
                   if (kind === 'multiple') {
-                    setSelected((current) => current.includes(option.label)
-                      ? current.filter((item) => item !== option.label)
-                      : [...current, option.label])
-                  } else {
-                    setSelected([option.label])
-                    onAnswer(option.label)
+                    save({
+                      selected: picked.selected.includes(option.label)
+                        ? picked.selected.filter((item) => item !== option.label)
+                        : [...picked.selected, option.label],
+                      text: picked.text,
+                    })
+                    return
+                  }
+                  if (total === 0) {
+                    onSubmit(option.label)
+                    return
+                  }
+                  save({ selected: [option.label], text: '' })
+                  if (index < total - 1) {
+                    window.setTimeout(() => setPage(index + 1), 160)
                   }
                 }}
               >
@@ -1137,22 +1247,67 @@ function ClarifyCard({ clarify, onAnswer }: { clarify: Record<string, unknown>; 
           })}
         </div>
       )}
-      {allowCustom && (
+      {(kind === 'text' || (kind === 'single' && allowCustom && total === 0)) && (
         <div className="clarify-custom">
           <input
-            value={custom}
-            onChange={(event) => setCustom(event.target.value)}
-            placeholder={String(clarify.placeholder || '也可以直接补充你的想法')}
-            onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) submit() }}
+            value={draft.text}
+            onChange={(event) => save({ selected: (draftsRef.current[index] || { selected: [] }).selected, text: event.target.value })}
+            placeholder={String(current.placeholder || (kind === 'text' ? '请输入你的答案…' : '也可以直接补充你的想法'))}
+            aria-label={kind === 'text' ? '填写答案' : '补充你的方向'}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
+              const text = draft.text.trim()
+              if (!text) return
+              if (total === 0) onSubmit(text)
+              else if (index === total - 1) submitAll()
+            }}
           />
         </div>
       )}
-      {(kind !== 'single' || custom) && (
-        <div className="clarify-actions">
-          <button type="button" className="primary" onClick={submit} disabled={kind !== 'text' && selected.length === 0}>继续</button>
+      {kind === 'multiple' || kind === 'text' ? (
+        total === 0 ? (
+          <div className="clarify-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={isBlank(draft)}
+              onClick={() => {
+                const value = kind === 'text' ? draft.text.trim() : draft.selected.join('、')
+                if (value) onSubmit(value)
+              }}
+            >
+              {kind === 'text' ? '提交答案' : '提交多选'}
+            </button>
+          </div>
+        ) : null
+      ) : null}
+      {total > 0 && (
+        <div className="clarify-nav">
+          <button type="button" className="clarify-nav-btn" disabled={index === 0} onClick={() => setPage(Math.max(0, index - 1))}>
+            上一{unit}
+          </button>
+          <span className="clarify-nav-progress">{index + 1} / {total}</span>
+          {index === total - 1 ? (
+            <button type="button" className="clarify-nav-btn is-submit" onClick={submitAll}>{unit === '题' ? '交卷' : '提交'}</button>
+          ) : (
+            <button
+              type="button"
+              className="clarify-nav-btn"
+              onClick={() => {
+                const picked = draftsRef.current[index]
+                if (isBlank(picked) && kind !== 'multiple') {
+                  setWarn('这一步还没选，补上就能继续')
+                  return
+                }
+                setPage(index + 1)
+              }}
+            >
+              下一{unit}
+            </button>
+          )}
         </div>
       )}
-      
+      {warn && <p className="clarify-warn">{warn}</p>}
     </section>
   )
 }

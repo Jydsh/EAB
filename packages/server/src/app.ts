@@ -73,6 +73,7 @@ import { registerOrgRoutes } from './routes/org.js'
 import { registerOrgSyncRoutes } from './routes/org-sync.js'
 import { registerPermissionRoutes } from './routes/permissions.js'
 import { registerPluginRoutes } from './routes/plugins.js'
+import { registerMarketplaceRoutes } from './marketplace/routes.js'
 import { registerQuotaRoutes } from './routes/quota.js'
 import { registerSettingsRoutes } from './routes/settings.js'
 import { registerScheduleRoutes } from './routes/schedules.js'
@@ -710,6 +711,7 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerPluginRoutes(app, deps)
   registerSkillRoutes(app, deps)
   registerConnectorRoutes(app, deps)
+  registerMarketplaceRoutes(app, deps)
   registerConnectorConnectionRoutes(app, deps)
   registerConnectorOAuthRoutes(app, deps)
   registerExpertRoutes(app, deps)

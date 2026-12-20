@@ -38,7 +38,8 @@ const S = {
   plugTab: 'plugins',
   connTab: 'market',
   connQuery: '',
-  sessionId: null,
+  // 外部市场检索结果：按类别存放，安装复用既有链路
+  market: { plugin: [], skill: [], connector: [] },  sessionId: null,
   sessionTitle: '',
   streaming: false,
   remoteRunId: null,
@@ -2639,22 +2640,47 @@ const ICON_MENU_PLUGIN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M
 
 function sessionMenu(s) {
   if (!s || !s.id) return
-  // 抽屉层级比弹层高：先把抽屉收掉，动作表才落在对话页上（豆包也是这个观感）
-  if (drawerApi.isOpen?.()) drawerApi.close?.(false)
+  /* §267：长按在抽屉里就留在抽屉里。浮卡现在压在抽屉之上（`.sheet-mask.is-float` 提到 z 46，
+     高于抽屉的透明接招层），收卡片回到的还是抽屉 —— 不再先收抽屉再跳到对话页。
+     只有真要离开抽屉的动作（重命名弹窗、多选页、任务详情）才顺手把抽屉收掉。 */
+  const leavesDrawer = (fn) => () => {
+    if (drawerApi.isOpen?.()) drawerApi.close?.(true)
+    fn()
+  }
   const work = isWorkSession(s)
   const pinned = pinMs(s.pinnedAt) > 0
   const archived = Boolean(s.archivedAt)
+  /* 豆包那张浮动卡的分法：一条动作不写标题行、分组之间留白、删除红字，
+     放不下的两件收在「更多」里点开就地铺开，不另开一层、也不留「取消」行（点空白处收）。 */
   openSheet([
     { label: pinned ? '取消置顶' : '置顶', icon: ICON_MENU_PIN, onClick: () => void pinSession(s, !pinned) },
-    { label: '重命名', icon: ICON_MENU_RENAME, onClick: () => openRename({ kind: 'session', id: s.id, title: s.title || '未命名对话', work }) },
+    { label: '重命名', icon: ICON_MENU_RENAME, onClick: leavesDrawer(() => openRename({ kind: 'session', id: s.id, title: s.title || '未命名对话', work })) },
     { label: '分享', icon: ICON_MENU_SHARE, onClick: () => void shareSession(s) },
     { label: '复制分享链接', icon: ICON_MENU_LINK, onClick: () => void copyShareLink(s) },
-    { label: '多选', icon: ICON_MENU_PICK, onClick: () => pickFrom(s.id) },
-    { label: archived ? '取消归档' : '归档', icon: ICON_MENU_ARCHIVE, onClick: () => void archiveSession(s, !archived) },
-    { label: '删除', icon: ICON_MENU_TRASH, danger: true, onClick: () => askDeleteSession(s) },
-    { label: '更多', icon: ICON_MENU_MORE, onClick: () => moreMenu(s) },
-    { label: '取消', cancel: true, onClick: () => {} },
-  ], { head: { icon: sessionGlyph(work), title: s.title || '未命名对话', work } })
+    { label: archived ? '取消归档' : '归档', icon: ICON_MENU_ARCHIVE, gap: true, onClick: () => void archiveSession(s, !archived) },
+    { label: '多选', icon: ICON_MENU_PICK, onClick: leavesDrawer(() => pickFrom(s.id)) },
+    { label: '删除', icon: ICON_MENU_TRASH, gap: true, danger: true, onClick: () => askDeleteSession(s) },
+    { label: '更多', icon: ICON_MENU_MORE, gap: true, expand: () => moreMenuItems(s) },
+  ], { floating: true })
+}
+
+/** 「更多」里那几件低频但真用得上的：把整条对话变成一段文字 */
+function moreMenuItems(s) {
+  const items = []
+  // §267：任务详情是整页，先把抽屉收掉再翻页；复制 / 导出留在原处，不打断
+  if (isWorkSession(s)) {
+    items.push({
+      label: '任务详情',
+      icon: ICON_MENU_TASK,
+      onClick: () => {
+        if (drawerApi.isOpen?.()) drawerApi.close?.(true)
+        void openTask(s)
+      },
+    })
+  }
+  items.push({ label: '复制全文', icon: ICON_MENU_COPY, onClick: () => void copySessionAll(s) })
+  items.push({ label: '导出 Markdown', icon: ICON_MENU_SAVE, onClick: () => void exportSessionMarkdown(s) })
+  return items
 }
 
 /* 更多：低频但真用得上的两件——把整条对话变成一段文字。
@@ -2663,17 +2689,6 @@ function sessionMenu(s) {
 const ICON_MENU_COPY = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="10.4" height="10.4" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M15.2 6.6a2 2 0 0 0-2-2H6.8a2 2 0 0 0-2 2v6.4a2 2 0 0 0 2 2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>'
 const ICON_MENU_SAVE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.4v9.6m0 0 3.6-3.6M12 14l-3.6-3.6M5.4 15.6v2.6a1.6 1.6 0 0 0 1.6 1.6h10a1.6 1.6 0 0 0 1.6-1.6v-2.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 const ICON_MENU_TASK = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4.6" y="5" width="14.8" height="14" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8.4 10.2h7.2M8.4 13.8h4.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>'
-
-function moreMenu(s) {
-  if (!s || !s.id) return
-  const work = isWorkSession(s)
-  const items = []
-  if (work) items.push({ label: '任务详情', icon: ICON_MENU_TASK, onClick: () => void openTask(s) })
-  items.push({ label: '复制全文', icon: ICON_MENU_COPY, onClick: () => void copySessionAll(s) })
-  items.push({ label: '导出 Markdown', icon: ICON_MENU_SAVE, onClick: () => void exportSessionMarkdown(s) })
-  items.push({ label: '取消', cancel: true, onClick: () => {} })
-  openSheet(items, { head: { icon: sessionGlyph(work), title: s.title || '未命名对话', work } })
-}
 
 /* ── 工作任务详情：进度、产物、计划。手机端不给暂停/取消（桌面工作台的事） ── */
 const TASK_STATUS_TEXT = {
@@ -3686,6 +3701,7 @@ async function openPlugins() {
   $('skills-pane').hidden = tab !== 'skills'
   $('connectors-pane').hidden = tab !== 'connectors'
   if (tab === 'skills') {
+    clearMarket('skill')
     if (!S.skills.length) $('skills-list').innerHTML = skeletonSessions(3)
     $('skills-empty').hidden = true
     bindEmptyAdd('skills-empty-add', 'skill')
@@ -3701,14 +3717,21 @@ async function openPlugins() {
     if (connSearch) connSearch.value = ''
     const connTabs = $('conn-tabs')
     if (connTabs) connTabs.querySelectorAll('button[data-conn-tab]').forEach((x) => x.classList.toggle('is-on', x.dataset.connTab === S.connTab))
+    syncConnPanes()
     await loadConnectors()
     renderConnectors()
+    if (S.connTab === 'installed') renderConnectorMarket()
+    else {
+      if (!S.market.connector.length) $('connectors-market-list').innerHTML = skeletonSessions(3)
+      await searchMarket('connector', '')
+    }
     return
   }
   if (!S.plugins.length) {
     $('plugins-list').innerHTML = skeletonSessions(3)
     $('plugins-empty').hidden = true
   }
+  clearMarket('plugin')
   bindEmptyAdd('plugins-empty-add', 'plugin')
   await loadPlugins()
   renderPlugins()
@@ -3761,6 +3784,100 @@ function renderPlugins() {
       row.append(tag)
     }
     wrap.append(row)
+  }
+}
+
+/* ── 外部市场：检索现成 registry，安装复用既有插件 / 技能链路 ── */
+function marketSourceLabel(source) {
+  return source === 'github' ? 'GitHub' : source === 'mcp-registry' ? 'MCP' : 'npm'
+}
+
+async function searchMarket(kind, q) {
+  const keyword = String(q || '').trim()
+  // 插件 / 技能市场必须给关键词，免得一次把整库拉回来；
+  // §268 连接器市场不给词就是「最近发布的一批」—— 市场页进门就得有一屏真东西
+  if (!keyword && kind !== 'connector') {
+    S.market[kind] = []
+    renderMarket(kind)
+    return
+  }
+  try {
+    const data = await api(`/api/my/market?kind=${kind}&q=${encodeURIComponent(keyword)}`)
+    S.market[kind] = Array.isArray(data?.items) ? data.items : []
+  } catch {
+    S.market[kind] = []
+  }
+  if (kind === 'connector') renderConnectorMarket()
+  else renderMarket(kind)
+}
+
+function renderMarket(kind) {
+  const listId = kind === 'plugin' ? 'plugins-market-list' : kind === 'skill' ? 'skills-market-list' : 'connectors-market-list'
+  const box = $(listId)
+  if (!box) return
+  const items = S.market[kind]
+  box.innerHTML = ''
+  if (!items.length) return
+  const wrap = document.createElement('div')
+  wrap.className = 'rows'
+  box.append(wrap)
+  for (const item of items) {
+    const row = document.createElement('div')
+    row.className = 'arch-row'
+    const main = document.createElement('button')
+    main.type = 'button'
+    main.className = 'arch-main'
+    const t = document.createElement('span')
+    t.className = 'arch-title'
+    t.textContent = item.title || item.name
+    const m = document.createElement('span')
+    m.className = 'arch-meta'
+    m.textContent = [marketSourceLabel(item.source), item.version ? `v${item.version}` : ''].filter(Boolean).join(' · ')
+    main.append(t, m)
+    row.append(main)
+    if (item.installed) {
+      const tag = document.createElement('span')
+      tag.className = 'arch-tag'
+      tag.textContent = '已装'
+      row.append(tag)
+    } else if (item.source === 'mcp-registry') {
+      if (item.websiteUrl) {
+        const a = document.createElement('a')
+        a.className = 'arch-act'
+        a.href = item.websiteUrl
+        a.target = '_blank'
+        a.rel = 'noreferrer'
+        a.textContent = '官网'
+        row.append(a)
+      }
+    } else {
+      const act = document.createElement('button')
+      act.className = 'arch-act btn-primary'
+      act.type = 'button'
+      act.textContent = '安装'
+      act.onclick = () => installFromMarket(item)
+      row.append(act)
+    }
+    wrap.append(row)
+  }
+}
+
+function installFromMarket(item) {
+  if (item.kind === 'connector') return
+  if (item.kind === 'skill') {
+    if (item.source === 'github') {
+      openSkillAdd()
+      $('sk-repo').value = item.sourceRef
+    }
+    return
+  }
+  openPluginAdd()
+  if (item.source === 'npm') {
+    setPluginAddSource('npm')
+    $('pa-npm').value = item.sourceRef
+  } else if (item.source === 'github') {
+    setPluginAddSource('github')
+    $('pa-repo').value = item.sourceRef
   }
 }
 
@@ -3841,23 +3958,20 @@ function connectorRow(item) {
   return row
 }
 
-/** 目录按分类分段：优先后端 category，空则回退类型标签；市场/已安装双 Tab 过滤 */
+/** 目录按分类分段：优先后端 category，空则回退类型标签 */
 function renderConnectors() {
   const box = $('connectors-list')
   box.innerHTML = ''
-  const installed = S.connectors.filter((item) => item.connected === true)
   const q = String(S.connQuery || '').trim().toLowerCase()
   const matches = (item) => {
     if (!q) return true
     return [item.name, item.description, item.category, item.transport, item.id]
       .some((f) => String(f || '').toLowerCase().includes(q))
   }
-  const list = (S.connTab === 'installed' ? installed : S.connectors).filter(matches)
+  const list = S.connectors.filter(matches)
   const empty = $('connectors-empty')
   const emptyText = $('connectors-empty-t')
-  if (emptyText) {
-    emptyText.textContent = q ? '没有匹配的连接器' : S.connTab === 'installed' ? '还没有已连接的连接器' : '还没有接入的连接器'
-  }
+  if (emptyText) emptyText.textContent = q ? '没有匹配的连接器' : '还没有接入的连接器'
   empty.hidden = list.length > 0
   if (!list.length) return
 
@@ -3882,6 +3996,82 @@ function renderConnectors() {
     for (const item of group) rows.append(connectorRow(item))
     box.append(head, rows)
   }
+}
+
+/* §268 连接器两个 Tab 各管一边：市场 = 外面市场的连接器（服务端代理 MCP Registry），
+   已安装 = 公司已接入的连接器（含还没连上的，从详情里去连）。两边的列表不再挤在同一屏。 */
+function syncConnPanes() {
+  const market = S.connTab !== 'installed'
+  if ($('connectors-market-pane')) $('connectors-market-pane').hidden = !market
+  if ($('connectors-installed-pane')) $('connectors-installed-pane').hidden = market
+  const search = $('conn-search')
+  if (search) search.placeholder = market ? '搜索外部 MCP 服务' : '搜索已安装连接器'
+  $('connectors-empty').hidden = true
+}
+
+function connectorMarketRow(item) {
+  const site = String(item.websiteUrl || '').trim()
+  const row = document.createElement('div')
+  row.className = 'arch-row'
+  row.dataset.id = item.id
+
+  const icon = document.createElement('span')
+  icon.className = 'conn-icon'
+  icon.innerHTML = CONNECTOR_TYPE_MOBILE_ICON.mcp
+
+  const main = document.createElement('button')
+  main.type = 'button'
+  main.className = 'arch-main'
+  if (site) main.addEventListener('click', () => window.open(site, '_blank', 'noreferrer'))
+  const t = document.createElement('span')
+  t.className = 'arch-title'
+  t.textContent = item.title || item.name || item.id
+  main.append(t)
+  const desc = String(item.description || '').trim()
+  if (desc) {
+    const d = document.createElement('span')
+    d.className = 'arch-desc'
+    d.textContent = desc
+    main.append(d)
+  }
+  const m = document.createElement('span')
+  m.className = 'arch-meta'
+  m.textContent = ['MCP', item.version ? `v${item.version}` : ''].filter(Boolean).join(' · ')
+  main.append(m)
+  row.append(icon, main)
+
+  if (item.installed) {
+    const tag = document.createElement('span')
+    tag.className = 'arch-tag'
+    tag.textContent = '已接入'
+    row.append(tag)
+  } else if (site) {
+    const a = document.createElement('a')
+    a.className = 'arch-act'
+    a.href = site
+    a.target = '_blank'
+    a.rel = 'noreferrer'
+    a.textContent = '官网'
+    row.append(a)
+  }
+  return row
+}
+
+function renderConnectorMarket() {
+  const box = $('connectors-market-list')
+  if (!box) return
+  box.innerHTML = ''
+  const items = S.market.connector || []
+  const q = String(S.connQuery || '').trim()
+  const empty = $('connectors-empty')
+  const emptyText = $('connectors-empty-t')
+  if (emptyText) emptyText.textContent = q ? '没有找到匹配的外部服务' : '外部市场暂时连不上'
+  empty.hidden = items.length > 0
+  if (!items.length) return
+  const wrap = document.createElement('div')
+  wrap.className = 'rows'
+  for (const item of items) wrap.append(connectorMarketRow(item))
+  box.append(wrap)
 }
 
 function openConnector(item) {
@@ -4881,7 +5071,8 @@ function plugTabsBind() {
   })
 }
 
-/** 连接器内部市场/已安装双 Tab：只过滤当前目录，不重新拉数据 */
+/** 连接器内部市场/已安装双 Tab：市场查外部、已安装看公司已接入的 */
+let connMarketTimer = 0
 function connTabsBind() {
   const tabs = $('conn-tabs')
   if (!tabs) return
@@ -4890,15 +5081,54 @@ function connTabsBind() {
     if (!b) return
     S.connTab = b.dataset.connTab
     tabs.querySelectorAll('button[data-conn-tab]').forEach((x) => x.classList.toggle('is-on', x === b))
-    renderConnectors()
+    syncConnPanes()
+    if (S.connTab === 'installed') {
+      renderConnectors()
+      return
+    }
+    if (S.market.connector.length) {
+      renderConnectorMarket()
+      return
+    }
+    $('connectors-market-list').innerHTML = skeletonSessions(3)
+    void searchMarket('connector', S.connQuery)
   })
   const search = $('conn-search')
   if (search) {
     search.addEventListener('input', (e) => {
       S.connQuery = String(e.target.value || '')
-      renderConnectors()
+      if (S.connTab === 'installed') {
+        renderConnectors()
+        return
+      }
+      clearTimeout(connMarketTimer)
+      connMarketTimer = setTimeout(() => void searchMarket('connector', S.connQuery), 280)
     })
   }
+}
+
+function marketSearchBind() {
+  const bindings = [
+    ['plugin-market-search', 'plugin'],
+    ['skill-market-search', 'skill'],
+  ]
+  for (const [id, kind] of bindings) {
+    const el = $(id)
+    if (!el) continue
+    el.addEventListener('input', (e) => void searchMarket(kind, e.target.value))
+  }
+}
+
+function clearMarket(kind) {
+  S.market[kind] = []
+  if (kind === 'connector') {
+    renderConnectorMarket()
+    return
+  }
+  const searchId = kind === 'plugin' ? 'plugin-market-search' : 'skills-market-search'
+  const el = $(searchId)
+  if (el) el.value = ''
+  renderMarket(kind)
 }
 
 async function copyTextWith(text, okText) {
@@ -4956,6 +5186,14 @@ function isWorkSession(s) {
 }
 function sessionGlyph(isWork) {
   return isWork ? ICON_SESSION_WORK : ICON_SESSION_CHAT
+}
+
+/** 这条会话此刻是不是「在回复」：只认正在跑的回合与排队，跑完的状态不转圈 */
+function sessionLive(s) {
+  if (!s || !s.id) return false
+  if (S.liveIds.has(s.id)) return true
+  const st = s.workTask?.status || ''
+  return st === 'running' || st === 'queued'
 }
 
 const ICON_SESSION_PIN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.4 3.6h5.2l-.9 4.6 3.7 3.7v1.9h-4.4v6.6L12 22l-1-1.6v-6.6H6.6v-1.9l3.7-3.7-.9-4.6z" fill="currentColor"/></svg>'
@@ -5304,6 +5542,11 @@ function normTimeline(meta) {
       status: String(call?.status || (item.kind === 'tool' ? 'done' : '')),
       summary: String(call?.summary || ''),
       durationMs: Number(call?.durationMs) || 0,
+      // 题卡也是时间线里的一步（网页端 run-flow-item is-clarify 同一套口径）
+      state: String(item.state || ''),
+      answer: String(item.answer || ''),
+      step: Number(item.step) || 0,
+      mode: String(item.mode || ''),
     })
   }
   // 早期落库的消息只有 toolCalls 没有 timeline：别让这几步整段消失
@@ -5403,49 +5646,58 @@ function procPreviewOf(steps, running) {
     后面统一跟一句最新预览 —— 收起时也能看见进度 */
 function procTitle(rows, running) {
   const steps = rows.filter((r) => r.kind !== 'clarify')
-  const last = steps.reduce((max, r) => Math.max(max, r.at), 0)
-  const thinkOnly = steps.length === 1 && steps[0].kind === 'reasoning'
-  const head = thinkOnly
-    ? (running ? '思考中' : '已思考')
-    : (running ? '执行中' : '执行过程')
+  // 题卡这一步的 at 是本端补的占位，不进时长统计
+  const timed = steps.reduce((max, r) => Math.max(max, Number(r.at) || 0), 0)
+  // 题卡在等答就是不跑也不思考：标题直接说清现在要人做的一件事
+  const asking = rows.some((r) => r.kind === 'clarify' && clarifyStateOf(r) === 'pending')
+  const thinkOnly = !asking && steps.length === 1 && steps[0].kind === 'reasoning'
+  const head = asking
+    ? '等你选一下'
+    : thinkOnly
+      ? (running ? '思考中' : '已思考')
+      : (running ? '执行中' : '执行过程')
   const bits = []
-  if (!thinkOnly) bits.push(`${steps.length} 步`)
+  if (!thinkOnly) bits.push(`${rows.length} 步`)
   // 跑着的时候不计时（网页端也是收了尾才给时长），避免一直挂着 0.0s
-  if (last > 0 && !running) bits.push(fmtWall(last))
+  if (timed > 0 && !running) bits.push(fmtWall(timed))
   return { head, tail: bits.join(' · '), preview: procPreviewOf(steps, running) }
 }
 
-/** 构造折叠条 + 时间轴。opts.open 决定初始展开 */
+/** 构造折叠条 + 时间轴。opts.open 决定初始展开；有待答的题卡一定摊开 */
 function buildProc(rows, opts = {}) {
-  const items = Array.isArray(rows) ? rows.filter((r) => r && r.kind !== 'clarify') : []
+  const items = Array.isArray(rows) ? rows.filter((r) => r && r.kind) : []
   if (!items.length) return null
+  const asking = items.some((r) => r.kind === 'clarify' && clarifyStateOf(r) === 'pending')
+  const open = Boolean(opts.open) || asking
   const box = document.createElement('div')
   box.className = 'proc'
-  box.dataset.open = opts.open ? '1' : '0'
-  if (opts.open) box.classList.add('is-open')
+  box.dataset.open = open ? '1' : '0'
+  if (open) box.classList.add('is-open')
 
   const bar = document.createElement('button')
   bar.type = 'button'
   bar.className = 'proc-bar'
-  bar.setAttribute('aria-expanded', opts.open ? 'true' : 'false')
+  bar.setAttribute('aria-expanded', open ? 'true' : 'false')
   bar.innerHTML = `<span class="ico">${ICO_LAYERS}</span><span class="t"></span><span class="chev">${ICO_CHEV_MINI}</span>`
   const body = document.createElement('div')
   body.className = 'proc-body'
-  if (!opts.open) body.hidden = true
+  if (!open) body.hidden = true
 
   bar.addEventListener('click', () => {
-    const open = box.dataset.open !== '1'
-    box.dataset.open = open ? '1' : '0'
-    box.classList.toggle('is-open', open)
-    body.hidden = !open
-    bar.setAttribute('aria-expanded', open ? 'true' : 'false')
+    const show = box.dataset.open !== '1'
+    box.dataset.open = show ? '1' : '0'
+    box.classList.toggle('is-open', show)
+    body.hidden = !show
+    bar.setAttribute('aria-expanded', show ? 'true' : 'false')
     // 收起时不画条目省一次重排；展开时按当前数据补画，再滑到最下面
-    if (open) paintProc(box, box._rows || [], box._running)
+    if (show) paintProc(box, box._rows || [], box._running)
   })
 
   // 步骤点一下展开全文、再点收起。展开的是"这一条"，不是整个块
   box._full = new Set()
   body.addEventListener('click', (e) => {
+    // 题卡这一步里面的选项先吃掉点击：它不是一个可折叠的步骤
+    if (handleClarifyClick(box, e)) return
     const row = e.target.closest('.pi[data-i]')
     if (!row) return
     const i = Number(row.dataset.i)
@@ -5460,10 +5712,20 @@ function buildProc(rows, opts = {}) {
     // 工具那一步的明细是现铺的（参数/返回），思考与进度靠 CSS 放开行数就够
     if (row.classList.contains('is-tool') && row.querySelector('.pi-chev')) paintProc(box, box._rows || [], box._running)
   })
-
   box.append(bar, body)
   paintProc(box, items, Boolean(opts.running))
   return box
+}
+
+/** 摊开这条时间线（题卡在场时必须这样，否则选项藏在折叠条里） */
+function openProc(box) {
+  if (!box) return
+  box.dataset.open = '1'
+  box.classList.add('is-open')
+  const bar = box.querySelector('.proc-bar')
+  if (bar) bar.setAttribute('aria-expanded', 'true')
+  const body = box.querySelector('.proc-body')
+  if (body) body.hidden = false
 }
 
 /** 重画标题与条目（流式增量会反复调用，只动文字不动骨架） */
@@ -5472,7 +5734,10 @@ function paintProc(box, rows, running) {
   // 收起状态摆着不画，展开时靠这两个字段补画
   box._rows = rows
   box._running = Boolean(running)
-  const items = rows.filter((r) => r && r.kind !== 'clarify')
+  const items = rows.filter((r) => r && r.kind)
+  // 面板答完要就地重画这一步：把所属的时间线记在行上，收起面板时不必去猜是哪一块
+  for (const r of items) r._box = box
+  if (items.some((r) => r.kind === 'clarify' && clarifyStateOf(r) === 'pending')) openProc(box)
   box.classList.toggle('is-run', Boolean(running))
   const { head, tail, preview } = procTitle(items, running)
   const t = box.querySelector('.proc-bar .t')
@@ -5481,7 +5746,9 @@ function paintProc(box, rows, running) {
   }
   const body = box.querySelector('.proc-body')
   if (!body || body.hidden) return
-  const cut = items.length > 12 ? items.length - 12 : 0
+  // 题卡在等答就整段摊开，别把这一步截在「最后 12 步」之外
+  const asking = items.some((r) => r.kind === 'clarify' && clarifyStateOf(r) === 'pending')
+  const cut = asking || items.length <= 12 ? 0 : items.length - 12
   const shown = cut ? items.slice(cut) : items
   const html = []
   if (cut) html.push(`<div class="pi is-think"><div class="row"><div class="txt">还有 ${cut} 步在前面的记录里</div></div></div>`)
@@ -5502,6 +5769,7 @@ function procItemHtml(item, idx = -1, full = false) {
     const tip = `进度 · ${String(item.text || '').length} 字`
     return `<div class="pi is-say"${who} data-tip="${esc(tip)}"><div class="pi-r"><div class="pi-t">${esc(item.text)}</div>${at}</div></div>`
   }
+  if (item.kind === 'clarify') return clarifyItemHtml(item, at, who)
   const name = esc(toolLabel(item))
   const bits = []
   const sum = cleanSummary(item.summary) || toolHint(item)
@@ -5545,6 +5813,311 @@ function procItemHtml(item, idx = -1, full = false) {
   }
   return `<div class="${cls.join(' ')}"${who} ${tip}><div class="pi-r"><div class="pi-t"><span class="pi-n">${name}</span>${res}</div>${chev}${at}</div>${det}${sub}</div>`
 }
+
+/** 多步澄清的中间作答：服务端落库时带 meta.clarifyFlowId（chat.ts 的续跑分支），
+    它只作为续跑的上下文，不进聊天记录。网页端 isHiddenClarifyStep 同一口径。 */
+function isHiddenClarifyStep(row) {
+  const meta = row?.meta
+  if (!meta || typeof meta !== 'object') return false
+  return row.role === 'user' && Boolean(meta.clarifyFlowId)
+}
+
+/** 时间线里的题卡这一步：状态词 + 问句 + 一个「去选择」入口；选项从底部弹出（§264）。
+    答完就收成「你的选择」，不再往正文里堆一片按钮。 */
+function clarifyItemHtml(item, at, who) {
+  void at // 题卡这一步不打时间：它什么时候来的不重要，重要的是现在在等谁
+  const state = clarifyStateOf(item)
+  const questions = clarifyQuestionsOf(item.clarify)
+  const head = state === 'answered' ? '已确认' : state === 'cancelled' ? '已取消' : '正在询问用户'
+  const first = String(questions[0]?.question || item.text || '').replace(/\s+/g, ' ').trim()
+  const line = first ? `<div class="pi-ask-q0">${esc(first)}</div>` : ''
+  const body = state === 'pending'
+    ? '<button class="pi-ask-go" type="button" data-ask-open="1">去选择</button>'
+    : `<div class="pi-ask-pick"><span class="pi-ask-k">你的选择</span><span class="pi-ask-v">${esc(String(item.answer || '').trim() || '—')}</span></div>`
+  return `<div class="pi is-ask is-${state}"${who} data-tip="题卡 · ${esc(head)}"><div class="pi-ask-hd"><span class="pi-ask-state">${esc(head)}</span></div>${line}<div class="pi-ask-body">${body}</div></div>`
+}
+
+/* ══════════════════════════════ 题型面板（§264）
+   ask_user / clarify 的选择从底部弹出：面板盖在输入区之上，点遮罩或返回键收起。
+   时间线那一步只留状态与结果，面板负责点。两者共用 row.state / row.picked / row.answer，
+   收起来再打开选择不丢。 */
+
+let askRow = null
+let askOpenedAt = 0
+/** 多题分页：一题一页，左右滑翻，序号跟着走（§265） */
+const ASK = { index: 0, pages: 0 }
+let askSwipe = null
+
+function askSheetParts() {
+  return { mask: $('ask-mask'), body: $('ask-body') }
+}
+
+function askNeedSend(questions) {
+  return questions.length > 1 || questions.some((q) => clarifyKindOf(q) === 'multiple')
+}
+
+function openAskSheet(row) {
+  const { mask, body } = askSheetParts()
+  if (!mask || !body || !row || clarifyStateOf(row) !== 'pending') return
+  askRow = row
+  ASK.index = 0
+  renderAskSheet(false)
+  mask.hidden = false
+  layoutAskTrack()
+  // 多题里已经答过前面的，直接落在第一道没答的题上（面板亮出来之后才量得到宽度）
+  const qs = clarifyQuestionsOf(row.clarify)
+  const blank = qs.findIndex((_, qi) => !clarifyPickedOf(row, qi))
+  askGoto(qs.length > 1 && blank > 0 ? blank : 0, false)
+  askOpenedAt = Date.now()
+  closeSheet?.() // 长按动作卡那层不跟着留在后面
+}
+
+function closeAskSheet() {
+  const { mask } = askSheetParts()
+  askRow = null
+  askSwipe = null
+  if (mask) mask.hidden = true
+}
+
+/** 面板内容：一题一页横排，页高按最高那页定住（否则翻题时面板跟着跳） */
+function renderAskSheet(keepIndex = true) {
+  const row = askRow
+  const { body } = askSheetParts()
+  if (!body || !row || clarifyStateOf(row) !== 'pending') return
+  const questions = clarifyQuestionsOf(row.clarify)
+  const multi = questions.length > 1
+  const needSend = askNeedSend(questions)
+  const pages = questions.map((q, qi) => {
+    const kind = clarifyKindOf(q)
+    const picked = clarifyPickedOf(row, qi)
+    const qtext = String(q.question || '').replace(/\s+/g, ' ').trim()
+    let inner = qtext ? `<div class="ask-q">${esc(qtext)}</div>` : ''
+    if (kind === 'text') {
+      const hold = String(q.placeholder || '').trim() || '写一句'
+      inner += `<div class="ask-row"><input class="ask-input" type="text" data-ask-input="${qi}" value="${esc(picked)}" placeholder="${esc(hold)}" autocomplete="off" /></div>`
+    } else {
+      const opts = (Array.isArray(q.options) ? q.options : []).map((o) => {
+        const label = String(o?.label || '').trim()
+        if (!label) return ''
+        const on = kind === 'multiple' ? picked.split('、').includes(label) : picked === label
+        const desc = String(o?.description || '').trim()
+        return `<button class="ask-opt${on ? ' is-picked' : ''}" type="button" data-ask-opt="${qi}" data-ask-label="${esc(label)}" aria-pressed="${on ? 'true' : 'false'}">`
+          + `<span class="ask-l">${esc(label)}</span>`
+          + (o?.recommended ? '<span class="ask-rec">推荐</span>' : '')
+          + (desc ? `<span class="ask-d">${esc(desc)}</span>` : '')
+          + '</button>'
+      }).join('')
+      inner += `<div class="ask-opts">${opts}</div>`
+    }
+    return `<div class="ask-page" data-qi="${qi}">${inner}</div>`
+  })
+  const ready = questions.every((_, qi) => clarifyPickedOf(row, qi))
+  const head = (multi || needSend)
+    ? `<div class="ask-head"><span class="ask-n">${multi ? `第 ${ASK.index + 1} / ${questions.length} 题` : ''}</span>${needSend ? `<button class="ask-send" type="button" data-ask-send="1"${ready ? '' : ' disabled'}>发送</button>` : ''}</div>`
+    : ''
+  body.innerHTML = `${head}<div class="ask-track" id="ask-track">${pages.join('')}</div>`
+  ASK.pages = questions.length
+  ASK.index = keepIndex ? Math.min(ASK.index, questions.length - 1) : 0
+  // 面板收着的时候量不到高度，等亮出来再定高（openAskSheet 里补一次）
+  if (!$('ask-mask').hidden) {
+    layoutAskTrack()
+    askGoto(ASK.index, false)
+  }
+}
+
+/** 各题高度不一样：先把每页的自然高度量出来，再用最高那页把轮播定高 */
+function askCapHeight() {
+  const appH = document.getElementById('app')?.clientHeight || 720
+  return Math.max(260, Math.round(appH * 0.62))
+}
+
+/** 这一页铺开要多高（临时松掉定高去量，量完还原） */
+function askNatureHeight(page) {
+  const track = document.getElementById('ask-track')
+  if (!page || !track) return 0
+  const keepTrack = track.style.height
+  const keepMax = page.style.maxHeight
+  const keepAlign = page.style.alignSelf
+  track.style.height = 'auto'
+  page.style.maxHeight = 'none'
+  // 同一行里别被最高的那页拉高，松开拉伸量到这一页自己的高度
+  page.style.alignSelf = 'flex-start'
+  const h = page.offsetHeight
+  page.style.alignSelf = keepAlign
+  track.style.height = keepTrack
+  page.style.maxHeight = keepMax
+  return h
+}
+
+/** 按当前这一页定高：页短就不留大片空白，页长到一半屏高就自己滚 */
+function applyAskHeight(i) {
+  const track = document.getElementById('ask-track')
+  if (!track) return
+  const pages = [...track.querySelectorAll('.ask-page')]
+  if (pages.length < 2) {
+    track.style.height = ''
+    pages.forEach((p) => { p.style.maxHeight = '' })
+    return
+  }
+  const cap = askCapHeight()
+  const h = Math.min(cap, askNatureHeight(pages[i] || pages[0]) || cap)
+  track.style.height = `${h}px`
+  pages.forEach((p) => { p.style.maxHeight = `${h}px` })
+}
+
+function layoutAskTrack() {
+  applyAskHeight(ASK.index || 0)
+}
+
+/** 翻到第 i 题；animate=false 时不播位移（首帧、重铺后直接落位） */
+function askGoto(i, animate = true) {
+  const track = document.getElementById('ask-track')
+  if (!track || !ASK.pages) return
+  const idx = Math.max(0, Math.min(ASK.pages - 1, i))
+  ASK.index = idx
+  const pages = [...track.children]
+  track.style.transition = animate ? '' : 'none'
+  track.style.transform = `translate3d(${-idx * (track.clientWidth || 1)}px, 0, 0)`
+  if (!animate) {
+    void track.offsetWidth
+    track.style.transition = ''
+  }
+  pages.forEach((p, k) => p.classList.toggle('is-cur', k === idx))
+  applyAskHeight(idx)
+  const n = document.querySelector('#ask-sheet .ask-n')
+  if (n && ASK.pages > 1) n.textContent = `第 ${idx + 1} / ${ASK.pages} 题`
+  if (pages[idx]) pages[idx].scrollTop = 0
+}
+
+/** 交完这一页就往后翻到第一道没答的题；没有就留在原地等「发送」 */
+function askAdvance(from) {
+  const row = askRow
+  if (!row) return
+  const qs = clarifyQuestionsOf(row.clarify)
+  if (qs.length < 2) return
+  let next = -1
+  for (let i = from + 1; i < qs.length; i += 1) {
+    if (!clarifyPickedOf(row, i)) { next = i; break }
+  }
+  if (next < 0) next = qs.findIndex((_, i) => !clarifyPickedOf(row, i))
+  if (next >= 0 && next !== from) askGoto(next)
+}
+
+/** 多选就地翻亮后只对一次「发送」的可用状态 */
+function syncAskSend(row) {
+  const { body } = askSheetParts()
+  const send = body?.querySelector('.ask-send')
+  if (!send || !row) return
+  const questions = clarifyQuestionsOf(row.clarify)
+  send.disabled = questions.some((_, qi) => !clarifyPickedOf(row, qi))
+}
+
+/* ── 左右滑翻题：手里这段横滑归面板，抽屉那边在同一时间点已经让路（见 beginAt） */
+function askSwipeStart(e) {
+  const track = document.getElementById('ask-track')
+  if (!track || ASK.pages < 2) return
+  if (!e.target.closest?.('.ask-track')) return
+  // 输入框里横滑是在移光标，不抢
+  if (e.target.closest?.('.ask-input')) return
+  askSwipe = { x: e.clientX, y: e.clientY, dx: 0, decided: false, w: track.clientWidth || 1 }
+}
+
+function askSwipeMove(e) {
+  if (!askSwipe) return
+  const dx = e.clientX - askSwipe.x
+  const dy = e.clientY - askSwipe.y
+  if (!askSwipe.decided) {
+    if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return
+    // 竖向优先：手指是想上下滚这一页，横滑让开
+    if (Math.abs(dy) > Math.abs(dx)) { askSwipe = null; return }
+    askSwipe.decided = true
+  }
+  askSwipe.dx = dx
+  const track = document.getElementById('ask-track')
+  if (!track) return
+  const edge = (ASK.index === 0 && dx > 0) || (ASK.index === ASK.pages - 1 && dx < 0)
+  const off = edge ? dx * 0.32 : dx
+  track.style.transition = 'none'
+  track.style.transform = `translate3d(${-ASK.index * askSwipe.w + off}px, 0, 0)`
+  if (e.cancelable) e.preventDefault()
+}
+
+function askSwipeEnd() {
+  if (!askSwipe) return
+  const s = askSwipe
+  askSwipe = null
+  const track = document.getElementById('ask-track')
+  if (track) track.style.transition = ''
+  if (!s.decided) return
+  const pass = Math.abs(s.dx) > s.w * 0.16
+  if (pass) askGoto(ASK.index + (s.dx < 0 ? 1 : -1))
+  else askGoto(ASK.index)
+}
+
+function submitAsk(values, text) {
+  const row = askRow
+  if (!row) return
+  finishClarifyRow(row, values, text)
+}
+
+function handleAskClick(e) {
+  const opt = e.target.closest?.('.ask-opt')
+  if (opt && askRow) {
+    const qi = Number(opt.dataset.askOpt) || 0
+    const label = String(opt.dataset.askLabel || '').trim()
+    const questions = clarifyQuestionsOf(askRow.clarify)
+    const q = questions[qi]
+    if (!q || !label) return
+    if (clarifyKindOf(q) === 'multiple') {
+      const picked = clarifyPickedOf(askRow, qi)
+      const list = picked ? picked.split('、') : []
+      const at = list.indexOf(label)
+      if (at >= 0) list.splice(at, 1)
+      else list.push(label)
+      clarifySetPicked(askRow, qi, list.join('、'))
+      const on = list.includes(label)
+      opt.classList.toggle('is-picked', on)
+      opt.setAttribute('aria-pressed', on ? 'true' : 'false')
+      syncAskSend(askRow)
+      return
+    }
+    clarifySetPicked(askRow, qi, label)
+    if (!askNeedSend(questions)) {
+      submitAsk([label], label)
+      return
+    }
+    renderAskSheet()
+    askAdvance(qi)
+    return
+  }
+  if (e.target.closest?.('.ask-send') && askRow) {
+    const questions = clarifyQuestionsOf(askRow.clarify)
+    const values = questions.map((_, qi) => clarifyPickedOf(askRow, qi))
+    if (values.some((v) => !v)) return
+    const text = questions.length === 1
+      ? values[0]
+      : `我确认了以下信息：\n${questions.map((q, qi) => `- 第${qi + 1}步（${String(q.question || '').trim()}）：${values[qi]}`).join('\n')}`
+    submitAsk(values, text)
+  }
+}
+
+/** 填空回车即答：单题直接交，多题只记下这一步等「发送」 */
+/** 填空：单题回车即交；多题里回车记下这一页、往后翻到下一道没答的 */
+function handleAskInput(input, enter) {
+  if (!askRow || !input) return
+  const qi = Number(input.dataset.askInput) || 0
+  const value = String(input.value || '').trim()
+  clarifySetPicked(askRow, qi, value)
+  syncAskSend(askRow)
+  // 填空会换行变高，跟着把这一页的高度量一遍
+  if (ASK.pages > 1) applyAskHeight(qi)
+  if (!enter || !value) return
+  const questions = clarifyQuestionsOf(askRow.clarify)
+  if (askNeedSend(questions)) { askAdvance(qi); return }
+  submitAsk([value], value)
+}
+
+/** 应答式入口：点时间线那一步的「去选择」走 handleClarifyClick（见下） */
 
 /** 编排进度（「全部子 Agent 已完成」）不是回答，收成一行状态 */
 function quietNode(text, running) {
@@ -5626,9 +6199,127 @@ const SK_INLINE = '<i class="sk sk-inline" aria-hidden="true"></i>'
 
 /* ══════════════════════════════ 消息 */
 
+/* §262 题卡（ask_user / clarify）：豆包那一版是一组能点的方向 —— 单选点一下就走，
+   多选点完按「发送」，填空直接写；一次下发多题时按顺序铺在同一张卡里，最后统一提交。
+   答案走隐藏续跑（clarifyFlowId / clarifyStep / clarifyRootMessageId），不占一条用户气泡。 */
+function clarifyQuestionsOf(clarify) {
+  const list = Array.isArray(clarify?.questions) && clarify.questions.length
+    ? clarify.questions
+    : [{
+        question: clarify?.question || '',
+        options: Array.isArray(clarify?.options) ? clarify.options : [],
+        kind: clarify?.kind || 'single',
+        allowCustom: clarify?.allowCustom !== false,
+        placeholder: clarify?.placeholder || '',
+      }]
+  return list.filter((q) => q && typeof q === 'object')
+}
+
+function clarifyKindOf(q) {
+  const kind = String(q?.kind || 'single')
+  if (kind === 'multiple') return 'multiple'
+  if (kind === 'text') return 'text'
+  return 'single'
+}
+
+/* 题卡是时间线里的一步，不是正文下面另挂一张卡。
+   网页端把 clarify 收进 run-flow-item is-clarify（状态词 + 问句 + 选完的答案），
+   手机端把状态、问句、能点的选项合在同一步里：点了就走，就地收成「你的选择」。 */
+
+function clarifyStateOf(row) {
+  const s = String(row?.state || '').trim()
+  if (s === 'answered' || s === 'cancelled') return s
+  return row?.clarify ? 'pending' : (s || 'pending')
+}
+
+function clarifyPickedOf(row, index) {
+  const map = row?.picked
+  return map ? String(map[index] || '').trim() : ''
+}
+
+function clarifySetPicked(row, index, value) {
+  if (!row.picked) row.picked = {}
+  const v = String(value || '').trim()
+  if (v) row.picked[index] = v
+  else delete row.picked[index]
+}
+
+/** 答完这一步：状态与答案写回这一行，就地重画那一步，不新增节点、不占用户气泡 */
+function finishClarifyRow(row, answers, text) {
+  row.state = 'answered'
+  row.answer = answers.join('、')
+  // 本端已经交过了：服务端快照再来时别再把它当成一道待答的题补回来
+  if (liveRows.includes(row) || liveClarifyAsk) liveClarifyAsk = null
+  if (askRow === row) closeAskSheet()
+  const box = row._box
+  if (box) paintProc(box, box._rows || [], box._running)
+  void sendClarifyAnswer(row.ctx || {}, text)
+}
+
+/** 把一张待答的题卡落成时间线里的一步：已有待答的那一步就补内容，没有就新起一步 */
+function attachClarifyStep(timeline, clarify, ctx = {}) {
+  if (!Array.isArray(timeline) || !clarify || typeof clarify !== 'object') return null
+  const question = String(clarifyQuestionsOf(clarify)[0]?.question || clarify.question || '').replace(/\s+/g, ' ').trim()
+  let row = null
+  for (let i = timeline.length - 1; i >= 0; i -= 1) {
+    if (timeline[i]?.kind === 'clarify' && clarifyStateOf(timeline[i]) === 'pending') { row = timeline[i]; break }
+  }
+  if (row) {
+    row.clarify = clarify
+    row.ctx = ctx
+    if (!row.text) row.text = question
+    return row
+  }
+  const at = timeline.reduce((max, r) => Math.max(max, Number(r.at) || 0), 0) + 1
+  row = {
+    kind: 'clarify',
+    at,
+    text: question,
+    state: 'pending',
+    answer: '',
+    step: Number(clarify.index) + 1 || 1,
+    mode: String(clarify.mode || ''),
+    clarify,
+    ctx,
+  }
+  timeline.push(row)
+  return row
+}
+
+function rowOfAsk(box, el) {
+  const step = el.closest?.('.pi[data-i]')
+  if (!step) return null
+  const i = Number(step.dataset.i)
+  return Number.isFinite(i) ? (box._rows || [])[i] || null : null
+}
+
+/** 时间线里点题卡这一步：只认「去选择」，命中就吃掉点击，别让它顺带折叠步骤 */
+function handleClarifyClick(box, e) {
+  const go = e.target.closest?.('.pi-ask-go')
+  if (!go) return false
+  const row = rowOfAsk(box, go)
+  if (!row || clarifyStateOf(row) !== 'pending') return true
+  openAskSheet(row)
+  return true
+}
+
+/** 答案走隐藏续跑：带 clarifyFlowId / clarifyStep，不额外插一条用户气泡 */
+async function sendClarifyAnswer(ctx, text) {
+  const flow = String(ctx?.flow || '').trim() || `cf_m_${Date.now().toString(36)}`
+  const clarify = { clarifyFlowId: flow, clarifyStep: 1 }
+  const root = String(ctx?.root || '').trim()
+  if (/^msg_[A-Za-z0-9-]{8,80}$/.test(root)) clarify.clarifyRootMessageId = root
+  try {
+    await sendTurn(text, [], { hidden: true, clarify })
+  } catch (err) {
+    toast(err?.message || '没答上去，再点一次')
+  }
+}
 /** 一条消息 → 一个节点（不插进 DOM）。首屏和「加载更早」共用，规则只有一份 */
 function rowToNode(row, opts = {}) {
   if (!row || !row.role || row.role === 'system') return null
+  // 多步澄清的中间作答只喂给 Agent，不该长成用户气泡（口径同网页端 isHiddenClarifyStep）
+  if (isHiddenClarifyStep(row)) return null
   const meta = row.meta && typeof row.meta === 'object' ? row.meta : {}
   // 编排进度（「全部子 Agent 已完成」）不是回答，别占一个气泡
   if (row.role === 'assistant' && (meta.progress === true || String(row.id || '').startsWith('msg_team_progress_'))) {
@@ -5644,6 +6335,14 @@ function rowToNode(row, opts = {}) {
     }
   }
   if (row.role === 'assistant') timeline = attachSubflows(timeline, meta.subflows)
+  // 没答完的题卡：它本身就是时间线里的一步（网页端 run-flow-item is-clarify 同一套），
+  // 不能挂在正文下面当一张卡，也不能因为正文为空就整条消息不画
+  if (row.role === 'assistant' && meta.clarify && typeof meta.clarify === 'object') {
+    attachClarifyStep(timeline, meta.clarify, {
+      flow: meta.clarifyFlowId || '',
+      root: meta.clarifyRootMessageId || row.id || '',
+    })
+  }
   const shown = clean.text || (row.role === 'assistant' && clean.tools.length
     ? '这一轮只产出了工具调用，过程已收在上面的执行记录里。'
     : '')
@@ -7836,7 +8535,11 @@ function setupDrawer() {
     clearTimeout(hideTimer)
     const wasHidden = layer.hidden
     layer.hidden = false
-    syncSecOpen()
+    // 每次拉开抽屉都回到默认收起：展开态只在这一次抽屉里有效，不留到下一次
+    if (secOpen) {
+      secOpen = false
+      renderDrawerNav()
+    }
     renderDrawerList()
     syncBody(true)
     if (wasHidden) {
@@ -7891,6 +8594,7 @@ function setupDrawer() {
       b.type = 'button'
       const work = isWorkSession(s)
       b.className = 'drawer-row' + (work ? ' is-work' : '') + (s.id === S.sessionId ? ' is-on' : '')
+      b.dataset.sid = s.id
       const ico = document.createElement('span')
       ico.className = 'drawer-row-ico' + (work ? ' is-work' : '')
       ico.innerHTML = sessionGlyph(work)
@@ -7898,6 +8602,14 @@ function setupDrawer() {
       t.className = 'drawer-row-t'
       t.textContent = s.title || '未命名对话'
       b.append(ico, t)
+      // 这一条正在跑（生成中 / 排队中）：行尾挂一颗转圈，离开或跑完自动消失
+      if (sessionLive(s)) {
+        const spin = document.createElement('span')
+        spin.className = 'drawer-row-spin'
+        spin.setAttribute('aria-label', '正在回复')
+        spin.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-dasharray="40 14"/></svg>'
+        b.append(spin)
+      }
       b.addEventListener('click', () => {
         closeDrawer(false)
         openChat(s.id, s.title)
@@ -7909,21 +8621,14 @@ function setupDrawer() {
   }
 
   /* 二级项挂在「收起/更多」这一行下面：豆包抽屉就是这个分法，
-     默认收起只留干活的那几项，翻过一次就记住。 */
+     默认收起只留干活的那几项；展开只在当次抽屉里有效，合上就复位。 */
   const DRAWER_SECOND = [
     { key: 'projects', label: '项目', icon: 'M4.6 7.4h4.9l1.6 1.9h8.3v9.3H4.6z' },
     { key: 'archived', label: '已归档', icon: 'M4.6 7.4h14.8v3.1H4.6zM6.3 10.5v8.7h11.4v-8.7M9.6 14h4.8' },
     { key: 'shares', label: '分享记录', icon: 'M12 16.4V4.4M8.4 8 12 4.4l3.6 3.6M5.4 14v4.6h13.2V14' },
     { key: 'space', label: '资料库', icon: 'M6.4 4.6h7.6l3.6 3.6v11.2H6.4zM13.6 4.8v3.6h3.6' },
   ]
-  let secOpen = prefGet('drawerSec', '0') === '1'
-  /** 每次拉开抽屉都对一次：别的页面改过、或本地被清过，都以存下来的为准 */
-  function syncSecOpen() {
-    const want = prefGet('drawerSec', '0') === '1'
-    if (want === secOpen) return
-    secOpen = want
-    renderDrawerNav()
-  }
+  let secOpen = false
 
   function drawerItem(item) {
     const b = document.createElement('button')
@@ -7941,7 +8646,6 @@ function setupDrawer() {
   function onDrawerItem(item) {
     if (item.key === 'toggle') {
       secOpen = !secOpen
-      prefSet('drawerSec', secOpen ? '1' : '0')
       renderDrawerNav()
       return
     }
@@ -8027,6 +8731,12 @@ function setupDrawer() {
     /* §252：看电脑画面是整屏远程画面，手在这里是要操作那台电脑的；
        右滑拉抽屉会让远程画面被推走，拖到一半操作就断了。这一屏一律不让路。 */
     if (LIVE.on) return
+    /* §265：题型面板开着时，左右滑是翻上下一题（面板自己接管），
+       不能滑出一半抽屉把题目盖住。 */
+    if ($('ask-mask') && !$('ask-mask').hidden) return
+    /* §267：会话浮卡压在抽屉上时，这一层同样不让路（拖一半把抽屉推开，卡片就悬在对话页上了） */
+    const sm = $('sheet-mask')
+    if (sm && !sm.hidden && sm.classList.contains('is-float')) return
     if (opened) {
       mode = 'close'
     } else {
@@ -8620,6 +9330,8 @@ let liveText = ''
 let liveMetaText = ''
 let liveRows = []
 let liveProc = null
+// 这一轮流里下发的题卡：服务端快照只带题面不带选项，覆盖时间线时要把它补回去
+let liveClarifyAsk = null
 let liveStartedAt = 0
 let liveProcTimer = 0
 const TYPING_HTML = '<span class="typing"><i></i><i></i><i></i></span>'
@@ -8632,6 +9344,7 @@ function resetStreamView() {
   liveRows = []
   liveProc = null
   liveStartedAt = 0
+  liveClarifyAsk = null
   clearTimeout(liveProcTimer)
   liveProcTimer = 0
 }
@@ -8732,7 +9445,14 @@ function pushToolResult(data) {
 /** 远端回合的快照是权威值：整条时间线覆盖，避免轮询把同一段过程叠加两遍 */
 function syncLiveTimeline(timeline, toolCalls) {
   if (!Array.isArray(timeline) || !timeline.length) return
+  const wasAsk = askRow
   liveRows = normTimeline({ timeline, toolCalls })
+  // 服务端快照里的题卡只有题面：选项和答没答只在本端，覆盖后要补回去
+  if (liveClarifyAsk) {
+    const keep = attachClarifyStep(liveRows, liveClarifyAsk, { root: liveBubble?.parentElement?.dataset.id || '' })
+    // 面板正开着：行的对象换了，面板得跟着换到新那份，否则点选写进了已废弃的行
+    if (wasAsk && keep && clarifyStateOf(keep) === 'pending') askRow = keep
+  }
   ensureLiveProc()
   if (liveProc) paintProc(liveProc, liveRows, true)
 }
@@ -8879,9 +9599,11 @@ function asNetError(err) {
   return err
 }
 
-async function sendTurn(text, attachments = []) {
+async function sendTurn(text, attachments = [], opts = {}) {
   const ready = attachments.filter((a) => a && (a.workspaceFileId || a.localId))
   const payload = { text, stream: true, clientMessageId: newCid() }
+  // 题卡作答走隐藏续跑：不占一条用户气泡，答案只作为这一轮的输入（跟网页端同口径）
+  if (opts.clarify) Object.assign(payload, opts.clarify)
   if (S.sessionId) payload.sessionId = S.sessionId
   // 思考档位属于本轮：模型存在会话上，这里只把档位带过去
   const picked = activePick()
@@ -8911,7 +9633,7 @@ async function sendTurn(text, attachments = []) {
   }
   if (caps.mode) payload.mode = caps.mode
 
-  const userNode = addMessage('user', text, { attachments: ready })
+  const userNode = opts.hidden ? null : addMessage('user', text, { attachments: ready })
   // 新的一轮从零开始攒时间线，上一轮的过程不能跟过来
   resetStreamView()
   S.streaming = true
@@ -8995,16 +9717,36 @@ async function sendTurn(text, attachments = []) {
         return
       }
       if (name === 'approval' || name === 'clarify') {
-        // 工具审批在会话里出卡，点一下就能继续；ask_user 这类仍要回桌面回答
+        // 工具审批与题卡都在会话里直接出，点一下就能继续这一轮
         if (name === 'approval' && data.approval) {
           setLiveMeta('等你确认')
           upsertApproval({ ...data.approval, id: data.approval.id || data.approval.approvalId })
+        } else if (name === 'clarify' && data.clarify && typeof data.clarify === 'object') {
+          setLiveMeta('等你选一下')
+          liveClarifyAsk = data.clarify
+          // 题卡是思维链里的一步：摊开过程、把这一步画进去，选项另从底部弹出（§264）
+          const step = attachClarifyStep(liveRows, data.clarify, { root: liveBubble?.parentElement?.dataset.id || '' })
+          ensureLiveProc()
+          if (liveProc) {
+            openProc(liveProc)
+            paintProc(liveProc, liveRows, true)
+          }
+          if (step) openAskSheet(step)
+        } else if (name === 'clarify') {
+          // 别的端已经答过这道题：本端那一步就地收掉
+          for (const row of liveRows) {
+            if (row.kind !== 'clarify' || clarifyStateOf(row) !== 'pending') continue
+            row.state = 'answered'
+            row.answer = row.answer || '已在另一处答过'
+          }
+          if (liveProc) paintProc(liveProc, liveRows, S.streaming)
+          setLiveMeta('')
         } else {
-          setLiveMeta('需要你确认一下，先到桌面端处理')
+          setLiveMeta('等你确认')
         }
         pushNotice('confirm', {
           title: S.sessionTitle || '要你确认一下',
-          body: noticeBrief(data.text || data.prompt || '回来点一下继续'),
+          body: noticeBrief(data.text || data.prompt || (name === 'clarify' ? data.clarify?.question : '') || '回来点一下继续'),
           sessionId: S.sessionId,
         })
       }
@@ -9018,12 +9760,12 @@ async function sendTurn(text, attachments = []) {
         const meta = wrap?.querySelector('.msg-meta')
         if (meta) { meta.hidden = false; meta.textContent = '已停止' }
       }
-    } else if (isNetError(err) && payload.sessionId) {
+    } else if (isNetError(err) && payload.sessionId && !opts.hidden) {
       // §204 断网/连不上：不报错，这条进队列，联网后自己补发
       queued = true
       void queueTurn(payload, text, ready, userNode)
     } else if (isNetError(err)) {
-      showTurnError('新对话要先联网')
+      showTurnError(opts.hidden ? '联网后再选一次' : '新对话要先联网')
     } else {
       showTurnError(err.message || '发送失败')
     }
@@ -9053,8 +9795,8 @@ async function sendTurn(text, attachments = []) {
     }
     liveBubble = null
     syncSend()
-    // 新会话的第一句话同时当标题用，避免一直显示"新对话"
-    if (!S.sessionTitle) {
+    // 新会话的第一句话同时当标题用，避免一直显示"新对话"。题卡作答不参与取名
+    if (!S.sessionTitle && !opts.hidden) {
       const label = text || ready.map((a) => a.name).join('、')
       S.sessionTitle = label.length > 18 ? `${label.slice(0, 18)}…` : label
       setChatTitle(S.sessionTitle)
@@ -12033,6 +12775,9 @@ function openSheet(items, opts = {}) {
   const sheet = $('sheet')
   // keep：同一张弹层原地换内容（电脑/项目清单回来时），不重置"刚打开"的防误触计时
   if (!opts.keep) sheetOpenedAt = Date.now()
+  // 浮动卡（会话长按）：白卡浮在压暗的页面上，不占满底部
+  $('sheet-mask').classList.toggle('is-float', opts.floating === true)
+  sheet.classList.toggle('is-float', opts.floating === true)
   sheet.innerHTML = ''
   // 长按会话出来的表：顶上先摆一条"你在操作谁"，动作表就不会张冠李戴
   if (opts.head) {
@@ -12052,7 +12797,7 @@ function openSheet(items, opts = {}) {
   }
   for (const item of items) {
     // 「取消」单独一组：中间垫一条灰缝，别跟正文动作挤在一起
-    if (item.cancel && sheet.children.length) {
+    if ((item.cancel || item.gap) && sheet.children.length) {
       const gap = document.createElement('div')
       gap.className = 'sheet-gap'
       sheet.append(gap)
@@ -12091,6 +12836,27 @@ function openSheet(items, opts = {}) {
     } else {
       btn.textContent = item.label
     }
+    /* 行内展开（会话卡的「更多」）：点一下就在这张卡里多铺几行，不另开一层 */
+    if (item.expand) {
+      btn.classList.add('has-tail')
+      const tail = document.createElement('span')
+      tail.className = 'sheet-item-tail'
+      tail.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 10.5 12 14l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+      btn.append(tail)
+      const sub = document.createElement('div')
+      sub.className = 'sheet-sub'
+      sub.hidden = true
+      btn.addEventListener('click', () => {
+        const open = sub.hidden
+        if (open && !sub.childElementCount) {
+          for (const one of item.expand()) sub.append(sheetSubItem(one))
+        }
+        sub.hidden = !open
+        btn.classList.toggle('is-open', open)
+      })
+      sheet.append(btn, sub)
+      continue
+    }
     btn.addEventListener('click', () => {
       closeSheet()
       item.onClick?.()
@@ -12109,9 +12875,55 @@ function openSheet(items, opts = {}) {
 
 function closeSheet() { $('sheet-mask').hidden = true }
 
+/** 行内展开出来的二级行：跟一级同一套图标 + 文字，只是缩进一级 */
+function sheetSubItem(item) {
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'sheet-item is-icon is-sub' + (item.danger ? ' danger' : '')
+  if (item.icon) {
+    const ico = document.createElement('span')
+    ico.className = 'sheet-item-ico'
+    ico.innerHTML = item.icon
+    btn.append(ico)
+  }
+  const t = document.createElement('span')
+  t.className = 'sheet-item-label'
+  t.textContent = item.label
+  btn.append(t)
+  btn.addEventListener('click', () => {
+    closeSheet()
+    item.onClick?.()
+  })
+  return btn
+}
+
 $('sheet-mask').addEventListener('click', (e) => {
   if (Date.now() - sheetOpenedAt < 320) return
   if (e.target === $('sheet-mask')) closeSheet()
+})
+
+/* 题型面板（§264）：点遮罩收起；选项、发送、填空回车都在面板这一层接，
+   时间线那一步只负责「去选择」 */
+$('ask-mask').addEventListener('pointerdown', (e) => {
+  if (Date.now() - askOpenedAt < 220) return
+  if (e.target === $('ask-mask')) closeAskSheet()
+})
+$('ask-sheet').addEventListener('click', (e) => handleAskClick(e))
+// 左右滑翻题：这一层吃掉横滑，抽屉那边同一时间点已经让路（见 beginAt）
+$('ask-sheet').addEventListener('pointerdown', (e) => askSwipeStart(e), { passive: true })
+$('ask-sheet').addEventListener('pointermove', (e) => askSwipeMove(e), { passive: false })
+$('ask-sheet').addEventListener('pointerup', () => askSwipeEnd())
+$('ask-sheet').addEventListener('pointercancel', () => askSwipeEnd())
+$('ask-sheet').addEventListener('input', (e) => {
+  const input = e.target.closest?.('.ask-input')
+  if (input) handleAskInput(input, false)
+})
+$('ask-sheet').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return
+  const input = e.target.closest?.('.ask-input')
+  if (!input) return
+  e.preventDefault()
+  handleAskInput(input, true)
 })
 
 /* 动作卡的遮罩：点空白处收掉。认 pointerdown 不认 click —— 长按抬手那一下浏览器会补一次
@@ -14520,6 +15332,7 @@ $('btn-archived-back').addEventListener('click', () => go('me'))
   $('btn-plugins-back').addEventListener('click', () => go('chat'))
 plugTabsBind()
 connTabsBind()
+marketSearchBind()
 $('btn-add-any').addEventListener('click', () => {
   if (S.plugTab === 'skills') openSkillAdd()
   else if (S.plugTab !== 'connectors') openPluginAdd()
@@ -15020,6 +15833,8 @@ window.eabNativeBack = function eabNativeBack() {
   if (SPAGE.on) { closeSearchPage(false); renderSearchPage(); return true }
   // 全屏编辑在最上层：先收它，写的东西照样回填
   if (EF.open) { closeExpand(true); return true }
+  /* §267：浮卡现在压在抽屉上，返回键先收卡片 —— 否则会连抽屉一起退回到对话页 */
+  if (!$('sheet-mask').hidden) { closeSheet(); return true }
   // 抽屉在最上层：先收抽屉，再管弹层与返回
   if (drawerApi.isOpen()) { drawerApi.close(); return true }
   if (!$('chart-viewer').hidden) { closeChartViewer(); return true }
@@ -15027,7 +15842,8 @@ window.eabNativeBack = function eabNativeBack() {
   if (!$('rn-mask').hidden) { closeRename(); return true }
   if (!$('vp-mask').hidden) { closeVoiceNew(); return true }
   if (!$('mmenu-mask').hidden) { closeMessageMenu(); return true }
-  if (!$('sheet-mask').hidden) { closeSheet(); return true }
+  // 题型面板：先收它，收回来的选择留着，再点「去选择」还是刚才那一步
+  if (!$('ask-mask').hidden) { closeAskSheet(); return true }
   // 多选在列表页最上层：先退选择模式
   if (SEL.on) { exitPick(); return true }
   // 查找条在最上面一层：先收起它，别一按返回就直接退出对话

@@ -7,7 +7,7 @@
 <meta name="format-detection" content="telephone=no" />
 <title>EAB 工作台</title>
 <link rel="icon" href="data:," />
-<link rel="stylesheet" href="./app.css?v=20261212w98" />
+<link rel="stylesheet" href="./app.css?v=20261220w106" />
 <script src="./vendor/pbkdf2-sha256.js?v=20261211ft"></script>
 <script src="./vendor/chart-runtime.js?v=20261212vx"></script>
 </head>
@@ -429,6 +429,13 @@
     <div class="scroll" id="plugins-scroll">
       <div id="plugins-pane">
         <div id="plugins-list"></div>
+        <div class="market-pane">
+          <div class="conn-searchbar">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
+            <input id="plugin-market-search" class="drawer-find" type="search" placeholder="搜索插件市场" aria-label="搜索插件市场" autocomplete="off" />
+          </div>
+          <div id="plugins-market-list"></div>
+        </div>
         <div class="empty" id="plugins-empty" hidden>
           <div class="empty-art" aria-hidden="true">
             <svg viewBox="0 0 24 24"><path d="M12 3.8 20 8l-8 4.2L4 8zM4 12l8 4.2 8-4.2M4 16l8 4.2 8-4.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
@@ -439,6 +446,13 @@
       </div>
       <div id="skills-pane" hidden>
         <div id="skills-list"></div>
+        <div class="market-pane">
+          <div class="conn-searchbar">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
+            <input id="skill-market-search" class="drawer-find" type="search" placeholder="搜索技能市场" aria-label="搜索技能市场" autocomplete="off" />
+          </div>
+          <div id="skills-market-list"></div>
+        </div>
         <div class="empty" id="skills-empty" hidden>
           <div class="empty-art" aria-hidden="true">
             <svg viewBox="0 0 24 24"><path d="M12 3.8 20 8l-8 4.2L4 8zM4 12l8 4.2 8-4.2M4 16l8 4.2 8-4.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
@@ -456,7 +470,12 @@
           <button type="button" data-conn-tab="market" class="is-on">市场</button>
           <button type="button" data-conn-tab="installed">已安装</button>
         </div>
-        <div id="connectors-list"></div>
+        <div id="connectors-market-pane">
+          <div id="connectors-market-list"></div>
+        </div>
+        <div id="connectors-installed-pane" hidden>
+          <div id="connectors-list"></div>
+        </div>
         <div class="empty" id="connectors-empty" hidden>
           <div class="empty-art" aria-hidden="true">
             <svg viewBox="0 0 24 24"><path d="M9 6.5h6M9 17.5h6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><rect x="7" y="3.5" width="10" height="5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="7" y="15.5" width="10" height="5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
@@ -1176,9 +1195,15 @@
       <button class="btn-primary safety-btn" id="safety-ok" type="button">知道了</button>
     </div>
   </div>
+<!-- 题型面板：ask_user / clarify 的选项从底部弹出，正文里只留「去选择」（§264） -->
+  <div class="ask-mask" id="ask-mask" hidden>
+    <div class="ask" id="ask-sheet" role="dialog" aria-modal="true" aria-label="待你选择">
+      <div class="ask-body" id="ask-body"></div>
+    </div>
+  </div>
 </main>
 
-<script src="./app.js?v=20261212w98"></script>
+<script src="./app.js?v=20261220w106"></script>
 </body>
 </html>
 

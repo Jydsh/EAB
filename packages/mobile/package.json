@@ -1,6 +1,6 @@
 {
   "name": "@eab/mobile",
-  "version": "2026.12.19",
+  "version": "2026.12.20",
   "private": true,
   "type": "module",
   "description": "EAB 安卓客户端：Capacitor 壳，加载服务端工作台",

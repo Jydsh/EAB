@@ -579,6 +579,15 @@ core-domain                         →  无依赖（领域模型、scope 常量
 - **手机端 §258（2026-12-19）**：云空间页头改版 —— 标题从居中两行题头改成左对齐一行，`+` 与刷新成组靠右；删掉「N 个文件夹 · M 个文件 · X MB」那行计数，改成页头下面一条 4px 容量进度条加「已用 / 总量」（数据取 `/api/workspace/quota` 的 `user.used` 与 `user.limitBytes`，90% 以上转警示色，拿不到总量时整行不占位，占用非零时至少画 1%）；顺手修掉真机上 `updatedAt` 是毫秒时间戳却按 ISO 串切片导致的 `33030429` 时间，新增 `spaceTimeOf()`/`spaceWhen()` 兼容两种来源。守卫 `mobile-space-head-check` 28 条，`mobile-space-check` 39→41、`mobile-skeleton-check` 43→44，全套 114 → 115 条，资源串 `20261212w96`。
 - **手机端 §259（2026-12-19）**：页头统一成「返回 / 标题 / 操作」三件套 —— 用户拿收藏页截图要求全站统一。25 个 `header` 重排为 `.bar-left` + `.bar-mid` + `.bar-right`，`.bar-mid` 改绝对定位（左右各留 92px），标题中线永远落在屏幕中线，左右图标个数不再影响；「我的」页撤掉 hero 式大标题、「云空间」从 §258 的贴左改回居中。页头里的第二行拆成三类处理：真实数据降级为页头之下的 `.page-meta`（11px、贴左 16、`:empty` 不占位，14 个 id：路径、文件大小、工具数、任务进度、服务状态、通知权限、当前音色、会话状态等），纯计数与提示直接删（`project-sub`/`archived-sub`/`shares-sub`/`saved-sub`/`schedules-sub`/`plugins-sub`/`pw-sub` 全库 0 引用），会话页那句「AI 生成可能有误」下线、`#chat-sub` 只做状态行（进行中 / 已完成 / 待审批，5px 点 + 品牌绿）。顺带修掉插件页 `addAny.textContent` 把 svg 冲成纯文字按钮的真 bug，安装入口改成 36px 图标键 + `aria-label`。守卫新增 `mobile-head-uniform-check` 369 条，`mobile-space-head-check` 28→30、`mobile-chat-head-check` 36、`mobile-chat-look-check` 32、`mobile-skill-detail-check` 53 等 13 个脚本按新口径改写，全套 115 → 116 条，资源串 `20261212w97`。
 - **手机端 §260（2026-12-19）**：通知页去掉页头下那句状态小字「开 · 22:00 – 08:00 静默」—— 开关本身看得出开没开、静默时段最后一行已经写着时间，这行只是把两处信息重复拼一遍。删掉 `#notice-sub` 节点与只为它服务的 `noticeSubText()`（三种文案全无第二个用处），`renderNotice()` / `syncNoticePerm()` 两处写入一并去掉；系统没给权限时那句提示仍在列表顶上的 `#notice-perm` 行，点它直接跳系统设置。`mobile-head-uniform-check` 369 → 366 条（通知页移到「页头下不挂数据行」那组）、`mobile-notice-check` 42 条三条断言改写。资源串 `20261212w98`。
+- **手机端 §261（2026-12-19）**：抽屉「更多」不再记忆展开态 —— §256 做的是「翻过一次就记住」（写 `eab.pref.drawerSec` 并有一份壳的保险箱备份），真机上表现为离开抽屉再进来二级项还摊着，与「默认只留干活那几项」的原意相反。改法：`secOpen` 不再从存储读、一律 `false` 起手，删掉只用于恢复展开态的 `syncSecOpen()`，在 `openDrawer()` 里统一复位（覆盖点遮罩关、点二级项关、手势回关、返回键关全部路径），`toggle` 分支不再 `prefSet`；残留的旧键从此无读取方自然失效。`mobile-drawer-sec-check` 重写为 14 条（含「旧的 drawerSec=1 残留不生效」「连开三次都收起」），回归 drawer 104 / drawer-doubao 31 / head-uniform 366，全套 116 条，资源串 `20261212w99`。
+- **手机端 §262（2026-12-19）**：抽屉转圈 + 长按浮动卡 + 题卡落地 —— ① 抽屉「最近」里在跑的会话行尾挂 16px 灰弧转圈（`sessionLive()` 认 `S.liveIds` 与 `workTask.status` 为 running/queued，`drawer-spin 0.9s linear infinite`，跑完自动消失）；② 长按会话从贴底弹层改成居中浮动卡：`openSheet` 新增 `floating`/`gap`/`expand`，`sessionMenu` 重写为「置顶/重命名/分享/复制分享链接 ｜ 归档/多选 ｜ 删除 ｜ 更多」八行、删掉标题行与「取消」行、删除红字、组间 8px、`backdrop-filter: blur(20px)`，`moreMenuItems()` 让「更多」在原地长出「任务详情/复制全文/导出 Markdown」；③ 手机端首次支持 `ask_user`/`clarify` 题卡：单选一点即走、多选勾满才可发送、填空回车即答，作答收成一行 `已选：X` 并禁用，提交走隐藏续跑（`clarifyFlowId`/`clarifyStep: 1`/可选 `clarifyRootMessageId`）不额外插用户气泡，实时流与历史 `meta.clarify` 都能还原。守卫 `mobile-p262-check` 46 条，全套 117 条全绿；资源串 `w99 → w100`。
+
+- **手机端 §263（2026-12-20）**：题卡改成思维链里的一步 —— 用户指出「中间的交互是思维链的一个节点」，网页端确实把 `clarify` 当时间线条目渲染（`clarifyTimelineItem` → `.run-flow-item.is-clarify`：`.run-clarify-step` 状态词 + `.run-clarify-question` 问句 + `.run-clarify-answer` 答案），手机端 §262 却把题卡挂在正文下面当独立卡。改法：`normTimeline()` 的行补 `state/answer/step/mode`（服务端 timeline 的 clarify 项本来就带 `state`/`answer`，之前被丢）；`buildProc()`/`paintProc()` 不再 `filter` 掉 clarify 行，有待答题卡时强制摊开且不按「最后 12 步」截断；新增 `attachClarifyStep()` 把 `meta.clarify` 的**选项载荷**并到时间线那一步上（服务端只写题面，选项与勾选状态只在本端，历史 `rowToNode` 与实时 `event: clarify` 同一入口），新增 `clarifyItemHtml()` 画 `.pi.is-ask.is-pending|is-answered`（`.pi-ask-hd > .pi-ask-state` 状态词「正在询问用户 / 已确认 / 已取消」、单题 `.pi-ask-q0` 写全问句、`.pi-ask-body` 里 `.pi-ask-opt[data-ask-opt][data-ask-label]` + `.pi-ask-rec` 推荐 + `.pi-ask-d` 说明、`input.pi-ask-input`、多选/多题才出 `.pi-ask-send`，已答收成 `.pi-ask-pick`「你的选择 + 答案」）；`procTitle()` 等答时标题写「等你选一下」、步数含这一步、时长只按非题卡步骤算；`handleClarifyClick()` 先吃掉选项/发送的点击（避免顺带折叠步骤），多选改成就地翻亮 + `syncAskSend()` 只对发送键状态，不再整条时间线重铺（重铺会把手指按着的按钮换掉，连点两项只剩一项）；作答仍走隐藏续跑 `sendClarifyAnswer()`（`clarifyFlowId`/`clarifyStep:1`/可选 `clarifyRootMessageId`），本端答过即清 `liveClarifyAsk`，服务端快照不会把这道题补回 pending，别处已答则本端那一步就地变「已在另一处答过」。样式删 22 条 `.clarify*`、新增 `.pi-ask*`（44px 选项行、8px 组距、已答转灰）。守卫：新增 `mobile-p263-check` 33 条（挂 p262 之后），`mobile-p262-check` 46 → 26 条（题卡段整段搬走），全套 117 → 118 条（117 全绿，`mobile-gesture-guard-check` 一条 517ms 判定窗偶发抖动，单独复跑 11/11）；资源串 `w100 → w101`，APK 3,706,421 字节、SHA-256 `5752fafa…`。
+- **手机端 §264（2026-12-20）**：题目面板从底部弹出、作答不进正文 —— 真机截图里一句「甲方案」落成了绿色用户气泡，正文里只剩「已思考 9.7s」，选项还铺在思维链那一步里吃掉半屏。两处独立缺陷：① 服务端把每次澄清作答落成 `role:'user'` 消息并用 `meta.clarifyFlowId` 标记（`routes/chat.ts` 续跑分支），网页端有 `isHiddenClarifyStep()` 在渲染、增量追加、搜索三处跳过，手机端没有这层过滤，历史/增量一刷就把作答画成气泡；② §263 把选项铺在时间线那一步里，点选前就占掉正文高度。改法：`app.html` 在 `</main>` 前加 `#ask-mask/#ask-sheet` 骨架（放在 `main.app` 内，`.app` 已 `position:relative`，键盘压高度时面板跟着抬），`app.css` 新增 `.ask-mask`（`position:absolute; inset:0; z-index:64`）/`.ask`（贴底、上圆角 16、`max-height:72%`、内容自滚、吃 `--safe-b`、`ask-in` 220ms 上滑、减动效时不播）与面板内 `.ask-*` 选项行，删掉步骤内的 `.pi-ask-opt/.pi-ask-input/.pi-ask-send`；`app.js` 把选项抽成 `openAskSheet()/renderAskSheet()/closeAskSheet()` 与 `handleAskClick()/handleAskInput()`，时间线那一步只留「状态词 + 问句 + 去选择 / 你的选择」（`clarifyItemHtml` 瘦身），面板与步骤共用 `row.state/picked/answer`（`finishClarifyRow` 改为按 `row._box` 就地重画），实时 `event: clarify` 自动弹面板、历史待答只留入口（`askRow` 在 `syncLiveTimeline` 覆盖时跟着换到新行，否则点选写进已废弃的行），点遮罩与安卓返回键都能收；新增 `isHiddenClarifyStep()` 并挂在 `rowToNode()`（首屏、加载更早、增量共用一个入口）。mock 补「带 `clarifyFlowId` 的 chat 请求落一条带 `meta.clarifyFlowId` 的 user 消息」，否则测不出该缺陷。守卫：新增 `mobile-p264-check` 51 条（弹出几何 / 单选即交 / 多选发送 / 填空回车 / 作答不进正文 / 实时自动弹 / 遮罩与返回键），`mobile-p263-check` 33 → 24 条按新结构改写，全套 118 → 119 条全绿（含 `mobile-gesture-guard-check` 11/11）；资源串 `w101 → w102`，APK 3,707,879 字节、SHA-256 `d05da72f…`。
+- **手机端 §265（2026-12-20）**：多题改成一题一页左右滑、横滑不拉抽屉 —— 豆包真机长截图里四道题竖向堆在一屏（每题一行「第 N / 4 题」+ 问句 + 选项，底部一个「发送」），读到后面不知道自己在第几题；用户要求左右滑看上下题，并强调「这一页里左滑优先翻题、不许把抽屉滑出来」。改法：`app.js` 把面板状态从「一屏铺 N 题」改成 `ASK{index,pages}` + `askSwipe`，每题一个 `.ask-page[data-qi]` 横排进 `.ask-track`，顶部一条 `.ask-head`（左「第 N / M 题」、右 32px 胶囊「发送」，单题单选时整条不渲染）；`askGoto()` 走 `translate3d(-i*clientWidth)` 并切 `.is-cur`，`askAdvance()` 在答完一页后翻到下一道没答的题，`applyAskHeight()` **按当前这页的自然高度定高**（先 `track.height=auto` + `page.alignSelf=flex-start` 松掉定高与同排拉伸再量，上限取 `app` 高度 62%、最小 260px，超高这一页自己滚），高度随 `height .24s` 跟翻页一起过渡；手势 pointer 绑定 `#ask-sheet`：8px 门槛、竖向 `|dy|>|dx|` 让路、边缘阻尼 0.32、过 `w*0.16` 翻页，`.ask-track` 用 `touch-action: pan-y` 把横向留给面板；**抽屉让路**靠 `beginAt()` 进门一句 `if ($('ask-mask') && !$('ask-mask').hidden) return`（抽屉「右滑开」与「翻上一题」同向，两个方向都得让；抽屉听 touch、面板听 pointer，真机两者同时到，守在入口才拦得住）。守卫 `mobile-p264-check` 51 → 76 条（新增多题 25 条，含「左滑/右滑都不拉抽屉」与「按当前这页定高」），p263 24/24、p262 26/26、drawer 104/104 不回归；资源串 `w102 → w103`，APK 3,710,206 字节、SHA-256 `878ee4fa…`。
+- **登录口径 §266（2026-12-20）**：钉钉授权两端同口径 —— 用户拿两张真机截图问「同样一种授权方式，为啥 PC 扫码后是『请核对登录设备信息』页、手机端是『此账号已在使用，可直接登录』页」。结论：OAuth2 授权码流程只有一套，但钉钉给了两条通道 —— PC 浏览器没有钉钉身份，只能靠扫码把授权委托给手机，走**扫码登录确认**（必须显示应用名 + 系统版本 + 出口 IP，防钓鱼）；手机 App 自己是发起方，用 `dingtalk://dingtalkclient/page/link` 把授权页塞进钉钉 WebView，容器已带登录态且 scope 未变，走**容器内快速授权**（头像 + 一键登录）。第三方无法让 OAuth 授权页变成设备核对页（`prompt` 只有 `consent`，IP/系统版本是钉钉采集的），要「设备自证」只能在自家页面或设备管理里做。核对代码时发现一处真实分叉：内嵌扫码页在配了 `corpId` 时请求 `openid corpid` + `corpId` + `org_type=internal`，而手机端 `beginDingTalkLogin` 只请求 `openid`，同一家公司在两端授权口径不同、手机端拿不到组织身份。改法：`auth.ts` 抽出 `dingtalkAuthorizeUrl()` / `dingtalkAuthorizeScope()` / `DINGTALK_ORG_TYPE` 作为唯一口径（配了 `tenantId` 就 `openid corpid` + `corpId` + `org_type`，scope 里的空格按 `%20` 输出，不用 `+`），`beginDingTalkLogin` 与内嵌扫码页共用（扫码页改为读服务端下发的 `config.scope` / `config.orgType`，删掉页面里第二处 `corpId ? 'openid corpid' : 'openid'`）。守卫：新增 `packages/server/test/dingtalk-authorize-url.test.ts` 11 条（有/无 corpId 两组参数、`%20` 编码、两端地址完全一致、扫码页不再硬编码口径），`auth-base-url` 17 条、`client-auth`、`dingtalk-callback-security` 5 条不回归，`tsc --noEmit` 0 报错。随后按用户要求以 **2026.12.19**（versionCode `20261219`）出包，资源串 `w103 → w104`，APK 3,710,192 字节、SHA-256 `15842081…`，`BUNDLE PASS`，复跑 `mobile-p264-check` 76/76。影响面：手机端首次授权会多一步企业授权确认（之后仍是一键），网页端与手机端此后请求的组织信息一致。
+- **手机端 §267（2026-12-20）**：抽屉里长按不跳页、浮卡下的列表要看得见 —— 真机在抽屉里长按会话，卡片弹出时整片背景被 `blur(20px)` 糊成色块，卡片一收又跳回对话页；豆包是留在原页、卡片只轻压暗背景。根因三条：`sessionMenu()` 开头先把抽屉收掉（`drawerApi.close(false)`）；`.sheet-mask` 只有 `z-index: 20`、被 `.drawer-mask` 的 45 压在下面，只能靠先收抽屉才看得见；浮卡磨砂 `blur(20px) saturate(120%)` + `rgba(11,18,16,0.24)` 把 15px 列表标题糊成块。改法：`sessionMenu()` 改为 `leavesDrawer(fn)` 包装，只有真要离开抽屉的动作（重命名、多选、任务详情）才收抽屉，置顶/分享/复制分享链接/归档/删除留在原地作用；`moreMenuItems()` 的「任务详情」同样包一层（整页必须先收抽屉再翻页）；`.sheet-mask.is-float` 抬到 `z-index: 46`（高于抽屉接招层 45、低于题型面板 64）、遮罩降到 `rgba(11,18,16,0.12)` + `blur(1px)`；`beginAt()` 补「浮卡开着时右滑不拉抽屉」；`eabNativeBack()` 把 `sheet-mask` 判定提到抽屉之前（返回键先收卡片、抽屉不动）。守卫 `mobile-p262-check` 26 → 35 条（新增「抽屉里长按」9 条，含 z 层级、模糊/压暗阈值、点空白/返回键后仍停在抽屉、重命名才离开抽屉），单跑 p262 35/35、drawer 104/104、gesture-guard 11/11、p264 76/76，整跑 119 个脚本 `✗` 0 条。坑：长按后 600ms 内有吃点击的钩子，守卫点空白要等过这一窗。
+- **手机端 §268（2026-12-20）**：连接器「市场」只放外面市场的连接器 —— 真机截图里「市场」列的是钉钉 / 飞书 / 企业微信 / 网络IP资料 / 部门架构 / 成员目录（公司自己已接入的），页面底部还叠着一条「搜索外部服务」。根因一个函数管两个 Tab：`renderConnectors()` 在 `installed` 时把目录过滤成 `connected === true`、在 `market` 时铺整份公司目录；外部市场（`/api/my/market?kind=connector`，服务端代理 registry.modelcontextprotocol.io）只能从底部那条输入框摸到，且适配器 `if (!q) return []` 让市场进门只能是空页。改法：连接器页拆 `#connectors-market-pane` / `#connectors-installed-pane` 两块，`syncConnPanes()` 按 Tab 切换并换搜索框 placeholder（市场「搜索外部 MCP 服务」/ 已安装「搜索已安装连接器」），全页只留一个搜索框；新增 `connectorMarketRow()` / `renderConnectorMarket()`（MCP 图标 + 名称 + 简介 + `MCP · vX` + 官网外链，已接入挂「已接入」）；`renderConnectors()` 只负责公司目录且不再按 `connected` 过滤（未连上的也要能点进详情去连）；`searchMarket('connector')` 不带关键词即取「最近发布的一批」并做 280ms 防抖，插件 / 技能市场仍强制关键词；服务端 `mcp-adapter.ts` 改为 `URLSearchParams({ limit })` + 条件 `set('search', q)`，没词也取一页真实条目。守卫新增 `mobile-p268-check` 25 条（市场是外部条目 / 不含公司连接器 / 只有一个搜索框 / 已安装 7 条含未连接 / 两页搜索各管各的 / 空态文案 / 进详情与返回），mock 补 `GET /api/my/market?kind=connector`；顺带修 `mobile-api-contract-check` 只扫 `src/routes` 漏掉 `src/marketplace` 的老问题（现 545 条路由 / 86 处调用 / 76 通过）。整跑 120 个脚本 `✗` 0 条，资源串 `w105 → w106`，APK 3,712,600 字节、SHA-256 `71387cb1…`。遗留：市场条目只能看官网，员工侧个人 MCP 连接器的登记与凭证托管口径未定，暂不能一键接入。
 ## 5. 磁盘工作区规范
 
 ### 5.1 根目录与目录树
@@ -1650,6 +1659,79 @@ interface EabPluginContext {
 | `eab plugin test` | 在沙盒 worker 内跑单测（模拟 ctx，断言工具输入输出） |
 | `eab plugin pack` | 打包 tgz + 计算哈希 + 生成发布清单 |
 | `eab plugin logs <name>` | 看插件日志（按 traceId 过滤） |
+
+### 9.13 外部市场对接（复用现成 registry，不自建收录型商店）
+
+#### 9.13.1 定位与原则
+
+EAB **不自建应用商店**：不自己收录外部条目、不做评分 / 评论 / 排行 / 精选运营位、不自建条目镜像与缓存。市场层只做一件事——**搜索壳 + 来源适配器**：服务端代理查询现成外部 registry，把结果映射成统一条目呈现给三端；安装、卸载、启停、审批、隔离、个人 / 公司归属全部复用既有链路，市场不另起一套。
+
+- **市场只负责"找到"**：条目能否真正装上，仍由基座契约把关；装前强制清单 / 能力校验，校验不过即拒绝，不因来自外部源而放宽。
+- **服务端代理出网**：浏览器不直连外部 registry（规避跨域、隐藏服务端令牌与私有源凭证）；外部请求由服务端发起并做超时与失败降级。
+- **离线降级**：无外网、registry 超时或返回坏数据时，市场区留空态，不编造条目；已安装内容不受影响（口径与现有本地货架损坏一致）。
+- **不替外部源背书**：外部条目的质量、安全、可用性由其来源负责；EAB 只标注来源与官网链接，不展示未经核实的评分、下载量或好评。
+
+#### 9.13.2 首版接入的现成来源（已实测匿名可达）
+
+| 类别 | 现成来源 | 查询方式 | 接入落点 |
+|---|---|---|---|
+| 插件 | npm registry（含国内镜像：npmmirror / 腾讯云 / 华为云，镜像列表复用 §9.4） | `/-/v1/search?text=&size=`，取包名 / 描述 / 版本 / 链接 | 既有 `npm` 安装链路 |
+| 插件 | GitHub 仓库搜索 API | `/search/repositories?q=`，按仓库 / topic 检索 | 既有 `github` 仓库安装链路 |
+| 连接器 | 官方 MCP Registry `registry.modelcontextprotocol.io` | `/v0.1/servers?q=`，取 name / 标题 / 描述 / 版本 / 官网 / 图标 | 既有 MCP 连接器接入（command / endpoint / env） |
+| 技能 | GitHub 仓库 / 目录 | 仓库搜索，克隆后按技能目录契约解析 | 既有 `git` / `http` 技能安装链路 |
+| 技能 | npm 包 | 同 npm 搜索接口 | 既有技能包安装链路 |
+
+**保持现有受控登记、不进外部市场**：IM 渠道（钉钉 / 飞书 / 企业微信）是本企业受控接入，凭证与组织同步在后台登记；通用 OAuth / REST 连接器以适配器形式接入，不预置"几百个 SaaS 连接器"清单。
+
+**后补（不在首版）**：社区 MCP 目录（Glama / mcp.so / PulseMCP 等）作为可插拔适配器；代码签名校验；私有源白名单；外部条目缓存与离线快照。
+
+#### 9.13.3 统一条目模型
+
+各来源适配器把外部结果归一为同一结构，三端只消费这一份模型：
+
+```
+MarketItem {
+  id            string        // 来源内稳定标识
+  kind          'plugin' | 'connector' | 'skill'
+  name          string
+  title         string        // 可选，MCP 条目的展示名
+  description   string
+  version       string        // 可选
+  author        string        // 可选
+  icon          string        // 可选，URL 或来源标识
+  websiteUrl    string        // 可选，官网 / 源码仓库
+  source        'npm' | 'github' | 'mcp-registry' | 'local-catalog'
+  sourceRef     string        // 安装所需定位信息：包名 / 仓库 / 服务器标识
+  installed     boolean       // 当前主体是否已安装
+}
+```
+
+#### 9.13.4 适配层与路由
+
+```
+marketplace/
+  types.ts          // MarketItem 与适配器接口
+  npm-adapter.ts    // 插件 / 技能：npm 搜索，可换镜像
+  github-adapter.ts // 插件 / 技能：GitHub 仓库搜索
+  mcp-adapter.ts    // 连接器：官方 MCP Registry
+```
+
+适配器接口：`search(query, { source, page }) → MarketItem[]`，各自处理字段映射、缺字段兜底与来源侧错误；适配层不持有安装状态，`installed` 由路由叠既有安装记录得出。
+
+- 员工侧：`GET /api/my/market?kind=&q=&source=`，按当前员工 scope 过滤，个人安装态只对本人可见。
+- 管理侧：`GET /api/console/market?kind=&q=&source=`，供公司级安装 / 审批使用。
+- 安装 / 卸载仍打既有接口：插件 `/api/my/plugins/install|uninstall`、技能既有安装卸载、连接器既有接入与解绑；市场页不新增安装写链路。
+
+#### 9.13.5 与现有本地货架的关系
+
+部署侧维护的 `plugins/catalog.json`（内置 / 私有货架，见 §12.9.5）保留为市场里的一个分组；外部 registry 检索结果为另一分组。本地货架条目可直接带入安装弹窗，外部条目同样进入既有暂存、清单校验、审批、落库与 worker 健康检查流程；任一环节失败回滚，不污染生产。
+
+#### 9.13.6 明确没做（防止被当成已有）
+
+- 不收录、不运营外部条目，不做评分评论、精选位与下载量榜单；
+- 不缓存 / 镜像外部条目，首版每次查询实时代理；
+- 不对外部插件 / MCP 服务器做安全扫描或质量背书；
+- 不提供免校验直装，外部来源与本地包走同一套契约把关。
 
 ---
 
@@ -3162,7 +3244,7 @@ plugins/
 - 控制台把 catalog 条目和磁盘清单对照，显示 **未安装 / 已安装同版本 / 可更新（旧版本 → 新版本）**；
 - 点"安装 / 更新"只是把 `sourcePath` 填进安装弹窗，仍然走同一套校验，不从 URL 下载；
 - 插件源为空或 JSON 坏了只显示错误，不影响已安装插件；
-- 这就是 EAB 的"插件生态"最小闭环：**有货架、有版本、有来源、有更新提示、有安装记录**；在线市场 / 代码签名 / 远程 registry 未做。
+- 这就是 EAB 的"插件生态"最小闭环：**有货架、有版本、有来源、有更新提示、有安装记录**；外部 registry 检索对接见 §9.13（搜索壳 + 现成来源适配器），代码签名、私有源白名单与离线缓存仍未做。
 
 #### 12.9.6 控制台界面（本轮落地）
 

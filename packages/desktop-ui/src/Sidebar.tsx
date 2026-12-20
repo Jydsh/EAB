@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react'
 import type { LocalProjectView, SessionSummary } from './api'
 import type { ChatSearchHit, ChatSearchResult, PersonView } from './api'
 import { Icon } from './Icons'
@@ -902,7 +902,7 @@ export function Sidebar(props: SidebarProps) {
             恢复
           </button>
         ) : (
-          <>
+          <span className="side-session-actions">
             <button
               type="button"
               className="side-session-pick-trigger"
@@ -927,7 +927,7 @@ export function Sidebar(props: SidebarProps) {
             >
               <Icon name="more" />
             </button>
-          </>
+          </span>
         )}
       </div>
     )
@@ -951,13 +951,16 @@ function SessionTitle({ title }: { title: string }) {
   const wrapRef = useRef<HTMLSpanElement | null>(null)
   const textRef = useRef<HTMLSpanElement | null>(null)
   const [overflow, setOverflow] = useState(false)
+  const [duration, setDuration] = useState(12)
 
   useEffect(() => {
     const measure = () => {
       const wrap = wrapRef.current
       const text = textRef.current
       if (!wrap || !text) return
-      setOverflow(text.offsetWidth > wrap.clientWidth - 4)
+      const width = text.offsetWidth
+      setOverflow(width > wrap.clientWidth - 4)
+      setDuration(Math.min(24, Math.max(8, Math.round(width / 26))))
     }
     measure()
     const observer = new ResizeObserver(measure)
@@ -967,8 +970,19 @@ function SessionTitle({ title }: { title: string }) {
 
   return (
     <span ref={wrapRef} className={`side-session-title${overflow ? ' can-scroll' : ''}`}>
-      <span ref={textRef}>{title}</span>
-      {overflow && <span aria-hidden="true">{title}</span>}
+      <span
+        className="session-title-track"
+        style={{ '--title-marquee-duration': `${duration}s` } as CSSProperties}
+      >
+        <span ref={textRef} className="session-title-copy">
+          {title}
+        </span>
+        {overflow && (
+          <span className="session-title-copy session-title-copy-dup" aria-hidden="true">
+            {title}
+          </span>
+        )}
+      </span>
     </span>
   )
 }

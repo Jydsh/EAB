@@ -4,6 +4,12 @@ const ICON_CHECK = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" 
 const ICON_X = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>'
 const ICON_EDIT = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>'
 const ICON_EXPAND = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>'
+const ICON_PLAY = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 7l8 5-8 5z"/></svg>'
+const ICON_BRANCH = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 9-7 9-7-9z"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>'
+const ICON_MAIL = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3.5 7l8.5 6 8.5-6"/></svg>'
+const ICON_STOP = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>'
+const ICON_GRID = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>'
+const ICON_GRIP = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg>'
 
 const ROLE_LABEL = {
   super_admin: '平台超管',
@@ -252,7 +258,7 @@ const PAGES = {
   org: { title: '成员管理', sub: '成员列表、角色授权与部门筛选', render: () => loadOrg() },
   departments: { title: '部门管理', sub: '部门结构、负责人、下级与成员', render: () => loadDepartments() },
   roles: { title: '角色管理', sub: '角色权限、数据范围与成员配置', render: () => loadRoles() },
-  approvalPolicies: { title: '权限审批', sub: '可视化流程设计、审批记录与全量权限目录', render: () => loadPermissionPolicies() },
+  approvalPolicies: { title: '权限审批', render: () => loadPermissionPolicies() },
   access: { title: '权限矩阵', sub: '角色 × 功能权限与后台页面核对', render: () => loadMatrix() },
   kb: { title: '知识库', sub: '知识库、可见范围与文档', render: () => loadKb() },
   models: { title: '模型接入', sub: '供应商端点、模型目录与用途路由', render: () => loadModels() },
@@ -7002,11 +7008,11 @@ const APPROVAL_STATUS_META = {
 }
 
 const APPROVAL_NODE_META = {
-  start: { label: '开始', icon: '▶' },
-  condition: { label: '条件分支', icon: '◇' },
-  approval: { label: '审批节点', icon: '✓' },
-  cc: { label: '抄送节点', icon: 'CC' },
-  end: { label: '结束', icon: '■' },
+  start: { label: '开始', icon: ICON_PLAY },
+  condition: { label: '条件分支', icon: ICON_BRANCH },
+  approval: { label: '审批节点', icon: ICON_CHECK },
+  cc: { label: '抄送节点', icon: ICON_MAIL },
+  end: { label: '结束', icon: ICON_STOP },
 }
 
 const APPROVAL_MODES = ['或签', '会签', '依次审批']
@@ -8381,13 +8387,13 @@ function approvalNodeHtml(node, selectedId, portCounts = {}) {
     </span>`
   }).join('')
   return `<button type="button" class="wf-node is-${esc(node.kind)}${selected}" data-wf-node="${esc(node.id)}" style="left:${Math.round(position.x)}px;top:${Math.round(position.y)}px" title="拖动节点调整位置；拖动四向圆点创建连线">
-    <span class="wf-node-icon">${esc(meta.icon)}</span>
+    <span class="wf-node-icon">${meta.icon}</span>
     <span class="wf-node-copy">
       <span class="wf-node-kicker">${esc(kicker)}</span>
       <strong>${esc(node.title)}</strong>
       <small>${esc(node.desc || '')}</small>
     </span>
-    <span class="wf-node-grip" aria-hidden="true">⋮⋮</span>
+    <span class="wf-node-grip" aria-hidden="true">${ICON_GRIP}</span>
     ${ports}
   </button>`
 }
@@ -8603,7 +8609,7 @@ function approvalOpenCanvasMenu(template, shell, event) {
   const anchorId = anchor?.id || ''
   const endNode = !edge && node?.kind === 'end'
   const canCreate = !edge
-  const item = (kind, label, note) => `<button type="button" class="wf-menu-item" data-wf-menu-add="${esc(kind)}"><i class="wf-menu-icon">${esc(APPROVAL_NODE_META[kind]?.icon || '＋')}</i><span><strong>${esc(label)}</strong><small>${esc(note)}</small></span></button>`
+  const item = (kind, label, note) => `<button type="button" class="wf-menu-item" data-wf-menu-add="${esc(kind)}"><i class="wf-menu-icon">${APPROVAL_NODE_META[kind]?.icon || ICON_GRID}</i><span><strong>${esc(label)}</strong><small>${esc(note)}</small></span></button>`
   const createItems = endNode
     ? item('cc', '抄送节点', '结束节点后可追加的旁路通知')
     : item('approval', '审批节点', '直属上级 / 部门负责人链 · 可配置级数') + item('cc', '抄送节点', '站内通知 + 钉钉机器人') + item('condition', '条件判断', '按权限风险自动分流')
@@ -8624,10 +8630,10 @@ function approvalOpenCanvasMenu(template, shell, event) {
   }
   menu.innerHTML = `<div class="wf-menu-head"><span>${headText}</span><small>右键菜单</small></div>
     ${canCreate ? createItems : edge ? '<div class="wf-menu-note">连线可单独设置标签或删除</div>' : '<div class="wf-menu-note">当前位置不能新建节点</div>'}${endNode ? '<div class="wf-menu-note">结束节点后只能追加抄送节点，抄送节点可作为流程末端</div>' : ''}
-    ${edge ? `<div class="wf-menu-sep"></div><button type="button" class="wf-menu-item is-danger" data-wf-menu-edge-delete="1"><i class="wf-menu-icon">×</i><span><strong>删除连线</strong><small>${esc(approvalEdgeLabelOf(template, edge.from, edge.to) || '断开这两个节点')}</small></span></button>` : ''}
-    ${node && node.kind !== 'start' && node.kind !== 'end' ? '<div class="wf-menu-sep"></div><button type="button" class="wf-menu-item is-danger" data-wf-menu-delete="1"><i class="wf-menu-icon">×</i><span><strong>删除节点</strong><small>同时清理关联连线</small></span></button>' : ''}
+    ${edge ? `<div class="wf-menu-sep"></div><button type="button" class="wf-menu-item is-danger" data-wf-menu-edge-delete="1"><i class="wf-menu-icon">${ICON_X}</i><span><strong>删除连线</strong><small>${esc(approvalEdgeLabelOf(template, edge.from, edge.to) || '断开这两个节点')}</small></span></button>` : ''}
+    ${node && node.kind !== 'start' && node.kind !== 'end' ? '<div class="wf-menu-sep"></div><button type="button" class="wf-menu-item is-danger" data-wf-menu-delete="1"><i class="wf-menu-icon">' + ICON_X + '</i><span><strong>删除节点</strong><small>同时清理关联连线</small></span></button>' : ''}
     <div class="wf-menu-sep"></div>
-    <button type="button" class="wf-menu-item" data-wf-menu-action="layout"><i class="wf-menu-icon">⌗</i><span><strong>自动布局</strong><small>按连线层级重新排布</small></span></button>
+    <button type="button" class="wf-menu-item" data-wf-menu-action="layout"><i class="wf-menu-icon">${ICON_GRID}</i><span><strong>自动布局</strong><small>按连线层级重新排布</small></span></button>
     <button type="button" class="wf-menu-item" data-wf-menu-action="fit"><i class="wf-menu-icon">${ICON_EXPAND}</i><span><strong>适应画布</strong><small>让全部节点回到视野</small></span></button>`
   viewport.append(menu)
   const rect = viewport.getBoundingClientRect()
@@ -8652,7 +8658,7 @@ function approvalField(label, body, hint = '', tip = '') {
   const tipButton = tip
     ? `<button type="button" class="wf-mode-help wf-field-help" data-wf-mode-tip="${esc(tip)}" aria-label="${esc(label)}说明">?</button>`
     : ''
-  return `<label class="wf-field"><span class="wf-field-label">${esc(label)}${tipButton}</span>${body}${hint ? `<small>${esc(hint)}</small>` : ''}</label>`
+  return `<label class="wf-field"><span class="wf-field-label">${esc(label)}${tipButton}</span>${body}</label>`
 }
 
 function approvalReadonly(value, tone = '') {
@@ -8758,7 +8764,7 @@ function approvalEdgeInspectorHtml(template, edge) {
   return `<aside class="wf-inspector">
     <div class="wf-inspector-head">
       <div><span>连线属性</span><strong>${esc(from.title)} → ${esc(to.title)}</strong></div>
-      <button type="button" class="wf-icon-btn" data-wf-edge-close title="返回节点属性">×</button>
+      <button type="button" class="wf-icon-btn" data-wf-edge-close title="返回节点属性">${ICON_X}</button>
     </div>
     <div class="wf-inspector-body">
       ${approvalField('连线路径', approvalReadonly(`${from.title} → ${to.title}`, '拖动节点可实时调整连线形态'))}
@@ -8947,9 +8953,7 @@ function approvalInspectorHtml(template, node) {
       <span class="wf-kind-dot is-${esc(node.kind)}"></span>
     </div>
     <div class="wf-inspector-body">${body}</div>
-    <div class="wf-inspector-foot">
-      ${node.kind === 'start' || node.kind === 'end' ? '<span class="muted">开始与结束节点不可删除</span>' : '<button type="button" class="btn ghost wf-danger" data-wf-delete>删除节点</button>'}
-    </div>
+    ${node.kind !== 'start' && node.kind !== 'end' ? '<div class="wf-inspector-foot"><button type="button" class="btn ghost wf-danger" data-wf-delete>删除节点</button></div>' : ''}
   </aside>`
 }
 
@@ -9652,10 +9656,9 @@ function approvalDesignHtml() {
             <span class="wf-template-meta">${esc(item.scopeMode || '全部权限点')} · ${approvalCountNodes(item.flow)} 个节点</span>
             <span class="wf-template-time">${esc(approvalUpdatedText(item.updatedAt))}${(item.draftVersion || item.version) ? ` · v${item.draftVersion || item.version}` : ''}</span>
           </button>
-          <button type="button" class="wf-template-del" data-wf-delete-template="${esc(item.id)}" title="删除流程模板" aria-label="删除${esc(item.name)}">×</button>
+          <button type="button" class="wf-template-del" data-wf-delete-template="${esc(item.id)}" title="删除流程模板" aria-label="删除${esc(item.name)}">${ICON_X}</button>
         </div>`).join('')}
       </div>
-      <div class="wf-rail-foot"><span>共 ${templates.length} 个模板</span><span>已接入服务端</span></div>
     </aside>
     <main class="wf-canvas">
       <div class="wf-canvas-bar">
@@ -9671,14 +9674,13 @@ function approvalDesignHtml() {
             <option value="cc">抄送节点</option>
           </select>
           <button type="button" class="btn ghost" data-wf-add>添加节点</button>
-          <button type="button" class="btn ghost wf-tool-btn" data-wf-layout title="按连线关系自动分层布局"><span class="wf-tool-icon">⌗</span>自动布局</button>
+          <button type="button" class="btn ghost wf-tool-btn" data-wf-layout title="按连线关系自动分层布局"><span class="wf-tool-icon">${ICON_GRID}</span>自动布局</button>
           <button type="button" class="btn ghost wf-tool-btn" data-wf-check><span class="wf-tool-icon">${ICON_CHECK}</span>校验</button>
-          <button type="button" class="btn ghost wf-tool-btn${state.approvalFocus ? ' is-active' : ''}" data-wf-focus title="${state.approvalFocus ? '退出专注画布' : '隐藏两侧栏，专注画布'}"><span class="wf-tool-icon">⤢</span>${state.approvalFocus ? '退出专注' : '专注画布'}</button>
+          <button type="button" class="btn ghost wf-tool-btn${state.approvalFocus ? ' is-active' : ''}" data-wf-focus title="${state.approvalFocus ? '退出专注画布' : '隐藏两侧栏，专注画布'}"><span class="wf-tool-icon">${ICON_EXPAND}</span>${state.approvalFocus ? '退出专注' : '专注画布'}</button>
         </div>
       </div>
       <div class="wf-viewport" data-wf-viewport>
         <div class="wf-stage" data-wf-stage style="width:${Math.round(stageWidth)}px;height:${Math.round(stageHeight)}px">${approvalFlowHtml(template, selectedEdge ? '' : state.approvalNodeId, selectedEdge)}</div>
-        <div class="wf-canvas-hint"><strong>四向圆点连线 · 选中线拖端点重连</strong><span>右键新建节点 · 滚轮缩放 · Ctrl+C/V 复制粘贴 · Ctrl+Z 撤销 · Ctrl+Shift+Z 重做</span></div>
         <div class="wf-canvas-dock">
           <div class="wf-zoom-group" aria-label="画布缩放">
             <button type="button" class="wf-zoom-btn" data-wf-zoom="out" title="缩小画布" aria-label="缩小画布">−</button>
@@ -9857,7 +9859,7 @@ function approvalRecordDetailHtml(record) {
   return `<aside class="ap-detail">
     <div class="ap-detail-head">
       <div><span>申请详情</span><strong class="ap-mono">${esc(record.id)}</strong></div>
-      <button type="button" class="wf-icon-btn" data-ap-record-close aria-label="关闭详情">×</button>
+      <button type="button" class="wf-icon-btn" data-ap-record-close aria-label="关闭详情">${ICON_X}</button>
     </div>
     <div class="ap-detail-body">
       <div class="ap-detail-hero">
@@ -27848,7 +27850,8 @@ function navigate(page) {
   const meta = PAGES[page]
   const domain = domainOf(page)
   $('#page-title').textContent = meta.title
-  $('#page-sub').textContent = meta.sub
+  const subEl = $('#page-sub')
+  if (subEl) { subEl.textContent = meta.sub || ''; subEl.style.display = meta.sub ? '' : 'none' }
   const kicker = $('#page-kicker')
   if (kicker) kicker.textContent = domain.kicker
   setPageActions('')

@@ -24,11 +24,15 @@
   --radius-sm: 8px;
   --sidebar-width: 280px;
   --rail-width: 320px;
-  /* 对话版心与输入框宽度照服务端网页版：chat-main 上限 1320、composer 上限 820（chat.css）。 */
+  /* 对话版心照服务端网页版 chat-main：上限 1320，含左右各 24 内距，内容列 1272。 */
   --chat-block-max: 1320px;
-  /* 主区内容列 1320（含左右 24 内距，同网页端 chat-main）、输入区 820（同网页端 .composer），两者不是一条线。 */
   --chat-col-max: 1320px;
-  --composer-max: 820px;
+  /* 输入区与消息列同宽：网页端 chat-thread 与 .composer 共用一条 820 列，桌面端也必须是同一条线，
+     所以这里不再单独给输入区一个上限，直接取消息列的内容宽（1320 − 24 × 2 = 1272）。 */
+  --chat-content-max: calc(var(--chat-col-max) - 48px);
+  --composer-max: var(--chat-content-max);
+  /* 空白页开屏块不跟着拉满，保持居中窄块。 */
+  --welcome-max: 820px;
   /* 字号只有四档：标题 / 正文 / 次要 / 极小。基准与服务端网页版一致（正文 14）。 */
   --fs-hero: 20px;
   --fs-body: 16px;
@@ -1222,6 +1226,7 @@ a { color: var(--brand); }
 .side-session.is-hit.is-nested .side-session-main { height: 44px; }
 
 .side-session {
+  position: relative;
   display: flex;
   align-items: center;
   min-height: 31px;
@@ -1261,38 +1266,82 @@ a { color: var(--brand); }
 .side-session-pin { color: var(--text-faint); display: grid; place-items: center; flex: 0 0 12px; }
 .side-session-pin svg { width: 12px; height: 12px; }
 
+/* 标题视口负责裁剪与渐隐，内层 track 负责位移；动画不作用在视口自身，否则位移会改掉悬停命中区导致来回抖。 */
 .side-session-title {
   flex: 1;
   min-width: 0;
-  display: flex;
-  gap: 24px;
+  display: block;
   font-size: var(--fs-sub);
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;
 }
 
-.side-session-title > span { flex: 0 0 auto; }
-
-.side-session-title.can-scroll {
-  mask-image: linear-gradient(90deg, #000 84%, transparent);
+.session-title-track {
+  display: flex;
+  align-items: center;
+  gap: 36px;
+  width: max-content;
+  min-width: 100%;
 }
 
-.side-session-title.can-scroll:hover { animation: title-drift 9s linear infinite; }
+.session-title-copy { flex: 0 0 auto; white-space: nowrap; }
+
+.side-session-title.can-scroll {
+  mask-image: linear-gradient(90deg, #000 calc(100% - 42px), transparent);
+}
+
+/* 悬停时标题视口收窄到 89px 上下，末端渐隐同步收短，否则一半文字都在渐隐区里。 */
+.side-session:hover .side-session-title.can-scroll,
+.side-session:focus-within .side-session-title.can-scroll {
+  mask-image: linear-gradient(90deg, #000 calc(100% - 20px), transparent);
+}
+
+.side-session:hover .side-session-title.can-scroll .session-title-track,
+.side-session:focus-within .side-session-title.can-scroll .session-title-track {
+  animation-name: title-drift;
+  animation-duration: var(--title-marquee-duration, 12s);
+  animation-timing-function: linear;
+  animation-delay: 160ms;
+  animation-iteration-count: infinite;
+}
 
 @keyframes title-drift {
-  0%, 12% { transform: translateX(0); }
-  88%, 100% { transform: translateX(calc(-50% - 12px)); }
+  from { transform: translateX(0); }
+  to { transform: translateX(calc(-50% - 18px)); }
 }
 
 .side-session.active .side-session-title { color: var(--brand); font-weight: 500; }
 
 .side-session-unread { width: 6px; height: 6px; border-radius: 50%; background: var(--brand); flex: 0 0 6px; margin-right: 2px; }
 
+/* 行尾的勾选 / 更多只是悬停时才出现的浮层，不参与排版：绝对定位贴在行右缘，
+   鼠标没停上来时整条宽度都给标题。网页端 .side-session-actions 就是这个口径。 */
+.side-session-actions {
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  transform: translateY(-50%);
+}
+.side-session-actions .side-session-pick-trigger,
+.side-session-actions .side-session-more { opacity: 0; pointer-events: none; }
+.side-session:hover .side-session-actions .side-session-pick-trigger,
+.side-session:hover .side-session-actions .side-session-more,
+.side-session:focus-within .side-session-actions .side-session-pick-trigger,
+.side-session:focus-within .side-session-actions .side-session-more { opacity: 1; pointer-events: auto; }
+/* 悬停/聚焦时行体右侧让出 48+4，把勾选与更多交给独立的行尾区域（同网页端 .side-session-main padding-right:56px）。
+   不悬停时整条宽度都归标题，长标题能多露一截。 */
+.side-session-main { transition: padding-right 160ms ease; }
+.side-session:hover .side-session-main,
+.side-session:focus-within .side-session-main { padding-right: 52px; }
+
 .side-session-more {
   width: 24px;
   height: 24px;
-  margin-right: 3px;
   border-radius: 6px;
   display: grid;
   place-items: center;
@@ -1300,8 +1349,6 @@ a { color: var(--brand); }
   opacity: 0;
 }
 
-.side-session:hover .side-session-more,
-.side-session.active .side-session-more { opacity: 1; }
 .side-session-more:hover { background: var(--sidebar-active); color: var(--text); }
 .side-session-more svg { width: 14px; height: 14px; }
 
@@ -1502,9 +1549,9 @@ a { color: var(--brand); }
 
 /* ---------------- Chat stage & header ---------------- */
 
-/* 版心照网页端 `.chat-main { max-width: 1320px; margin: 0 auto }`：宽屏不再把对话拉成整窗横幅，
-   右栏（绝对定位在 stage 右缘）跟着版心一起居中，所以「对话 + 右栏」始终是一块 1320 的居中版面。 */
-.chat-stage { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); max-width: var(--chat-block-max); margin-inline: auto; }
+/* 舞台本身铺满可用宽度：顶栏图标要贴窗口两端（网页端 is-workbench-open 时同样是 max-width:none）。
+   版心由列自己管——正文列 `.conversation` 1320、输入区 `.composer` 820，都在各自内部居中。 */
+.chat-stage { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); max-width: none; }
 
 .chat-head {
   position: relative;
@@ -1754,7 +1801,7 @@ a { color: var(--brand); }
 .conversation.blank { display: flex; align-items: center; justify-content: center; }
 
 .welcome {
-  width: min(var(--composer-max), 100%);
+  width: min(var(--welcome-max), 100%);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2189,6 +2236,15 @@ a { color: var(--brand); }
 .clarify-actions { display: flex; justify-content: flex-end; margin-top: 9px; }
 .clarify-actions button { height: 30px; padding: 0 16px; border-radius: 7px; background: var(--brand); color: var(--on-brand); font-size: var(--fs-sub); }
 .clarify-note { display: block; margin-top: 8px; font-size: var(--fs-micro); color: var(--text-faint); }
+.clarify-stepline { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.clarify-step { font-size: var(--fs-micro); color: var(--text-faint); }
+.clarify-nav { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); }
+.clarify-nav-btn { height: 30px; padding: 0 14px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: var(--fs-sub); }
+.clarify-nav-btn:hover:not(:disabled) { border-color: var(--brand); color: var(--brand); }
+.clarify-nav-btn:disabled { color: var(--text-faint); cursor: default; }
+.clarify-nav-btn.is-submit { border-color: var(--brand); background: var(--brand); color: var(--on-brand); }
+.clarify-nav-progress { font-size: var(--fs-micro); color: var(--text-faint); }
+.clarify-warn { margin: 8px 0 0; font-size: var(--fs-micro); color: var(--danger); }
 
 /* ---------------- Markdown ---------------- */
 
@@ -3207,6 +3263,9 @@ a { color: var(--brand); }
 .login-qr-status { margin: 0; min-height: 18px; color: var(--text-soft); font-size: var(--fs-micro); text-align: center; line-height: 1.55; }
 .login-qr-actions { display: flex; align-items: center; gap: 12px; }
 .login-qr-actions .text-button { margin: 0; font-size: var(--fs-micro); }
+.login-qr-empty { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 28px 12px; text-align: center; }
+.login-qr-empty p { margin: 0; max-width: 280px; color: var(--text-soft); font-size: var(--fs-sub); line-height: 1.7; }
+.login-qr-empty .text-button { margin: 0; font-size: var(--fs-micro); }
 .login-qr-foot { margin: 2px 0 0; color: var(--text-faint); font-size: var(--fs-micro); line-height: 1.6; text-align: center; }
 .login-password-pane { display: flex; flex-direction: column; gap: 12px; }
 .login-switch-server { margin-top: 2px; font-size: var(--fs-micro); }
@@ -3381,11 +3440,13 @@ a { color: var(--brand); }
   .device-pill { display: none; }
   .welcome-grid { grid-template-columns: 1fr; }
   .conversation { padding: 16px; }
-  .composer-wrap { padding: 8px 12px 10px; }
+  .composer-wrap { padding: 8px 16px 10px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+  /* 侧栏标题跑马灯是「看全被截断标题」的必要交互，不算装饰动效，reduce 下照常滚动。 */
+  .session-title-track { animation-duration: var(--title-marquee-duration, 12s) !important; animation-iteration-count: infinite !important; }
 }
 
 /* ---------------- Workbench ---------------- */
@@ -6131,6 +6192,11 @@ body.is-resizing-split * { cursor: col-resize !important; }
 .plugin-rail-dot.danger { background: #b83c3c; }
 .plugin-empty { padding: 18px 8px; color: var(--text-faint); font-size: var(--fs-micro); }
 .conn-searchbar { margin: 12px 0 0; }
+.market-rail { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.market-item { cursor: default; }
+.market-item .plugin-rail-text { flex: 1; min-width: 0; }
+.market-installed { flex: 0 0 auto; color: var(--text-faint); font-size: var(--fs-micro); }
+.market-item a.plugin-btn, .market-item button.plugin-btn { flex: 0 0 auto; }
 .conn-detail-actions { margin-top: 16px; display: flex; }
 .conn-account-list { display: flex; flex-direction: column; gap: 8px; }
 .conn-account-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; }
@@ -9592,8 +9658,10 @@ button.run-head:hover { color: #61666b; }
 .composer-send { min-width: 0; }
 /* 网页端窄宽度下模型胶囊收到 140 并省略号；桌面端版心收窄后同样要能再缩，别把发送键挤出边框。
    注意可伸缩的是它的外壳 .model-pop-wrap（胶囊本身是 inline-flex，宽度按内容算，不让就顶出去）。
-   桌面端输入区比网页端窄（左边五枚胶囊 355 宽），176 是「发送键仍留在框内」的上限。 */
-.composer-send .model-pop-wrap { max-width: 176px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
-.composer-send .model-chip { max-width: 100%; min-width: 0; }
+   桌面端输入区比网页端窄（左边五枚胶囊 355 宽），176 是「发送键仍留在框内」的上限。
+   外壳不能 overflow:hidden —— 模型菜单是它的绝对定位子节点，会被整块裁掉，点胶囊看着像没反应。
+   需要裁的是胶囊自己（文字与省略号在里面），所以 overflow 挪到 .model-chip 上。 */
+.composer-send .model-pop-wrap { max-width: 176px; min-width: 0; flex: 0 1 auto; }
+.composer-send .model-chip { max-width: 100%; min-width: 0; overflow: hidden; }
 .composer-send .model-chip > .model-chip-sub { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-send .model-chip > svg { flex: none; }
