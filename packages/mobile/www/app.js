@@ -37,10 +37,17 @@ const S = {
   connectors: [],
   plugTab: 'plugins',
   connTab: 'market',
-  connQuery: '',
-  // 外部市场检索结果：按类别存放，安装复用既有链路
-  market: { plugin: [], skill: [], connector: [] },  sessionId: null,
+  // 外部市场检索结果：按类别存放，安装复用既有链路（§269 起写的是搜索页的结果）
+  market: { plugin: [], skill: [], connector: [], expert: [] },
+  // 取数元信息（{ fetchedAt, cached, stale }）；stale 表示结果来自最近快照
+  marketMeta: { plugin: null, skill: null, connector: null, expert: null },
+  // §269 连接器「市场」页签自己那一批（不带关键词），与搜索页结果分开存
+  connMarket: [],
+  connMarketMeta: null,
+  sessionId: null,
   sessionTitle: '',
+  // §302 这一屏上次是因为"连不上"才空着的：网回来了要自己补上，不是等人点重试
+  offlineMiss: '',
   streaming: false,
   remoteRunId: null,
   attachPending: false,
@@ -59,6 +66,8 @@ const S = {
   focus: null,
   // 待发送附件：{ id, name, size, type, previewUrl, uploading, workspaceFileId, relPath }
   attachments: [],
+  // §295 通话里抓到的那一帧：只跟这一条消息走一趟，不进附件条、不进消息气泡
+  liveFrame: null,
   // 模型目录（GET /api/chat/models）与「新会话还没落库时」的模型选择草稿
   catalog: null,
   draft: null,
@@ -1209,6 +1218,8 @@ function forgetIdentity(message) {
   setPerson(null)
   // 本地镜像跟着走：换账号不能把上一个人的对话留在缓存里
   void mirrorClear()
+  // §298 账号都换了：这一轮的票据一并作废，旧请求谁都别想再往屏上写
+  liveTurn = null
   resetStreamView()
   clearInterval(S.pollTimer)
   S.pollTimer = 0
@@ -1315,14 +1326,18 @@ async function verifyToken() {
 function enterApp(relay) {
   loginError('')
   renderMe()
-  syncPerson().then(() => renderMe())
+  /* §299 重新登录会换一张 token，但人还是这个人：先把老键那份本机数据接回来，再进列表 */
+  const ready = syncPerson().then(() => mirrorAdopt()).catch(() => 0)
+  ready.then(() => renderMe())
   if (relay?.sessionId) {
-    openChat(relay.sessionId, relay.sessionTitle || '')
-    loadSessions()
+    ready.then(() => {
+      openChat(relay.sessionId, relay.sessionTitle || '')
+      loadSessions()
+    })
   } else {
     // §170：本地有列表就立刻落到上次那一屏（loadSessions 里那条），网络那份只做校正；
     // 首次安装本地是空的，等网络这份到了再落（finally 那条）
-    loadSessions().finally(() => { if (!S.sessionId && S.sessions.length) landOnChat() })
+    ready.then(() => loadSessions()).finally(() => { if (!S.sessionId && S.sessions.length) landOnChat() })
   }
   openEvents()
   // 登录成功进主界面，同样过一会儿问一次更新（与 boot 里那条不会重复弹）
@@ -1565,13 +1580,14 @@ function syncChatState() {
   const sub = $('chat-sub')
   if (!sub) return
   const s = S.sessionId ? S.sessions.find((x) => x.id === S.sessionId) : null
-  const st = s ? (S.liveIds.has(s.id) ? 'running' : s.workTask?.status || '') : ''
+  const raw = s ? (s.workTask?.status || '') : ''
+  // 等确认这条不能被「正在跑」盖掉：它此刻要的是人一句话，不是进度（同 §286 列表那处）
+  const st = raw === 'waiting_approval' ? 'waiting_approval' : (s && S.liveIds.has(s.id) ? 'running' : raw)
   sub.classList.remove('is-state', 'is-warn')
   if (SESSION_STATUS[st]) {
     sub.textContent = SESSION_STATUS[st]
     sub.hidden = false
     sub.classList.add('is-state')
-    if (st === 'waiting_approval') sub.classList.add('is-warn')
   } else {
     sub.textContent = ''
     sub.hidden = true
@@ -1584,7 +1600,8 @@ function setChatTitle(text) {
   const el = $('chat-title')
   if (!el) return
   el.textContent = String(text || '新对话')
-  const mid = el.parentElement
+  // §281 标题外面多了一层 .chat-title-wrap，is-long 仍要挂在 .bar-mid 上（对齐与让位都按它走）
+  const mid = el.closest('.bar-mid')
   if (mid) mid.classList.remove('is-long')
   requestAnimationFrame(() => {
     if (!mid) return
@@ -1609,7 +1626,18 @@ function openChat(sessionId, title, opts = {}) {
   S.focus = opts.focusMessageId && sessionId ? { sessionId, id: String(opts.focusMessageId) } : null
   S.remoteRunId = null
   S.streaming = false
-  resetStreamView()
+  /* §298 有别的会话还在跑：只把屏上这份解开，这一轮攒下的正文与过程留着，
+     折回去接着长；没有在跑的才真正清空 */
+  if (liveTurn) detachStreamView()
+  else resetStreamView()
+  /* §298 折回一条还在跑的会话：正文接回这一轮攒下的那份，发送键要变回停止键，
+     停的还得是那一轮自己的请求 */
+  if (liveTurn && (liveTurn.sessionId || null) === (S.sessionId || null) && (liveTurn.abort || liveTurn.remote)) {
+    liveText = liveTurn.text || liveText
+    S.streaming = true
+    if (liveTurn.abort) S.abort = liveTurn.abort
+    syncSend()
+  }
   clearAttachments()
   // §212：这个会话没发出去的附件接回来
   void attachStripLoad(sessionId)
@@ -1635,10 +1663,10 @@ function openChat(sessionId, title, opts = {}) {
   go('chat')
   if (sessionId) {
     markSessionRead(sessionId)
-    history.pushState({ t: 'chat', id: sessionId }, '', `#c=${encodeURIComponent(sessionId)}`)
+    if (!opts.noPush) history.pushState({ t: 'chat', id: sessionId }, '', `#c=${encodeURIComponent(sessionId)}`)
     loadMessages(sessionId)
   } else {
-    history.pushState({ t: 'chat', id: '' }, '', '#new')
+    if (!opts.noPush) history.pushState({ t: 'chat', id: '' }, '', '#new')
   }
   autoGrow()
   syncModelChip()
@@ -1659,7 +1687,9 @@ function closeChat() {
   S.remoteRunId = null
   S.focus = null
   S.view = 'list'
-  resetStreamView()
+  // §298 退回列表时若还有一轮在跑：解绑就好，字留着，折回这条会话能接着长
+  if (liveTurn) detachStreamView()
+  else resetStreamView()
   clearAttachments()
   clearInterval(S.pollTimer)
   S.pollTimer = 0
@@ -1727,10 +1757,78 @@ function mirrorOpen() {
   return mirrorHandles
 }
 
-// 分区键跟着登录凭据走：它和账号一一对应，而且一进页面就绪，不用等身份接口
+/**
+ * 分区键跟着「人 + 这台服务」走。
+ * §299：以前跟 token 走，重新登录一次 token 就换一张，本机这份数据全变成"别人的"看不见了 ——
+ * 服务器一掉线，重新登过录的人只剩空屏。人还是这个人、服务还是这台服务，数据就该还在。
+ * 没有身份（还没登录过）才退回按凭据分，保证"下一个人拿不到上一个人的东西"。
+ */
+function mirrorHost() {
+  try { return new URL(API_BASE).host } catch { return String(API_BASE || '').replace(/^https?:\/\//, '').split('/')[0] }
+}
 function mirrorMe() {
+  const who = getPerson()
+  const uid = who && (who.id || who.userId || '')
+  if (uid) return 'u:' + String(uid) + '@' + mirrorHost()
+  return legacyMirrorMe()
+}
+/** 老键（按凭据分）：只用来把上一版留下的那份数据搬过来 */
+function legacyMirrorMe() {
   const token = getToken()
-  return token ? token.length + ':' + token.slice(-16) : ''
+  return token ? 't:' + token.length + ':' + token.slice(-16) : ''
+}
+
+/**
+ * §299 换过键就搬一次家：老键里有、新键里还没有，就整份接过来（会话列表、正文、待发、翻页游标）。
+ * 搬完不删老的：万一某个版本回退，还认得出原来那份；它不会再被写，占的那点空间下次腾地方时自然清掉。
+ */
+async function mirrorAdopt() {
+  const me = mirrorMe()
+  const old = legacyMirrorMe()
+  if (!me || !old || me === old || !me.startsWith('u:')) return 0
+  const have = await mirrorDo('kv', 'readonly', (s) => s.get('sessions:' + me))
+  if (Array.isArray(have) && have.length) return 0
+  const list = await mirrorDo('kv', 'readonly', (s) => s.get('sessions:' + old))
+  if (!Array.isArray(list) || !list.length) return 0
+  await mirrorDo('kv', 'readwrite', (s) => s.put(list, 'sessions:' + me))
+  const order = []
+  for (const row of list) {
+    const sid = row && row.id
+    if (!sid) continue
+    const msgs = await mirrorDo('msg', 'readonly', (s) => s.get(old + ':' + sid))
+    if (Array.isArray(msgs) && msgs.length) {
+      await mirrorDo('msg', 'readwrite', (s) => s.put(msgs, me + ':' + sid))
+      order.push(me + ':' + sid)
+    }
+    const pend = await mirrorDo('kv', 'readonly', (s) => s.get('pending:' + old + ':' + sid))
+    if (Array.isArray(pend) && pend.length) await mirrorDo('kv', 'readwrite', (s) => s.put(pend, 'pending:' + me + ':' + sid))
+    const older = await mirrorDo('kv', 'readonly', (s) => s.get('older:' + old + ':' + sid))
+    if (older) await mirrorDo('kv', 'readwrite', (s) => s.put(older, 'older:' + me + ':' + sid))
+  }
+  if (order.length) {
+    mirrorOrder = order
+    mirrorOrderOf = me
+    await mirrorDo('kv', 'readwrite', (s) => s.put(order, 'order:' + me))
+  }
+  return list.length
+}
+
+/**
+ * §301 本机只存「用户真看过的」：打开会话时那一屏、往上翻的每一页、发完一轮的收尾。
+ * 不在后台替他把整份历史同步下来 —— 没看过的会话，断网点进去本来就是空的（会说清楚还没存到本机）。
+ */
+async function mirrorRefresh(sessionId) {
+  if (!sessionId || !getToken() || !mirrorMe()) return 0
+  try {
+    const data = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages?limit=30`)
+    const rows = Array.isArray(data?.messages) ? data.messages : []
+    if (rows.length) {
+      const keep = (await mirrorMessages(sessionId)) || []
+      const got = new Set(rows.map((r) => r && r.id))
+      await mirrorSaveMessages(sessionId, keep.filter((r) => r && !got.has(r.id)).concat(rows))
+    }
+    return rows.length
+  } catch { return 0 }
 }
 
 /** 写满这一类错误：只有它值得"腾地方再写一遍"，别的错了就错了 */
@@ -2122,8 +2220,47 @@ function reorderPinned() {
   S.sessions = pins.concat(rest)
 }
 
+/* §302 网回来了自己接上。
+   断网时看的是本机那份，网一通不能还停在那份上：列表要自己对齐，正看的那一屏要自己补最新，
+   "还没存到本机"那张卡要自己散掉 —— 不该为了看一条新消息去杀一次 App。
+   只在人本来就贴着最新那一屏时补；正往上翻旧记录的人不打断，下次进来再对。 */
+let netResumeTimer = 0
+let netResumeBusy = false
+
+function netResumeSoon(ms = 700) {
+  clearTimeout(netResumeTimer)
+  // 刚连上那一瞬，系统给的是一条"有网"的信号，不代表真能出网：缓一下再试
+  netResumeTimer = setTimeout(() => { void netResume() }, ms)
+}
+
+async function netResume() {
+  netResumeTimer = 0
+  if (netResumeBusy || navigator.onLine === false || !getToken()) return
+  // 人在哪一屏由 body 上的标记说了算：S.view 是"上次进过对话"，切回列表不会改它
+  const sid = document.body.dataset.view === 'chat' ? S.sessionId : ''
+  // 正在生成的那一屏自己会流，别拿一次整页重画去抢它
+  if (sid && S.streaming) return
+  netResumeBusy = true
+  try {
+    if (!sid) {
+      // 列表屏：安静对一次，不铺骨架、不动位置。断网期间"变了没"根本问不到，所以直接整份拉
+      await loadSessions({ quiet: true, force: true })
+      return
+    }
+    // 空的（断网没存过）或人正贴着底：都说明"他就在最新这儿"，补一份最新的
+    if (S.offlineMiss === sid || atBottom()) {
+      if (S.offlineMiss === sid) S.offlineMiss = ''
+      await loadMessages(sid, { force: true })
+    }
+  } catch { /* 补不上就保持现状：下一次联网、下一次进来还会再对 */ } finally { netResumeBusy = false }
+}
+
 // 断网回来的第一件事就是把积压的动作推掉；人还在用，推完再静默对一次
-window.addEventListener('online', () => { void attachFlushOffline(); void outboxFlush() })
+window.addEventListener('online', () => {
+  void attachFlushOffline()
+  void outboxFlush()
+  netResumeSoon()
+})
 // 这一屏到底是哪一份：id、时间、正文、动作状态都没动，就不值得再排一次版
 // （时间要算进去：服务端把时间改正了，正文一个字没变，那一屏的时间行也得跟着重排）
 function rowsKey(rows) {
@@ -2135,7 +2272,7 @@ function rowsKey(rows) {
   return key
 }
 
-try { window.__eabMirror = { stat: mirrorStat, sessions: mirrorSessions, messages: mirrorMessages, saveMessages: mirrorSaveMessages, saveSessions: mirrorSaveSessions, clear: mirrorClear, rowsKey } } catch { /* 非浏览器环境 */ }
+try { window.__eabMirror = { stat: mirrorStat, sessions: mirrorSessions, messages: mirrorMessages, saveMessages: mirrorSaveMessages, saveSessions: mirrorSaveSessions, clear: mirrorClear, rowsKey, me: mirrorMe, legacyMe: legacyMirrorMe, adopt: mirrorAdopt, refresh: mirrorRefresh } } catch { /* 非浏览器环境 */ }
 
 /* ══════════════════════════════ §206 M3 增量同步
 
@@ -2340,6 +2477,7 @@ async function loadSessions(opts = {}) {
     sessFresh = true
     // 这一份记到本地：下次冷启动直接拿它铺屏，不用等网络
     await mirrorSaveSessions(all)
+    // §301 正文不预取：谁点进去看，谁的才存本机（列表本身要留，否则离线一片空白）
     // 列表已经对齐到最新：欠的会话变更记账清掉
     syncDirty.sessions.clear()
     syncDirty.all = false
@@ -2370,7 +2508,10 @@ async function loadSessions(opts = {}) {
       text.textContent = '这个身份没有对话权限，换一个账号或让管理员在「角色」里授权。'
       notice.append(text)
     } else {
-      text.textContent = `连不上服务：${err.message}`
+      /* §299 连不上（断网、DNS 掉了、服务停着）时说人话：不要把 fetch 的英文原样端上来，
+         也不假装"还没有对话"——本机这份要是有，上面那条早退就已经把它留住了。 */
+      const offline = !err || !err.status
+      text.textContent = offline ? '服务连不上' : `连不上服务：${err.message}`
       const again = document.createElement('button')
       again.type = 'button'
       again.className = 'notice-act'
@@ -2657,8 +2798,10 @@ function sessionMenu(s) {
     { label: '重命名', icon: ICON_MENU_RENAME, onClick: leavesDrawer(() => openRename({ kind: 'session', id: s.id, title: s.title || '未命名对话', work })) },
     { label: '分享', icon: ICON_MENU_SHARE, onClick: () => void shareSession(s) },
     { label: '复制分享链接', icon: ICON_MENU_LINK, onClick: () => void copyShareLink(s) },
-    { label: archived ? '取消归档' : '归档', icon: ICON_MENU_ARCHIVE, gap: true, onClick: () => void archiveSession(s, !archived) },
+    /* 多选跟着上面那几件"原地处理"的动作走：它不改变会话状态，只是换个操作姿态；
+       归档与删除才是对整条会话下手，要让它们相邻 */
     { label: '多选', icon: ICON_MENU_PICK, onClick: leavesDrawer(() => pickFrom(s.id)) },
+    { label: archived ? '取消归档' : '归档', icon: ICON_MENU_ARCHIVE, gap: true, onClick: () => void archiveSession(s, !archived) },
     { label: '删除', icon: ICON_MENU_TRASH, gap: true, danger: true, onClick: () => askDeleteSession(s) },
     { label: '更多', icon: ICON_MENU_MORE, gap: true, expand: () => moreMenuItems(s) },
   ], { floating: true })
@@ -3684,7 +3827,7 @@ async function loadConnectors() {
 
 async function openPlugins() {
   showScreen('plugins')
-  const tab = S.plugTab === 'skills' ? 'skills' : S.plugTab === 'connectors' ? 'connectors' : 'plugins'
+  const tab = S.plugTab === 'skills' ? 'skills' : S.plugTab === 'connectors' ? 'connectors' : S.plugTab === 'experts' ? 'experts' : 'plugins'
   $('plugins-tabs').querySelectorAll('button[data-tab]').forEach((b) => b.classList.toggle('is-on', b.dataset.tab === tab))
   const addAny = $('btn-add-any')
   if (addAny) {
@@ -3697,9 +3840,16 @@ async function openPlugins() {
       addAny.dataset.kind = tab === 'skills' ? 'skill' : 'plugin'
     }
   }
+  // §269 页头放大镜：三个页签都在「+」左边，文案跟着页签走
+  const searchAny = $('btn-search-any')
+  if (searchAny) {
+    const label = tab === 'skills' ? '搜索技能市场' : tab === 'connectors' ? '搜索外部 MCP 服务' : '搜索插件市场'
+    searchAny.setAttribute('aria-label', label)
+  }
   $('plugins-pane').hidden = tab !== 'plugins'
   $('skills-pane').hidden = tab !== 'skills'
   $('connectors-pane').hidden = tab !== 'connectors'
+  $('experts-pane').hidden = tab !== 'experts'
   if (tab === 'skills') {
     clearMarket('skill')
     if (!S.skills.length) $('skills-list').innerHTML = skeletonSessions(3)
@@ -3712,19 +3862,27 @@ async function openPlugins() {
   if (tab === 'connectors') {
     if (!S.connectors.length) $('connectors-list').innerHTML = skeletonSessions(3)
     $('connectors-empty').hidden = true
-    S.connQuery = ''
-    const connSearch = $('conn-search')
-    if (connSearch) connSearch.value = ''
     const connTabs = $('conn-tabs')
     if (connTabs) connTabs.querySelectorAll('button[data-conn-tab]').forEach((x) => x.classList.toggle('is-on', x.dataset.connTab === S.connTab))
     syncConnPanes()
     await loadConnectors()
     renderConnectors()
-    if (S.connTab === 'installed') renderConnectorMarket()
-    else {
-      if (!S.market.connector.length) $('connectors-market-list').innerHTML = skeletonSessions(3)
-      await searchMarket('connector', '')
+    if (S.connTab === 'installed') return
+    if (S.connMarket.length) {
+      renderConnectorMarket()
+      return
     }
+    $('connectors-market-list').innerHTML = skeletonSessions(3)
+    await loadConnMarket()
+    return
+  }
+  if (tab === 'experts') {
+    clearMarket('expert')
+    if (!S.market.expert.length) {
+      $('experts-list').innerHTML = skeletonSessions(3)
+      await searchMarket('expert', '')
+    }
+    renderExpertMarket()
     return
   }
   if (!S.plugins.length) {
@@ -3789,85 +3947,203 @@ function renderPlugins() {
 
 /* ── 外部市场：检索现成 registry，安装复用既有插件 / 技能链路 ── */
 function marketSourceLabel(source) {
-  return source === 'github' ? 'GitHub' : source === 'mcp-registry' ? 'MCP' : 'npm'
+  return source === 'github' ? 'GitHub' : source === 'mcp-registry' ? 'MCP' : source === 'mcp-community' ? 'MCP 社区' : source === 'internal' ? '内置' : 'npm'
+}
+
+/** 星标数格式化：>=1000 用 k；0 / 缺省返回空串不展示。 */
+function starsLabel(stars) {
+  const n = Number(stars ?? 0)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n < 1000) return `★ ${Math.floor(n)}`
+  const k = n / 1000
+  return `★ ${k >= 100 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, '')}k`
+}
+
+/** 结果来自最近快照时的说明；非快照返回空串，不额外占位。 */
+function marketSnapshotLabel(meta) {
+  if (!meta || !meta.stale) return ''
+  const at = Number(meta.fetchedAt ?? 0)
+  if (!Number.isFinite(at) || at <= 0) return '外部来源暂时不可用 · 显示最近快照'
+  const minutes = Math.max(0, Math.round((Date.now() - at) / 60000))
+  return minutes < 1 ? '外部来源暂时不可用 · 显示刚刚的快照' : `外部来源暂时不可用 · 显示 ${minutes} 分钟前的快照`
 }
 
 async function searchMarket(kind, q) {
   const keyword = String(q || '').trim()
-  // 插件 / 技能市场必须给关键词，免得一次把整库拉回来；
-  // §268 连接器市场不给词就是「最近发布的一批」—— 市场页进门就得有一屏真东西
-  if (!keyword && kind !== 'connector') {
-    S.market[kind] = []
-    renderMarket(kind)
-    return
-  }
+  // 空词进门也拉一屏热门批次（后端按来源流行度排序），不再强制先输关键词
+  const page = kind === 'expert' ? '&limit=60&offset=0' : ''
   try {
-    const data = await api(`/api/my/market?kind=${kind}&q=${encodeURIComponent(keyword)}`)
+    const data = await api(`/api/my/market?kind=${kind}&q=${encodeURIComponent(keyword)}${page}`)
     S.market[kind] = Array.isArray(data?.items) ? data.items : []
+    S.marketMeta[kind] = data?.meta ?? null
   } catch {
     S.market[kind] = []
+    S.marketMeta[kind] = null
   }
-  if (kind === 'connector') renderConnectorMarket()
-  else renderMarket(kind)
+  if (SEARCH.on && SEARCH.kind === kind) renderSearchResults()
 }
 
-function renderMarket(kind) {
-  const listId = kind === 'plugin' ? 'plugins-market-list' : kind === 'skill' ? 'skills-market-list' : 'connectors-market-list'
-  const box = $(listId)
+/** 专家市场加载下一页：只追加外部候选，按已加载条数取 offset。 */
+async function loadMoreExperts() {
+  const current = S.market.expert || []
+  const loaded = current.filter((item) => item.source === 'expert-catalog').length
+  try {
+    const data = await api(`/api/my/market?kind=expert&q=${encodeURIComponent(SEARCH.q || '')}&limit=60&offset=${loaded}`)
+    const more = Array.isArray(data?.items) ? data.items : []
+    const seen = new Set(current.map((item) => item.id))
+    S.market.expert = [...current, ...more.filter((item) => !seen.has(item.id))]
+    S.marketMeta.expert = data?.meta ?? S.marketMeta.expert
+    if (SEARCH.on && SEARCH.kind === 'expert') renderSearchResults()
+    else renderExpertMarket()
+  } catch (err) {
+    toast(err?.message ? `加载更多失败：${err.message}` : '加载更多失败')
+  }
+}
+
+/* §269 搜索收进页头：放大镜在「+」左边，点开是独立一页，插件 / 技能 / 连接器共用同一套 */
+const SEARCH = { on: false, kind: 'plugin', q: '' }
+const SEARCH_COPY = {
+  plugin: { title: '搜索插件市场', empty: '没有找到匹配的插件' },
+  skill: { title: '搜索技能市场', empty: '没有找到匹配的技能' },
+  connector: { title: '搜索外部 MCP 服务', empty: '没有找到匹配的外部服务' },
+  expert: { title: '搜索专家', empty: '没有找到匹配的专家' },
+}
+let marketTimer = 0
+
+/** 放大镜搜哪一类，跟着当前页签走 */
+function plugSearchKind() {
+  return S.plugTab === 'skills' ? 'skill' : S.plugTab === 'connectors' ? 'connector' : S.plugTab === 'experts' ? 'expert' : 'plugin'
+}
+
+function openPlugSearch() {
+  SEARCH.on = true
+  SEARCH.kind = plugSearchKind()
+  SEARCH.q = ''
+  const copy = SEARCH_COPY[SEARCH.kind]
+  $('plugsearch-title').textContent = copy.title
+  const input = $('plugsearch-input')
+  input.value = ''
+  input.placeholder = copy.title
+  input.setAttribute('aria-label', copy.title)
+  $('plugsearch-empty-t').textContent = copy.empty
+  S.market[SEARCH.kind] = []
+  showScreen('plugsearch')
+  renderSearchResults()
+  setTimeout(() => input.focus(), 60)
+  // 连接器：进来先给一屏最近发布的一批；插件 / 技能等用户给词再查
+  if (SEARCH.kind === 'connector') {
+    $('plugsearch-list').innerHTML = skeletonSessions(3)
+    void searchMarket('connector', '')
+  }
+}
+
+function closePlugSearch() {
+  SEARCH.on = false
+  clearTimeout(marketTimer)
+  showScreen('plugins')
+}
+
+function renderSearchResults() {
+  const box = $('plugsearch-list')
   if (!box) return
-  const items = S.market[kind]
+  const kind = SEARCH.kind
+  const items = S.market[kind] || []
+  const q = String(SEARCH.q || '').trim()
   box.innerHTML = ''
-  if (!items.length) return
+  const empty = $('plugsearch-empty')
+  if (!items.length) {
+    // 插件 / 技能还没给词时不摆空态，等用户敲字
+    if (kind === 'connector' || q) {
+      const t = $('plugsearch-empty-t')
+      if (t) t.textContent = q ? SEARCH_COPY[kind].empty : '外部市场暂时连不上'
+      if (empty) empty.hidden = false
+    } else if (empty) {
+      empty.hidden = true
+    }
+    return
+  }
+  if (empty) empty.hidden = true
+  const snapshotNote = marketSnapshotLabel(S.marketMeta[kind])
+  if (snapshotNote) {
+    const note = document.createElement('div')
+    note.className = 'market-note'
+    note.textContent = snapshotNote
+    box.append(note)
+  }
   const wrap = document.createElement('div')
   wrap.className = 'rows'
-  box.append(wrap)
-  for (const item of items) {
-    const row = document.createElement('div')
-    row.className = 'arch-row'
-    const main = document.createElement('button')
-    main.type = 'button'
-    main.className = 'arch-main'
-    const t = document.createElement('span')
-    t.className = 'arch-title'
-    t.textContent = item.title || item.name
-    const m = document.createElement('span')
-    m.className = 'arch-meta'
-    m.textContent = [marketSourceLabel(item.source), item.version ? `v${item.version}` : ''].filter(Boolean).join(' · ')
-    main.append(t, m)
-    row.append(main)
-    if (item.installed) {
-      const tag = document.createElement('span')
-      tag.className = 'arch-tag'
-      tag.textContent = '已装'
-      row.append(tag)
-    } else if (item.source === 'mcp-registry') {
-      if (item.websiteUrl) {
-        const a = document.createElement('a')
-        a.className = 'arch-act'
-        a.href = item.websiteUrl
-        a.target = '_blank'
-        a.rel = 'noreferrer'
-        a.textContent = '官网'
-        row.append(a)
+  for (const item of items) wrap.append(kind === 'connector' ? connectorMarketRow(item) : kind === 'expert' ? expertMarketRow(item) : marketRow(item))
+  if (kind === 'expert') {
+    const meta = S.marketMeta && S.marketMeta.expert
+    const total = Number(meta && meta.total ? meta.total : 0)
+    if (total > 0) {
+      const foot = document.createElement('div')
+      foot.className = 'arch-more'
+      const note = document.createElement('span')
+      note.textContent = `已显示 ${items.length} / ${total}`
+      foot.append(note)
+      if (meta && meta.hasMore) {
+        const more = document.createElement('button')
+        more.type = 'button'
+        more.textContent = '加载更多'
+        more.addEventListener('click', () => void loadMoreExperts())
+        foot.append(more)
       }
-    } else {
-      const act = document.createElement('button')
-      act.className = 'arch-act btn-primary'
-      act.type = 'button'
-      act.textContent = '安装'
-      act.onclick = () => installFromMarket(item)
-      row.append(act)
+      wrap.append(foot)
     }
-    wrap.append(row)
   }
+  box.append(wrap)
+}
+
+/** 市场检索结果的一行：插件 / 技能共用，装没装、能不能装都落在行尾 */
+function marketRow(item) {
+  const row = document.createElement('div')
+  row.className = 'arch-row'
+  const main = document.createElement('button')
+  main.type = 'button'
+  main.className = 'arch-main'
+  const t = document.createElement('span')
+  t.className = 'arch-title'
+  t.textContent = item.title || item.name
+  const m = document.createElement('span')
+  m.className = 'arch-meta'
+  m.textContent = [marketSourceLabel(item.source), item.version ? `v${item.version}` : '', starsLabel(item.stars)].filter(Boolean).join(' · ')
+  main.append(t, m)
+  row.append(main)
+  if (item.installed) {
+    const tag = document.createElement('span')
+    tag.className = 'arch-tag'
+    tag.textContent = '已装'
+    row.append(tag)
+  } else if (item.source === 'mcp-registry' || item.source === 'mcp-community') {
+    if (item.websiteUrl) {
+      const a = document.createElement('a')
+      a.className = 'arch-act'
+      a.href = item.websiteUrl
+      a.target = '_blank'
+      a.rel = 'noreferrer'
+      a.textContent = '官网'
+      row.append(a)
+    }
+  } else {
+    const act = document.createElement('button')
+    act.className = 'arch-act btn-primary'
+    act.type = 'button'
+    act.textContent = '安装'
+    act.onclick = () => installFromMarket(item)
+    row.append(act)
+  }
+  return row
 }
 
 function installFromMarket(item) {
   if (item.kind === 'connector') return
   if (item.kind === 'skill') {
+    openSkillAdd()
     if (item.source === 'github') {
-      openSkillAdd()
       $('sk-repo').value = item.sourceRef
+    } else if (item.source === 'npm') {
+      $('sk-npm').value = item.sourceRef
     }
     return
   }
@@ -3962,16 +4238,11 @@ function connectorRow(item) {
 function renderConnectors() {
   const box = $('connectors-list')
   box.innerHTML = ''
-  const q = String(S.connQuery || '').trim().toLowerCase()
-  const matches = (item) => {
-    if (!q) return true
-    return [item.name, item.description, item.category, item.transport, item.id]
-      .some((f) => String(f || '').toLowerCase().includes(q))
-  }
-  const list = S.connectors.filter(matches)
+  // §269 搜索框搬去页头搜索页了，已安装这一栏就是全部公司连接器
+  const list = S.connectors
   const empty = $('connectors-empty')
   const emptyText = $('connectors-empty-t')
-  if (emptyText) emptyText.textContent = q ? '没有匹配的连接器' : '还没有接入的连接器'
+  if (emptyText) emptyText.textContent = '还没有接入的连接器'
   empty.hidden = list.length > 0
   if (!list.length) return
 
@@ -4004,9 +4275,24 @@ function syncConnPanes() {
   const market = S.connTab !== 'installed'
   if ($('connectors-market-pane')) $('connectors-market-pane').hidden = !market
   if ($('connectors-installed-pane')) $('connectors-installed-pane').hidden = market
-  const search = $('conn-search')
-  if (search) search.placeholder = market ? '搜索外部 MCP 服务' : '搜索已安装连接器'
   $('connectors-empty').hidden = true
+}
+
+/** §269 市场页那一批走自己的缓存：搜索页按词查的结果不能把市场页冲掉 */
+async function loadConnMarket() {
+  let items = []
+  let meta = null
+  try {
+    const data = await api('/api/my/market?kind=connector&q=')
+    items = Array.isArray(data?.items) ? data.items : []
+    meta = data?.meta ?? null
+  } catch {
+    items = []
+    meta = null
+  }
+  S.connMarket = items
+  S.connMarketMeta = meta
+  renderConnectorMarket()
 }
 
 function connectorMarketRow(item) {
@@ -4036,7 +4322,7 @@ function connectorMarketRow(item) {
   }
   const m = document.createElement('span')
   m.className = 'arch-meta'
-  m.textContent = ['MCP', item.version ? `v${item.version}` : ''].filter(Boolean).join(' · ')
+  m.textContent = ['MCP', item.version ? `v${item.version}` : '', starsLabel(item.stars)].filter(Boolean).join(' · ')
   main.append(m)
   row.append(icon, main)
 
@@ -4045,6 +4331,13 @@ function connectorMarketRow(item) {
     tag.className = 'arch-tag'
     tag.textContent = '已接入'
     row.append(tag)
+  } else if (item.endpoint) {
+    const btn = document.createElement('button')
+    btn.className = 'arch-act btn-primary'
+    btn.type = 'button'
+    btn.textContent = '接入'
+    btn.addEventListener('click', () => void installPersonalMcp(item))
+    row.append(btn)
   } else if (site) {
     const a = document.createElement('a')
     a.className = 'arch-act'
@@ -4061,16 +4354,333 @@ function renderConnectorMarket() {
   const box = $('connectors-market-list')
   if (!box) return
   box.innerHTML = ''
-  const items = S.market.connector || []
-  const q = String(S.connQuery || '').trim()
+  const items = S.connMarket || []
   const empty = $('connectors-empty')
   const emptyText = $('connectors-empty-t')
-  if (emptyText) emptyText.textContent = q ? '没有找到匹配的外部服务' : '外部市场暂时连不上'
+  if (emptyText) emptyText.textContent = '外部市场暂时连不上'
   empty.hidden = items.length > 0
   if (!items.length) return
+  const snapshotNote = marketSnapshotLabel(S.connMarketMeta)
+  if (snapshotNote) {
+    const note = document.createElement('div')
+    note.className = 'market-note'
+    note.textContent = snapshotNote
+    box.append(note)
+  }
   const wrap = document.createElement('div')
   wrap.className = 'rows'
   for (const item of items) wrap.append(connectorMarketRow(item))
+  box.append(wrap)
+}
+
+function expertMarketRow(item) {
+  const row = document.createElement('div')
+  row.className = 'arch-row'
+  row.dataset.id = item.id
+  const main = document.createElement('div')
+  main.className = 'arch-main'
+  const t = document.createElement('span')
+  t.className = 'arch-title'
+  t.textContent = item.name || item.id
+  main.append(t)
+  const desc = String(item.description || '').trim()
+  if (desc) {
+    const d = document.createElement('span')
+    d.className = 'arch-desc'
+    d.textContent = desc
+    main.append(d)
+  }
+  const m = document.createElement('span')
+  m.className = 'arch-meta'
+  m.textContent = item.author || ''
+  main.append(m)
+  row.append(main)
+
+  const key = item.sourceRef || ''
+  const isPersonal = item.id.startsWith('tmpl:u:')
+  const isTemplate = item.id.startsWith('tmpl:')
+  if (item.source === 'expert-catalog') {
+    // 外部提示词索引候选：采用后成为本人个人级模板，可按个人模板解除；
+    // 索引侧改过提示词时（updateAvailable）先给"更新"，一键换成索引当前版本。
+    if (item.updateAvailable) {
+      const upd = document.createElement('button')
+      upd.className = 'arch-act btn-primary'
+      upd.type = 'button'
+      upd.textContent = '更新'
+      upd.addEventListener('click', () => void refreshCatalogExpert(item.id))
+      row.append(upd)
+    }
+    const btn = document.createElement('button')
+    btn.className = item.installed ? 'arch-act' : 'arch-act btn-primary'
+    btn.type = 'button'
+    btn.textContent = item.installed ? '解除' : '采用'
+    btn.addEventListener('click', () =>
+      void (item.installed ? removePersonalExpert(key) : adoptCatalogExpert(item.id)),
+    )
+    row.append(btn)
+  } else if (isPersonal) {
+    const btn = document.createElement('button')
+    btn.className = 'arch-act'
+    btn.type = 'button'
+    btn.textContent = '解除'
+    btn.addEventListener('click', () => void removePersonalExpert(key))
+    row.append(btn)
+  } else if (isTemplate) {
+    if (item.installed) {
+      const tag = document.createElement('span')
+      tag.className = 'arch-tag'
+      tag.textContent = '已采用'
+      row.append(tag)
+    } else {
+      const btn = document.createElement('button')
+      btn.className = 'arch-act btn-primary'
+      btn.type = 'button'
+      btn.textContent = '采用'
+      btn.addEventListener('click', () => void adoptPersonalExpert(key))
+      row.append(btn)
+    }
+  } else {
+    const tag = document.createElement('span')
+    tag.className = 'arch-tag'
+    tag.textContent = '已可用'
+    row.append(tag)
+  }
+  return row
+}
+
+async function adoptPersonalExpert(key) {
+  if (!key) return
+  try {
+    await api('/api/my/experts/templates/adopt', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ templateKey: key }),
+    })
+    await searchMarket('expert', '')
+    renderExpertMarket()
+  } catch {
+    toast('采用专家模板失败')
+  }
+}
+
+/** 采用外部索引候选：只传 id，正文由服务端回索引取。 */
+async function adoptCatalogExpert(id) {
+  if (!id) return
+  try {
+    await api('/api/my/experts/catalog/adopt', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id }),
+    })
+    await searchMarket('expert', '')
+    renderExpertMarket()
+  } catch {
+    toast('采用专家失败')
+  }
+}
+
+/** 已采用的索引候选跟随远端更新：只刷新本人真正采用过的条目。 */
+async function refreshCatalogExpert(id) {
+  if (!id) return
+  try {
+    const data = await api('/api/my/experts/catalog/refresh', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [id] }),
+    })
+    toast(data?.count ? '已更新为索引当前版本' : '索引版本未变')
+    await searchMarket('expert', '')
+    renderExpertMarket()
+  } catch (err) {
+    toast(err?.message ? `更新失败：${err.message}` : '更新失败')
+  }
+}
+
+/** 批量收录：把当前列表里还没采用的外部候选一次收进来（服务端复核去重，上限 50）。 */
+async function adoptCatalogBatch(ids) {
+  if (!ids.length) return
+  try {
+    const data = await api('/api/my/experts/catalog/adopt-batch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    })
+    const already = (data?.skipped || []).filter((item) => item.reason === 'already').length
+    toast(`收录 ${data?.count ?? 0} 位${already ? `，${already} 位已存在` : ''}`)
+    await searchMarket('expert', '')
+    renderExpertMarket()
+  } catch (err) {
+    toast(err?.message ? `批量收录失败：${err.message}` : '批量收录失败')
+  }
+}
+
+async function removePersonalExpert(key) {
+  if (!key) return
+  try {
+    await api(`/api/my/experts/templates/${encodeURIComponent(key)}`, { method: 'DELETE' })
+    await searchMarket('expert', '')
+    renderExpertMarket()
+  } catch {
+    toast('解除专家模板失败')
+  }
+}
+
+async function importExpertTemplate(payload) {
+  try {
+    const res = await api('/api/my/experts/templates/import', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    await searchMarket('expert', '')
+    renderExpertMarket()
+    const count = Number(res?.count ?? 1)
+    toast(count > 1 ? `已导入 ${count} 位专家` : '已导入 1 位专家')
+    return true
+  } catch (e) {
+    toast(e && e.message ? e.message : '导入失败，请检查模板内容')
+    return false
+  }
+}
+
+function openExpertImportModal() {
+  const mask = document.createElement('div')
+  mask.className = 'expert-import-mask'
+  mask.innerHTML = `<div class="expert-import-card" role="dialog" aria-modal="true" aria-label="导入专家模板">
+    <div class="expert-import-head"><span>导入专家模板</span><button type="button" class="expert-import-x" aria-label="关闭">×</button></div>
+    <div class="expert-import-tabs">
+      <button type="button" class="expert-import-tab is-on" data-mode="json">粘贴内容</button>
+      <button type="button" class="expert-import-tab" data-mode="url">链接</button>
+    </div>
+    <textarea class="expert-import-area" data-pane="json" rows="8" placeholder='{"name":"角色名","description":"职责","prompt":"角色提示词","skills":["技能"],"tools":["工具 id"]}'></textarea>
+    <div class="expert-import-file-row" data-pane="json"><button type="button" class="expert-import-file-btn">选择本地文件</button><input type="file" class="expert-import-file-input" accept=".json,.jsonl,.md,.markdown,.csv,.tsv,.txt,application/json,text/markdown,text/csv,text/plain" hidden /></div>
+    <input class="expert-import-url" data-pane="url" type="url" hidden placeholder="https://example.com/agent.json" />
+    <div class="expert-import-err" hidden></div>
+    <div class="expert-import-foot">
+      <button type="button" class="expert-import-cancel">取消</button>
+      <button type="button" class="btn-primary expert-import-save">导入</button>
+    </div>
+  </div>`
+  document.body.append(mask)
+  const area = mask.querySelector('[data-pane="json"]')
+  const fileRow = mask.querySelector('.expert-import-file-row')
+  const fileInput = mask.querySelector('.expert-import-file-input')
+  const fileBtn = mask.querySelector('.expert-import-file-btn')
+  const urlInput = mask.querySelector('[data-pane="url"]')
+  const err = mask.querySelector('.expert-import-err')
+  const close = () => mask.remove()
+  const closeBtn = mask.querySelector('.expert-import-x')
+  const cancelBtn = mask.querySelector('.expert-import-cancel')
+  const saveBtn = mask.querySelector('.expert-import-save')
+  let mode = 'json'
+  /** 本地文件名：服务端按后缀识别 Markdown / CSV / JSONL。 */
+  let sourceFileName = ''
+  const tabs = mask.querySelectorAll('.expert-import-tab')
+  const setMode = (next) => {
+    mode = next
+    tabs.forEach((t) => t.classList.toggle('is-on', t.dataset.mode === next))
+    area.hidden = mode !== 'json'
+    fileRow.hidden = mode !== 'json'
+    urlInput.hidden = mode !== 'url'
+    ;(mode === 'json' ? area : urlInput).focus()
+  }
+  tabs.forEach((t) => t.addEventListener('click', () => setMode(t.dataset.mode)))
+  closeBtn.addEventListener('click', close)
+  cancelBtn.addEventListener('click', close)
+  mask.addEventListener('click', (e) => { if (e.target === mask) close() })
+  fileBtn.addEventListener('click', () => fileInput.click())
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files && fileInput.files[0]
+    fileInput.value = ''
+    if (!file) return
+    if (file.size > 1_000_000) {
+      err.hidden = false
+      err.textContent = '文件过大（限 1MB）'
+      return
+    }
+    let text
+    try {
+      text = await file.text()
+    } catch {
+      err.hidden = false
+      err.textContent = '读取文件失败'
+      return
+    }
+    sourceFileName = file.name
+    area.value = text
+    setMode('json')
+    err.hidden = true
+  })
+  area.focus()
+  saveBtn.addEventListener('click', async () => {
+    let payload
+    if (mode === 'url') {
+      const u = String(urlInput.value || '').trim()
+      if (!u) {
+        err.hidden = false
+        err.textContent = '请填写模板链接'
+        return
+      }
+      payload = { url: u }
+    } else {
+      const raw = String(area.value || '').trim()
+      if (!raw) {
+        err.hidden = false
+        err.textContent = '请先粘贴或载入模板内容'
+        return
+      }
+      // 服务端识别 JSON / Markdown / CSV / 纯文本，前端只交原文。
+      payload = { text: raw, ...(sourceFileName ? { filename: sourceFileName } : {}) }
+    }
+    const ok = await importExpertTemplate(payload)
+    if (ok) close()
+  })
+}
+
+function renderExpertMarket() {
+  const box = $('experts-list')
+  if (!box) return
+  box.innerHTML = ''
+  const items = S.market.expert || []
+  $('experts-empty').hidden = items.length > 0
+  const wrap = document.createElement('div')
+  wrap.className = 'rows'
+  const importRow = document.createElement('button')
+  importRow.type = 'button'
+  importRow.className = 'arch-row expert-import-row'
+  importRow.innerHTML = '<span class="arch-main"><span class="arch-title">导入模板</span><span class="arch-desc">粘贴约定 JSON，生成个人专家</span></span>'
+  importRow.addEventListener('click', () => openExpertImportModal())
+  wrap.append(importRow)
+  const bulkIds = items
+    .filter((item) => item.source === 'expert-catalog' && !item.installed)
+    .map((item) => item.id)
+    .slice(0, 50)
+  if (bulkIds.length) {
+    const bulkRow = document.createElement('button')
+    bulkRow.type = 'button'
+    bulkRow.className = 'arch-row expert-import-row'
+    bulkRow.innerHTML = `<span class="arch-main"><span class="arch-title">批量收录</span><span class="arch-desc">当前列表 ${bulkIds.length} 位</span></span>`
+    bulkRow.addEventListener('click', () => void adoptCatalogBatch(bulkIds))
+    wrap.append(bulkRow)
+  }
+  for (const item of items) wrap.append(expertMarketRow(item))
+  const meta = S.marketMeta && S.marketMeta.expert
+  const total = Number(meta && meta.total ? meta.total : 0)
+  if (total > 0) {
+    const foot = document.createElement('div')
+    foot.className = 'arch-more'
+    const note = document.createElement('span')
+    note.textContent = `已显示 ${items.length} / ${total}`
+    foot.append(note)
+    if (meta && meta.hasMore) {
+      const more = document.createElement('button')
+      more.type = 'button'
+      more.textContent = '加载更多'
+      more.addEventListener('click', () => void loadMoreExperts())
+      foot.append(more)
+    }
+    wrap.append(foot)
+  }
   box.append(wrap)
 }
 
@@ -4158,14 +4768,24 @@ function renderConnector() {
 
   const actions = $('connector-actions')
   actions.innerHTML = ''
-  const canConnect = item.type === 'oauth' && item.connected !== true && accounts.length === 0
   const canRevoke = item.type === 'oauth' && item.connected === true && accounts.length > 0
+  const canRevokeMcp = item.type === 'mcp' && item.personal === true
+  // OAuth 类还没连上时给「连接」（走 connectConnector 取授权地址）；MCP 的接入在市场行走 installPersonalMcp
+  const canConnect = item.type === 'oauth' && item.connected !== true
   if (canConnect) {
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'conn-action is-primary'
     btn.textContent = '连接'
     btn.addEventListener('click', () => connectConnector(item))
+    actions.append(btn)
+  }
+  if (canRevokeMcp) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'conn-action'
+    btn.textContent = '解绑'
+    btn.addEventListener('click', () => void removePersonalMcp(item))
     actions.append(btn)
   }
   if (canRevoke && accounts.length === 1) {
@@ -4179,6 +4799,51 @@ function renderConnector() {
     })
     actions.append(btn)
   }
+}
+
+/** 员工个人接入远程 MCP；成功重拉目录与市场，失败内部消化 */
+async function installPersonalMcp(item) {
+  if (!item?.endpoint) { toast('该服务暂不支持直接接入', { top: true }); return }
+  try {
+    await api('/api/my/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: item.title || item.name,
+        transport: item.transport || 'http',
+        endpoint: item.endpoint,
+        authType: item.authType || 'none',
+        enabled: true,
+      }),
+    })
+    toast('已接入')
+    await loadConnectors()
+    await loadConnMarket()
+    renderConnectors()
+  } catch (err) {
+    toast(err?.message || '接入失败', { top: true })
+  }
+}
+
+/** 解绑本人名下一个 MCP；确认后调 DELETE，成功重拉目录与详情 */
+async function removePersonalMcp(item) {
+  openSheet([
+    {
+      label: '解绑服务',
+      danger: true,
+      onClick: async () => {
+        try {
+          await api(`/api/my/mcp/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
+          toast('已解绑')
+          await loadConnectors()
+          renderConnector()
+        } catch (err) {
+          toast(err?.message || '解绑失败', { top: true })
+        }
+      },
+    },
+    { label: '取消', cancel: true, onClick: () => {} },
+  ], { head: { title: item.name || item.id } })
 }
 
 /** 发起 OAuth 授权：取授权页地址后走宿主外链打开，回调 302 回到 app.html 由 boot 检测刷新目录 */
@@ -4356,6 +5021,7 @@ const PLUGIN_SOURCE_TEXT = {
   github: 'GitHub',
   http: '链接',
   npm: 'npm',
+  archive: '压缩包',
   catalog: '货架',
   'server-path': '服务器目录',
 }
@@ -4667,7 +5333,7 @@ function closePluginPage() {
 const PLUGIN_ADD = { source: 'catalog', busy: false }
 
 function pluginAddSourceText(source) {
-  return source === 'github' ? 'GitHub 仓库' : source === 'npm' ? 'npm 包' : '货架'
+  return source === 'github' ? 'GitHub 仓库' : source === 'npm' ? 'npm 包' : source === 'archive' ? '压缩包' : '货架'
 }
 
 function setPluginAddSource(source) {
@@ -4682,7 +5348,7 @@ function setPluginAddSource(source) {
 function openPluginAdd() {
   PLUGIN_ADD.busy = false
   PLUGIN_ADD.source = 'catalog'
-  for (const id of ['pa-catalog', 'pa-repo', 'pa-npm', 'pa-npm-ver']) {
+  for (const id of ['pa-catalog', 'pa-repo', 'pa-npm', 'pa-npm-ver', 'pa-archive-url']) {
     const el = $(id)
     if (el) el.value = ''
   }
@@ -4714,6 +5380,10 @@ async function submitPluginAdd() {
     const repo = String($('pa-repo')?.value || '').trim()
     if (!repo.includes('/')) return pluginAddError('仓库要写成 owner/repo')
     body.repo = repo
+  } else if (source === 'archive') {
+    const url = String($('pa-archive-url')?.value || '').trim()
+    if (!url) return pluginAddError('请填压缩包链接（.tgz / .tar.gz）')
+    body.url = url
   } else {
     const name = String($('pa-npm')?.value || '').trim()
     if (!name) return pluginAddError('请填 npm 包名')
@@ -4969,6 +5639,7 @@ const SKILL_PREVIEW = { body: null, data: null }
 function openSkillAdd() {
   $('sk-repo').value = ''
   $('sk-url').value = ''
+  $('sk-npm').value = ''
   $('sk-err').hidden = true
   $('sk-submit').textContent = '下一步'
   showScreen('skill-add')
@@ -4978,13 +5649,18 @@ function openSkillAdd() {
 async function submitSkillAdd() {
   const repo = $('sk-repo').value.trim()
   const url = $('sk-url').value.trim()
+  const npm = $('sk-npm').value.trim()
   const err = $('sk-err')
   const showErr = (msg) => { err.textContent = msg; err.hidden = false }
-  if (!repo && !url) {
-    showErr('填仓库或链接')
+  if (!repo && !url && !npm) {
+    showErr('填仓库、链接或 npm 包')
     return
   }
-  const body = repo ? { source: 'github', repo } : { source: 'url', url }
+  const body = repo
+    ? { source: 'github', repo }
+    : npm
+      ? { source: 'npm', package: npm }
+      : { source: 'url', url }
   const btn = $('sk-submit')
   btn.disabled = true
   try {
@@ -5072,7 +5748,6 @@ function plugTabsBind() {
 }
 
 /** 连接器内部市场/已安装双 Tab：市场查外部、已安装看公司已接入的 */
-let connMarketTimer = 0
 function connTabsBind() {
   const tabs = $('conn-tabs')
   if (!tabs) return
@@ -5086,49 +5761,41 @@ function connTabsBind() {
       renderConnectors()
       return
     }
-    if (S.market.connector.length) {
+    if (S.connMarket.length) {
       renderConnectorMarket()
       return
     }
     $('connectors-market-list').innerHTML = skeletonSessions(3)
-    void searchMarket('connector', S.connQuery)
+    void loadConnMarket()
   })
-  const search = $('conn-search')
-  if (search) {
-    search.addEventListener('input', (e) => {
-      S.connQuery = String(e.target.value || '')
-      if (S.connTab === 'installed') {
-        renderConnectors()
-        return
-      }
-      clearTimeout(connMarketTimer)
-      connMarketTimer = setTimeout(() => void searchMarket('connector', S.connQuery), 280)
-    })
-  }
 }
 
-function marketSearchBind() {
-  const bindings = [
-    ['plugin-market-search', 'plugin'],
-    ['skill-market-search', 'skill'],
-  ]
-  for (const [id, kind] of bindings) {
-    const el = $(id)
-    if (!el) continue
-    el.addEventListener('input', (e) => void searchMarket(kind, e.target.value))
-  }
+/** §269 页头放大镜 → 独立搜索页；三个页签共用这一页，只换标题和查询类别 */
+function plugSearchBind() {
+  const head = $('btn-search-any')
+  if (head) head.addEventListener('click', () => openPlugSearch())
+  const back = $('btn-plugsearch-back')
+  if (back) back.addEventListener('click', () => closePlugSearch())
+  const input = $('plugsearch-input')
+  if (!input) return
+  input.addEventListener('input', (e) => {
+    SEARCH.q = String(e.target.value || '')
+    const kind = SEARCH.kind
+    // 插件 / 技能不给词就直接清空，免得空词把整库拉回来
+    if (!SEARCH.q.trim() && kind !== 'connector') {
+      S.market[kind] = []
+      renderSearchResults()
+      return
+    }
+    clearTimeout(marketTimer)
+    marketTimer = setTimeout(() => void searchMarket(kind, SEARCH.q), 280)
+  })
 }
 
 function clearMarket(kind) {
   S.market[kind] = []
-  if (kind === 'connector') {
-    renderConnectorMarket()
-    return
-  }
-  const searchId = kind === 'plugin' ? 'plugin-market-search' : 'skills-market-search'
-  const el = $(searchId)
-  if (el) el.value = ''
-  renderMarket(kind)
+  S.marketMeta[kind] = null
+  if (SEARCH.on && SEARCH.kind === kind) renderSearchResults()
 }
 
 async function copyTextWith(text, okText) {
@@ -5208,7 +5875,7 @@ function pinMs(v) {
 const SESSION_STATUS = {
   running: '进行中',
   interrupted: '已中断',
-  waiting_approval: '待审批',
+  waiting_approval: '待确认',
   completed: '已完成',
   partial: '部分完成',
   failed: '失败',
@@ -5252,11 +5919,12 @@ function renderSessions() {
     const sub = document.createElement('span')
     sub.className = 'session-sub'
     // 副行只放"标题里看不出来的信息"：任务状态。类型已经由行首图标交代，这里不再重复"任务"两个字
-    const st = S.liveIds.has(s.id) ? 'running' : s.workTask?.status || ''
-    if (SESSION_STATUS[st]) {
+    // 待确认不写副行：它得在标题右侧当徽标，一眼看得见，而不是沉在灰字里
+    const taskStatus = s.workTask?.status || ''
+    const st = taskStatus === 'waiting_approval' ? 'waiting_approval' : (S.liveIds.has(s.id) ? 'running' : taskStatus)
+    const needsMe = st === 'waiting_approval'
+    if (!needsMe && SESSION_STATUS[st]) {
       sub.textContent = SESSION_STATUS[st]
-      // 只有"待审批"需要人动手，给它一点颜色；其余状态保持灰，不抢标题
-      if (st === 'waiting_approval') sub.classList.add('is-warn')
     } else sub.hidden = true
 
     // 时间单独靠右：标题占一行读起来才像会话列表，而不是文档目录
@@ -5301,11 +5969,19 @@ function renderSessions() {
       pin.innerHTML = ICON_SESSION_PIN
       right.push(pin)
     }
-    if (s.id !== S.sessionId && !S.liveIds.has(s.id) && hasLocalUnread(s)) {
+    // 待确认顶掉时间：这一行此刻最该说的是"要你一句话"，而不是几小时前更新过
+    if (needsMe) {
+      const badge = document.createElement('span')
+      badge.className = 'session-badge'
+      badge.textContent = '待确认'
+      right.push(badge)
+    }
+    if (s.id !== S.sessionId && !S.liveIds.has(s.id) && hasLocalUnread(s) && !needsMe) {
       const dot = document.createElement('span')
       dot.className = 'dot'
       right.push(dot)
     }
+    when.hidden = needsMe
     btn.append(lead, ...right, when)
     li.append(btn)
     list.append(li)
@@ -5500,15 +6176,7 @@ function payloadCut(text) {
   return s.length > PAYLOAD_MAX ? `${s.slice(0, PAYLOAD_MAX)}\n…（共 ${s.length} 字，后面省略）` : s
 }
 
-/** 相对本轮开始的时刻：+4.8s / +2m11s */
-function fmtAt(ms) {
-  const s = Math.max(0, Number(ms) || 0) / 1000
-  if (s < 1) return '+0s'
-  if (s < 60) return `+${s.toFixed(1)}s`
-  const m = Math.floor(s / 60)
-  const rest = Math.round(s % 60)
-  return `+${m}m${String(rest).padStart(2, '0')}s`
-}
+/* §276 时间轴不再画「相对本轮开始的时刻」，fmtAt 随之退休 */
 
 function fmtWall(ms) {
   const s = Math.max(0, Number(ms) || 0) / 1000
@@ -5616,7 +6284,14 @@ function procCleanText(text) {
 function procPreviewText(text, running, max = 46) {
   const all = procCleanText(text)
   if (!all) return ''
-  if (running) return all.length > max ? `…${all.slice(-max).trimStart()}` : all
+  if (running) {
+    if (all.length <= max) return all
+    // 跑动中给的是「当下这一句」的尾巴，从标点/空格处起，别把词切一半
+    let tail = all.slice(-max)
+    const cut = tail.search(/[\s，。、；：！？,.;:]/)
+    if (cut >= 0 && cut < max - 8) tail = tail.slice(cut + 1)
+    return `…${tail.trimStart()}`
+  }
   const first = all.split(/(?<=[。！？!?；;])/)[0] || all
   const one = first.length <= 2 && all.length > first.length ? all : first
   return one.length > max ? `${one.slice(0, max).trimEnd()}…` : one
@@ -5644,7 +6319,7 @@ function procPreviewOf(steps, running) {
 
 /** 折叠条标题：一条思考写「思考中 / 已思考 · 时长」，多步写「执行中 / 执行过程 · N 步 · 时长」，
     后面统一跟一句最新预览 —— 收起时也能看见进度 */
-function procTitle(rows, running) {
+function procTitle(rows, running, elapsedMs = 0) {
   const steps = rows.filter((r) => r.kind !== 'clarify')
   // 题卡这一步的 at 是本端补的占位，不进时长统计
   const timed = steps.reduce((max, r) => Math.max(max, Number(r.at) || 0), 0)
@@ -5658,8 +6333,10 @@ function procTitle(rows, running) {
       : (running ? '执行中' : '执行过程')
   const bits = []
   if (!thinkOnly) bits.push(`${rows.length} 步`)
-  // 跑着的时候不计时（网页端也是收了尾才给时长），避免一直挂着 0.0s
-  if (timed > 0 && !running) bits.push(fmtWall(timed))
+  // §276 跑着的时候给一个按秒走的计数（豆包也是「思考中 3 秒」那种），
+  // 收尾后换成整轮总时长。秒数只整数，不挂 0.0s。
+  if (running && elapsedMs > 0) bits.push(`${Math.max(1, Math.round(elapsedMs / 1000))}s`)
+  else if (timed > 0) bits.push(fmtWall(timed))
   return { head, tail: bits.join(' · '), preview: procPreviewOf(steps, running) }
 }
 
@@ -5728,6 +6405,64 @@ function openProc(box) {
   if (body) body.hidden = false
 }
 
+/** 跑动中的秒数：每秒只重画标题那一块（差分之后很便宜），停下或节点被移除就自动收摊 */
+function startProcTick(box) {
+  if (box._tick) return
+  box._tick = setInterval(() => {
+    if (!box.isConnected || !box.classList.contains('is-run')) {
+      clearInterval(box._tick)
+      box._tick = 0
+      return
+    }
+    paintProc(box, box._rows || [], true)
+  }, 1000)
+}
+
+/** 一行的指纹：只要它不变，这一行的 DOM 就原地不动。
+    §276 流式时每 120ms 重画一次，之前是整段 innerHTML 重建（12 行全灭全生，布局抖、选区丢、
+    手机上一次 3~5ms）；现在只重建「真的变了」的那一两行，其余原样留着。 */
+function procRowSig(item, idx, full) {
+  const state = item.kind === 'clarify' ? clarifyStateOf(item) : String(item.status || '')
+  const subs = Array.isArray(item.subs)
+    ? item.subs.map((s) => `${s.title}|${s.status}|${s.steps || 0}|${String(s.line || '').length}`).join(',')
+    : ''
+  return [
+    item.kind,
+    idx,
+    full ? 1 : 0,
+    state,
+    String(item.text || '').length,
+    item.kind === 'tool' ? `${String(item.summary || '').length}:${cleanSummary(item.summary) ? 1 : 0}:${payloadText(item.args) ? 1 : 0}` : '',
+    item.durationMs >= 100 ? Math.round(item.durationMs) : 0,
+    subs,
+    // 题卡答完要就地换文案：答案里有什么、选了哪几项都进指纹
+    item.kind === 'clarify' ? `${String(item.answer || '').length}:${item.picked ? Object.keys(item.picked).length : 0}` : '',
+  ].join('|')
+}
+
+/** 把一行 html 变成节点（template 不触发样式与布局，比 div.innerHTML 更省） */
+function procRowNode(html, sig) {
+  const tpl = document.createElement('template')
+  tpl.innerHTML = html
+  const el = tpl.content.firstElementChild
+  if (el) el._sig = sig
+  return el
+}
+
+/** 按「位置 + 指纹」把条目补进 body：没变的跳过，变了的只换那一个节点 */
+function paintProcRows(body, descs) {
+  for (let i = 0; i < descs.length; i += 1) {
+    const d = descs[i]
+    const cur = body.children[i]
+    if (cur && cur._sig === d.sig) continue
+    const next = procRowNode(d.html, d.sig)
+    if (!next) continue
+    if (cur) body.replaceChild(next, cur)
+    else body.appendChild(next)
+  }
+  while (body.children.length > descs.length) body.lastElementChild.remove()
+}
+
 /** 重画标题与条目（流式增量会反复调用，只动文字不动骨架） */
 function paintProc(box, rows, running) {
   if (!box) return
@@ -5739,10 +6474,18 @@ function paintProc(box, rows, running) {
   for (const r of items) r._box = box
   if (items.some((r) => r.kind === 'clarify' && clarifyStateOf(r) === 'pending')) openProc(box)
   box.classList.toggle('is-run', Boolean(running))
-  const { head, tail, preview } = procTitle(items, running)
+  // 跑着的时候每秒把标题（秒数、预览）刷一次；停下就自己退场
+  if (running && box._startedAt) startProcTick(box)
+  const elapsed = box._startedAt ? Date.now() - box._startedAt : 0
+  const { head, tail, preview } = procTitle(items, running, elapsed)
   const t = box.querySelector('.proc-bar .t')
   if (t) {
-    t.innerHTML = `<b>${esc(head)}</b>${tail ? `<em>${esc(tail)}</em>` : ''}${preview ? `<span class="pv">${esc(preview)}</span>` : ''}`
+    // 标题三段的字都进指纹：没变就别写 innerHTML（写一次就换一批节点）
+    const sig = `${head}\u0001${tail}\u0001${preview}`
+    if (t._sig !== sig) {
+      t._sig = sig
+      t.innerHTML = `<b>${esc(head)}</b>${tail ? `<em>${esc(tail)}</em>` : ''}${preview ? `<span class="pv">${esc(preview)}</span>` : ''}`
+    }
   }
   const body = box.querySelector('.proc-body')
   if (!body || body.hidden) return
@@ -5750,24 +6493,39 @@ function paintProc(box, rows, running) {
   const asking = items.some((r) => r.kind === 'clarify' && clarifyStateOf(r) === 'pending')
   const cut = asking || items.length <= 12 ? 0 : items.length - 12
   const shown = cut ? items.slice(cut) : items
-  const html = []
-  if (cut) html.push(`<div class="pi is-think"><div class="row"><div class="txt">还有 ${cut} 步在前面的记录里</div></div></div>`)
-  for (let i = 0; i < shown.length; i += 1) html.push(procItemHtml(shown[i], cut + i, Boolean(box._full?.has(cut + i))))
-  body.innerHTML = html.join('')
-  // 正在跑就跟到最后，历史回看从头开始，别一展开就被切掉第一项
-  body.scrollTop = running ? body.scrollHeight : 0
+  const descs = []
+  if (cut) {
+    descs.push({
+      sig: `more|${cut}`,
+      html: `<div class="pi is-think"><div class="row"><div class="txt">还有 ${cut} 步在前面的记录里</div></div></div>`,
+    })
+  }
+  for (let i = 0; i < shown.length; i += 1) {
+    const idx = cut + i
+    const full = Boolean(box._full?.has(idx))
+    descs.push({ sig: procRowSig(shown[i], idx, full), html: procItemHtml(shown[i], idx, full) })
+  }
+  paintProcRows(body, descs)
+  // 正在跑就跟到最后（已经贴底就别再读一次 scrollHeight 逼布局）；历史回看停在顶部
+  if (running) {
+    if (body.scrollTop + body.clientHeight < body.scrollHeight - 4) body.scrollTop = body.scrollHeight
+  } else if (body.scrollTop !== 0) {
+    body.scrollTop = 0
+  }
 }
 
 function procItemHtml(item, idx = -1, full = false) {
-  const at = item.at > 0 ? `<span class="pi-at">${esc(fmtAt(item.at))}</span>` : ''
+  // §276 每行右列那个「+12.4s」不再画：一是手机屏窄，二是它把每条换行挤成两行，
+  // 三是相对开始时间的数字对人没用（真要核对，工具行本身带耗时）。
+  const at = ''
   const who = idx >= 0 ? ` data-i="${idx}"${full ? ' data-full="1"' : ''}` : ''
   if (item.kind === 'reasoning') {
     const tip = `思考 · ${String(item.text || '').length} 字`
-    return `<div class="pi is-think"${who} data-tip="${esc(tip)}"><div class="pi-r"><div class="pi-t">${esc(item.text)}</div>${at}</div></div>`
+    return `<div class="pi is-think"${who} data-tip="${esc(tip)}"><div class="pi-r"><div class="pi-t">${esc(item.text)}</div></div></div>`
   }
   if (item.kind === 'progress') {
     const tip = `进度 · ${String(item.text || '').length} 字`
-    return `<div class="pi is-say"${who} data-tip="${esc(tip)}"><div class="pi-r"><div class="pi-t">${esc(item.text)}</div>${at}</div></div>`
+    return `<div class="pi is-say"${who} data-tip="${esc(tip)}"><div class="pi-r"><div class="pi-t">${esc(item.text)}</div></div></div>`
   }
   if (item.kind === 'clarify') return clarifyItemHtml(item, at, who)
   const name = esc(toolLabel(item))
@@ -5811,7 +6569,7 @@ function procItemHtml(item, idx = -1, full = false) {
       return `<div class="pi-sub"><div class="pi-hd"><span class="pi-dot${dot}"></span><span>${esc(s.title)}</span><span class="pi-meta">${esc(meta)}</span></div>${s.line ? `<div class="pi-ln">${esc(s.line)}</div>` : ''}</div>`
     }).join('')
   }
-  return `<div class="${cls.join(' ')}"${who} ${tip}><div class="pi-r"><div class="pi-t"><span class="pi-n">${name}</span>${res}</div>${chev}${at}</div>${det}${sub}</div>`
+  return `<div class="${cls.join(' ')}"${who} ${tip}><div class="pi-r"><div class="pi-t"><span class="pi-n">${name}</span>${res}</div>${chev}</div>${det}${sub}</div>`
 }
 
 /** 多步澄清的中间作答：服务端落库时带 meta.clarifyFlowId（chat.ts 的续跑分支），
@@ -6357,7 +7115,10 @@ function rowToNode(row, opts = {}) {
     reported: row.reported === true,
     timeline,
     // AI 消息的 meta 里也带着本轮输入附件，那是给桌面端溯源用的，手机上不重复画一遍
-    attachments: row.role === 'user' ? row.meta?.attachments : undefined,
+    // §295 通话画面按约定不当附件画：新消息根本不会入库，旧版本写进去的也在这里滤掉
+    attachments: row.role === 'user'
+      ? (Array.isArray(row.meta?.attachments) ? row.meta.attachments.filter((a) => !isCallFrameAttach(a)) : undefined)
+      : undefined,
     detach: opts.detach,
   })
 }
@@ -6403,9 +7164,11 @@ async function loadMessages(sessionId, opts = {}) {
   // §204 还没发出去的那几条：不管有没有缓存都要接在最后
   const waiting = await pendingRows(sessionId)
   if (sessionId !== S.sessionId) return
-  // §206：本地有这一屏、服务端也说这条会话一个字都没变 —— 就不去要正文了
+  // §298 本地有这一屏、服务端也说这条会话一个字都没变 —— 就不去要正文了
   if (cached && !opts.force) {
     await syncTick()
+    // 等这一趟的工夫可能已经切走了：屏上不是这条会话，下面一个像素都不能动
+    if (sessionId !== S.sessionId) return
     if (!syncDirty.all && !syncDirty.messages.has(sessionId)) {
       mirrorStat.msgHit += 1
       paintMessageRows(cached.concat(waiting), sessionId)
@@ -6434,7 +7197,8 @@ async function loadMessages(sessionId, opts = {}) {
   updateChatEmpty()
   try {
     const data = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages?limit=30`)
-    // 回来晚的那一趟：屏上一份更新的已经画过了，这份连账都不能动
+    // 回来晚的那一趟：屏上已经不是这条会话，或者已经画过更新的一份 —— 这一份直接丢
+    if (sessionId !== S.sessionId) return
     if (msgGen.get(sessionId) !== gen) return
     const served = Array.isArray(data?.messages) ? data.messages : []
     // 服务端已经有的（补发成功）就别再画本地那份；还没有的接在最后
@@ -6452,8 +7216,16 @@ async function loadMessages(sessionId, opts = {}) {
     const same = drewAlready && Boolean(S.painted) && S.painted.sessionId === sessionId && S.painted.key === rowsKey(rows)
     if (!same) paintMessageRows(rows, sessionId)
     else box.classList.remove('is-loading')
+    // §302 这份是服务端给的：这一屏不再是"断网空着"的那一屏
+    S.offlineMiss = ''
     updateChatEmpty()
-    await mirrorSaveMessages(sessionId, rows)
+    /* §301 本机那份只增不减：这一屏是最新一页，之前真翻上去看过的更早那几页要接在前面留着，
+       否则「看过 90 条、再进来一次只剩 30 条」，翻过的等于白看 */
+    {
+      const keep = (await mirrorMessages(sessionId)) || []
+      const got = new Set(rows.map((r) => r && r.id))
+      await mirrorSaveMessages(sessionId, keep.filter((r) => r && !got.has(r.id)).concat(rows))
+    }
     // 这一屏已经是服务端最新：这条会话的"变了"记账销掉，下次进来不再问网络
     syncDirty.messages.delete(sessionId)
     void syncSettle()
@@ -6489,12 +7261,40 @@ async function loadMessages(sessionId, opts = {}) {
       }
     }
   } catch (err) {
+    // §298 这一趟是别的会话的：错误也不许写进现在这一屏，更不许把屏清空
+    if (sessionId !== S.sessionId) return
     box.classList.remove('is-loading')
     if (box.querySelector('.msg')) return
     box.innerHTML = ''
     const wrap = document.createElement('div')
     wrap.className = 'msg ai'
-    wrap.innerHTML = `<div class="bubble"><p>消息没取到：${esc(err.message)}</p></div>`
+    /* §299 连不上（断网、DNS 掉了、服务停了）走得和“服务端报错”不一样：
+       不甩英文报错，也不假装这段对话没了 —— 说清楚它还没存在本机，给一次重试。
+       已经存过的那几条走不到这里（上面用本机那份画完了）。 */
+    const offline = !err || !err.status
+    // §302 记一笔"这一屏是断网空着的"：网一回来自动补，不用等人点重试
+    S.offlineMiss = offline ? sessionId : ''
+    const bubble = document.createElement('div')
+    bubble.className = 'bubble'
+    bubble.innerHTML = `<p>${offline
+      ? '服务连不上，这段对话还没存到本机'
+      : `消息没取到：${esc(err.message)}`}</p>`
+    wrap.append(bubble)
+    const card = document.createElement('div')
+    card.className = 'err-card'
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.textContent = offline ? '重试' : '重新加载'
+    btn.addEventListener('click', () => {
+      if (sessionId !== S.sessionId) return
+      card.remove()
+      wrap.remove()
+      box.innerHTML = skeletonMessages(3)
+      box.classList.add('is-loading')
+      loadMessages(sessionId, { force: true })
+    })
+    card.append(btn)
+    wrap.append(card)
     box.append(wrap)
   }
 }
@@ -6715,6 +7515,7 @@ try {
 } catch { /* 存不进去就用 1 倍 */ }
 
 function paintSpeechBar() {
+  paintHeadSpeak()
   const bar = $('speech-bar')
   if (!bar) return
   bar.hidden = !TTS.playing
@@ -8298,6 +9099,8 @@ async function loadOlder() {
       `/api/chat/sessions/${encodeURIComponent(o.sessionId)}/messages?limit=30&before=${encodeURIComponent(o.nextBefore)}`,
     )
     const rows = Array.isArray(data?.messages) ? data.messages : []
+    // §298 翻这一页的工夫可能已经切走了：屏上、游标都不再是这条会话，这一页不能往别人的会话里插
+    if (S.older !== o || o.sessionId !== S.sessionId) return
     // 先全部生成好，再统一插到原来的第一条之前，顺序不会倒
     let anchor = box.querySelector('.msg')
     const anchorTs = Number(anchor?.dataset.ts) || 0
@@ -8335,14 +9138,28 @@ async function loadOlder() {
     }, seen)
     o.hasMore = Boolean(data?.hasMore) && added > 0
     o.nextBefore = data?.nextBefore || null
+    // §301 这一页是用户真翻上来看的：并进本机那份（只追加、不覆盖手上那页），
+    // 断网再翻还能看见；没翻到的地方照旧不存
+    if (rows.length) {
+      void (async () => {
+        try {
+          const cached = (await mirrorMessages(o.sessionId)) || []
+          const got = new Set(rows.map((r) => r && r.id))
+          await mirrorSaveMessages(o.sessionId, rows.concat(cached.filter((r) => r && !got.has(r.id))))
+        } catch { /* 存不下就算了，不能挡阅读 */ }
+      })()
+    }
     if (o.hasMore) dropOlderTip(0)
     else {
       olderTip('没有更早的消息了', false)
       dropOlderTip(1600)
     }
   } catch (err) {
-    olderTip(`更早的消息没取到：${err.message}`, false)
-    dropOlderTip(2400)
+    // §298 这一页回来时已经换了会话：连提示都不许挂到别人的屏上
+    if (S.older === o && o.sessionId === S.sessionId) {
+      olderTip(`更早的消息没取到：${err.message}`, false)
+      dropOlderTip(2400)
+    }
   } finally {
     o.loading = false
   }
@@ -8602,8 +9419,15 @@ function setupDrawer() {
       t.className = 'drawer-row-t'
       t.textContent = s.title || '未命名对话'
       b.append(ico, t)
-      // 这一条正在跑（生成中 / 排队中）：行尾挂一颗转圈，离开或跑完自动消失
-      if (sessionLive(s)) {
+      // 这一条在等你点确认（工具审批挂起）：行尾换成徽标，转圈让位——
+      // 「要不要我继续」比「还在跑」更要紧，两种标记同时挂会让行尾糊成一点
+      const needMe = String(s.workTask?.status || '') === 'waiting_approval'
+      if (needMe) {
+        const wait = document.createElement('span')
+        wait.className = 'drawer-row-wait'
+        wait.textContent = '待确认'
+        b.append(wait)
+      } else if (sessionLive(s)) {
         const spin = document.createElement('span')
         spin.className = 'drawer-row-spin'
         spin.setAttribute('aria-label', '正在回复')
@@ -8701,15 +9525,21 @@ function setupDrawer() {
 
   /* 起手前先排掉「这个位置本来就是横向滚动的」：代码块、宽表、横向 tab 条
      自己会滚，右滑不该被抽屉抢走。往上找祖先，命中任何一层可横滚就放弃。 */
+  /* §275：胶囊行 / 引导胶囊 / 附件缩略图是天生横滑条，手指在这儿左右拖是要看后面的内容。
+     但它们只写了 overflow-x，浏览器会把 overflow-y 一起算成 auto，旧判据「纵向也是 auto = 页面主滚动区」
+     于是把它们误判成主滚动区放过 —— 拖胶囊的瞬间抽屉就跟着拉出来了。这里两条都改：
+     ① 这三条横条点名，命中就不起手；② 「主滚动区」改成「真的纵向滚得动」才算。 */
+  const H_STRIPS = '#model-bar, #cue-row, #attach-strip'
   function horizontalScroller(el) {
     // 只认 Element：某些 WebView / 合成事件里 e.target 会是 document 本身，
     // getComputedStyle(document) 直接抛 TypeError，手势当场失效
     for (let n = el; n && n.nodeType === 1 && n !== document.body; n = n.parentElement) {
+      if (n.matches && n.matches(H_STRIPS)) return true
       const cs = getComputedStyle(n)
       if (!/(auto|scroll)/.test(cs.overflowX)) continue
-      // 竖向也能滚的是页面自己的主滚动区（#msgs 这种）：它横向溢出只是因为里面有长链接、
+      // 竖向也真的能滚的是页面自己的主滚动区（#msgs 这种）：它横向溢出只是因为里面有长链接、
       // 宽表，右滑照样应该拉抽屉，不能整片让路；真正的小横向条（tab、卡片流）照旧让。
-      if (/(auto|scroll)/.test(cs.overflowY)) continue
+      if (/(auto|scroll)/.test(cs.overflowY) && n.scrollHeight > n.clientHeight + 4) continue
       if (n.scrollWidth > n.clientWidth + 4) return true
     }
     return false
@@ -9336,6 +10166,27 @@ let liveStartedAt = 0
 let liveProcTimer = 0
 const TYPING_HTML = '<span class="typing"><i></i><i></i><i></i></span>'
 
+/* §298 流只画在它自己那条会话里
+
+   以前这一屏的流式状态（气泡、正文、过程）是全局的一份，没记「这是哪条会话的」。
+   于是：在 A 里发一句 → 切到 B，A 那边的增量还在往下走，pushDelta/ensureLiveProc
+   看到 liveBubble 已经空了就新起一个气泡，直接 append 进当前屏 —— A 的回答就长到 B 里去了。
+
+   现在每一轮带一个 turn 票据，只有「票据还是屏上这一张」且「会话也还是那一条」时才碰 DOM：
+   切走了就静默收口（服务端照旧写库，回来一刷就有），折回来还接着长。 */
+let liveTurn = null
+let turnSeq = 0
+
+function newLiveTurn(sessionId) {
+  turnSeq += 1
+  // 标题一起记下来：切走以后再收尾，通知里写的还是这条会话自己的名字
+  return { id: turnSeq, sessionId: sessionId || null, title: S.sessionTitle || null, text: '' }
+}
+
+function liveOwns(turn) {
+  return Boolean(turn) && liveTurn === turn && (turn.sessionId || null) === (S.sessionId || null)
+}
+
 function resetStreamView() {
   liveBubble = null
   liveText = ''
@@ -9349,7 +10200,20 @@ function resetStreamView() {
   liveProcTimer = 0
 }
 
-function startLiveBubble() {
+/** 只是"解绑"：屏上这份引用和两个合帧定时器放掉，这一轮攒的正文与过程留着，
+    折回来 pushDelta 会看着 liveText 接着画；liveTurn 不动，旧轮次也没机会写进别人的屏 */
+function detachStreamView() {
+  liveBubble = null
+  liveProc = null
+  livePaintLast = ''
+  clearTimeout(liveProcTimer)
+  liveProcTimer = 0
+  clearTimeout(livePaintTimer)
+  livePaintTimer = 0
+}
+
+function startLiveBubble(turn) {
+  if (!liveOwns(turn)) return null
   // 远端回合会被多条事件反复触发 resume：气泡只能有一个，否则同一段文字会一层层叠加
   if (liveBubble && liveBubble.isConnected) {
     const wrap = liveBubble.parentElement
@@ -9367,36 +10231,43 @@ function startLiveBubble() {
   $('msgs').append(wrap)
   updateChatEmpty()
   liveBubble = bubble
-  liveText = ''
+  /* §298 这里不再把 liveText 清空：正文在开轮时就由 resetStreamView 清过了。
+     切走再折回来的那一轮，liveBubble 是空的、liveText 还是半篇 —— 清掉等于从头重画半段 */
   livePaintLast = ''
-  liveStartedAt = Date.now()
+  liveStartedAt = liveStartedAt || Date.now()
   scrollBottom(true)
   return { wrap, bubble, meta }
 }
 
 /** 过程条按需长出来：没有思考也没有工具的一轮，界面和以前完全一样 */
-function ensureLiveProc() {
+function ensureLiveProc(turn) {
+  if (!liveOwns(turn)) return null
   if (liveProc && liveProc.isConnected) return liveProc
-  if (!liveBubble) startLiveBubble()
+  if (!liveBubble) startLiveBubble(turn)
   const wrap = liveBubble?.parentElement
   if (!wrap) return null
   // 默认收起：铺开的话正文会被顶到半屏以下，收尾一折叠又弹回来。
   // 想看过程点一下标题栏（bar 自己会展开），正文位置不动。
   liveProc = buildProc(liveRows, { open: false, running: true })
+  // 记住这一轮是什么时候开始的：「思考中 3s」按它算
+  if (liveProc) liveProc._startedAt = liveStartedAt
   if (liveProc) wrap.insertBefore(liveProc, liveBubble)
   return liveProc
 }
 
 /** 流式 token 一秒几十次，标题与条目合并到 120ms 重画一次 */
-function scheduleProc() {
+function scheduleProc(turn) {
   if (liveProcTimer) return
+  // §276 差分之后一次重画只碰变化的行，间隔可以放密一点：思考看起来是「一直往外长」而不是一跳一跳
   liveProcTimer = setTimeout(() => {
     liveProcTimer = 0
+    if (!liveOwns(turn)) return
     if (liveProc) paintProc(liveProc, liveRows, S.streaming)
-  }, 120)
+  }, 90)
 }
 
-function pushReasoning(text) {
+function pushReasoning(text, turn) {
+  if (!liveOwns(turn)) return
   const piece = String(text || '')
   if (!piece) return
   const last = liveRows[liveRows.length - 1]
@@ -9407,11 +10278,12 @@ function pushReasoning(text) {
   } else {
     liveRows.push({ kind: 'reasoning', at, text: piece, name: '', toolId: '', status: '', summary: '', durationMs: 0 })
   }
-  ensureLiveProc()
-  scheduleProc()
+  ensureLiveProc(turn)
+  scheduleProc(turn)
 }
 
-function pushTool(data) {
+function pushTool(data, turn) {
+  if (!liveOwns(turn)) return
   liveRows.push({
     kind: 'tool',
     at: Date.now() - liveStartedAt,
@@ -9425,11 +10297,12 @@ function pushTool(data) {
     // 流式里也把入参带上：工具还没返回时点开就能先看它要干什么
     args: data?.args && typeof data.args === 'object' ? data.args : null,
   })
-  ensureLiveProc()
-  scheduleProc()
+  ensureLiveProc(turn)
+  scheduleProc(turn)
 }
 
-function pushToolResult(data) {
+function pushToolResult(data, turn) {
+  if (!liveOwns(turn)) return
   const id = String(data?.id || '')
   for (let i = liveRows.length - 1; i >= 0; i -= 1) {
     const row = liveRows[i]
@@ -9439,11 +10312,12 @@ function pushToolResult(data) {
     row.durationMs = Number(data.durationMs) || 0
     break
   }
-  scheduleProc()
+  scheduleProc(turn)
 }
 
 /** 远端回合的快照是权威值：整条时间线覆盖，避免轮询把同一段过程叠加两遍 */
-function syncLiveTimeline(timeline, toolCalls) {
+function syncLiveTimeline(timeline, toolCalls, turn) {
+  if (!liveOwns(turn)) return
   if (!Array.isArray(timeline) || !timeline.length) return
   const wasAsk = askRow
   liveRows = normTimeline({ timeline, toolCalls })
@@ -9453,12 +10327,13 @@ function syncLiveTimeline(timeline, toolCalls) {
     // 面板正开着：行的对象换了，面板得跟着换到新那份，否则点选写进了已废弃的行
     if (wasAsk && keep && clarifyStateOf(keep) === 'pending') askRow = keep
   }
-  ensureLiveProc()
+  ensureLiveProc(turn)
   if (liveProc) paintProc(liveProc, liveRows, true)
 }
 
 /** 正文只画结论：流式里漏出来的 <tool_call> 也当场剥掉 */
-function paintLiveText() {
+function paintLiveText(turn) {
+  if (!liveOwns(turn)) return
   if (!liveBubble) return
   const { text } = cleanAnswer(liveText)
   if (text) {
@@ -9478,10 +10353,12 @@ function paintLiveText() {
 }
 
 /** 整段覆盖而不是追加：服务端快照是权威值，追加会重复 */
-function setLiveText(text) {
-  startLiveBubble()
-  liveText = text || ''
-  flushLivePaint()
+function setLiveText(text, turn) {
+  if (!liveOwns(turn)) return
+  turn.text = text || ''
+  startLiveBubble(turn)
+  liveText = turn.text
+  flushLivePaint(turn)
 }
 
 /* §150：出字不再「来一段就整篇重排一次」。按 32ms 一档合帧，
@@ -9490,40 +10367,57 @@ const LIVE_PAINT_MS = 32
 let livePaintTimer = 0
 let livePaintLast = ''
 
-function schedulePaintLiveText() {
+/* §276 长回答不再固定 32ms 一帧：正文每帧都是整篇重排，越长越贵（4KB 一帧桌面 0.6ms、
+   手机 WebView 3~5ms），而人读长文本来就慢。按长度分三档，短文反而给得比原来更快。 */
+function liveFrameMs() {
+  const n = liveText.length
+  if (n < 1500) return 28
+  if (n < 6000) return 56
+  return 96
+}
+
+function schedulePaintLiveText(turn) {
   if (livePaintTimer) return
   livePaintTimer = setTimeout(() => {
     livePaintTimer = 0
+    if (!liveOwns(turn)) return
     const now = cleanAnswer(liveText).text
     if (now === livePaintLast) return
     livePaintLast = now
     // §231 一次增量可能就是几屏（长段落、代码块、表格）：先看改之前贴不贴底，
     // 贴过就强制追到底，别再拿"改完差了多少"当门槛——那等于一掉队就永远不跟了
     const was = atBottom(240)
-    paintLiveText()
+    paintLiveText(turn)
     scrollBottom(was)
-  }, LIVE_PAINT_MS)
+  }, liveFrameMs())
 }
 
 /** 收尾、快照、停止这些地方要立刻看到最后一版，不吃那 32ms */
-function flushLivePaint() {
+function flushLivePaint(turn) {
   if (livePaintTimer) {
     clearTimeout(livePaintTimer)
     livePaintTimer = 0
   }
+  if (!liveOwns(turn)) return
   livePaintLast = cleanAnswer(liveText).text
   const was = atBottom(240)
-  paintLiveText()
+  paintLiveText(turn)
   scrollBottom(was)
 }
 
-function pushDelta(text) {
-  if (!liveBubble) startLiveBubble()
-  liveText += text
-  schedulePaintLiveText()
+function pushDelta(text, turn) {
+  if (!turn) return
+  /* §298 正文在"这一轮"身上攒，不只在屏上那份：切走期间到达的字不能丢，
+     否则折回来以后会从断口接着写（看着像中间少了一段），要等 done 整篇覆盖才补齐 */
+  turn.text = (turn.text || '') + text
+  if (!liveOwns(turn)) return
+  if (!liveBubble) startLiveBubble(turn)
+  liveText = turn.text
+  schedulePaintLiveText(turn)
 }
 
-function setLiveMeta(text) {
+function setLiveMeta(text, turn) {
+  if (!liveOwns(turn)) return
   if (!liveBubble) return
   const wrap = liveBubble.parentElement
   const meta = wrap?.querySelector('.msg-meta')
@@ -9534,7 +10428,8 @@ function setLiveMeta(text) {
 }
 
 /** 一轮结束：过程条停在「执行过程 · N 步 · 时长」，不再有脉冲 */
-function finishLiveProc() {
+function finishLiveProc(turn) {
+  if (!liveOwns(turn)) return
   if (!liveProc) return
   const tail = liveRows[liveRows.length - 1]
   if (tail && tail.kind === 'reasoning') {
@@ -9543,7 +10438,7 @@ function finishLiveProc() {
   }
   paintProc(liveProc, liveRows, false)
   // 结束时空正文且没有过程，气泡就不留一块空白
-  if (!cleanAnswer(liveText).text && !liveRows.length) {
+  if (!cleanAnswer(liveText).text && !liveRows.length && liveBubble) {
     liveBubble.hidden = false
     liveBubble.innerHTML = ''
   }
@@ -9600,7 +10495,9 @@ function asNetError(err) {
 }
 
 async function sendTurn(text, attachments = [], opts = {}) {
-  const ready = attachments.filter((a) => a && (a.workspaceFileId || a.localId))
+  const ready = attachments.filter((a) => a && (a.workspaceFileId || a.localId || a.dataUrl))
+  // §295 临时画面（通话里那一帧）只进请求体，不进屏上的气泡：豆包那边对话里不留截图
+  const shown = ready.filter((a) => a.ephemeral !== true)
   const payload = { text, stream: true, clientMessageId: newCid() }
   // 题卡作答走隐藏续跑：不占一条用户气泡，答案只作为这一轮的输入（跟网页端同口径）
   if (opts.clarify) Object.assign(payload, opts.clarify)
@@ -9610,6 +10507,9 @@ async function sendTurn(text, attachments = [], opts = {}) {
   if (picked.effort) payload.reasoningEffort = picked.effort
   if (ready.length) {
     payload.attachments = ready.map((a) => {
+      if (a.ephemeral) {
+        return { name: a.name, size: a.size, type: a.type, dataUrl: a.dataUrl, ephemeral: true }
+      }
       const one = { name: a.name, size: a.size, type: a.type }
       if (a.workspaceFileId) {
         one.workspaceFileId = a.workspaceFileId
@@ -9632,16 +10532,24 @@ async function sendTurn(text, attachments = [], opts = {}) {
     payload.projectMode = 'task'
   }
   if (caps.mode) payload.mode = caps.mode
+  // §291 通话里选的情景与"这一轮是从耳朵进来的"一起带过去，服务端按它换口径
+  if (opts.scene) payload.scene = opts.scene
+  if (opts.live) payload.live = true
 
-  const userNode = opts.hidden ? null : addMessage('user', text, { attachments: ready })
+  const userNode = opts.hidden ? null : addMessage('user', text, { attachments: shown })
   // 新的一轮从零开始攒时间线，上一轮的过程不能跟过来
   resetStreamView()
+  /* §298 这一轮把屏占了，并记下它是给哪条会话画的：会话一切走，下面所有上屏动作自动静默 */
+  const turn = newLiveTurn(S.sessionId)
+  liveTurn = turn
   S.streaming = true
   S.abort = new AbortController()
+  // 停止键要停的是"这一轮自己的请求"：切走再折回来时靠它接上
+  turn.abort = S.abort
   syncSend()
   let aborted = false
   let queued = false
-  const { meta } = startLiveBubble()
+  const { meta } = startLiveBubble(turn) || {}
 
   try {
     // 附件还没上服务端就在这儿补传：真没网会抛网络错误，落到下面整条进队列
@@ -9664,7 +10572,11 @@ async function sendTurn(text, attachments = [], opts = {}) {
 
     await readSse(res, (name, data) => {
       if (name === 'meta') {
-        if (data.sessionId && !S.sessionId) {
+        /* §298 新会话的 id 一到，票据上先记一份（它属于这一轮，人切走了也得记住）；
+           但"还占不占着屏"要在改票据之前判 —— 改完票据再去比会话，新对话恰好会判成"不是我的" */
+        const stillMine = liveOwns(turn)
+        if (data.sessionId) turn.sessionId = data.sessionId
+        if (data.sessionId && !S.sessionId && stillMine) {
           S.sessionId = data.sessionId
           history.replaceState({ t: 'chat', id: data.sessionId }, '', `#c=${encodeURIComponent(data.sessionId)}`)
           // 这条会话刚建出来：把进门时选的模型与档位补写上去，否则下一次刷新就丢了
@@ -9677,56 +10589,67 @@ async function sendTurn(text, attachments = [], opts = {}) {
           S.capsDraft = null
           if (S.caps.mode) S.modes[data.sessionId] = S.caps.mode
         }
-        if (data.modelName) setLiveMeta(data.autoSelected ? `${data.modelName} · 自动` : data.modelName)
+        if (data.modelName) setLiveMeta(data.autoSelected ? `${data.modelName} · 自动` : data.modelName, turn)
         // 这条回答的服务端 id：评价、举报这些要按 id 落库的动作全靠它
-        if (data.messageId && liveBubble?.parentElement) liveBubble.parentElement.dataset.id = String(data.messageId)
+        if (liveOwns(turn) && data.messageId && liveBubble?.parentElement) liveBubble.parentElement.dataset.id = String(data.messageId)
         return
       }
-      if (name === 'delta') { pushDelta(data.text || ''); return }
-      if (name === 'status') { setLiveMeta(data.text || ''); return }
+      if (name === 'delta') { pushDelta(data.text || '', turn); return }
+      if (name === 'status') { setLiveMeta(data.text || '', turn); return }
       // 思考与工具进时序思维链，不再挤进气泡正文，也不再用一行文案顶替
-      if (name === 'reasoning') { pushReasoning(data.text || ''); return }
-      if (name === 'tool') { pushTool(data); return }
-      if (name === 'tool_result') { pushToolResult(data); return }
+      if (name === 'reasoning') { pushReasoning(data.text || '', turn); return }
+      if (name === 'tool') { pushTool(data, turn); return }
+      if (name === 'tool_result') { pushToolResult(data, turn); return }
       if (name === 'tool_delta' || name === 'phase') return
       if (name === 'error') {
-        showTurnError(data.message || '这一轮没跑完')
+        showTurnError(data.message || '这一轮没跑完', turn)
         pushNotice('fail', {
-          title: S.sessionTitle || '这一轮没跑完',
+          title: turn.title || '这一轮没跑完',
           body: noticeBrief(data.message || ''),
-          sessionId: S.sessionId,
+          sessionId: turn.sessionId,
         })
         return
       }
       if (name === 'done') {
         // 这一轮确实上屏了：本机留的附件原件可以清
         void attachRelease(ready)
-        if (data.text) liveText = data.text
-        paintLiveText()
-        finishLiveProc()
+        // 收口这一版是权威值：票据上那份一起覆盖，切回来时看到的也是整篇
+        if (data.text) turn.text = data.text
+        if (liveOwns(turn)) liveText = turn.text
+        paintLiveText(turn)
+        finishLiveProc(turn)
         const parts = []
         if (data.modelName) parts.push(data.modelName)
         if (data.timing?.totalMs) parts.push(duration(data.timing.totalMs))
-        setLiveMeta(parts.join(' · '))
+        setLiveMeta(parts.join(' · '), turn)
         // 跑完才推：跑到一半切走又切回来的人，不该被半截结果叫一次
         pushNotice('task', {
-          title: S.sessionTitle || '这一轮跑完了',
+          title: turn.title || '这一轮跑完了',
           body: noticeBrief(data.text || liveText || ''),
-          sessionId: S.sessionId,
+          sessionId: turn.sessionId,
         })
         return
       }
       if (name === 'approval' || name === 'clarify') {
         // 工具审批与题卡都在会话里直接出，点一下就能继续这一轮
+        if (!liveOwns(turn)) {
+          // §298 人已经不在这一轮上：卡片不往别人的会话里插，只留个通知
+          pushNotice('confirm', {
+            title: turn.title || '要你确认一下',
+            body: noticeBrief(data.text || data.prompt || (name === 'clarify' ? data.clarify?.question : '') || '回来点一下继续'),
+            sessionId: turn.sessionId,
+          })
+          return
+        }
         if (name === 'approval' && data.approval) {
-          setLiveMeta('等你确认')
+          setLiveMeta('等你确认', turn)
           upsertApproval({ ...data.approval, id: data.approval.id || data.approval.approvalId })
         } else if (name === 'clarify' && data.clarify && typeof data.clarify === 'object') {
-          setLiveMeta('等你选一下')
+          setLiveMeta('等你选一下', turn)
           liveClarifyAsk = data.clarify
           // 题卡是思维链里的一步：摊开过程、把这一步画进去，选项另从底部弹出（§264）
           const step = attachClarifyStep(liveRows, data.clarify, { root: liveBubble?.parentElement?.dataset.id || '' })
-          ensureLiveProc()
+          ensureLiveProc(turn)
           if (liveProc) {
             openProc(liveProc)
             paintProc(liveProc, liveRows, true)
@@ -9740,14 +10663,14 @@ async function sendTurn(text, attachments = [], opts = {}) {
             row.answer = row.answer || '已在另一处答过'
           }
           if (liveProc) paintProc(liveProc, liveRows, S.streaming)
-          setLiveMeta('')
+          setLiveMeta('', turn)
         } else {
-          setLiveMeta('等你确认')
+          setLiveMeta('等你确认', turn)
         }
         pushNotice('confirm', {
-          title: S.sessionTitle || '要你确认一下',
+          title: turn.title || '要你确认一下',
           body: noticeBrief(data.text || data.prompt || (name === 'clarify' ? data.clarify?.question : '') || '回来点一下继续'),
-          sessionId: S.sessionId,
+          sessionId: turn.sessionId,
         })
       }
     })
@@ -9755,53 +10678,73 @@ async function sendTurn(text, attachments = [], opts = {}) {
     // 用户主动停止：已经吐出来的正文留着，不算失败
     if (err?.name === 'AbortError') {
       aborted = true
-      if (liveBubble) {
+      if (liveOwns(turn) && liveBubble) {
         const wrap = liveBubble.parentElement
         const meta = wrap?.querySelector('.msg-meta')
         if (meta) { meta.hidden = false; meta.textContent = '已停止' }
       }
     } else if (isNetError(err) && payload.sessionId && !opts.hidden) {
       // §204 断网/连不上：不报错，这条进队列，联网后自己补发
+      // §295 排队只留这句话：通话里那一帧是几秒前的，补发时再当成"现在"就是假的
       queued = true
-      void queueTurn(payload, text, ready, userNode)
+      const queuedPayload = payload.attachments
+        ? { ...payload, attachments: payload.attachments.filter((a) => a.ephemeral !== true) }
+        : payload
+      if (queuedPayload.attachments && !queuedPayload.attachments.length) delete queuedPayload.attachments
+      void queueTurn(queuedPayload, text, shown, userNode)
     } else if (isNetError(err)) {
-      showTurnError(opts.hidden ? '联网后再选一次' : '新对话要先联网')
+      showTurnError(opts.hidden ? '联网后再选一次' : '新对话要先联网', turn)
     } else {
-      showTurnError(err.message || '发送失败')
+      showTurnError(err.message || '发送失败', turn)
     }
   } finally {
-    // 已经排进队列：占位的回答气泡不该留在屏上
-    if (queued && liveBubble) {
-      liveBubble.parentElement?.remove()
-      liveBubble = null
-    }
-    S.streaming = false
-    S.abort = null
-    // 合帧的那一版可能还没落地：收尾先把最后一版画出来，再收气泡
-    flushLivePaint()
-    finishLiveProc()
-    const answer = cleanAnswer(liveText).text
-    if (liveBubble) {
-      if (answer) {
-        liveBubble.hidden = false
-      } else if (liveRows.length) {
-        // 只有工具调用的一轮：正文留空，过程在折叠条里，不留空气泡
-        liveBubble.innerHTML = ''
-        liveBubble.hidden = true
-      } else {
-        liveBubble.innerHTML = aborted ? '<p>已停止</p>' : '<p>这一轮没有产出正文。</p>'
+    /* §298 换过会话就不动界面：这一轮的正文与过程只活在它自己那条会话里，
+       切回来时 loadMessages 一刷就是完整的一轮，进度与停止键也不会串到别人身上 */
+    const owns = liveOwns(turn)
+    if (owns) {
+      // 已经排进队列：占位的回答气泡不该留在屏上
+      if (queued && liveBubble) {
+        liveBubble.parentElement?.remove()
+        liveBubble = null
       }
-      if (answer) attachActions(liveBubble.parentElement, answer)
+      // 合帧的那一版可能还没落地：收尾先把最后一版画出来，再收气泡
+      flushLivePaint(turn)
+      finishLiveProc(turn)
+      const answer = cleanAnswer(liveText).text
+      if (liveBubble) {
+        if (answer) {
+          liveBubble.hidden = false
+        } else if (liveRows.length) {
+          // 只有工具调用的一轮：正文留空，过程在折叠条里，不留空气泡
+          liveBubble.innerHTML = ''
+          liveBubble.hidden = true
+        } else {
+          liveBubble.innerHTML = aborted ? '<p>已停止</p>' : '<p>这一轮没有产出正文。</p>'
+        }
+        if (answer) attachActions(liveBubble.parentElement, answer)
+        // §283 播报开关开着：这一轮答完就念（同一颗气泡只念一次）
+        if (answer && !aborted) autoSpeakAnswer(answer, liveBubble.parentElement)
+      }
+      liveBubble = null
+      S.streaming = false
+      S.abort = null
+      syncSend()
+      // 新会话的第一句话同时当标题用，避免一直显示"新对话"。题卡作答不参与取名
+      if (!S.sessionTitle && !opts.hidden) {
+        const label = text || shown.map((a) => a.name).join('、')
+        S.sessionTitle = label.length > 18 ? `${label.slice(0, 18)}…` : label
+        setChatTitle(S.sessionTitle)
+      }
     }
-    liveBubble = null
-    syncSend()
-    // 新会话的第一句话同时当标题用，避免一直显示"新对话"。题卡作答不参与取名
-    if (!S.sessionTitle && !opts.hidden) {
-      const label = text || ready.map((a) => a.name).join('、')
-      S.sessionTitle = label.length > 18 ? `${label.slice(0, 18)}…` : label
-      setChatTitle(S.sessionTitle)
+    // 这一轮到此为止：票据作废，屏上那点残留引用一并放掉（不是自己那轮就别碰）
+    if (liveTurn === turn) {
+      liveTurn = null
+      liveBubble = null
+      liveProc = null
     }
     loadSessions()
+    /* §299 这一轮刚落库：本机那份也跟着更到最新，断网再进来才看得到刚才这一段 */
+    if (!queued && turn.sessionId) void mirrorRefresh(turn.sessionId)
   }
 }
 
@@ -9836,7 +10779,8 @@ async function queueTurn(payload, text, ready, node) {
     meta: ready.length ? { attachments: ready.map(attachSlim) } : null,
   })
   await outboxAdd('send', sid, { ...payload, sessionId: sid, queuedAt: at })
-  syncToBottom()
+  // §298 排队的是别的会话：别把现在这一屏的阅读位置拽到底
+  if (sid === S.sessionId) syncToBottom()
 }
 
 // 队列里那条在屏上时，状态跟着变（补发失败要当场看见）
@@ -9982,7 +10926,7 @@ async function editPending(sid, cid, node) {
    打开会话先 GET 一次（restoreApprovals），实时回合里靠 SSE 的 approval 事件补一条。
    电脑接管（toolId=computer-control）不在手机上批，仍提示回桌面端。 */
 
-const APPR = { sid: '', items: [], busy: '' }
+const APPR = { sid: '', items: [], busy: '', timer: 0 }
 
 function approvalDeadline(expiresAt) {
   const ms = Number(expiresAt || 0)
@@ -9992,24 +10936,84 @@ function approvalDeadline(expiresAt) {
   return `${hm} 前有效`
 }
 
+/** 审批有结论就把会话上那枚「待确认」收掉：卡片已经写着「继续执行」，
+    列表还挂着「等你一句话」是自相矛盾的。真实任务状态随后由服务端刷新纠正。 */
+function settleWaitingBadge(sessionId) {
+  const sid = sessionId || APPR.sid || S.sessionId
+  const s = S.sessions.find((x) => x.id === sid)
+  if (!s || s.workTask?.status !== 'waiting_approval') return
+  s.workTask = { ...s.workTask, status: S.liveIds.has(s.id) ? 'running' : 'partial' }
+  renderSessions()
+}
+
+/** 卡片底部那行小字：能自动允许的给倒计时，不可逆的给失效时刻 */
+function paintApprovalAuto(card, a) {
+  const el = card.querySelector('[data-auto]')
+  if (!el) return
+  const at = Number(a.autoAllowAt || 0)
+  if (!at) {
+    const deadline = approvalDeadline(a.expiresAt)
+    el.hidden = !deadline
+    el.textContent = deadline
+    return
+  }
+  const left = Math.ceil((at - Date.now()) / 1000)
+  el.hidden = false
+  el.textContent = left > 0 ? `${left} 秒后自动允许` : '已自动允许，继续执行'
+  if (left > 0 || a.autoDone) return
+  // 到点：服务端那边已经放行，这里只把卡收口，不再假装还能点
+  a.autoDone = true
+  card.classList.add('is-done')
+  card.querySelector('.appr-acts')?.remove()
+  const state = card.querySelector('.appr-state')
+  if (state) state.hidden = true
+  APPR.items = APPR.items.filter((x) => x.id !== a.id)
+  if (!APPR.items.length) settleWaitingBadge()
+}
+
 function approvalCard(a) {
   const card = document.createElement('div')
   card.className = 'appr'
   card.dataset.approvalId = a.id
+  if (a.autoAllowAt) card.dataset.autoAllowAt = String(a.autoAllowAt)
   const toolName = a.toolName || a.toolId || '这个操作'
-  const note = [a.argsSummary ? String(a.argsSummary) : '', approvalDeadline(a.expiresAt)].filter(Boolean).join(' · ')
-  const risk = a.risk === 'high' ? '高风险' : ''
-  card.innerHTML = `<div class="appr-q">允许执行「<b>${esc(toolName)}</b>」？</div>
-    ${note ? `<div class="appr-note">${esc(note)}</div>` : ''}
+  const cmd = a.argsSummary ? String(a.argsSummary) : ''
+  const allowText = a.risk === 'irreversible' ? '不可逆 · 允许一次' : '允许一次'
+  card.innerHTML = `<div class="appr-q">是否允许执行「<b>${esc(toolName)}</b>」？</div>
+    ${cmd ? `<pre class="appr-cmd">${esc(cmd)}</pre>` : ''}
+    <div class="appr-auto" data-auto hidden></div>
     <div class="appr-acts">
-      <button class="appr-btn is-allow" type="button" data-appr="approved">${risk ? `${risk} · 允许一次` : '允许一次'}</button>
       <button class="appr-btn" type="button" data-appr="rejected">拒绝</button>
+      <button class="appr-btn is-allow" type="button" data-appr="approved">${esc(allowText)}</button>
     </div>
     <div class="appr-state" hidden></div>`
+  paintApprovalAuto(card, a)
   for (const btn of card.querySelectorAll('[data-appr]')) {
     btn.addEventListener('click', () => decideApproval(a.id, btn.dataset.appr, card))
   }
   return card
+}
+
+/** 一秒一次把倒计时走完；没有待审批卡时自己停 */
+function tickApprovals() {
+  if (!APPR.items.length) { stopApprovalTick(); return }
+  const cards = [...document.querySelectorAll('#msgs .appr[data-approval-id]')]
+  if (!cards.length) { stopApprovalTick(); return }
+  for (const card of cards) {
+    const a = APPR.items.find((x) => x.id === card.dataset.approvalId)
+    if (a) paintApprovalAuto(card, a)
+  }
+}
+
+function startApprovalTick() {
+  if (APPR.timer) return
+  APPR.timer = setInterval(tickApprovals, 1000)
+}
+
+function stopApprovalTick() {
+  if (!APPR.timer) return
+  clearInterval(APPR.timer)
+  APPR.timer = 0
 }
 
 function paintApprovals() {
@@ -10018,6 +11022,7 @@ function paintApprovals() {
   const items = APPR.items.filter((a) => String(a.toolId || '') !== 'computer-control')
   if (!items.length) {
     flow?.remove()
+    stopApprovalTick()
     return
   }
   if (!flow) {
@@ -10027,6 +11032,7 @@ function paintApprovals() {
   }
   flow.innerHTML = ''
   for (const a of items) flow.append(approvalCard(a))
+  startApprovalTick()
   scrollBottom()
 }
 
@@ -10039,6 +11045,26 @@ function setApprovals(sessionId, list) {
 function upsertApproval(a) {
   if (!a || !a.id) return
   if (String(a.toolId || '') === 'computer-control') return
+  // 别的端点过了，或服务端到点自动允许了：这张卡立刻收口，不再留可点的按钮
+  if (a.status && a.status !== 'pending') {
+    const card = document.querySelector(`.appr[data-approval-id="${a.id}"]`)
+    if (card) {
+      card.classList.add('is-done')
+      card.querySelector('.appr-acts')?.remove()
+      const auto = card.querySelector('[data-auto]')
+      if (auto) auto.hidden = true
+      const state = card.querySelector('.appr-state')
+      if (state) {
+        state.hidden = false
+        state.textContent = a.status === 'approved'
+          ? (String(a.reason || '').includes('自动') ? '已自动允许，继续执行' : '已允许，继续执行')
+          : a.status === 'rejected' ? '已拒绝，不会执行' : '审批已失效'
+      }
+    }
+    APPR.items = APPR.items.filter((x) => x.id !== a.id)
+    if (!APPR.items.length) settleWaitingBadge(APPR.sid)
+    return
+  }
   const at = APPR.items.findIndex((x) => x.id === a.id)
   if (at >= 0) APPR.items[at] = { ...APPR.items[at], ...a }
   else APPR.items.push({ ...a })
@@ -10070,6 +11096,7 @@ async function decideApproval(id, decision, card) {
     toast(decision === 'approved' ? '已允许' : '已拒绝')
     // 只从待审批里摘掉，不重画：这张卡留在原地收口，下次进会话按服务端现状再来
     APPR.items = APPR.items.filter((x) => x.id !== id)
+    if (!APPR.items.length) settleWaitingBadge(APPR.sid)
   } catch (err) {
     state.textContent = err?.message || '审批没成功'
     for (const b of buttons) b.disabled = false
@@ -10091,7 +11118,9 @@ async function restoreApprovals(sessionId) {
   }
 }
 
-function showTurnError(message) {
+function showTurnError(message, turn) {
+  // §298 这一轮已经不在屏上了：错误卡不往别人的会话里插
+  if (!liveOwns(turn)) return
   if (liveBubble) {
     liveBubble.innerHTML = `<p>${esc(message)}</p>`
   } else {
@@ -10146,25 +11175,45 @@ async function resumeIfRunning(sessionId, opts = {}) {
   }
   // 本轮跑在服务端，不在当前页面的 POST 流里：停止键要取消 runId，而不是 abort 本地 fetch。
   S.remoteRunId = mine.runId || null
+  /* §298 接管这一轮时同样要拿票据：轮询是每秒一枪，期间人可能已经切到别的会话，
+     没有这张票据，快照就会一遍遍画进别人的屏 */
+  const turn = newLiveTurn(sessionId)
+  // 轮在服务端跑：停止走 runId 那条路，不是 abort 本地 fetch
+  turn.remote = true
+  liveTurn = turn
   // §231 快照是整段搬过来的：接之前贴底，接完就把视图带到底，
   // 否则一进会话看到的是自己那句"今天那些人班"，回复在屏幕外（§231 起因）
   const stick = atBottom(240)
-  setLiveText(mine.text || '')
-  setLiveMeta(mine.modelName || '')
+  setLiveText(mine.text || '', turn)
+  setLiveMeta(mine.modelName || '', turn)
   // 快照里带着这条时间线的完整副本：切回 App 也能看到思考与工具
-  syncLiveTimeline(mine.timeline, mine.toolCalls)
+  syncLiveTimeline(mine.timeline, mine.toolCalls, turn)
   if (stick) scrollBottom(true)
   S.streaming = true
   syncSend()
   clearInterval(S.pollTimer)
   S.pollTimer = setInterval(async () => {
+    // 人已经不在这一轮上（切走或另起了一轮）：停掉轮询，别再把快照画到别的会话里
+    if (!liveOwns(turn)) {
+      clearInterval(S.pollTimer)
+      S.pollTimer = 0
+      return
+    }
     const now = await loadActiveRuns()
+    if (!liveOwns(turn)) {
+      clearInterval(S.pollTimer)
+      S.pollTimer = 0
+      // 这一轮跑完了、而人正看着这条会话：把落库的完整一轮拉上来
+      if (!now.find((r) => r.sessionId === sessionId) && sessionId === S.sessionId) await loadMessages(sessionId)
+      return
+    }
     const cur = now.find((r) => r.sessionId === sessionId)
     if (!cur) {
       clearInterval(S.pollTimer)
       S.pollTimer = 0
       S.streaming = false
       S.remoteRunId = null
+      if (liveTurn === turn) liveTurn = null
       syncSend()
       await loadMessages(sessionId)
       loadSessions()
@@ -10172,9 +11221,9 @@ async function resumeIfRunning(sessionId, opts = {}) {
     }
     S.remoteRunId = cur.runId || null
     const stick = atBottom(240)
-    setLiveText(cur.text || '')
-    setLiveMeta(cur.modelName || '')
-    syncLiveTimeline(cur.timeline, cur.toolCalls)
+    setLiveText(cur.text || '', turn)
+    setLiveMeta(cur.modelName || '', turn)
+    syncLiveTimeline(cur.timeline, cur.toolCalls, turn)
     if (stick) scrollBottom(true)
   }, 1200)
 }
@@ -11931,6 +12980,27 @@ function modelOf(id) {
   return (S.catalog?.models || []).find((item) => item.id === id) || null
 }
 
+/**
+ * §296 这一通里"谁在看"：回 { model, canSee }。
+ * 会话绑了模型就按它 —— 服务端不会为了带图就换掉用户选的那个；
+ * 没绑（自动）时服务端遇到带图的消息会挑一个能看图的模型，
+ * 所以只要目录里真有视觉模型，自动这条仍然算"看得见"。
+ * 老目录没有 supportsVision 这一项时不拦（宁可给，也别把能用的能力关了）。
+ */
+function callVision() {
+  const models = S.catalog?.models || []
+  const known = models.some((item) => typeof item.supportsVision === 'boolean')
+  const bound = modelOf(activePick().modelId)
+  if (bound) {
+    const canSee = known ? bound.supportsVision === true : bound.supportsVision !== false
+    return { model: bound, canSee }
+  }
+  const auto = modelOf(S.catalog?.autoModelId)
+  if (!known) return { model: auto, canSee: true }
+  const vision = models.find((item) => item.supportsVision === true) || null
+  return { model: vision || auto, canSee: Boolean(vision) }
+}
+
 async function ensureCatalog() {
   if (S.catalog) return S.catalog
   S.catalog = await api('/api/chat/models')
@@ -13556,8 +14626,9 @@ function autoGrow() {
     GROW.fh = fh
     if (grew > 0) keepBottomAfterResize(grew)
   }
-  // 写到第二行才露「放大」入口；只切类改不透明度，宽度高度都不动
-  const tall = !S.ime && (el?.offsetHeight || 0) > 44
+  // §277 写到第三行（超过两行）才露「放大」入口：一行 22 行高 + 上下各 8 内边距 = 38，
+  // 两行 60，所以 60 以上才算「超过两行」。只切类改不透明度，宽度高度都不动。
+  const tall = !S.ime && (el?.offsetHeight || 0) > 60
   if (GROW.tall !== tall) {
     GROW.tall = tall
     $('field').classList.toggle('is-tall', tall)
@@ -13640,6 +14711,8 @@ const V = {
   buf: [], bufLen: 0, segLen: 0, rate: 48000,
   q: [], sending: false, got: 0, errs: 0, last: '',
   rec: false, clickAt: 0, startedAt: 0, timer: 0, busy: false, discard: false, stopping: false, autoSend: false,
+  // 电平：面板底下那排小竖条跟着音量走（levels 是最近若干帧的滚动窗口）
+  level: 0, levels: [], raf: 0,
 }
 
 function voiceSupported() {
@@ -13657,6 +14730,80 @@ function voiceReady() {
 function syncVoice() {
   const mic = $('btn-mic')
   if (mic) mic.hidden = !voiceReady()
+  // §297 没有转写就没有通话：这颗键跟麦克风同一套判断，键在就说明这条路真能走通
+  const call = $('btn-chat-call')
+  if (call) call.hidden = !voiceReady()
+}
+
+/* ── 语音态（§270）：豆包那种「点麦克风 → 输入行换成按住说话 → 按下去录、松开转写」。
+   以前是点一下开录、再点一下停，绿色状态条浮在输入框上面；现在状态就长在输入行里。 */
+const VOICEFORM = { on: false, holding: false, stopWhenReady: false, cancel: false, discardOnStop: false, startY: 0, pid: null }
+
+/** 上滑取消的距离：划够 64px 算取消，退回 40px 以内才算接着说（留 24px 抖动余量） */
+const VOICE_CANCEL_ON = 64
+const VOICE_CANCEL_OFF = 40
+
+function syncVoiceMode() {
+  const field = $('field')
+  if (!field) return
+  field.classList.toggle('is-voice', VOICEFORM.on)
+  const talk = $('hold-talk')
+  if (talk) talk.hidden = !VOICEFORM.on
+  const kb = $('btn-kb')
+  if (kb) kb.hidden = !VOICEFORM.on
+}
+
+function enterVoiceMode() {
+  if (V.rec || V.busy) return
+  if (!voiceReady()) return
+  // 先收键盘再换行：输入区被换掉时还挂着输入法连接，安卓会把它当成一次重排
+  const input = $('input')
+  if (input) input.blur()
+  VOICEFORM.on = true
+  syncVoiceMode()
+  setVoiceBar(null)
+}
+
+function exitVoiceMode() {
+  if (!VOICEFORM.on) return
+  VOICEFORM.on = false
+  syncVoiceMode()
+  $('input')?.focus()
+  // 输入框刚从 display:none 回来，高度要重新量一次，别让下一行字把它挤歪
+  requestAnimationFrame(() => autoGrow())
+}
+
+function holdStart() {
+  if (V.rec || V.busy) return
+  VOICEFORM.holding = true
+  VOICEFORM.stopWhenReady = false
+  VOICEFORM.cancel = false
+  VOICEFORM.discardOnStop = false
+  // getUserMedia 是异步的：手指抬起来时可能还没开始录，这时记一笔，等它真开录再收
+  void startVoice()
+}
+
+function holdEnd() {
+  if (!VOICEFORM.holding) return
+  VOICEFORM.holding = false
+  VOICEFORM.pid = null
+  const cancel = VOICEFORM.cancel
+  VOICEFORM.cancel = false
+  if (V.rec) { stopVoice(cancel); return }
+  // 还在等权限/预热就划走了：记两笔，等它真开录时立刻按"取消"收掉
+  VOICEFORM.stopWhenReady = true
+  VOICEFORM.discardOnStop = cancel
+}
+
+/** 上滑到取消区 / 退回取消区：面板换文案换底色 */
+function setCancelArm(on) {
+  if (!V.rec) return
+  if (VOICEFORM.cancel === on) return
+  VOICEFORM.cancel = on
+  const panel = $('rec-panel')
+  if (panel) panel.classList.toggle('is-cancel', on)
+  const hint = $('rec-hint')
+  if (hint) hint.textContent = on ? '松开取消' : '松手发送，上移取消'
 }
 
 function voiceClock(ms) {
@@ -13664,34 +14811,83 @@ function voiceClock(ms) {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
 }
 
+/**
+ * 录音面板：录音时整张输入卡换成一块牌，中间一句「松手发送，上移取消」，底下排电平条。
+ * 面板自己不吃指针（手指还压在下面那格「按住说话」上），只负责好看。
+ */
 function setVoiceBar(state) {
+  const panel = $('rec-panel')
   const bar = $('voice-bar')
   const field = $('field')
+  const hint = $('rec-hint')
   if (state === 'rec') {
-    bar.hidden = false
-    bar.classList.remove('is-busy')
-    $('voice-state').textContent = '正在听…'
+    if (panel) { panel.hidden = false; panel.classList.toggle('is-cancel', VOICEFORM.cancel) }
+    if (bar) { bar.hidden = false; bar.classList.remove('is-busy') }
+    if (hint) hint.textContent = VOICEFORM.cancel ? '松开取消' : '松手发送，上移取消'
+    if ($('voice-state')) $('voice-state').textContent = '正在听…'
     field.classList.add('is-rec')
     $('btn-mic').classList.add('is-live')
     return
   }
   if (state === 'busy') {
-    bar.hidden = false
-    bar.classList.add('is-busy')
-    $('voice-state').textContent = '转写中…'
-    $('voice-t').textContent = '—'
+    // 转写中只留一句话，不再报计时；麦克风也不再是「正在听」的绿
+    if (panel) { panel.hidden = false; panel.classList.remove('is-cancel') }
+    if (bar) { bar.hidden = true; bar.classList.add('is-busy') }
+    if (hint) hint.textContent = '转写中…'
+    if ($('voice-state')) $('voice-state').textContent = '转写中…'
+    if ($('voice-t')) $('voice-t').textContent = '—'
+    $('btn-mic').classList.remove('is-live')
     return
   }
-  bar.hidden = true
-  bar.classList.remove('is-busy')
+  if (panel) { panel.hidden = true; panel.classList.remove('is-cancel') }
+  if (bar) { bar.hidden = true; bar.classList.remove('is-busy') }
+  if (hint) hint.textContent = '松手发送，上移取消'
   field.classList.remove('is-rec')
   $('btn-mic').classList.remove('is-live')
-  $('voice-state').textContent = ''
-  $('voice-t').textContent = '0:00'
+  if ($('voice-state')) $('voice-state').textContent = ''
+  if ($('voice-t')) $('voice-t').textContent = '0:00'
 }
 
-/** 收麦克风：断节点、停音轨、关 AudioContext（不关的话状态栏的录音指示灯一直亮着） */
-function voiceStopNodes() {
+const REC_BARS = 24
+
+function buildRecBars() {
+  const box = $('rec-bars')
+  if (!box || box.childElementCount) return
+  for (let i = 0; i < REC_BARS; i += 1) box.append(document.createElement('i'))
+}
+
+/** 每帧把这一帧的响度推进滚动窗口，最右那根永远是最新的 */
+function startRecBars() {
+  buildRecBars()
+  const box = $('rec-bars')
+  if (!box) return
+  stopRecBars()
+  const step = () => {
+    if (!V.rec) return
+    V.levels.push(V.level || 0)
+    while (V.levels.length > REC_BARS) V.levels.shift()
+    const bars = box.children
+    for (let i = 0; i < bars.length; i += 1) {
+      const v = V.levels[V.levels.length - bars.length + i] || 0
+      bars[i].style.height = `${(3 + Math.min(1, v) * 22).toFixed(1)}px`
+    }
+    V.raf = requestAnimationFrame(step)
+  }
+  V.raf = requestAnimationFrame(step)
+}
+
+function stopRecBars() {
+  if (V.raf) cancelAnimationFrame(V.raf)
+  V.raf = 0
+  V.levels.length = 0
+  const box = $('rec-bars')
+  if (box) for (const bar of box.children) bar.style.height = '3px'
+}
+
+/** 收麦克风：断节点、停音轨、关 AudioContext（不关的话状态栏的录音指示灯一直亮着）。
+    keep：通话中麦克风常开，只靠 V.rec 门控采集，轨道和节点都留着，下一句直接接着听 */
+function voiceStopNodes(keep) {
+  if (keep && V.stream) return
   try { V.node?.disconnect() } catch { /* ignore */ }
   try { V.mute?.disconnect() } catch { /* ignore */ }
   try { V.src?.disconnect() } catch { /* ignore */ }
@@ -13828,6 +15024,7 @@ async function drainVoice() {
       V.last = text
       V.got += 1
       composerInsert(text)
+      if (CALL.on) setCallLine(text)
     }
   } finally {
     V.sending = false
@@ -13839,7 +15036,13 @@ function voiceTick() {
   if (!V.rec) return
   const from = V.startedAt || V.clickAt
   if (from) $('voice-t').textContent = voiceClock(Date.now() - from)
-  if (V.bufLen >= V.segLen) enqueueVoice(voiceCut(V.segLen / V.rate * 1000))
+  if (V.bufLen >= V.segLen) {
+    const loud = (V.peak || 0) >= 0.06
+    V.peak = 0
+    const blob = voiceCut(V.segLen / V.rate * 1000)
+    // 通话里没人说话的那几秒不往转写递：既白花钱，识别结果也会莫名跳字
+    if (blob && (!CALL.on || loud)) enqueueVoice(blob)
+  }
   // 到上限自动收口，避免用户忘了停、一直录下去
   if (V.startedAt && Date.now() - V.startedAt >= VOICE_MAX_MS) stopVoice(false)
 }
@@ -13910,7 +15113,10 @@ async function startVoice() {
     const src = ctx.createMediaStreamSource(stream)
     const node = ctx.createScriptProcessor(4096, 1, 1)
     const mute = ctx.createGain()
-    mute.gain.value = 0 // 只为了让节点被驱动，不出声（否则就是对讲机自激）
+    // 只为了让节点被驱动，不出声（否则就是对讲机自激）。
+    // 这里必须是极小但非 0：增益恰好等于 0 时，Chromium 会把这条整支当静音剪掉，
+    // scriptProcessor 一次回调都不来 —— 录音看着在走，实际一个采样都没收到。
+    mute.gain.value = 0.0001
     node.onaudioprocess = (event) => {
       if (!V.rec) return
       // 计时从"真收到第一块音频"开始：设备预热要一两百毫秒，拿点击那一刻计时会把尾巴算长
@@ -13918,6 +15124,13 @@ async function startVoice() {
       const data = event.inputBuffer.getChannelData(0)
       V.buf.push(new Float32Array(data))
       V.bufLen += data.length
+      // 顺手量一下这块的响度，喂给面板底下那排电平条（抽样求和就够，别整块平方和）
+      let power = 0
+      let picked = 0
+      for (let i = 0; i < data.length; i += 16) { power += data[i] * data[i]; picked += 1 }
+      const rms = Math.sqrt(power / Math.max(1, picked))
+      V.level = Math.min(1, rms * 7)
+      V.peak = Math.max(V.peak || 0, V.level)
     }
     src.connect(node)
     node.connect(mute)
@@ -13946,10 +15159,19 @@ async function startVoice() {
   V.discard = false
   V.stopping = false
   V.autoSend = false
+  V.peak = 0
   setVoiceBar('rec')
   $('voice-t').textContent = '0:00'
   clearInterval(V.timer)
   V.timer = setInterval(voiceTick, 200)
+  startRecBars()
+  // 手指在系统权限弹窗/设备预热期间就抬起来了：这段照样按"说完一句"收口
+  if (VOICEFORM.stopWhenReady) {
+    VOICEFORM.stopWhenReady = false
+    const drop = VOICEFORM.discardOnStop
+    VOICEFORM.discardOnStop = false
+    stopVoice(drop)
+  }
 }
 
 function endVoice() {
@@ -13964,9 +15186,34 @@ function endVoice() {
   V.buf = []
   V.bufLen = 0
   setVoiceBar(null)
-  if (!discard && !got) toast('没听清，再说一次')
+  if (!discard && !got && !CALL.on) toast('没听清，再说一次')
+  // 说完就发：转写一路把字打进输入框（让人看得见在认什么），收口后直接发出去，不再让用户点一次
+  if (!discard && got) {
+    // 通话里不切回输入卡（那会把键盘顶起来），发完直接等这一轮的回答
+    if (CALL.on) {
+      /* §291 摄像头开着就抓一帧跟着这句话一起发：双工那条路在 duplexAsk 里抓，
+         退到自动轮次（服务端没配语音模型）也得有画面，不然同一个按钮两边表现不一样。
+         §295 这一帧挂在「这一条」上（S.liveFrame），不进附件条：附件条和消息气泡都会把它画出来，
+         豆包那边的对话里是不留截图的 */
+      void (async () => {
+        const shot = await callShot().catch(() => null)
+        if (!CALL.on) return
+        if (!S.streaming) {
+          S.liveFrame = shot || null
+          sendNow()
+        }
+      })()
+      callAfterSend()
+    } else {
+      exitVoiceMode()
+      // 正在回答时不硬发：sendNow 在流式里等于「停下这一轮」，会把上一句的回答掐掉，字就留在框里
+      if (!auto && !S.streaming) sendNow()
+    }
+  }
   // 录音/转写途中点了发送：收完这段就直接发出去，不用再点一次
   if (auto) sendNow()
+  // 通话里这一轮没听出东西（太短/没声）：别停在那儿，接着听
+  if (CALL.on && !CALL.muted && !got) void callListen()
 }
 
 function stopVoice(discard) {
@@ -13977,9 +15224,11 @@ function stopVoice(discard) {
   V.startedAt = 0
   clearInterval(V.timer)
   V.timer = 0
-  voiceStopNodes()
+  stopRecBars()
+  voiceStopNodes(CALL.on)
   // 尾巴：够长就单独转一段；短到半句气声就不往模型身上递
-  if (!discard && elapsed >= VOICE_TAIL_MS) {
+  // 通话里这轮根本没出声的话，尾巴也不用递
+  if (!discard && elapsed >= VOICE_TAIL_MS && (!CALL.on || CALL.heard)) {
     const tail = voiceCut(elapsed)
     if (tail) V.q.push(tail)
   }
@@ -13989,7 +15238,8 @@ function stopVoice(discard) {
     V.discard = true
     V.q.length = 0
     setVoiceBar(null)
-    toast('太短了，按住说完整一句')
+    // 通话里本来就没人按着，别让它去说「按住说完整一句」，下一轮接着听就行
+    if (!CALL.on) toast('太短了，按住说完整一句')
     return
   }
   if (V.discard || (!V.q.length && !V.sending)) { endVoice(); return }
@@ -14003,18 +15253,47 @@ function setupVoice() {
   const mic = $('btn-mic')
   if (!mic) return
   mic.hidden = true
-  mic.addEventListener('click', () => {
-    if (V.rec) { stopVoice(false); return }
-    startVoice()
-  })
-  $('btn-voice-cancel').addEventListener('click', () => stopVoice(true))
+  // 麦克风键只负责进语音态，录不录由「按住说话」那一格决定
+  mic.addEventListener('click', enterVoiceMode)
+  $('btn-kb')?.addEventListener('click', exitVoiceMode)
+  const talk = $('hold-talk')
+  if (talk) {
+    // 按下就录、松手就收；按下期间把指针抓住，手指划出这一格也仍然是"松手"
+    talk.addEventListener('pointerdown', (e) => {
+      e.preventDefault()
+      VOICEFORM.pid = Number.isFinite(e.pointerId) ? e.pointerId : null
+      VOICEFORM.startY = Number.isFinite(e.clientY) && e.clientY > 0 ? e.clientY : 0
+      try { talk.setPointerCapture(e.pointerId) } catch { /* 老 WebView 没有就先这样 */ }
+      holdStart()
+    })
+    // 上滑取消：划够距离面板变红、文案改成「松开取消」，退回来就恢复
+    // 两个坑（真机上就是它把面板一按就按成红的）：
+    //   ① 安卓 WebView 有时回 clientY=0 的 pointermove —— 拿 0 算距离会扯出几百像素，直接判成取消；
+    //   ② 多指或事件的 pointerId 换了，坐标根本不属于这一根手指。所以认 id、认有效坐标。
+    talk.addEventListener('pointermove', (e) => {
+      if (!VOICEFORM.holding || !V.rec) return
+      if (VOICEFORM.pid !== null && e.pointerId !== VOICEFORM.pid) return
+      const y = e.clientY
+      if (!Number.isFinite(y) || y <= 0) return
+      if (!VOICEFORM.startY) { VOICEFORM.startY = y; return }
+      // 刚按下的 120ms 里手抖不算划（真按压时指尖会带一点位移）
+      if (Date.now() - (V.startedAt || V.clickAt) < 120) return
+      const dy = VOICEFORM.startY - y
+      if (dy > VOICE_CANCEL_ON) setCancelArm(true)
+      else if (dy < VOICE_CANCEL_OFF) setCancelArm(false)
+    })
+    talk.addEventListener('pointerup', holdEnd)
+    talk.addEventListener('pointercancel', holdEnd)
+  }
+  syncVoice()
   // 从系统设置页回来：说一声就好，等用户自己再点麦克风（不自动录）
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible' || !micBackFromSettings) return
     micBackFromSettings = false
     if (micState() === 'granted') toast('麦克风已打开')
   })
-  syncVoice()
+  // 电平条一次建好，录音时只改高度（免得每帧都在造节点）
+  buildRecBars()
 }
 
 /* ══════════════════════════════ 附件 */
@@ -14065,6 +15344,14 @@ function isImageAttach(a) {
   const mime = String(a?.workspaceMime || a?.type || a?.mime || '')
   if (/^image\//i.test(mime)) return true
   return /\.(png|jpe?g|webp|gif|bmp)$/i.test(String(a?.workspaceName || a?.name || ''))
+}
+
+/** §295 通话里抓的那一帧不是"附件"，是那一轮的临时画面：历史里也不再画出来。
+    旧版本已经把它当附件写进库的（名字就叫「通话画面.jpg」），这里按名字兜住 */
+function isCallFrameAttach(a) {
+  if (!a || typeof a !== 'object') return false
+  if (a.ephemeral === true) return true
+  return String(a.name || a.workspaceName || '') === '通话画面.jpg'
 }
 
 function blobToDataUrl(blob) {
@@ -14163,7 +15450,8 @@ async function attachBlobOf(a) {
 /** 发之前把还没上服务端的附件补传上去：真没网就抛网络错误，交给上一层整条进队列 */
 async function ensureAttachmentsUploaded(list) {
   for (const a of Array.isArray(list) ? list : []) {
-    if (!a || a.workspaceFileId) continue
+    // §295 通话画面这类临时帧本身就带 dataUrl 随请求走：没有原件要传，也不该进云空间
+    if (!a || a.workspaceFileId || a.ephemeral || a.dataUrl) continue
     const cached = await attachUploadedGet(a.localId)
     if (cached?.id) {
       a.workspaceFileId = cached.id
@@ -14335,7 +15623,15 @@ async function attachGc() {
   return dropped
 }
 
-/** 待发送区：缩略图条 + 进度 + 移除 */
+/** 待发送区：缩略图条 + 进度 + 移除（§270 起末尾多一枚「＋」，形状与豆包一致） */
+const ICON_ADD_TILE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5.4v13.2M5.4 12h13.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>'
+const ICON_THUMB_X = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.6 7.6l8.8 8.8M16.4 7.6l-8.8 8.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>'
+const ICON_CUE_ARROW = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.8 12h13.4M13 6.8l5.2 5.2-5.2 5.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+
+/* 附件挂在消息里就能直接问的两句：图片走视觉、文档走解析正文（服务端确实支持这两条路） */
+const CUE_IMAGE = ['这是什么', '识别图片文字']
+const CUE_FILE = ['总结要点']
+
 function renderPending() {
   const box = $('attach-strip')
   if (!box) return
@@ -14384,7 +15680,7 @@ function renderPending() {
     const x = document.createElement('button')
     x.type = 'button'
     x.className = 'thumb-x'
-    x.textContent = '×'
+    x.innerHTML = ICON_THUMB_X
     x.setAttribute('aria-label', `移除 ${item.name}`)
     x.addEventListener('click', () => {
       // 用户自己撤的：这次上传作废，服务端分片也一起清掉，别留下一个永远续不上的记录
@@ -14400,7 +15696,55 @@ function renderPending() {
     cell.append(x)
     box.append(cell)
   }
+
+  // 条尾那枚「＋」：同一处入口再加一个，不用回到输入行左边找
+  if (list.length) {
+    const add = document.createElement('button')
+    add.type = 'button'
+    add.className = 'thumb-add'
+    add.innerHTML = ICON_ADD_TILE
+    add.setAttribute('aria-label', '再加一个附件')
+    add.addEventListener('click', openAttachSheet)
+    box.append(add)
+  }
+
+  renderCues()
+  syncCard()
   attachStripSave()
+}
+
+/** 附件就绪后的一排「一句话就发」：点了直接发，图片和文档各给对应的问法 */
+function renderCues() {
+  const row = $('cue-row')
+  if (!row) return
+  const list = S.attachments || []
+  const hasImage = list.some((a) => a.isImage)
+  const hasFile = list.some((a) => !a.isImage)
+  const labels = [...(hasImage ? CUE_IMAGE : []), ...(hasFile ? CUE_FILE : [])]
+  row.innerHTML = ''
+  row.hidden = labels.length === 0
+  for (const label of labels) {
+    const chip = document.createElement('button')
+    chip.type = 'button'
+    chip.className = 'cue-chip'
+    chip.dataset.cue = label
+    chip.innerHTML = `<span>${label}</span>${ICON_CUE_ARROW}`
+    chip.addEventListener('click', () => {
+      // 还在上传就先落成草稿，等传完再发（sendNow 自己有这道闸）
+      composerWrite(label)
+      sendNow()
+    })
+    row.append(chip)
+  }
+}
+
+/** 卡里有几节：附件行 / chips 行有内容时，输入行上面才画那条分隔线 */
+function syncCard() {
+  const card = $('composer-card')
+  if (!card) return
+  const strip = $('attach-strip')?.hidden === false
+  const cues = $('cue-row')?.hidden === false
+  card.classList.toggle('is-stacked', Boolean(strip || cues))
 }
 
 function attachPercentText(item) {
@@ -15332,7 +16676,7 @@ $('btn-archived-back').addEventListener('click', () => go('me'))
   $('btn-plugins-back').addEventListener('click', () => go('chat'))
 plugTabsBind()
 connTabsBind()
-marketSearchBind()
+plugSearchBind()
 $('btn-add-any').addEventListener('click', () => {
   if (S.plugTab === 'skills') openSkillAdd()
   else if (S.plugTab !== 'connectors') openPluginAdd()
@@ -15400,6 +16744,944 @@ $('btn-chat-new').addEventListener('click', () => {
   const empty = document.querySelectorAll('#msgs .msg').length === 0
   if (!S.sessionId && empty) { $('input').focus({ preventScroll: true }); return }
   openChat(null)
+})
+
+/* ── §282 语音通话：豆包顶上那颗电话是「实时语音对话」，不是「按住说话」的入口。
+   EAB 没有双工音频通道，这里用自动轮次把它接成免提对讲：
+   听（静音自动断句）→ 转写 → 自动发 → 等回答 → 自动读 → 接着听；说话或点圆随时打断朗读。
+   通话期间麦克风只申请一次（voiceStopNodes(keep) 留着轨道），每轮只重开采集门控。 */
+const CALL = {
+  on: false,
+  phase: '',
+  muted: false,
+  sub: prefGet('call.sub', '1') !== '0',
+  timer: 0,
+  heard: false,
+  heardAt: 0,
+  segAt: 0,
+  /* §291 摄像头：流只有一条，关的时候一定 stop 掉，不能挂着占镜头 */
+  cam: false,
+  camStream: null,
+  camBusy: false,
+  torch: false,
+  torchOk: false,
+  /* §292 用哪颗镜头：起手前置（看人），点画面换后置（看东西） */
+  facing: 'user',
+  /* §291 情景：只改这一通里说话的口径，跟着偏好走，下次进来还是它 */
+  scene: prefGet('call.scene', 'chat') || 'chat',
+  /* §294 控件显隐：视频态点一下画面就把上下两排收起来，只看整幅取景；再点回来。
+     闲着 4.5s 自己收，跟豆包一样"画面归画面，控件要时再出来" */
+  chrome: true,
+  chromeTimer: 0,
+}
+
+/* §291 照豆包顶上那颗：选一个情景，这一通里 AI 就按它接话 */
+const CALL_SCENES = [
+  { id: 'chat', label: '日常聊天', desc: '随口聊，答得短' },
+  { id: 'coach', label: '口语陪练', desc: '帮你把话说顺' },
+  { id: 'interview', label: '面试练习', desc: '当面试官一个个问' },
+  { id: 'focus', label: '专注工作', desc: '只说要紧的，不寒暄' },
+]
+
+function callSceneOf(id) {
+  return CALL_SCENES.find((s) => s.id === id) || CALL_SCENES[0]
+}
+
+const CALL_LABEL = { listen: '正在听…', busy: '正在转写…', think: '正在回复…', talk: '正在说…', mute: '麦克风已关' }
+
+function paintCall() {
+  const layer = $('call-layer')
+  if (!layer) return
+  layer.dataset.phase = CALL.phase || 'listen'
+  // §288 字幕：开着才显示最近一句，关掉只是把那一行收起来，转写本身照跑
+  layer.dataset.sub = CALL.sub ? 'on' : 'off'
+  const cc = $('call-cc')
+  if (cc) cc.setAttribute('aria-pressed', CALL.sub ? 'true' : 'false')
+  const label = $('call-state')
+  if (label) label.textContent = CALL_LABEL[CALL.phase] || '正在听…'
+  const mic = $('call-mic')
+  if (mic) {
+    mic.classList.toggle('is-off', CALL.muted)
+    mic.setAttribute('aria-pressed', CALL.muted ? 'false' : 'true')
+    mic.setAttribute('aria-label', CALL.muted ? '打开麦克风' : '关闭麦克风')
+  }
+  // §291 摄像头与闪光灯：开着是主态，关着只是变淡，不换图标
+  const cam = $('call-cam')
+  if (cam) {
+    // §296 看不见图的模型就不给这颗：开了也只能自己看，那是颗假键
+    cam.hidden = !callVision().canSee
+    cam.classList.toggle('is-off', !CALL.cam)
+    // §294 开着才是主键（白底深图标）；关着只是一颗普通键
+    cam.classList.toggle('is-on', CALL.cam)
+    cam.setAttribute('aria-pressed', CALL.cam ? 'true' : 'false')
+    cam.setAttribute('aria-label', CALL.cam ? '关闭摄像头' : '打开摄像头')
+  }
+  // §294 换镜头挪到右上，只有开着取景才有"换"这回事
+  const flip = $('call-flip')
+  if (flip) flip.hidden = !CALL.cam
+  // §294 没取景就没有"只看画面"这回事：控件必须留着
+  layer.classList.toggle('is-bare', Boolean(CALL.cam) && !CALL.chrome)
+  const torch = $('call-torch')
+  if (torch) {
+    // 摄像头没开就别拿闪光灯晃人，这一步也顺手挡住"点了没反应"的空按钮
+    torch.hidden = !(CALL.cam && CALL.torchOk)
+    torch.classList.toggle('is-off', !CALL.torch)
+    torch.setAttribute('aria-pressed', CALL.torch ? 'true' : 'false')
+    torch.setAttribute('aria-label', CALL.torch ? '关闭闪光灯' : '打开闪光灯')
+  }
+  const scene = $('call-scene-t')
+  if (scene) scene.textContent = callSceneOf(CALL.scene).label
+}
+
+/** §294 控件显隐：有取景时整屏交给画面，上下两排收起来；
+    唤出来以后 4.5s 没人动就自己收（只在这种"纯看画面"的阶段收，转写/回复时不抢） */
+function callChromeSet(show, opts) {
+  CALL.chrome = Boolean(show)
+  const layer = $('call-layer')
+  if (layer) layer.classList.toggle('is-bare', Boolean(CALL.cam) && !CALL.chrome)
+  clearTimeout(CALL.chromeTimer)
+  CALL.chromeTimer = 0
+  const idleOk = opts?.idle !== false
+  const quiet = CALL.phase === 'listen' || CALL.phase === 'talk'
+  if (idleOk && CALL.chrome && CALL.cam && CALL.on && quiet) {
+    CALL.chromeTimer = setTimeout(() => {
+      if (CALL.on && CALL.cam) callChromeSet(false, { idle: false })
+    }, 4500)
+  }
+}
+
+/** §293 取景要多少像素：后摄是"举着东西给它看"，得上高一点字才认得出；
+    前置看人，1280 那一档就够，省电也省上行 */
+function callCamConstraints(facing) {
+  const big = facing === 'environment'
+  return {
+    video: {
+      facingMode: { ideal: facing },
+      width: { ideal: big ? 1920 : 1280 },
+      height: { ideal: big ? 1440 : 960 },
+    },
+  }
+}
+
+/** §292 挂上一条流：预览、镜子、闪光灯能力都在这里落，前摄后摄共用同一条路 */
+async function callCamApply(stream) {
+  const v = $('call-video')
+  if (v) {
+    v.srcObject = stream
+    // 后摄不翻：举着手机拍文件、拍设备时，镜子画面会把字反过来
+    v.classList.toggle('is-rear', CALL.facing !== 'user')
+    try { await v.play() } catch { /* 自动播被挡就等下一次 play */ }
+  }
+  const track = stream.getVideoTracks?.()[0]
+  const caps = (track && typeof track.getCapabilities === 'function' ? track.getCapabilities() : null) || {}
+  CALL.torchOk = Boolean(caps.torch)
+  CALL.torch = false
+  $('call-layer')?.classList.add('has-video')
+  paintCall()
+  // §294 一开取景就把控件摆出来，4.5s 后自己收
+  callChromeSet(true)
+}
+
+/** 开摄像头：一条流、镜子画面，顺带问一句这台机器有没有闪光灯 */
+async function callCamOn() {
+  if (!CALL.on || CALL.camBusy || CALL.cam) return
+  // §296 看不见图的模型：这颗键根本不出现，别的入口也进不来
+  if (!callVision().canSee) return
+  if (!navigator.mediaDevices?.getUserMedia) { toast('这台设备打不开摄像头'); return }
+  CALL.camBusy = true
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia(callCamConstraints(CALL.facing))
+    if (!CALL.on) { stream.getTracks().forEach((t) => { try { t.stop() } catch { /* ignore */ } }); return }
+    CALL.camStream = stream
+    CALL.cam = true
+    await callCamApply(stream)
+  } catch (err) {
+    // 用户自己拒了权限、或者这台机器没有后摄，都只是开不了，不拦着继续说话
+    toast(/denied|NotAllowed/i.test(String(err?.name || err)) ? '没给摄像头权限' : '摄像头打不开')
+  } finally {
+    CALL.camBusy = false
+  }
+}
+
+function callCamOff() {
+  const stream = CALL.camStream
+  CALL.camStream = null
+  CALL.cam = false
+  CALL.torch = false
+  // 挂断后下一通仍从前摄起步，别记住上一次是后摄
+  CALL.facing = 'user'
+  if (stream) stream.getTracks().forEach((t) => { try { t.stop() } catch { /* ignore */ } })
+  const v = $('call-video')
+  if (v) {
+    try { v.pause() } catch { /* ignore */ }
+    v.srcObject = null
+    v.classList.remove('is-rear')
+  }
+  const layer = $('call-layer')
+  layer?.classList.remove('has-video', 'is-bare')
+  clearTimeout(CALL.chromeTimer)
+  CALL.chromeTimer = 0
+  CALL.chrome = true
+  paintCall()
+}
+
+/** §292 换镜头：举着手机让它看东西时得用后摄。点画面就换，换不动的机器当场说清楚 */
+async function callCamFlip() {
+  if (!CALL.on || !CALL.cam || CALL.camBusy) return
+  const want = CALL.facing === 'user' ? 'environment' : 'user'
+  const prev = CALL.camStream
+  const stopAll = (s) => s?.getTracks().forEach((t) => { try { t.stop() } catch { /* ignore */ } })
+  CALL.camBusy = true
+  try {
+    // 单镜头的机器点了也没用：先说清楚，别让它变成一颗点不动的键
+    const cams = navigator.mediaDevices?.enumerateDevices
+      ? (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput')
+      : []
+    if (cams.length === 1) { toast('这台机器只有一个镜头'); return }
+    const stream = await navigator.mediaDevices.getUserMedia(callCamConstraints(want))
+    const track = stream.getVideoTracks?.()[0]
+    const got = (track && typeof track.getSettings === 'function' ? track.getSettings()?.facingMode : '') || ''
+    if (got && got !== want) {
+      // 系统没按我们要的给：旧流还留着，先把新流关掉再说切不过去
+      stopAll(stream)
+      toast('这台机器切不到另一个镜头')
+      return
+    }
+    if (!CALL.on) { stopAll(stream); return }
+    CALL.camStream = stream
+    CALL.facing = want
+    // 新的挂上再关旧的，中间不黑一帧
+    await callCamApply(stream)
+    if (prev && prev !== stream) stopAll(prev)
+    toast(want === 'environment' ? '用的是后置镜头' : '用的是前置镜头')
+  } catch (err) {
+    toast(/denied|NotAllowed/i.test(String(err?.name || err)) ? '没给摄像头权限' : '切不到另一个镜头')
+  } finally {
+    CALL.camBusy = false
+  }
+}
+
+function callCamToggle() {
+  if (CALL.cam) callCamOff()
+  else void callCamOn()
+}
+
+/** 闪光灯：只有摄像头开着、且这台机器的后摄报了 torch 才给按 */
+async function callTorchToggle() {
+  const track = CALL.camStream?.getVideoTracks?.()[0]
+  if (!track || !CALL.torchOk) return
+  const want = !CALL.torch
+  try {
+    await track.applyConstraints({ advanced: [{ torch: want }] })
+    CALL.torch = want
+  } catch {
+    CALL.torch = false
+    CALL.torchOk = false
+    toast('这台机器的闪光灯不受控')
+  }
+  paintCall()
+}
+
+/** 摄像头开着就抓一帧：跟这句话一起发出去，AI 才看得见你说的东西。
+    §295 这一帧是「临时画面」：只随这一轮进模型，不落云空间、不写本机库、不进消息气泡（照豆包） */
+async function callShot() {
+  const v = $('call-video')
+  if (!CALL.cam || !v || !v.videoWidth) return null
+  // 当前这一通看不见图就别抓：发过去只会换来一句空回答，人还以为它真看见了
+  if (!callVision().canSee) return null
+  // §293 后摄抓大一点：一张 A4 单据压到 720 长边，正文一行只剩几个像素高，模型认不出；
+  // 前置看人不需要这个精度，仍旧 720，省一次上行
+  const long = CALL.facing === 'environment' ? 1080 : 720
+  const side = Math.max(v.videoWidth, v.videoHeight)
+  const scale = Math.min(1, long / side)
+  const w = Math.max(1, Math.round(v.videoWidth * scale))
+  const h = Math.max(1, Math.round(v.videoHeight * scale))
+  const cv = document.createElement('canvas')
+  cv.width = w
+  cv.height = h
+  const g = cv.getContext('2d')
+  if (!g) return null
+  // 预览的镜像是 CSS 翻的，drawImage 取到的本来就是别人看到的样子，这里不要再翻一次
+  g.drawImage(v, 0, 0, w, h)
+  const blob = await new Promise((r) => cv.toBlob(r, 'image/jpeg', CALL.facing === 'environment' ? 0.86 : 0.82))
+  if (!blob) return null
+  let dataUrl = ''
+  try { dataUrl = await blobToDataUrl(blob) } catch { dataUrl = '' }
+  if (!dataUrl) return null
+  // 直接带 dataUrl 随这一条请求走：消息附件那条路会把帧存进云空间、还会在气泡里画出来，
+  // 豆包那边对话里是不留截图的，这里只让它当这一轮的"眼睛"
+  return {
+    id: attachId(),
+    ephemeral: true,
+    name: '通话画面.jpg',
+    size: blob.size,
+    type: 'image/jpeg',
+    isImage: true,
+    dataUrl,
+    localId: '',
+    workspaceFileId: '',
+    relPath: '',
+  }
+}
+
+function openSceneSheet() {
+  // §294 面板开着的时候控件不能缩回去，否则点完找不到自己按了哪
+  callChromeSet(true, { idle: false })
+  openSheet(CALL_SCENES.map((s) => ({
+    label: s.label,
+    desc: s.desc,
+    on: s.id === CALL.scene,
+    onClick: () => {
+      CALL.scene = s.id
+      prefSet('call.scene', s.id)
+      paintCall()
+    },
+  })))
+  const btn = $('call-scene')
+  if (btn) btn.setAttribute('aria-expanded', 'false')
+}
+
+function setCallLine(text) {
+  const el = $('call-line')
+  if (el) el.textContent = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 160)
+}
+
+/** 最后一条有正文的回答（末尾可能挂着还没写字的流式气泡） */
+function lastAnswerNode() {
+  const all = [...$('msgs').querySelectorAll('.msg.ai')]
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    if (messageTextOf(all[i])) return all[i]
+  }
+  return null
+}
+
+function openCall() {
+  if (CALL.on) return
+  if (!voiceSupported()) { toast('这台设备没有可用的麦克风'); return }
+  if (!S.catalog) { toast('能力还没取到，稍后再说'); return }
+  if (!S.catalog.transcribe?.available) { toast('这台电脑还没接语音转写'); return }
+  CALL.on = true
+  CALL.muted = false
+  CALL.heard = false
+  drawerApi.close(false)
+  try { $('input').blur() } catch { /* ignore */ }
+  const layer = $('call-layer')
+  if (layer) layer.hidden = false
+  document.body.classList.add('is-call')
+  setCallLine('')
+  CALL.phase = 'listen'
+  paintCall()
+  clearInterval(CALL.timer)
+  CALL.timer = setInterval(callTick, 200)
+  // §284 先试双工：连上就是边说边听，连不上（服务端老版本 / 没配语音模型）退回自动轮次
+  void (async () => {
+    const up = await duplexOpen()
+    if (!CALL.on) return
+    if (up) return
+    void callListen()
+  })()
+}
+
+function closeCall() {
+  if (!CALL.on) return
+  CALL.on = false
+  clearInterval(CALL.timer)
+  CALL.timer = 0
+  CALL.phase = ''
+  // §295 挂断就把没发出去的那一帧扔掉：它是挂断前一瞬的画面，留着只会被下一句带走
+  S.liveFrame = null
+  // §291 挂断把镜头也放掉：不能留着一条活着的流在后台亮着
+  callCamOff()
+  duplexClose()
+  stopSpeech()
+  if (V.rec) stopVoice(true)
+  else voiceStopNodes()
+  DUPLEX.lastFinal = ''
+  const layer = $('call-layer')
+  if (layer) layer.hidden = true
+  document.body.classList.remove('is-call')
+}
+
+/** 麦克风还开着时接着收：只把采集状态重置一遍，不再申请一次权限 */
+function callResetVoice() {
+  V.rec = true
+  V.clickAt = Date.now()
+  V.startedAt = 0
+  V.segLen = Math.round(V.rate * (VOICE_SEG_FIRST_MS / 1000))
+  V.buf = []
+  V.bufLen = 0
+  V.q = []
+  V.got = 0
+  V.errs = 0
+  V.last = ''
+  V.discard = false
+  V.stopping = false
+  V.autoSend = false
+  V.busy = false
+  V.peak = 0
+  setVoiceBar('rec')
+  $('voice-t').textContent = '0:00'
+  clearInterval(V.timer)
+  V.timer = setInterval(voiceTick, 200)
+  startRecBars()
+}
+
+async function callListen() {
+  if (!CALL.on) return
+  if (CALL.muted) { CALL.phase = 'mute'; paintCall(); return }
+  if (V.busy) return
+  CALL.phase = 'listen'
+  CALL.heard = false
+  CALL.heardAt = 0
+  CALL.segAt = Date.now()
+  paintCall()
+  if (V.rec) return
+  const liveCtx = V.ctx && V.stream && V.stream.getAudioTracks().some((t) => t.readyState === 'live')
+  if (liveCtx) { callResetVoice(); return }
+  await startVoice()
+  if (!CALL.on) return
+  if (!V.rec) {
+    CALL.phase = ''
+    const el = $('call-state')
+    if (el) el.textContent = '麦克风没打开'
+    const mic = $('call-mic')
+    if (mic) mic.classList.add('is-off')
+  }
+}
+
+/** 200ms 一拍：靠响度判「说完了」。说完停 0.9s 就收口，一直没声 12s 也收，免得干等 */
+function callTick() {
+  if (!CALL.on || CALL.phase !== 'listen' || !V.rec) return
+  const now = Date.now()
+  if ((V.level || 0) > 0.09) { CALL.heard = true; CALL.heardAt = now }
+  const quiet = now - (CALL.heardAt || CALL.segAt || now)
+  if (CALL.heard && quiet >= 900) { callCut(); return }
+  if (!CALL.heard && now - (CALL.segAt || now) >= 12000) callCut()
+}
+
+function callCut() {
+  if (!V.rec) return
+  CALL.phase = 'busy'
+  paintCall()
+  stopVoice(false)
+}
+
+/** 发出去之后等这一轮的新回答，拿到就念，念完接着听 */
+function callAfterSend() {
+  const before = lastAnswerNode()
+  CALL.phase = 'think'
+  paintCall()
+  void callWaitReply(before)
+}
+
+async function callWaitReply(before) {
+  const started = Date.now()
+  while (CALL.on && Date.now() - started < 120000) {
+    const node = lastAnswerNode()
+    if (node && node !== before && !S.streaming) break
+    await sleep(200)
+  }
+  if (!CALL.on) return
+  const node = lastAnswerNode()
+  if (!node || node === before) { void callListen(); return }
+  const text = messageTextOf(node)
+  setCallLine(text)
+  if (!speechReady()) { void callListen(); return }
+  CALL.phase = 'talk'
+  paintCall()
+  await speakText(null, text, node)
+  if (!CALL.on) return
+  // 念的途中被点停/被打断：接管权已经在那边了，这里不再开麦
+  if (CALL.phase !== 'talk') return
+  void callListen()
+}
+
+/* ── §284 语音双工：一条 WebSocket 同时走「上行麦克风」和「下行朗读」。
+   §282 的自动轮次是一问一答：它说完你才能说，你说话它只能闭嘴等。豆包那种电话是两个方向叠着走——
+   它念的时候麦克风也开着，你一开口它立刻停（能插话），你的半句话还能先上屏（边说边听）。
+   所以这里换一条长连接：上行 PCM 一直发，下行 TTS 的 PCM 一直收，服务端做 VAD + 转写。
+   连不上（服务端还是老版本、或没配语音模型）就退回 §282 的自动轮次，通话不会因此变成不能用。 */
+const DUPLEX = {
+  ws: null,
+  on: false,
+  opening: false,
+  rate: 24000,     // 下行 PCM 采样率，以服务端 tts.start 报的为准
+  next: 0,         // 下一段该排在 AudioContext 时间轴的哪个点
+  nodes: [],
+  playing: false,
+  seq: 0,
+  ctx: null,       // 放朗读声音的那条 AudioContext（跟采集那条分开）
+  mic: null,       // { stream, ctx, node, src, mute }
+  drain: 0,
+  lastFinal: '',
+}
+
+function duplexUrl() {
+  if (!API_BASE) return ''
+  const base = API_BASE.replace(/^http/i, 'ws')
+  const params = []
+  const token = getToken()
+  // 浏览器（和壳里的 WebView）给 WebSocket 加不了 Authorization 头，只能把会话挂在查询串上。
+  // 代价是 token 会进服务端访问日志；本机/局域网自部署可以接受，公网部署应改成一次性票据。
+  if (token) params.push('token=' + encodeURIComponent(token))
+  if (DEV_AS) params.push('as=' + encodeURIComponent(DEV_AS))
+  return base + '/api/voice/duplex' + (params.length ? '?' + params.join('&') : '')
+}
+
+function duplexSend(payload) {
+  const ws = DUPLEX.ws
+  if (!ws || ws.readyState !== 1) return false
+  try { ws.send(JSON.stringify(payload)); return true } catch { return false }
+}
+
+/** 连上去等握手：超时就当这台服务没有双工通道，交给自动轮次 */
+function duplexOpen() {
+  if (DUPLEX.on) return Promise.resolve(true)
+  if (DUPLEX.opening) return Promise.resolve(false)
+  const url = duplexUrl()
+  if (!url) return Promise.resolve(false)
+  DUPLEX.opening = true
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (ok) => {
+      if (settled) return
+      settled = true
+      DUPLEX.opening = false
+      resolve(ok)
+    }
+    let ws
+    try { ws = new WebSocket(url) } catch { done(false); return }
+    ws.binaryType = 'arraybuffer'
+    DUPLEX.ws = ws
+    const timer = setTimeout(() => {
+      if (DUPLEX.on) return
+      try { ws.close() } catch { /* ignore */ }
+      DUPLEX.ws = null
+      done(false)
+    }, 1800)
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') { duplexPlayChunk(ev.data); return }
+      let frame
+      try { frame = JSON.parse(ev.data) } catch { return }
+      if (frame.t === 'ready') {
+        clearTimeout(timer)
+        DUPLEX.on = true
+        CALL.phase = 'listen'
+        paintCall()
+        void duplexMicStart()
+        done(true)
+        return
+      }
+      duplexFrame(frame)
+    }
+    ws.onerror = () => {
+      clearTimeout(timer)
+      if (!DUPLEX.on) { DUPLEX.ws = null; done(false) }
+    }
+    ws.onclose = () => {
+      clearTimeout(timer)
+      const was = DUPLEX.on
+      DUPLEX.on = false
+      DUPLEX.ws = null
+      duplexMicStop()
+      duplexPlayStop()
+      if (!settled) done(false)
+      // 自己不在通话里了才算掉线，否则交给用户挂断
+      if (was && CALL.on) {
+        CALL.phase = ''
+        const el = $('call-state')
+        if (el) el.textContent = '连接断了'
+      }
+    }
+  })
+}
+
+function duplexClose() {
+  const ws = DUPLEX.ws
+  DUPLEX.on = false
+  DUPLEX.ws = null
+  duplexMicStop()
+  duplexPlayStop()
+  clearTimeout(DUPLEX.drain)
+  DUPLEX.drain = 0
+  if (ws) { try { ws.close() } catch { /* ignore */ } }
+}
+
+/* ── 上行：麦克风 → 16k 单声道 s16le → 二进制帧 ── */
+
+function duplexResample(input, inRate) {
+  if (!inRate || inRate === 16000) return input
+  const ratio = inRate / 16000
+  const out = new Float32Array(Math.max(0, Math.floor(input.length / ratio)))
+  for (let i = 0; i < out.length; i += 1) {
+    const start = Math.floor(i * ratio)
+    const end = Math.min(input.length, Math.floor((i + 1) * ratio))
+    let sum = 0
+    for (let j = start; j < end; j += 1) sum += input[j]
+    out[i] = sum / Math.max(1, end - start)
+  }
+  return out
+}
+
+async function duplexMicStart() {
+  if (DUPLEX.mic) return true
+  if (!DUPLEX.on || CALL.muted) return false
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    })
+    if (!DUPLEX.on || CALL.muted) { stream.getTracks().forEach((t) => t.stop()); return false }
+    const Ctx = window.AudioContext || window.webkitAudioContext
+    const ctx = new Ctx()
+    const src = ctx.createMediaStreamSource(stream)
+    const node = ctx.createScriptProcessor(4096, 1, 1)
+    // 这一步只是让采集节点被浏览器跑起来，声音不能再回扬声器（否则自己听自己）
+    const mute = ctx.createGain()
+    mute.gain.value = 0
+    node.onaudioprocess = (e) => {
+      if (!DUPLEX.on || CALL.muted) return
+      const input = e.inputBuffer.getChannelData(0)
+      let peak = 0
+      for (let i = 0; i < input.length; i += 1) {
+        const v = input[i] < 0 ? -input[i] : input[i]
+        if (v > peak) peak = v
+      }
+      // 它正在念的时候，上行只放"确实有人在说话"的音量过去：
+      // 回声消除之后剩下的残响别拿去撞服务端的开口阈值，否则它会被自己的声音打断
+      if (DUPLEX.playing && peak < 0.05) return
+      const pcm16 = duplexResample(input, ctx.sampleRate)
+      const out = new Int16Array(pcm16.length)
+      for (let i = 0; i < pcm16.length; i += 1) {
+        const v = pcm16[i] < -1 ? -1 : pcm16[i] > 1 ? 1 : pcm16[i]
+        out[i] = Math.round(v * 32767)
+      }
+      const ws = DUPLEX.ws
+      if (ws && ws.readyState === 1) {
+        try { ws.send(out.buffer) } catch { /* 断了由 onclose 收尾 */ }
+      }
+    }
+    src.connect(node)
+    node.connect(mute)
+    mute.connect(ctx.destination)
+    DUPLEX.mic = { stream, ctx, node, src, mute }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function duplexMicStop() {
+  const mic = DUPLEX.mic
+  DUPLEX.mic = null
+  if (!mic) return
+  try { mic.node.onaudioprocess = null } catch { /* ignore */ }
+  try { mic.node.disconnect() } catch { /* ignore */ }
+  try { mic.src.disconnect() } catch { /* ignore */ }
+  try { mic.mute.disconnect() } catch { /* ignore */ }
+  try { mic.stream.getTracks().forEach((t) => t.stop()) } catch { /* ignore */ }
+  try { void mic.ctx.close() } catch { /* ignore */ }
+}
+
+/* ── 下行：服务端推来的 PCM 拆进播放队列，一段接一段不留缝 ── */
+
+function duplexPlayCtx() {
+  if (!DUPLEX.ctx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext
+    DUPLEX.ctx = new Ctx()
+  }
+  if (DUPLEX.ctx.state === 'suspended') void DUPLEX.ctx.resume()
+  return DUPLEX.ctx
+}
+
+function duplexPlayChunk(buffer) {
+  if (!buffer || !buffer.byteLength) return
+  const ctx = duplexPlayCtx()
+  const samples = new Int16Array(buffer)
+  if (!samples.length) return
+  const audio = ctx.createBuffer(1, samples.length, DUPLEX.rate || 24000)
+  const channel = audio.getChannelData(0)
+  for (let i = 0; i < samples.length; i += 1) channel[i] = samples[i] / 32768
+  const src = ctx.createBufferSource()
+  src.buffer = audio
+  src.connect(ctx.destination)
+  const now = ctx.currentTime
+  // 排在上一段后面；落后了（卡顿/切后台回来）就重新贴到当下，别把积压一次性倒出来
+  const at = DUPLEX.next > now + 0.02 ? DUPLEX.next : now + 0.02
+  src.start(at)
+  DUPLEX.next = at + audio.duration
+  DUPLEX.nodes.push(src)
+  DUPLEX.playing = true
+  src.onended = () => {
+    const i = DUPLEX.nodes.indexOf(src)
+    if (i >= 0) DUPLEX.nodes.splice(i, 1)
+    if (DUPLEX.nodes.length === 0) DUPLEX.playing = false
+  }
+  CALL.phase = 'talk'
+  paintCall()
+}
+
+function duplexPlayStop() {
+  const nodes = DUPLEX.nodes.slice()
+  DUPLEX.nodes.length = 0
+  DUPLEX.playing = false
+  DUPLEX.next = 0
+  for (const node of nodes) {
+    try { node.onended = null } catch { /* ignore */ }
+    try { node.stop() } catch { /* ignore */ }
+  }
+}
+
+/** 念完了：队列排空就把相位放回"正在听" */
+function duplexPlayDrain() {
+  clearTimeout(DUPLEX.drain)
+  const ctx = DUPLEX.ctx
+  const left = ctx && DUPLEX.next ? Math.max(0, (DUPLEX.next - ctx.currentTime) * 1000) + 120 : 0
+  DUPLEX.drain = setTimeout(() => {
+    DUPLEX.drain = 0
+    if (!DUPLEX.on || !CALL.on) return
+    if (DUPLEX.playing) { duplexPlayDrain(); return }
+    if (CALL.phase === 'talk') { CALL.phase = 'listen'; paintCall() }
+  }, Math.min(8000, Math.max(0, left)))
+}
+
+/* ── 帧分发 ── */
+
+function duplexFrame(frame) {
+  switch (frame.t) {
+    case 'vad': {
+      if (!CALL.on) return
+      if (frame.speaking) {
+        // 你开口了：它立刻闭嘴，界面回到"正在听"，不等它把这一句念完
+        if (DUPLEX.playing) duplexPlayStop()
+        clearTimeout(DUPLEX.drain)
+        DUPLEX.drain = 0
+        CALL.phase = 'listen'
+        paintCall()
+      }
+      return
+    }
+    case 'barge': {
+      duplexPlayStop()
+      clearTimeout(DUPLEX.drain)
+      DUPLEX.drain = 0
+      CALL.phase = 'listen'
+      paintCall()
+      return
+    }
+    case 'asr.partial': {
+      if (!CALL.on) return
+      DUPLEX.lastFinal = ''
+      setCallLine(frame.text)
+      CALL.phase = 'listen'
+      paintCall()
+      return
+    }
+    case 'asr.final': {
+      if (!CALL.on) return
+      const text = String(frame.text || '').trim()
+      if (!text) return
+      // 同一句被服务端重复定稿（网络重发/连着两个静音点）只发一次，别把同一句话问两遍
+      if (text === DUPLEX.lastFinal) return
+      DUPLEX.lastFinal = text
+      duplexAsk(text)
+      return
+    }
+    case 'tts.start': {
+      DUPLEX.rate = Number(frame.sampleRate) || 24000
+      DUPLEX.next = 0
+      CALL.phase = 'talk'
+      paintCall()
+      return
+    }
+    case 'tts.end': {
+      duplexPlayDrain()
+      return
+    }
+    case 'error': {
+      const el = $('call-state')
+      if (el) el.textContent = String(frame.message || '语音通道出错')
+      return
+    }
+    default:
+      return
+  }
+}
+
+/** 定稿的一句：当成用户说的话发出去，等回答生成完再让它念 */
+function duplexAsk(text) {
+  if (!CALL.on || !DUPLEX.on) return
+  CALL.phase = 'think'
+  paintCall()
+  setCallLine(text)
+  const before = lastAnswerNode()
+  void (async () => {
+    // §291 开了摄像头就顺手抓一帧：这一句话指着什么，AI 这边得看得见
+    const shot = await callShot().catch(() => null)
+    if (!CALL.on) return
+    sendTurn(text, shot ? [shot] : [], { scene: CALL.scene, live: true })
+    void duplexReply(before)
+  })()
+}
+
+async function duplexReply(before) {
+  const started = Date.now()
+  while (CALL.on && DUPLEX.on && Date.now() - started < 120000) {
+    const node = lastAnswerNode()
+    if (node && node !== before && !S.streaming) break
+    await sleep(200)
+  }
+  if (!CALL.on || !DUPLEX.on) return
+  const node = lastAnswerNode()
+  if (!node || node === before) { CALL.phase = 'listen'; paintCall(); return }
+  const text = messageTextOf(node)
+  if (!text) { CALL.phase = 'listen'; paintCall(); return }
+  setCallLine(text)
+  if (!speechReady()) { CALL.phase = 'listen'; paintCall(); return }
+  DUPLEX.seq += 1
+  CALL.phase = 'talk'
+  paintCall()
+  if (!duplexSend({ t: 'say', id: 'a' + DUPLEX.seq, text })) { CALL.phase = 'listen'; paintCall() }
+}
+
+/* §281 页头右侧两颗（照豆包）：电话进通话层，喇叭是「语音播报」。
+   §283 喇叭语义改对了：豆包那颗不是「念这一条」，是个**自动播报开关** ——
+   开着（蓝色、带波纹）每条回答答完自动念；关着（黑、带斜杠）一声不出。
+   单条朗读还在长按动作表里，两条路互不影响。 */
+const AUTOSPEAK_KEY = 'eab.speech.auto'
+const AUTOSPEAK = { on: false }
+try { AUTOSPEAK.on = localStorage.getItem(AUTOSPEAK_KEY) === '1' } catch { /* 存不进去就当关着 */ }
+
+function lastAiMessage() {
+  const list = $('msgs').querySelectorAll('.msg.ai')
+  return list.length ? list[list.length - 1] : null
+}
+
+function paintHeadSpeak() {
+  const btn = $('btn-chat-speak')
+  if (!btn) return
+  const on = AUTOSPEAK.on
+  btn.classList.toggle('is-on', on)
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false')
+  btn.setAttribute('aria-label', on ? '关闭语音播报' : '开启语音播报')
+}
+
+/** 开关自动播报：状态存本机，下次进 App 还认。
+    打开时顺手把刚答完那条念了 —— 点了没声音会让人以为没生效 */
+function setAutoSpeak(on, opts = {}) {
+  AUTOSPEAK.on = Boolean(on)
+  try { localStorage.setItem(AUTOSPEAK_KEY, AUTOSPEAK.on ? '1' : '0') } catch { /* ignore */ }
+  paintHeadSpeak()
+  if (!AUTOSPEAK.on) {
+    if (TTS.playing) stopSpeech()
+    return
+  }
+  if (!opts.speakNow || CALL.on) return
+  const node = lastAiMessage()
+  if (!node || node.dataset.spoken === '1') return
+  const text = messageTextOf(node)
+  if (!text.trim()) return
+  autoSpeakAnswer(text, node)
+}
+
+/** 一条回答答完：开着开关就念。同一颗气泡只念一次；通话层自己会念，这里让路 */
+function autoSpeakAnswer(text, node) {
+  if (!AUTOSPEAK.on || CALL.on) return
+  const body = String(text || '').trim()
+  if (!body) return
+  if (node) {
+    if (node.dataset.spoken === '1') return
+    node.dataset.spoken = '1'
+  }
+  void speakText(null, body, node || null)
+}
+
+$('btn-chat-call').addEventListener('click', () => {
+  drawerApi.close(false)
+  openCall()
+})
+
+$('call-hang').addEventListener('click', closeCall)
+
+// §288 右上那颗字幕：关掉只收最近一句，转写与对话不受影响
+$('call-cc').addEventListener('click', () => {
+  if (!CALL.on) return
+  CALL.sub = !CALL.sub
+  prefSet('call.sub', CALL.sub ? '1' : '0')
+  paintCall()
+})
+
+// §291 底部两根：摄像头与闪光灯。都走真链路，拍到的画面会跟着这一句一起发出去
+$('call-cam').addEventListener('click', () => {
+  if (!CALL.on) return
+  callCamToggle()
+})
+
+$('call-torch').addEventListener('click', () => {
+  if (!CALL.on) return
+  void callTorchToggle()
+})
+
+// §294 换镜头挪到右上：跟豆包同一处，点一下前后摄对调
+$('call-flip')?.addEventListener('click', () => {
+  if (!CALL.on) return
+  void callCamFlip()
+})
+
+// §294 照豆包：点画面显隐控件。画面中间那块是被 .call-mid 盖住的（不是 veil），
+// 所以监听挂在整个层上；落在上下两排键和中间那颗圆上的不算"点画面"
+$('call-layer')?.addEventListener('click', (e) => {
+  if (!CALL.on) return
+  if (e.target.closest?.('.call-top, .call-foot, #call-orb')) return
+  // 没取景时界面本身就是要看的东西，收起来等于把通话藏了
+  if (!CALL.cam) return
+  callChromeSet(!CALL.chrome)
+})
+
+// §291 左上那颗情景：换了只改这一通的说法口径，不影响已经说过的话
+$('call-scene').addEventListener('click', () => {
+  if (!CALL.on) return
+  $('call-scene').setAttribute('aria-expanded', 'true')
+  openSceneSheet()
+})
+
+// 点中间那颗圆：念的时候立刻插话，想的时候掐掉这一轮，正在听就手动收口
+$('call-orb').addEventListener('click', () => {
+  if (!CALL.on) return
+  if (CALL.phase === 'talk') {
+    // 双工下"插话"本来就是张嘴就行；点这一下是主动打断，把已经排进队列的声音清掉
+    if (DUPLEX.on) { duplexPlayStop(); duplexSend({ t: 'abort' }) }
+    stopSpeech()
+    CALL.phase = 'listen'
+    paintCall()
+    if (!DUPLEX.on) void callListen()
+    return
+  }
+  if (CALL.phase === 'think') { stopTurn(); return }
+  if (CALL.phase === 'listen' && V.rec && CALL.heard) callCut()
+})
+
+$('call-mic').addEventListener('click', () => {
+  if (!CALL.on) return
+  CALL.muted = !CALL.muted
+  if (CALL.muted) {
+    CALL.phase = 'mute'
+    stopSpeech()
+    if (DUPLEX.on) {
+      // 告诉服务端这一句别再攒了：静音期间没有音频，段会停在半截
+      duplexSend({ t: 'listen', on: false })
+      duplexMicStop()
+    }
+    if (V.rec) stopVoice(true)
+    paintCall()
+    return
+  }
+  if (DUPLEX.on) { duplexSend({ t: 'listen', on: true }); void duplexMicStart(); CALL.phase = 'listen'; paintCall(); return }
+  void callListen()
+})
+
+$('btn-chat-speak').addEventListener('click', () => {
+  if (!speechReady()) { toast('这台电脑还没接语音合成'); return }
+  setAutoSpeak(!AUTOSPEAK.on, { speakNow: true })
 })
 
 $('btn-chat-more').addEventListener('click', () => {
@@ -15548,9 +17830,15 @@ function sendNow() {
   reconcileSplice(input, EDIT)
   const text = String(EDIT.v || '').trim()
   const pending = S.attachments || []
+  // §295 通话里抓的那一帧只跟这一条走：发出去就清掉，不会粘到下一句上。
+  // 没有文字就没有"这一句"可言，帧也不发（不然会冒出一个空气泡）
+  const live = text && S.liveFrame ? [S.liveFrame] : []
   if (pending.some((a) => a.uploading && !a.offline)) { toast('附件还在上传，稍等一下'); return }
-  if (!text && pending.length === 0) return
-  const attachments = pending.slice()
+  if (!text && pending.length === 0 && live.length === 0) return
+  S.liveFrame = null
+  // §283 又要说新话了：上一条还在念就先停掉，别让两声叠在一起
+  if (TTS.playing) stopSpeech()
+  const attachments = [...pending, ...live]
   // 这里不能 revoke：刚发出去的气泡还在用这些本地缩略图
   S.attachments = []
   renderPending()
@@ -15562,7 +17850,8 @@ function sendNow() {
   // 在归档的会话里接着说，就当成"这条又活了"：悄悄放回列表，不给一句多余的提示
   const archived = S.sessionId ? S.archived.find((x) => x.id === S.sessionId) : null
   if (archived) void archiveSession(archived, false, true)
-  sendTurn(text, attachments)
+  // §291 通话里发出去的这一句带着当时选的情景：服务端按它换说话口径
+  sendTurn(text, attachments, CALL.on ? { scene: CALL.scene, live: true } : {})
 }
 
 $('composer').addEventListener('submit', (e) => {
@@ -15570,9 +17859,10 @@ $('composer').addEventListener('submit', (e) => {
   sendNow()
 })
 
-/* 回车发送：安卓软键盘的回车不一定给 keydown（常是 key=Unidentified / keyCode=229），
-   但一定会走 beforeinput 插入换行；也有输入法把回车当成 insertText('\n') 塞进来。
-   两种都拦，Shift+回车仍然换行。 */
+/* §279 回车/换行一律当换行，不再发送。安卓软键盘的回车常常不给 keydown
+   （key=Unidentified / keyCode=229），只走 beforeinput 的 insertLineBreak 或 insertText('\n')；
+   这里既不拦也不当发送 —— 换行交给浏览器默认插入，再由 input 事件并进账本（跟粘贴同一条路）。
+   发送只认 #btn-send 与全屏页那颗。 */
 
 $('input').addEventListener('beforeinput', (e) => {
   const type = e.inputType || ''
@@ -15580,13 +17870,6 @@ $('input').addEventListener('beforeinput', (e) => {
   if (type === 'insertCompositionText' && !S.ime) { S.ime = true; imeSnapshot(); syncSend() }
   // 编辑区是标准 contenteditable，加粗/斜体/粘样式这些入口直接掐掉，内容只留纯文本
   if (type.startsWith('format') || type === 'insertFromDrop' || type === 'insertFromYank') e.preventDefault()
-  const newline = type === 'insertLineBreak' || type === 'insertParagraph' ||
-    (type === 'insertText' && /\n/.test(String(e.data || '')))
-  if (!newline) return
-  // Shift+回车交给浏览器排版（它插的是段落块），输入法给的换行当发送
-  if (e.shiftKey) return
-  e.preventDefault()
-  sendNow()
 })
 
 /* 粘贴只取纯文本，且自己插：直接粘进来的 HTML 会带块级结构 */
@@ -15600,6 +17883,8 @@ $('input').addEventListener('paste', (e) => {
 $('input').addEventListener('scroll', () => syncLayerScroll($('input-mirror'), $('input')), { passive: true })
 $('ef-input').addEventListener('scroll', () => syncLayerScroll($('ef-mirror'), $('ef-input')), { passive: true })
 $('btn-plus').addEventListener('click', openAttachSheet)
+  // §274 空输入时右侧那枚「＋」：跟相机键同一个弹层（拍照 / 相册 / 文件）
+  $('btn-more').addEventListener('click', openAttachSheet)
 $('to-bottom').addEventListener('click', jumpToLatest)
 for (const id of ['pick-camera', 'pick-gallery', 'pick-file']) {
   $(id).addEventListener('change', (e) => {
@@ -15687,15 +17972,11 @@ $('input').addEventListener('compositionend', (e) => {
 $('input').addEventListener('keydown', (e) => {
   EDIT.want = -1
   if (e.key !== 'Enter' || e.isComposing || S.ime || Number(e.keyCode) === 229) return
-  // Shift+回车换行：自己插一个真 \n，光标落在换行之后
-  if (e.shiftKey) {
-    e.preventDefault()
-    editorNewline($('input'))
-    autoGrow()
-    return
-  }
+  // §279 回车只换行，不发送 —— 手机上手一抬就可能蹭到回车，豆包的做法是「发送只认那颗蓝药丸」。
+  // 自己插一个真 \n（不经浏览器默认），光标落在换行之后；发送只走 #btn-send / 全屏页那颗。
   e.preventDefault()
-  sendNow()
+  editorNewline($('input'))
+  autoGrow()
 })
 // 组词中按下发送：先让输入法把候选上屏（blur），再发，否则发出去的是拼音
 $('btn-send').addEventListener('click', () => {
@@ -15806,17 +18087,10 @@ window.addEventListener('popstate', (e) => {
   drawerApi.close(false)
   const st = e.state || { t: 'list' }
   if (st.t === 'chat') {
-    S.view = 'chat'
-    S.sessionId = st.id || null
-    if (st.id) {
-      const hit = S.sessions.find((s) => s.id === st.id)
-      setChatTitle(hit?.title || '对话')
-      $('msgs').innerHTML = ''
-      go('chat')
-      loadMessages(st.id)
-    } else {
-      go('chat')
-    }
+    /* §298 返回键回来也算换会话：走同一条开门的路（草稿、审批卡、分页游标、在跑的那一轮解绑），
+       只是不再压一条历史 —— 以前这里是手搓的几行，四处状态全漏了，旧会话的东西就跟着进来了 */
+    const hit = st.id ? S.sessions.find((s) => s.id === st.id) : null
+    openChat(st.id || null, hit?.title || '', { noPush: true, keepDrawer: true })
     return
   }
   closeChat()
@@ -15824,6 +18098,8 @@ window.addEventListener('popstate', (e) => {
 
 /* Android 返回键：先关弹层，再回列表，最后交给系统 */
 window.eabNativeBack = function eabNativeBack() {
+  // §282 语音通话整屏盖着：返回键等于挂断，别一按就退出 app
+  if (CALL.on) { closeCall(); return true }
   // §251 看电脑画面是整屏覆盖层：先退它，别让返回键把用户从共享画面直接弹到桌面
   // §253 键盘弹着时，返回先收键盘，别一按就退出画面
   if (LIVE.on && document.activeElement === $('live-type')) { $('live-type')?.blur(); return true }
@@ -15848,6 +18124,8 @@ window.eabNativeBack = function eabNativeBack() {
   if (SEL.on) { exitPick(); return true }
   // 查找条在最上面一层：先收起它，别一按返回就直接退出对话
   if (FIND.open) { closeFind(); return true }
+  // 语音态是输入行的一种状态：返回先回键盘，不退出对话
+  if (VOICEFORM.on) { if (V.rec) stopVoice(true); else exitVoiceMode(); return true }
   // 二级页（登录密码 / 云空间 / 朗读与声音）先退回「我的」
   const current = document.querySelector('[data-screen]:not([hidden])')
   if (current?.dataset.screen === 'pw') { go('me'); return true }
@@ -15867,6 +18145,10 @@ window.eabNativeBack = function eabNativeBack() {
   if (current?.dataset.screen === 'notice') { go('me'); return true }
   if (current?.dataset.screen === 'diag') { go('me'); return true }
   // 技能详情与安装都是从「插件·技能」进去的，退回那一页（页签保持原样）
+  // §269 页头放大镜开的搜索页也是从这一页进去的，返回先退回列表页
+  if (current?.dataset.screen === 'plugsearch') { closePlugSearch(); return true }
+  // 插件·技能是从抽屉菜单进的，页头返回也是回对话页，返回键跟它保持一致
+  if (current?.dataset.screen === 'plugins') { go('chat'); return true }
   if (current?.dataset.screen === 'skill') { void openPlugins(); return true }
   if (current?.dataset.screen === 'connector') { void openPlugins(); return true }
   if (current?.dataset.screen === 'plugin') { void openPlugins(); return true }
@@ -15912,7 +18194,11 @@ document.addEventListener('visibilitychange', () => {
   loadSessions({ force: true })
   // 回到前台顺手问一句「我还登录着吗」：服务端会给会话续期，手机上不会在第 7 天突然被踢
   void sessionKeepAlive()
-  if (S.view === 'chat' && S.sessionId && !S.streaming) resumeIfRunning(S.sessionId)
+  if (S.view === 'chat' && S.sessionId && !S.streaming) {
+    resumeIfRunning(S.sessionId)
+    /* §302 在后台断网、回来时网又通了的：这一屏还是本机那份，顺手补成最新的 */
+    netResumeSoon(0)
+  }
   // 任务页在后台停掉的轮询，回前台立刻补一次再接着跑
   if ($('screen-task')?.hidden === false) { void taskLiveTick(); taskLiveStart() }
   sessWatchStart()
@@ -15985,7 +18271,9 @@ async function openEvents() {
           S.remoteRunId = null
           syncSend()
         }
-        resetStreamView()
+        // §298 这一轮不属于屏上这条会话：只解绑，别把后台那轮攒下的字抹掉
+        if (liveTurn && (liveTurn.sessionId || null) !== (S.sessionId || null)) detachStreamView()
+        else resetStreamView()
         loadMessages(sessionId)
         loadSessions()
       }
@@ -16627,6 +18915,8 @@ async function boot() {
   // 冷启动第一件事：把上次没消费完的"哪条变了"接回来，再问列表。
   // 顺序不能反——loadSessions 里的 syncTick 会按游标问"变了什么"，账没接回来就等于没变。
   await syncDirtyLoad()
+  // §299 换了分区键（按人 + 服务）以后，把上一版按凭据存的那份接过来
+  await mirrorAdopt().catch(() => 0)
   await loadSessions()
 
   // 深链 #c=<sessionId> 优先；否则回到上次那一屏；都没有就开一个新对话。

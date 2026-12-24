@@ -21,6 +21,7 @@ import {
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 import { EC, EabError } from '@eab/domain'
+import { PLUGIN_REGISTRIES } from '../plugin/plugins.js'
 
 /** 压缩包本体上限；解压后还会再限制一次，避免把临时目录塞满。 */
 const MAX_ARCHIVE_BYTES = 12 * 1024 * 1024
@@ -33,7 +34,7 @@ const SKIP_DIRS = new Set(['node_modules', '.git', '.svn', '.hg', '__pycache__']
 
 export interface StagedSkillSource {
   readonly dir: string
-  readonly source: 'git' | 'http'
+  readonly source: 'git' | 'http' | 'npm'
   readonly sourceRef: string
   readonly label: string
   readonly cleanup: () => void
@@ -414,7 +415,7 @@ async function githubDefaultRef(repoFull: string, apiBase: string): Promise<stri
   }
 }
 
-function stageResult(tempDir: string, root: string, source: 'git' | 'http', sourceRef: string, label: string): StagedSkillSource {
+function stageResult(tempDir: string, root: string, source: 'git' | 'http' | 'npm', sourceRef: string, label: string): StagedSkillSource {
   return {
     dir: root,
     source,
@@ -493,6 +494,118 @@ export async function stageSkillFromArchive(options: ArchiveSkillOptions): Promi
     const root = findSkillRoot(extractDir)
     const sourceRef = `url:${finalUrl.protocol}//${finalUrl.host}${finalUrl.pathname}`
     return stageResult(tempDir, root, 'http', sourceRef, `${finalUrl.host}${finalUrl.pathname}`)
+  } catch (error) {
+    rmSync(tempDir, { recursive: true, force: true })
+    throw error
+  }
+}
+
+/** npm / 国内镜像：只拉 registry 元数据和 tarball，解包后找技能根；不执行 npm install 或生命周期脚本。 */
+interface NpmSkillOptions {
+  readonly packageName: string
+  readonly version?: string
+  readonly registry?: string
+}
+
+function defaultRegistryUrl(): string {
+  return (
+    PLUGIN_REGISTRIES.find((entry) => entry.id === 'npmmirror') ?? PLUGIN_REGISTRIES[0]
+  ).url
+}
+
+function normalizeSkillRegistry(value: string | undefined): string {
+  const raw = (value || defaultRegistryUrl()).trim()
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new EabError(EC.VALIDATION, 'registry 地址不合法')
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new EabError(EC.VALIDATION, 'registry 只支持 http(s)')
+  }
+  if (url.username || url.password || url.hash) {
+    throw new EabError(EC.VALIDATION, 'registry 地址不能带账号密码或 hash')
+  }
+  if (url.protocol === 'http:' && !isLocalHost(url.hostname)) {
+    throw new EabError(EC.VALIDATION, '只有本机 registry 才允许 http，公网请用 https')
+  }
+  url.search = ''
+  const path = url.pathname.replace(/\/+$/, '')
+  url.pathname = path || '/'
+  return url.toString().replace(/\/$/, '')
+}
+
+function encodedNpmName(name: string): string {
+  return name.startsWith('@') ? name.replace('/', '%2F') : encodeURIComponent(name)
+}
+
+interface NpmDistMeta {
+  tarball?: unknown
+}
+
+interface NpmPackageMeta {
+  'dist-tags'?: Record<string, unknown>
+  versions?: Record<string, { dist?: NpmDistMeta }>
+}
+
+function selectNpmDist(meta: NpmPackageMeta, requested: string): { version: string; tarball: string } {
+  const versions = meta.versions && typeof meta.versions === 'object' ? meta.versions : {}
+  const tags = meta['dist-tags'] && typeof meta['dist-tags'] === 'object' ? meta['dist-tags'] : {}
+  let resolved = ''
+  if (requested) {
+    if (versions[requested]) resolved = requested
+    else if (typeof tags[requested] === 'string' && versions[tags[requested]]) resolved = tags[requested]
+    else throw new EabError(EC.VALIDATION, `这个包里没有版本 / 标签：${requested}`)
+  } else if (typeof tags.latest === 'string' && versions[tags.latest]) {
+    resolved = tags.latest
+  } else {
+    throw new EabError(EC.VALIDATION, '这个包没有 latest 标签，请显式填版本')
+  }
+  const rawTarball = versions[resolved]?.dist?.tarball
+  const tarball = typeof rawTarball === 'string' ? rawTarball : ''
+  if (!tarball) throw new EabError(EC.VALIDATION, `版本 ${resolved} 没有可下载的 tarball`)
+  return { version: resolved, tarball }
+}
+
+async function fetchSkillJson<T>(url: string, timeoutMs = 20_000): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(url, {
+      headers: { accept: 'application/json', 'user-agent': 'EAB-skill-installer' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+  } catch (err) {
+    throw new EabError(EC.VALIDATION, `请求 ${url} 失败：${(err as Error).message}`)
+  }
+  if (!response.ok) throw new EabError(EC.VALIDATION, `请求 ${url} 返回 ${response.status}`)
+  const text = await response.text()
+  if (text.length > 8 * 1024 * 1024) throw new EabError(EC.VALIDATION, 'registry 元数据过大，已拒绝')
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw new EabError(EC.VALIDATION, `registry 返回的不是合法 JSON：${url}`)
+  }
+}
+
+export async function stageSkillFromNpm(options: NpmSkillOptions): Promise<StagedSkillSource> {
+  const pkg = options.packageName.trim()
+  if (!pkg) throw new EabError(EC.VALIDATION, '请填写 npm 包名')
+  const registry = normalizeSkillRegistry(options.registry)
+  const meta = await fetchSkillJson<NpmPackageMeta>(`${registry}/${encodedNpmName(pkg)}`)
+  const dist = selectNpmDist(meta, (options.version ?? '').trim())
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'eab-skill-npm-'))
+  try {
+    const archive = join(tempDir, 'package.tgz')
+    const extractDir = join(tempDir, 'extract')
+    await downloadArchive(dist.tarball, archive)
+    const kind = detectArchiveKind(archive)
+    extractArchive(kind, archive, extractDir)
+    const root = findSkillRoot(extractDir)
+    const sourceRef = `npm:${pkg}@${dist.version}?registry=${encodeURIComponent(registry)}`
+    return stageResult(tempDir, root, 'npm', sourceRef, `${pkg}@${dist.version}`)
   } catch (error) {
     rmSync(tempDir, { recursive: true, force: true })
     throw error

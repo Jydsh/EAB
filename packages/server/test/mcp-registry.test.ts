@@ -248,4 +248,17 @@ describe('MCP 注册表与工具目录', () => {
     expect(listMcpCatalogView(fixture.db, fixture.dbPath, 'c1')).toEqual([])
     expect(resolveSecret(fixture.dbPath, created.secretRef)).toBe('')
   })
+
+  it('个人接入的 MCP 仅本人目录可见，公司级全员可见', async () => {
+    const fixture = await makeFixture()
+    createMcpServer(fixture.db, fixture.dbPath, 'c1', 'u1', { name: 'Shared Hub', transport: 'http', endpoint: fixture.endpoint })
+    createMcpServer(fixture.db, fixture.dbPath, 'c1', 'u1', { name: 'My Hub', transport: 'http', endpoint: fixture.endpoint, ownerUserId: 'u1' })
+    createMcpServer(fixture.db, fixture.dbPath, 'c1', 'u2', { name: 'Other Hub', transport: 'http', endpoint: fixture.endpoint, ownerUserId: 'u2' })
+    const viewU1 = listMcpCatalogView(fixture.db, fixture.dbPath, 'c1', 'u1').map((s) => s.name)
+    const viewU2 = listMcpCatalogView(fixture.db, fixture.dbPath, 'c1', 'u2').map((s) => s.name)
+    expect(viewU1).toEqual(expect.arrayContaining(['Shared Hub', 'My Hub']))
+    expect(viewU1).not.toContain('Other Hub')
+    expect(viewU2).toEqual(expect.arrayContaining(['Shared Hub', 'Other Hub']))
+    expect(viewU2).not.toContain('My Hub')
+  })
 })

@@ -577,8 +577,9 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   flex: 1 1 0;
   min-width: 0;
 }
-/* flex-basis 必须归 0：长标题用 auto 会把时间列挤出容器、叠在字上 */
-.session-main { flex: 1 1 0; width: 0; min-width: 0; padding-right: 16px; }
+/* flex-basis 必须归 0：长标题用 auto 会把时间列挤出容器、叠在字上。
+   右内边距只留 10：再宽，渐隐之后到徽标之间会空出一条，看着像标题"没写完" */
+.session-main { flex: 1 1 0; width: 0; min-width: 0; padding-right: 10px; }
 
 /* 长标题不用省略号：行尾淡出，读起来不断字 */
 .session-title {
@@ -590,8 +591,8 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   color: var(--text);
   overflow: hidden;
   white-space: nowrap;
-  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent 100%);
-  mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent 100%);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent 100%);
 }
 
 .session-sub[hidden] { display: none; }
@@ -617,8 +618,8 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   letter-spacing: 0.1px;
   overflow: hidden;
   white-space: nowrap;
-  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 22px), transparent 100%);
-  mask-image: linear-gradient(90deg, #000 calc(100% - 22px), transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent 100%);
 }
 
 .session-flag {
@@ -638,6 +639,29 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   animation: pulse 1.4s ease-in-out infinite;
 }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+
+/* 「待确认」：这条会话要一句话才能往下走。放标题右侧当胶囊，替掉时间 */
+.session-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  font-size: var(--fs-micro);
+  line-height: 1;
+  letter-spacing: 0.1px;
+  white-space: nowrap;
+}
+.session-badge::before {
+  content: "";
+  width: 4px; height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
 
 .dot {
   flex: 0 0 auto;
@@ -738,6 +762,8 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   vertical-align: 1.5px;
 }
 .page-meta.is-warn { color: var(--warn); }
+/* §281：会话页这行状态照豆包挪到标题正下方居中（其余页面仍贴左） */
+#chat-sub { text-align: center; padding: 0 24px 8px; }
 
 /* ────────────── 会话内查找：一行塞下 放大镜 + 输入 + 计数 + 上下 + 关
    放在 header 与消息区之间，跟着 flex 走，键盘弹出也不会把输入框顶出屏幕。 */
@@ -829,6 +855,70 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 .bar-mid.is-long .chat-title { text-align: left; }
 
 /* §259：页头不再有标题下的那行小字，信息改走 .page-meta（见上方页头段） */
+
+/* ── §281 照豆包：标题右侧挂一颗 ›，原来的 ⋯ 三件事挪到这儿
+   左边两颗 / 右边两颗都是 36，标题只剩 166 可排；› 绝对定位挂在标题块右沿，
+   不参与居中计算，短标题仍然是"相对屏幕正中"。 */
+#screen-chat .bar-mid { padding: 0 116px; }
+#screen-chat .bar-right { gap: 8px; }
+.chat-title-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.chat-more {
+  position: absolute;
+  left: 100%;
+  top: 50%;
+  width: 22px;
+  height: 36px;
+  margin-left: 2px;
+  display: grid;
+  place-items: center;
+  transform: translateY(-50%);
+  border-radius: 8px;
+  color: var(--muted-2);
+  pointer-events: auto;
+  transition: color 0.12s ease, transform 0.12s ease;
+}
+.chat-more svg { width: 16px; height: 16px; }
+.chat-more:active { color: var(--text); transform: translateY(-50%) scale(0.92); }
+/* 视觉 22×36，命中区补到 44 */
+.chat-more::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 44px;
+  height: 44px;
+  transform: translate(-50%, -50%);
+}
+/* 长标题：整块左对齐；› 收进标题块右沿，文字提前让出 22（标题盒仍是整宽，居中断言才不会被带偏） */
+.bar-mid.is-long .chat-title-wrap { display: block; }
+.bar-mid.is-long .chat-title { padding-right: 22px; }
+.bar-mid.is-long .chat-more { left: auto; right: 0; margin-left: 0; }
+
+/* §281 页头右侧：通话 / 语音播报。§283 喇叭照豆包做成两种画法 ——
+   关着是描边喇叭 + 斜杠（黑），开着是实心喇叭 + 两道波纹（蓝 #0169fa），
+   与左边那颗电话同一套线性图标语言，不再是一块实心黑。 */
+#btn-chat-speak { color: var(--text); }
+#btn-chat-speak svg { overflow: visible; }
+#btn-chat-speak .spk-body { fill: none; stroke: currentColor; }
+/* §289 关态照豆包：斜杠不是压在喇叭上，而是经 mask 在喇叭上切出一道空隙，
+   否则 22px 下交叉处糊成一团黑；开态换一整条实心喇叭（同形状的另一条 path）。
+   关态的弧与豆包一样只留靠口的那一道，第二道留到开态。
+   §290 关态改成按豆包截图逐笔描摹：口在右上、底块在左下，斜杠贯穿整格，
+   笔画统一 2.5（此前 1.7 太细，22px 下显单薄）；两段喇叭都用 .spk-body。 */
+#btn-chat-speak .spk-wave { display: none; }
+#btn-chat-speak .spk-wave2 { display: none; }
+#btn-chat-speak .spk-fill { display: none; }
+#btn-chat-speak.is-on { color: #0169fa; }
+#btn-chat-speak.is-on .spk-body { display: none; }
+#btn-chat-speak.is-on .spk-fill { display: inline; }
+#btn-chat-speak.is-on .spk-slash { display: none; }
+#btn-chat-speak.is-on .spk-wave,
+#btn-chat-speak.is-on .spk-wave2 { display: inline; }
 
 /* ─────────────────────────── 消息 */
 /* 翻更早一页要自己接管滚动位置：浏览器 scroll anchoring 在贴顶时补不动，
@@ -1351,8 +1441,11 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
    一行放不下就横向滑，不换行——换行会把输入框往上顶，对话区跟着缩。 */
 .model-bar {
   display: flex;
-  gap: 8px;
-  padding: 6px 2px; /* §250：上下各 6px，胶囊 32px 才补得出 44px 的命中区（原 0/8 加总只 40） */
+  gap: 10px;
+  /* §274：左右各外扩一个页面边距再补回来，静止时首颗胶囊与输入卡左沿对齐（20），
+     滑动时胶囊可以一直滑到屏幕边缘、由屏幕边缘切掉，而不是在卡片右沿被截断 */
+  margin: 0 calc(var(--gutter, 20px) * -1);
+  padding: 4px var(--gutter, 20px) 8px; /* §250：上 4 下 8，胶囊 36px 才补得出 44px 的命中区，行与输入卡之间留 8 */
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
@@ -1361,29 +1454,43 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 .model-bar::-webkit-scrollbar { display: none; }
 /* §248：项目胶囊只在派了电脑时出现，收起来时整颗不占位（display:inline-flex 会盖掉 hidden） */
 .model-chip[hidden] { display: none; }
+/* §274 胶囊按豆包重排：36 高、13 圆角、1px 浅灰描边、黑字黑图标；
+   只有「被改过」的那几颗（派了电脑 / 绑了项目 / 不是执行档）转蓝 —— 蓝是豆包的主色 #0169fa。 */
 .model-chip {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 32px;
-  padding: 0 12px 0 12px;
-  border-radius: 999px;
-  font-size: var(--fs-sub);
-  color: var(--muted);
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 13px;
+  font-size: var(--fs-title);
+  color: var(--text);
   background: var(--surface);
-  box-shadow: inset 0 0 0 1px var(--line);
+  box-shadow: inset 0 0 0 1px #e7e8e9;
 }
 .model-chip:active { background: var(--surface-2, rgba(20, 26, 25, 0.04)); }
-/* 已经是「非默认」状态（派给电脑 / 绑了项目 / 不是执行档）：边框与文字转品牌色，一眼能看出这条会话被改过 */
-.model-chip.is-away { color: var(--brand-ink); box-shadow: inset 0 0 0 1px rgba(15, 107, 92, 0.26); }
+/* 已经是「非默认」状态（派给电脑 / 绑了项目 / 不是执行档）：边框与文字转豆包蓝，一眼能看出这条会话被改过 */
+.model-chip.is-away { color: #0169fa; box-shadow: inset 0 0 0 1px rgba(1, 105, 250, 0.28); }
 .model-chip.is-away .cap-ico { opacity: 1; }
-.model-chip svg { width: 12px; height: 12px; opacity: 0.55; }
-/* 胶囊行首图标：电脑那枚按目标换图标，项目/技能固定，所以统一留一个 12px 的窝 */
-.cap-ico { display: inline-flex; align-items: center; justify-content: center; width: 12px; height: 12px; opacity: 0.7; }
-.cap-ico svg { width: 12px; height: 12px; opacity: 1; }
-.model-chip-t { max-width: 46vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#btn-model .model-chip-t { max-width: 34vw; }
+.model-chip svg { width: 16px; height: 16px; opacity: 1; }
+/* 胶囊行首图标：电脑那枚按目标换图标，项目/技能固定，所以统一留一个 16px 的窝 */
+.cap-ico { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; opacity: 1; }
+.cap-ico svg { width: 16px; height: 16px; opacity: 1; }
+/* §274：胶囊文字不再在胶囊内部打省略号（豆包是整颗被屏幕边缘切掉），
+   所以只各给一个很宽的上限兜底超长机器名，正常宽度全按文字撑开 */
+.model-chip-t { max-width: 70vw; overflow: hidden; text-overflow: clip; white-space: nowrap; }
+/* 行尾那个斜角：豆包每颗胶囊都有，提示"点开能换" */
+.chip-chev {
+  margin-left: -3px;
+  font-size: 16px;
+  line-height: 1;
+  color: #c6c8ca;
+  transform: translateY(-1px);
+}
+.model-chip.is-away .chip-chev { color: rgba(1, 105, 250, 0.5); }
+/* §274：模型胶囊也按文字撑开，长模型名靠滑动看全，不在胶囊里打省略号 */
+#btn-model .model-chip-t { max-width: 70vw; }
 
 /* 模型面板 */
 .msheet-head {
@@ -1454,21 +1561,36 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 
 .composer { display: block; }
 
-/* 输入框：白底 + 一圈发丝边，聚焦只改边框色，不画 outline、不加外圈阴影 */
+/* 输入卡（§270，§274 按豆包调形）：附件行 / chips 行 / 输入行装在同一张白卡里，节与节之间一条发丝线。
+   卡是唯一带边框的元素，聚焦也只改它的边框色，不画 outline、不加外圈阴影；
+   圆角 26、一圈几乎看不出来的边 + 一层很淡的投影，就是豆包那种"浮在页面上"的厚度。 */
+.card {
+  border-radius: 22px;
+  background: var(--surface);
+  border: 1px solid #f0f1f1;
+  box-shadow: 0 2px 10px rgba(16, 24, 40, 0.05);
+  transition: border-color 0.16s ease;
+  position: relative;
+}
+.card:focus-within { border-color: #c9d9f5; }
+/* 上面有附件或 chips 时，输入行与它们之间那条线才成立 */
+.card.is-stacked .composer { border-top: 1px solid var(--line); }
+
+/* 输入行：卡里最下面一节，自己不再画边框和圆角 */
 .field {
   display: flex;
   align-items: flex-end;
-  gap: 8px;
-  padding: 8px 8px 8px 8px;
-  border-radius: 24px;
-  background: var(--surface);
-  border: 1px solid var(--line);
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: 0 0 22px 22px;
+  background: transparent;
+  border: 0;
   box-shadow: none;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease;
-  min-height: 56px;
+  /* §278 照豆包有字态量：卡片外高 52（field 50 + 上下 1 边），比原来的 58 矮一档，
+     视觉上才不显"框很大、字很小" */
+  min-height: 50px;
   position: relative;
 }
-.field.is-focus { border-color: var(--brand-ink); }
 
 /* 输入框是原生 textarea：选区、光标、输入法合成全由浏览器自己的文本缓冲管，
    脚本一次都不写它的 value / style.height。
@@ -1486,7 +1608,8 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
    用户看到的每一个字都是这层按"我们记的插入点"画出来的 —— 输入法往缓冲末尾写多少都不上屏。 */
 .ed-mirror {
   z-index: 2;
-  padding: 8px;
+  /* §278 上下内边距 8→6：一行字的那张卡整体矮到 52，字仍落在正中（上下各 15） */
+  padding: 6px 8px;
   border: 0;
   color: var(--text);
   font: inherit;
@@ -1510,7 +1633,8 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   height: 17px;
   margin: 0 -1px;
   vertical-align: -3px;
-  background: var(--brand-ink);
+  /* §277 输入区已是豆包蓝，光标跟着蓝，别在蓝字中间留一根品牌绿 */
+  background: #0169fa;
   animation: m-caret 1.1s steps(1, end) infinite;
 }
 .ed-mirror .m-sel { background: rgba(15, 107, 92, 0.16); }
@@ -1520,7 +1644,8 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   z-index: 1;
   width: 100%;
   max-height: 132px;
-  padding: 8px;
+  /* §278 与 .ed-mirror 必须同值，否则光标跟字错位 */
+  padding: 6px 8px;
   border: 0;
   background: transparent;
   /* 字彩与原生光标都设为透明：字由上面那层画，光标也由它画。
@@ -1540,31 +1665,36 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   text-align: left;
 }
 #input:focus, #input:focus-visible { outline: none; box-shadow: none; }
-#input::placeholder { color: var(--muted); -webkit-text-fill-color: var(--muted); opacity: 1; }
+#input::placeholder { color: #9a9a9a; -webkit-text-fill-color: #9a9a9a; opacity: 1; }
 
-/* 放大编辑：浮在语音键那一格里（有文字时语音键 visibility:hidden，位置空着），
-   绝对定位 + 只改不透明度 —— 出现/消失都不动输入框的宽度和高度 */
+/* 放大编辑：写到第三行（超过两行）才浮出来，贴在卡片右上角（豆包那个斜向箭头）。
+   显示条件只看行数，不看聚焦 —— 手指点它的那一下 textarea 会先失焦，
+   按「聚焦才显示」写的规则等于点不到（§277 之前就是这样，真机上永远点不开）。 */
 .field .expand {
   position: absolute;
-  right: 11px;
-  bottom: 52px;
+  top: 10px;
+  right: 14px;
   width: 28px; height: 28px;
   border-radius: 50%;
   display: grid; place-items: center;
   background: transparent;
   border: 0;
-  color: var(--muted);
+  color: var(--muted-2);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.14s ease, color 0.14s ease;
 }
-.field .expand svg { width: 15px; height: 15px; display: block; }
-.field.is-tall.is-focus .expand { opacity: 1; pointer-events: auto; }
-.field .expand:active { color: var(--brand-ink); }
+.field .expand svg { width: 16px; height: 16px; display: block; }
+.field.is-tall .expand { opacity: 1; pointer-events: auto; }
+.field .expand:active { color: var(--text); }
+/* 三行起右边要给那颗箭头让出位置，镜像层与接字层必须同值，不然光标会跟字错开 */
+.field.is-tall .ed-mirror,
+.field.is-tall #input { padding-right: 26px; }
 
 /* 全屏编辑：豆包同款面板 —— 白底、顶部两角圆、右上角斜向内的收起键、右下角圆形发送。
    没有顶栏、没有文字按钮、没有分割线；字仍然由 .ef-mirror 画（§135 的显示层做法不变）。
-   首行上边距 24px 贴到参照区间，右侧单独留 44px 给 32px 收起键；镜像层与接字层必须同值。 */
+   §277 按豆包整屏页对齐：不加遮罩（底下的对话页自己露一条在屏幕顶上，豆包就是这样）、
+   正文从左上 20/20 起、右下那颗 52 的豆包蓝圆钮。镜像层与接字层必须同值。 */
 .ef {
   position: fixed;
   inset: 0;
@@ -1572,7 +1702,7 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  background: rgba(0, 0, 0, 0.12);
+  background: transparent;
 }
 .ef[hidden] { display: none; }
 .ef-sheet {
@@ -1586,8 +1716,8 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 }
 .ef-close {
   position: absolute;
-  top: 6px;
-  right: 10px;
+  top: 8px;
+  right: 20px;
   z-index: 3;
   width: 32px; height: 32px;
   display: grid; place-items: center;
@@ -1595,27 +1725,27 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   color: var(--muted);
   transition: color 0.14s ease;
 }
-.ef-close svg { width: 18px; height: 18px; display: block; }
+.ef-close svg { width: 20px; height: 20px; display: block; }
 .ef-close:active { color: var(--text); }
 .ef-foot {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  padding: 8px var(--gutter) calc(12px + var(--safe-b));
+  padding: 6px var(--gutter) calc(14px + var(--safe-b));
 }
 .ef-send {
-  width: 48px; height: 48px;
+  width: 52px; height: 52px;
   border-radius: 50%;
   display: grid; place-items: center;
-  background: var(--brand);
+  background: #0169fa;
   color: var(--on-brand);
   transition: background 0.14s ease, transform 0.14s ease;
 }
 .ef-send svg { width: 22px; height: 22px; }
 .ef-send.is-off,
-.ef-send[disabled] { background: var(--surface-2); color: var(--muted); }
-.ef-send:not(.is-off):not([disabled]):active { background: var(--brand-press); transform: scale(0.94); }
+.ef-send[disabled] { background: #f2f3f4; color: #b7bcbe; }
+.ef-send:not(.is-off):not([disabled]):active { background: #0057d4; transform: scale(0.94); }
 .ef-body {
   flex: 1 1 auto;
   display: grid;
@@ -1626,7 +1756,7 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 .ef-body > * { grid-area: 1 / 1; min-width: 0; }
 .ef-mirror {
   z-index: 2;
-  padding: 24px 44px 12px 16px;
+  padding: 20px 44px 12px 20px;
   border: 0;
   background: transparent;
   color: var(--text);
@@ -1649,7 +1779,7 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   height: 19px;
   margin: 0 -1px;
   vertical-align: -3px;
-  background: var(--brand-ink);
+  background: #0169fa;
   animation: m-caret 1.1s steps(1, end) infinite;
 }
 .ef-mirror .m-sel { background: rgba(15, 107, 92, 0.16); }
@@ -1657,7 +1787,7 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 .ef-input {
   z-index: 1;
   width: 100%;
-  padding: 24px 44px 12px 16px;
+  padding: 20px 44px 12px 20px;
   border: 0;
   background: transparent;
   color: transparent;
@@ -1672,72 +1802,463 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 .ef-input::placeholder { color: var(--muted); -webkit-text-fill-color: var(--muted); opacity: 1; }
 
 
-.mic, .send {
+/* §274 右边两颗圆键：豆包是 24 的细圈 + 圈里一枚图标，视觉直径对得上输入行文字的高。
+   槽位仍是 32（命中区 44 由 §250 那段补），图标撑到 26 让圈落在 24 左右。 */
+.mic, .kb {
   flex: 0 0 32px;
   width: 32px; height: 32px;
   border-radius: 50%;
   display: grid; place-items: center;
+  margin-bottom: 3px;
+  color: #1a1a1a;
   transition: background 0.14s ease, transform 0.14s ease, color 0.14s ease;
 }
-.mic { color: var(--muted); }
-.mic svg { width: 20px; height: 20px; }
-.mic:active { background: var(--line); }
-.mic.is-live { background: var(--brand-soft); color: var(--brand-ink); }
-.mic[hidden] { display: none; }
+.mic svg { width: 28px; height: 28px; }
+/* §275：键盘键也做成同尺寸的圈（豆包语音态右边就是「键盘圈 + ＋圈」两颗，不是一枚圆角方块） */
+.kb svg { width: 28px; height: 28px; }
+.mic:active, .kb:active { background: var(--line); }
+.mic.is-live { color: #0169fa; }
+.mic[hidden], .kb[hidden] { display: none; }
 
+/* 空输入时的「＋」：和发送键同一个槽位（绝对定位盖在它上面），一出字就换回发送键，
+   所以从空到有字，输入行宽度一格都不动。 */
+/* §275：「＋」从 40 宽收成 32 的圈，和麦克风 / 键盘圈同尺寸；
+   右沿仍与发送药丸对齐（都是 12 内边距），视觉上离卡片右边 15，和豆包量出来的一致。 */
+.more {
+  position: absolute;
+  right: 12px;
+  bottom: 11px;
+  width: 32px; height: 32px;
+  display: none;
+  place-items: center;
+  border-radius: 50%;
+  color: #1a1a1a;
+  transition: background 0.14s ease, transform 0.14s ease;
+}
+.more svg { width: 28px; height: 28px; }
+.more:active { background: var(--line); transform: scale(0.94); }
+.field:not(.has-text) .more { display: grid; }
+/* §275：语音态也留这颗「＋」——豆包语音态就是「键盘圈 + ＋圈」并排，
+   以前这里 display:none，右边只剩一枚键盘方块，位置也跟着偏 */
+.field.is-voice .more { display: grid; }
+.field:has(#btn-send.is-stop) .more { display: none; }
+
+/* 发送：豆包那颗药丸 —— 比高略宽，圆角到底；空输入时整颗隐掉，位置交给「＋」 */
 .send {
-  background: var(--brand);
+  flex: 0 0 auto;
+  /* §278 豆包有字态只留这一颗：40×32 看着偏方，改成 44×32（宽高比 1.38，圆角 16 到底） */
+  width: 44px; height: 32px;
+  border-radius: 16px;
+  display: grid; place-items: center;
+  margin-bottom: 3px;
+  background: #0169fa;
   color: var(--on-brand);
   box-shadow: none;
+  transition: background 0.14s ease, transform 0.14s ease, color 0.14s ease, opacity 0.12s ease;
 }
-.send svg { width: 18px; height: 18px; }
+.send svg { width: 20px; height: 20px; }
 .send[disabled],
-.send.is-off { background: var(--surface-2); color: var(--muted); box-shadow: none; }
-.send:not([disabled]):not(.is-off):active { background: var(--brand-press); transform: scale(0.94); }
+.send.is-off { background: #f2f3f4; color: #b7bcbe; box-shadow: none; }
+/* 灰态=没东西可发，豆包在这个位置放的是「＋」，所以整颗隐掉（留位，不动布局） */
+.field:not(.has-text) .send[disabled],
+.field:not(.has-text) .send.is-off { opacity: 0; pointer-events: none; }
+.field:has(#btn-send.is-stop) .send.is-off { opacity: 1; pointer-events: auto; background: var(--text); color: var(--on-brand); }
+.send:not([disabled]):not(.is-off):active { background: #0057d4; transform: scale(0.94); }
 
-/* 有字就收起语音键；但录音中必须留在原位，否则手指一按就找不到停止键。
-   只隐藏不摘掉：display:none 会让输入框宽度变一下，安卓 WebView 认为焦点框换了，
-   会重启输入法连接、把光标扔回末尾。留位隐藏，宽度始终不动。 */
-.field.has-text .mic { visibility: hidden; pointer-events: none; }
+/* §278 有字态照豆包收掉语音圈：豆包有字时右下只剩一颗蓝药丸，没有麦克风那圈。
+   录音中它必须留在原位（手指压着的那颗不能消失），所以排除 .is-rec / .is-voice。 */
+.field.has-text:not(.is-rec):not(.is-voice) .mic { display: none; }
 .field.is-rec .mic { visibility: visible; pointer-events: auto; }
 
 /* ─────────────────────────── 语音输入 */
 
-/* 录音状态条：一行字 + 计时 + 取消。不做波形，手机上那点高度放不下也不必要 */
-.voice-bar {
+/* 语音态：输入行里那一格换成「按住说话」，右边的麦克风换成键盘圈；
+   发送药丸留位但看不见（送进屏幕的右沿不能变），「＋」盖在那个槽位上 —— 与打字态同宽同位置。 */
+.field.is-voice .ed { display: none; }
+.field.is-voice .mic { display: none; }
+.field.is-voice .plus { flex: 0 0 32px; }
+.field.is-voice .send { visibility: hidden; width: 32px; }
+/* 键盘圈与「＋」圈之间留出 18 的视觉空档（gap 4 + 10 + 两枚图标各 2 的内缩），与豆包量得一致 */
+.field.is-voice .kb { margin-right: 10px; }
+/* 右边两圈比左边相机宽，光按剩余空间居中会把「按住说话」顶得偏左（实测差 45）。
+   所以这格退回 static，把那四个字绝对定位到整条输入行上居中 —— 豆包就是卡片正中。 */
+.field.is-voice .talk { position: static; }
+.field.is-voice .talk-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.talk {
+  position: relative;
+  flex: 1 1 auto;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  /* §275：豆包那句「按住说话」比正文标题还大一档，量出来单字 19、笔画更粗，照它给 */
+  font-size: 19px;
+  font-weight: 600;
+  color: var(--text);
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.talk:active { background: var(--surface-2); }
+.talk[hidden] { display: none; }
+/* 录音中只换这一格里的内容，元素本身留着 —— 手指压着的那块不能消失 */
+.field.is-rec .talk { background: transparent; }
+.field.is-rec .talk-label { display: none; }
+
+/* 录音面板：按住说话时整张卡变成一块牌 —— 豆包那套「抬手发送、上滑取消」。
+   盖住卡并往上多探 104px；不吃指针（指针在下面那格手里攥着），只有它自己好看 */
+.rec-panel {
+  position: absolute;
+  left: -1px; right: -1px; bottom: -1px; top: -132px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 20px 20px 18px;
+  /* 上沿收成一个明显的弧、下沿跟输入卡同半径：整块是张立起来的牌，不是方块 */
+  border-radius: 40px 40px 20px 20px;
+  /* 照豆包那块牌取色：主体是 #007afb，四边泛青、上沿淡一点，是个有重心的弧面。
+     淡的这一段只留在最上头一条边，不然计时那行白字压在浅蓝上会糊 */
+  background:
+    radial-gradient(135% 105% at 50% 118%, rgba(0, 196, 255, 0) 36%, rgba(0, 196, 255, 0.4) 100%),
+    linear-gradient(180deg, #a6d9ff 0%, #2fa3fe 13%, #0182fd 34%, #007afb 66%, #0080fd 100%);
+  color: var(--on-brand);
+  pointer-events: none;
+  transition: background 0.16s ease;
+}
+.rec-panel[hidden] { display: none; }
+.rec-panel.is-cancel {
+  background:
+    radial-gradient(135% 105% at 50% 118%, rgba(255, 120, 96, 0) 40%, rgba(255, 120, 96, 0.26) 100%),
+    linear-gradient(180deg, #e0503a 0%, #cf2c18 13%, #c62110 40%, #c01a07 72%, #c31d0c 100%);
+}
+
+/* 上头一行小字：计时 + 状态。留白够，不抢中间那句提示 */
+.rec-panel .voice-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 0 8px 8px;
-  padding: 8px 8px;
-  border-radius: 12px;
-  background: var(--brand-soft);
-  color: var(--brand-ink);
   font-size: var(--fs-sub);
+  color: rgba(255, 255, 255, 0.78);
 }
 .voice-bar[hidden] { display: none; }
-.voice-dot {
-  flex: 0 0 7px;
-  width: 7px; height: 7px;
-  border-radius: 50%;
-  background: currentColor;
-  animation: voice-pulse 1.1s ease-in-out infinite;
-}
-.voice-bar.is-busy .voice-dot { animation: none; opacity: 0.55; }
-@keyframes voice-pulse {
-  0%, 100% { opacity: 0.25; transform: scale(0.75); }
-  50% { opacity: 1; transform: scale(1); }
-}
 .voice-t { font-variant-numeric: tabular-nums; letter-spacing: 0.2px; }
-.voice-state { color: var(--muted); }
-.voice-cancel {
-  margin-left: auto;
-  padding: 4px 8px;
-  border-radius: 8px;
+.voice-state { color: rgba(255, 255, 255, 0.78); }
+
+/* 中间那行提示：抬手发、往上划就取消 */
+.rec-hint {
+  margin: 0;
+  text-align: center;
+  font-size: var(--fs-title);
+  font-weight: 600;
+  color: var(--on-brand);
+}
+
+/* 底下一排电平：录音时跟着音量起伏 */
+.rec-bars {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+}
+.rec-bars i {
+  display: block;
+  width: 3px;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.92);
+  transition: height 0.08s linear;
+}
+
+/* 语音通话层：整屏盖住。中间一颗呼吸的圆，下面是状态与最近一句，底部麦克风与挂断 */
+.call-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 92;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+}
+.call-layer[hidden] { display: none; }
+/* §289 顶上只留字幕键：壳内是 edge-to-edge，状态栏高度由原生 insets 推到 --safe-t（env() 在 WebView 里取不到） */
+.call-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 36px;
+  padding: calc(var(--safe-t) + 8px) 12px 0;
+}
+.call-tool {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  color: var(--text-2);
+}
+.call-tool svg { width: 22px; height: 22px; }
+.call-tool[hidden] { display: none; }
+/* §294 照豆包：右上三颗挨成一组，间距比"两个独立键"更紧 */
+.call-tools { display: flex; align-items: center; gap: 2px; }
+/* 关掉字幕只是把那一行收起来，按钮跟着变淡——不另画一条斜杠，省得跟图文相混 */
+.call-tool[aria-pressed="false"] { color: var(--muted-2); }
+.call-tool:active { opacity: 0.6; }
+.call-mid {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  /* 圆 + 状态 + 最近一句作为一块整体居中，再往上抬一点：
+     贴着页头会显得整屏空、全靠下面撑；压到正中又离底部两颗太远 */
+  justify-content: center;
+  gap: 24px;
+  padding: 0 32px calc(16px + var(--safe-b));
+}
+.call-orb {
+  position: relative;
+  width: 128px;
+  height: 128px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+/* 呼吸靠这一圈由内向外淡出的描边，不用阴影堆叠 */
+.call-orb::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  opacity: 0;
+  animation: callBreath 2.4s ease-out infinite;
+}
+@keyframes callBreath {
+  0% { transform: scale(0.94); opacity: 0.35; }
+  70% { transform: scale(1.12); opacity: 0; }
+  100% { transform: scale(1.12); opacity: 0; }
+}
+.call-ico { width: 48px; height: 48px; }
+.call-orb .is-wave { display: none; }
+.call-orb .mic-off { display: none; }
+.call-layer[data-phase="talk"] .call-orb {
+  background: var(--brand);
+  color: #fff;
+}
+/* 实心绿的时候环也要看得见：白环落在白底上等于没有 */
+.call-layer[data-phase="talk"] .call-orb::after { border-color: var(--brand); }
+.call-layer[data-phase="talk"] .call-orb .is-mic { display: none; }
+.call-layer[data-phase="talk"] .call-orb .is-wave { display: block; }
+.call-layer[data-phase="think"] .call-orb::after { animation-duration: 1.4s; }
+/* 转写/想的时候已经不在收音了，圆里再挂一只麦克风会让人以为还在录：换成声波 */
+.call-layer[data-phase="busy"] .call-orb .is-mic,
+.call-layer[data-phase="think"] .call-orb .is-mic { display: none; }
+.call-layer[data-phase="busy"] .call-orb .is-wave,
+.call-layer[data-phase="think"] .call-orb .is-wave { display: block; }
+.call-layer[data-phase="busy"] .call-orb::after { animation-duration: 1.4s; }
+.call-layer[data-phase="mute"] .call-orb { background: var(--surface-2); color: var(--muted-2); }
+.call-state {
+  margin: 0;
+  /* 这一行是"现在到哪一步了"，不是标题：比正文大一档、比页头标题小，圆才不会被字抢走 */
+  font-size: 15px;
+  color: var(--text-2);
+  text-align: center;
+}
+.call-line {
+  margin: -8px 0 0;
+  font-size: var(--fs-sub);
+  line-height: 1.5;
   color: var(--muted);
+  text-align: center;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.call-line:empty { display: none; }
+/* 字幕关掉时这一行不占位，圆下面的留白跟着收 */
+.call-layer[data-sub="off"] .call-line { display: none; }
+.call-foot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 40px;
+  padding: 20px 0 calc(28px + var(--safe-b));
+}
+/* §288 底部两颗照豆包：等大 64 并列；话筒是中性灰底，挂断是这一屏唯一的实心红 */
+.call-btn {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-2);
+  color: var(--text);
+}
+.call-btn .call-ico { width: 28px; height: 28px; }
+.call-btn.is-off { color: var(--muted-2); }
+.call-btn .mic-off { display: none; }
+.call-btn.is-off .mic-off { display: block; }
+.call-btn.is-hang { background: var(--danger); color: #fff; }
+.call-btn.is-hang .call-ico { transform: rotate(135deg); width: 30px; height: 30px; }
+.call-btn:active { opacity: 0.72; }
+.call-btn[hidden] { display: none; }
+/* 摄像头"关着"不等于"不能用"：比麦克风关麦淡一点就够，别淡到像禁用 */
+#call-cam.is-off { color: var(--text-2); }
+/* §297 转写没配就没有通话这回事：这颗键整颗收掉，别留一颗点了只说"还没接"的入口
+   （.icon-btn 是 display:grid，会盖掉浏览器的 [hidden]，必须显式收回去） */
+#btn-chat-call[hidden] { display: none; }
+/* 闪光灯点亮：这颗开着得有明确的样子，不然按了跟没按一样 */
+#call-torch[aria-pressed="true"] { background: rgba(255, 255, 255, 0.92); color: rgb(16, 22, 20); }
+
+/* §291 摄像头的画面自己铺在最底层，字和按钮浮在上面：
+   取景铺满整屏（cover），上下压一层暗角，亮的画面里白字也读得清 */
+.call-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: none;
+  background: #101614;
+  transform: scaleX(-1); /* 前置摄像头是镜子，左右不翻会觉得自己手反了 */
+}
+/* §292 后摄不翻：拿着手机让它看文件、看设备时，镜子画面会把字反过来 */
+/* §293 后摄不镜像；§294 取消 contain —— 取景一律铺满整屏（cover），
+   跟豆包一致：画面就是整块背景，收起控件时看到的是一整幅画面 */
+.call-video.is-rear {
+  transform: none;
+}
+.call-veil {
+  position: absolute;
+  inset: 0;
+  display: none;
+  /* 上（情景与字幕键）下（按钮排）压重一点，中间只轻压：取景要看得清，字也要读得清。
+     中段比两侧稍深一档 —— 字幕正好落在这一段，浅色画面上白字才立得住 */
+  background: linear-gradient(180deg, rgba(6, 12, 10, 0.54) 0%, rgba(6, 12, 10, 0.2) 22%, rgba(6, 12, 10, 0.44) 62%, rgba(6, 12, 10, 0.78) 100%);
+}
+.call-layer.has-video .call-video,
+.call-layer.has-video .call-veil { display: block; }
+.call-top,
+.call-mid,
+.call-foot { position: relative; z-index: 1; }
+
+/* 顶上那颗「选择情景」：跟右边字幕键同一行，左边贴边、右边贴边 */
+.call-scene {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  height: 32px;
+  padding: 0 8px 0 13px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: inherit;
   font-size: var(--fs-sub);
 }
-.voice-cancel:active { background: rgba(15, 107, 92, 0.12); color: var(--brand-ink); }
+.call-scene svg { width: 18px; height: 18px; opacity: 0.72; }
+.call-scene:active { opacity: 0.66; }
+
+.call-layer.has-video .call-tool { color: #fff; }
+.call-layer.has-video .call-scene { background: rgba(255, 255, 255, 0.18); color: #fff; backdrop-filter: blur(14px); }
+/* 取景铺满之后字要压得住画面：中间那一段往下收，圆与按钮加一层毛玻璃，别让画面从字里透出来 */
+.call-layer.has-video .call-mid { justify-content: flex-end; padding-bottom: 4px; }
+.call-layer.has-video .call-state { color: #fff; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
+.call-layer.has-video .call-line { color: rgba(255, 255, 255, 0.92); text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55); }
+.call-layer.has-video .call-orb {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  backdrop-filter: blur(18px);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3);
+}
+.call-layer.has-video[data-phase="talk"] .call-orb { background: var(--brand); box-shadow: none; }
+.call-layer.has-video .call-btn {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+  backdrop-filter: blur(16px);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+}
+.call-layer.has-video .call-btn.is-off { color: rgba(255, 255, 255, 0.5); }
+.call-layer.has-video .call-btn.is-hang { background: var(--danger); color: #fff; box-shadow: none; }
+/* §294 摄像头开着就是这一排的主键：白底深图标（同豆包那颗），关着退回半透明 */
+.call-layer.has-video .call-btn.is-on,
+.call-btn.is-on {
+  background: #fff;
+  color: rgb(16, 22, 20);
+  box-shadow: none;
+}
+/* §294 按键本身只做两件事：底色/字色 180ms 过渡，按下去缩一下。不加阴影、不加发光 */
+.call-btn,
+.call-tool,
+.call-scene { transition: background-color .18s ease, color .18s ease, transform .12s ease, opacity .18s ease; }
+/* 圆不参与底色过渡：它在"听/说"之间换色是个状态信号，渐变会让这一步看着慢半拍 */
+.call-orb { transition: transform .12s ease, opacity .18s ease; }
+.call-btn:active,
+.call-tool:active { transform: scale(.92); }
+/* §294 点画面收起控件：取景时整屏就是画面，控件要时再出来。
+   上下两排各自往自己的边收一点再淡出，中间那颗圆与状态字不动（它是"还在听"的锚点） */
+.call-top,
+.call-foot { transition: opacity .2s ease, transform .26s cubic-bezier(.22, .68, .28, 1); }
+.call-veil { transition: opacity .26s ease; }
+.call-layer.is-bare .call-top {
+  opacity: 0;
+  transform: translateY(-14px);
+  pointer-events: none;
+}
+.call-layer.is-bare .call-foot {
+  opacity: 0;
+  transform: translateY(18px);
+  pointer-events: none;
+}
+.call-layer.is-bare .call-veil { opacity: 0.42; }
+/* §294 只看画面的时候，那颗 128 的圆会把取景中间整块压住：换成豆包那三颗跳动的点。
+   圆只在"正在说 / 正在回复"时回来 —— 那会儿它是有用的（点一下打断或停） */
+.call-dots {
+  display: none;
+  align-items: center;
+  gap: 7px;
+  height: 10px;
+  color: #fff;
+}
+.call-dots i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.35;
+  animation: callDot 1.35s ease-in-out infinite;
+}
+.call-dots i:nth-child(2) { animation-delay: 0.18s; }
+.call-dots i:nth-child(3) { animation-delay: 0.36s; }
+@keyframes callDot {
+  0%, 100% { opacity: 0.32; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-3px); }
+}
+.call-layer.has-video[data-phase="listen"] .call-dots { display: flex; }
+.call-layer.has-video[data-phase="listen"] .call-orb { display: none; }
+.call-layer.has-video[data-phase="listen"] .call-mid { gap: 14px; }
 
 /* 朗读状态条：跟录音条同一位置同一密度，左边说在念，中间换语速，右边停 */
 .speech-bar {
@@ -1777,26 +2298,37 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 
 /* ─────────────────────────── 附件 */
 
-/* 输入框左侧的「＋」：一个口子，拍照 / 相册 / 文件都在弹层里选 */
+/* 输入行左侧的相机键：一个口子，拍照 / 相册 / 文件都在弹层里选。
+   §274 按豆包放大到 24、线条略加粗——原来 22/1.7 在这行里偏轻，跟右边两颗圆键不搭。
+   §277 照豆包：只有空手写的时候才在左边，开始打字（且这一轮没附件）就收掉 ——
+   纯文字对话左边不该挂个相机；加了图才回到左边，这时候它是「继续添一张」的入口。 */
 .plus {
   flex: 0 0 32px;
   width: 32px; height: 32px;
   border-radius: 50%;
   display: grid; place-items: center;
-  color: var(--muted);
+  margin: 0 -2px 3px 0;
+  color: #1a1a1a;
   transition: background 0.14s ease, color 0.14s ease, transform 0.14s ease;
 }
-.plus svg { width: 18px; height: 18px; }
-.plus:active { background: var(--line); color: var(--text); transform: scale(0.92); }
-.field.has-attach .plus { color: var(--brand-ink); }
+.plus svg { width: 27px; height: 27px; }
+.plus:active { background: var(--line); color: #1a1a1a; transform: scale(0.92); }
+.field.has-attach .plus { color: #0169fa; }
+/* 有字又没附件：相机收掉，字从卡片左内边距直接起（豆包有字态就是这样） */
+.field.has-text:not(.has-attach) .plus { display: none; }
 .field .plus + .ed { padding-left: 2px; }
+.field.has-text:not(.has-attach) .ed { padding-left: 0; }
+/* §278 字离卡片左沿就是 12（12 的卡内边距 + 0），豆包量出来 11~12。
+   原来是 12 + 镜像层 8 = 21，看着"字飘在中间"。镜像层与接字层同值。 */
+.field.has-text:not(.has-attach) .ed-mirror,
+.field.has-text:not(.has-attach) #input { padding-left: 0; }
 
-/* 待发送附件条：只在有附件时出现，多了横向滑 */
+/* 待发送附件条：卡里最上面一节，图铺到底、末尾再留一枚「＋」 */
 .attach-strip {
   display: flex;
   gap: 8px;
   overflow-x: auto;
-  padding: 8px;
+  padding: 12px;
   scrollbar-width: none;
 }
 .attach-strip[hidden] { display: none; }
@@ -1805,36 +2337,49 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 .thumb {
   position: relative;
   flex: 0 0 auto;
-  width: 62px; height: 62px;
+  width: 88px; height: 88px;
   border-radius: 12px;
-  overflow: hidden;
   background: var(--surface-2);
   box-shadow: inset 0 0 0 1px var(--line);
 }
-.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 12px; }
 /* 文档没有缩略图，用扩展名当封面 */
 .thumb-doc {
   width: 100%; height: 100%;
   display: grid; place-items: center;
+  border-radius: 12px;
   font-size: var(--fs-micro); font-weight: 700; letter-spacing: 0.5px;
   color: var(--muted);
   text-transform: uppercase;
 }
+/* 结束符：跟缩略图同尺寸的浅灰方格，中间一枚「＋」 */
+.thumb-add {
+  flex: 0 0 auto;
+  width: 88px; height: 88px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--muted);
+  display: grid; place-items: center;
+}
+.thumb-add svg { width: 26px; height: 26px; }
+.thumb-add:active { background: var(--line); color: var(--text); }
+/* 右上角的关闭徽标：压在角上（半出框），不占图里的内容 */
 .thumb-x {
-  position: absolute; top: 2px; right: 2px;
-  width: 19px; height: 19px;
+  position: absolute; top: -6px; right: -6px;
+  width: 24px; height: 24px;
   border-radius: 50%;
-  background: rgba(10, 14, 13, 0.6);
+  background: rgba(20, 26, 25, 0.72);
   color: var(--on-brand);
   display: grid; place-items: center;
-  font-size: var(--fs-sub); line-height: 1;
 }
+.thumb-x svg { width: 15px; height: 15px; }
 /* 上传中：压暗 + 居中百分比 + 底部细进度条，× 留着还能取消 */
 .thumb.is-uploading img { filter: brightness(0.62); }
 .thumb.is-uploading .thumb-doc { color: transparent; }
 .thumb-pct {
   position: absolute; inset: 0;
   display: grid; place-items: center;
+  border-radius: 12px;
   background: rgba(10, 14, 13, 0.34);
   color: var(--on-brand);
   font-size: var(--fs-micro);
@@ -1846,6 +2391,8 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
 .thumb-bar {
   position: absolute; left: 0; right: 0; bottom: 0;
   height: 3px;
+  border-radius: 0 0 12px 12px;
+  overflow: hidden;
   background: rgba(255, 255, 255, 0.3);
   pointer-events: none;
 }
@@ -1854,6 +2401,34 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   background: #57d3ba;
   transition: width 0.18s linear;
 }
+
+/* 附件就绪后的一排「一句话就发」：描边胶囊 + 箭头，多了横滑 */
+.cue-row {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 12px;
+  border-top: 1px solid var(--line);
+  scrollbar-width: none;
+}
+.cue-row[hidden] { display: none; }
+.cue-row::-webkit-scrollbar { display: none; }
+.cue-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--fs-title);
+  white-space: nowrap;
+}
+.cue-chip:active { background: var(--surface-2); }
+.cue-chip svg { width: 16px; height: 16px; opacity: 0.9; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* 气泡里的附件：图片平铺，文档是一枚小卡片 */
@@ -2461,6 +3036,8 @@ body.is-compact .bar-note { max-height: 0; opacity: 0; margin-top: 0; }
   animation: fade 0.16s ease;
 }
 .sheet-mask[hidden] { display: none; }
+/* 通话层 z=92：通话里弹的动作表（选情景）得浮在它上面，否则点开什么都看不见 */
+body.is-call .sheet-mask { z-index: 96; }
 
 .sheet {
   width: 100%;
@@ -2802,6 +3379,28 @@ body.drawer-open .drawer-mask { visibility: visible; }
 .drawer-row-spin svg { width: 16px; height: 16px; display: block; animation: drawer-spin 0.9s linear infinite; }
 .drawer-row-spin svg circle { stroke-width: 2; }
 @keyframes drawer-spin { to { transform: rotate(360deg); } }
+/* 抽屉行尾的「待确认」：跟会话列表同一颗徽标，只是给 48px 行高留窄一点 */
+.drawer-row-wait {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  font-size: var(--fs-micro);
+  line-height: 1;
+  letter-spacing: 0.1px;
+  white-space: nowrap;
+}
+.drawer-row-wait::before {
+  content: "";
+  width: 4px; height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
 .drawer-empty { padding: 8px 24px 0px; font-size: var(--fs-sub); color: var(--muted-2); }
 
 .drawer-me {
@@ -3006,9 +3605,10 @@ body.drawer-open .drawer-mask { visibility: visible; }
 .chat-empty-t { font-size: var(--fs-hero); letter-spacing: -0.8px; }
 .mark { width: 60px; height: 60px; border-radius: 16px; }
 
-/* 输入区：全页唯一"重"的元素 */
+/* 输入区：全页唯一"重"的元素（§274 圆角与那层极淡投影按豆包复位，别在下面再改回 20/无影） */
 .dock { padding: 8px var(--gutter) calc(12px + var(--safe-b)); }
-.field { border-radius: 24px; box-shadow: none; }
+.card { border-radius: 22px; box-shadow: 0 2px 10px rgba(16, 24, 40, 0.05); }
+.field { box-shadow: none; }
 
 
 /* ─────────────────────────── 窄屏微调 */
@@ -3083,10 +3683,20 @@ body.drawer-open .drawer-mask { visibility: visible; }
 .proc-bar .ico { flex: 0 0 13px; width: 13px; height: 13px; display: grid; place-items: center; color: var(--muted-2); }
 .proc-bar .ico svg { width: 13px; height: 13px; }
 .proc-bar .t { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; overflow: hidden; }
-/* 主：这一步在做什么；次：步数/时长；第三层：最新一句，占剩下的宽度、超了就省略 */
+/* 主：这一步在做什么；次：步数/时长（降一档字号，别跟主文案抢）；第三层：最新一句，行尾渐隐 */
 .proc-bar .t b { flex: 0 0 auto; font-weight: 600; color: var(--text); }
-.proc-bar .t em { flex: 0 0 auto; font-style: normal; font-weight: 400; color: var(--muted); }
-.proc-bar .t .pv { flex: 1 1 auto; min-width: 0; font-weight: 400; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.proc-bar .t em { flex: 0 0 auto; font-style: normal; font-weight: 400; font-size: var(--fs-micro); color: var(--muted); font-variant-numeric: tabular-nums; letter-spacing: 0; }
+/* §276 长句不点省略号：行尾直接渐隐，读起来更安静（也免掉每次重排都算一次省略位置） */
+.proc-bar .t .pv {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent 100%);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent 100%);
+}
 .proc-bar .t .pv::before { content: "·"; margin-right: 6px; color: var(--muted-2); }
 .proc.is-run .proc-bar .t b { color: var(--brand-ink); }
 .proc-bar .chev { flex: 0 0 11px; width: 11px; height: 11px; display: grid; place-items: center; color: var(--muted-2); transition: transform 0.18s ease; }
@@ -3113,12 +3723,13 @@ body.drawer-open .drawer-mask { visibility: visible; }
   top: 8px;
   bottom: 10px;
   width: 1px;
-  background: var(--line-strong);
-  opacity: 0.7;
+  background: var(--line);
 }
 .proc-body[hidden] { display: none; }
 
-.pi { position: relative; padding: 8px 0; font-size: var(--fs-sub); line-height: 1.55; color: var(--muted); }
+/* §276 行距与留白收紧一档：一条 12 步的时间轴原来比正文还高，扫不动。
+   上 8 / 下 6：整数节奏里最接近「更紧一行」的一档，不引入新的奇数值。 */
+.pi { position: relative; padding: 8px 0 6px; font-size: var(--fs-sub); line-height: 1.55; color: var(--muted); }
 .pi::before {
   content: "";
   position: absolute;
@@ -3138,15 +3749,16 @@ body.drawer-open .drawer-mask { visibility: visible; }
   flex: 1;
   min-width: 0;
   font-size: var(--fs-sub);
-  line-height: 1.6;
+  line-height: 1.7;
   overflow: hidden;
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
 }
-.pi.is-tool .pi-t { -webkit-line-clamp: 1; }
+.pi.is-tool .pi-t { -webkit-line-clamp: 1; line-height: 1.55; }
 .pi .pi-at { flex: 0 0 auto; font-size: var(--fs-micro); line-height: 1.9; color: var(--muted-2); opacity: 0.72; font-variant-numeric: tabular-nums; }
-.pi.is-think .pi-t { color: var(--muted-2); }
+/* 思考正文是「过程」，压到 muted 那一档，比 --muted-2 可读、又比回答浅 */
+.pi.is-think .pi-t { color: var(--muted); }
 .pi.is-say { color: var(--text-2); }
 .pi.is-tool { color: var(--text-2); }
 .pi.is-tool::before { background: var(--brand); }
@@ -3491,7 +4103,9 @@ body.drawer-anim .screen {
 
 /* 代码块的语言标签改成按钮：点一下复制整段，按住看行数 */
 button.md-code-lang {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
   border: 0;
   background: none;
@@ -3505,10 +4119,11 @@ button.md-code-lang {
   transition: background 0.12s ease, color 0.12s ease;
 }
 button.md-code-lang:active { background: rgba(255, 255, 255, 0.07); color: rgba(232, 240, 238, 0.95); }
+/* 「复制」原来 float 过去、压到 0.55 透明度，在深底上几乎看不见；靠右对齐并提亮到能读 */
 button.md-code-lang::after {
   content: "复制";
-  float: right;
-  color: rgba(232, 240, 238, 0.55);
+  margin-left: auto;
+  color: rgba(232, 240, 238, 0.72);
 }
 
 /* 图表块：可点开全屏，按住先看它有多少数据 */
@@ -3766,18 +4381,39 @@ button.md-code-lang::after {
 .appr {
   /* 卡自己当容器：窄屏时按钮竖排，与视口宽度无关，嵌在别处也成立 */
   container-type: inline-size;
-  padding: 16px 16px 8px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface);
+  padding: 16px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface-2);
   box-shadow: none;
 }
 .appr-q {
   font-size: var(--fs-title);
-  line-height: 1.45;
+  line-height: 1.5;
   color: var(--text);
 }
 .appr-q b { font-weight: 600; }
+/* 要执行的东西原样摆出来（命令、路径、参数），等宽字才看得出边界 */
+.appr-cmd {
+  margin: 12px 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-sub);
+  line-height: 1.55;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 6;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.appr-auto {
+  margin-top: 12px;
+  font-size: var(--fs-micro);
+  color: var(--muted-2);
+  letter-spacing: 0.1px;
+}
+.appr-auto[hidden] { display: none; }
 .appr-note {
   margin-top: 8px;
   font-size: var(--fs-sub);
@@ -3788,11 +4424,12 @@ button.md-code-lang::after {
 .appr-acts {
   display: flex;
   gap: 8px;
-  margin-top: 8px;
+  margin-top: 16px;
 }
 .appr-btn {
   flex: 1;
-  height: 38px;
+  /* 跟窄卡竖排时同一档高度：两种版式按钮一样厚，手指落点才有统一预期 */
+  height: 40px;
   border: 1px solid var(--line-strong);
   border-radius: 12px;
   background: var(--surface);
@@ -3969,6 +4606,24 @@ button.sp-row {
   min-height: 64px;
 }
 .arch-row + .arch-row { box-shadow: inset 0 1px 0 var(--line); }
+/* 专家市场页脚：已显示 x / y，右侧"加载更多" */
+.arch-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px;
+  font-size: var(--fs-micro);
+  color: var(--muted-2);
+  font-variant-numeric: tabular-nums;
+}
+.arch-more button {
+  font: inherit;
+  color: var(--brand);
+  background: none;
+  border: 0;
+  padding: 8px 0;
+}
 .conn-icon { flex: 0 0 24px; width: 24px; height: 24px; display: grid; place-items: center; color: var(--muted); }
 .conn-icon svg { width: 20px; height: 20px; }
 .arch-main {
@@ -4009,6 +4664,12 @@ button.sp-row {
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-all;
+}
+/* 市场取数状态：只在外部来源不可用、回退最近快照时出现一行 */
+.market-note {
+  font-size: var(--fs-micro);
+  color: var(--muted-2);
+  padding: 0 0 8px;
 }
 .conn-intro { margin-top: 8px; font-size: var(--fs-sub); line-height: 1.5; color: var(--muted); }
 .conn-actions { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
@@ -4670,13 +5331,13 @@ body { touch-action: pan-x pan-y; }
    纵向统一补到 44，横向左右各让 3px（相邻两键之间还留 2px，避免抢邻键的点击）。 */
 :is(.icon-btn, .bar-text, .spage-new, .sp-more, .vp-play, .arch-restore,
     .drawer-all, .drawer-search, .seg button,
-    #btn-plus, #btn-mic, #btn-send) {
+    #btn-plus, #btn-mic, #btn-kb, #btn-send) {
   position: relative;
 }
 
 :is(.icon-btn, .bar-text, .spage-new, .sp-more, .vp-play, .arch-restore,
     .drawer-all, .drawer-search, .seg button,
-    #btn-plus, #btn-mic, #btn-send)::after {
+    #btn-plus, #btn-mic, #btn-kb, #btn-send)::after {
   content: '';
   position: absolute;
   left: -3px;
@@ -5060,3 +5721,21 @@ body { touch-action: pan-x pan-y; }
 [data-theme="dark"] .ask-opt,
 [data-theme="dark"] .ask-input,
 [data-theme="dark"] .pi-ask-go { background: var(--surface); border-color: var(--line-strong); }
+
+.expert-import-row { width: 100%; text-align: left; cursor: pointer; }
+.expert-import-mask { position: fixed; inset: 0; z-index: 60; background: rgba(16, 24, 40, .4); display: flex; align-items: center; justify-content: center; padding: 20px; }
+.expert-import-card { width: 100%; max-width: 380px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.expert-import-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--fs-title); font-weight: 600; color: var(--text); }
+.expert-import-x { border: 0; background: none; font-size: 18px; color: var(--muted); cursor: pointer; padding: 0 4px; }
+.expert-import-area { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); padding: 10px; font-size: 13px; line-height: 1.5; resize: vertical; font-family: inherit; }
+.expert-import-area:focus { outline: none; border-color: var(--brand); }
+.expert-import-err { color: var(--danger); font-size: var(--fs-sub); }
+.expert-import-foot { display: flex; justify-content: flex-end; gap: 10px; }
+.expert-import-cancel { border: 1px solid var(--line); background: none; color: var(--text); border-radius: 8px; padding: 8px 14px; font-size: var(--fs-title); cursor: pointer; }
+.expert-import-tabs { display: inline-flex; gap: 2px; padding: 2px; background: var(--bg); border-radius: 8px; align-self: flex-start; }
+.expert-import-tab { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: var(--fs-sub); padding: 6px 12px; border-radius: 6px; cursor: pointer; }
+.expert-import-tab.is-on { background: var(--surface); color: var(--text); font-weight: 600; }
+.expert-import-url { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); padding: 10px; font-size: 13px; font-family: inherit; }
+.expert-import-url:focus { outline: none; border-color: var(--brand); }
+.expert-import-file-row { display: flex; margin-top: 8px; }
+.expert-import-file-btn { border: 1px solid var(--line); background: none; color: var(--text); border-radius: 8px; padding: 8px 14px; font-size: var(--fs-sub); cursor: pointer; font-family: inherit; }

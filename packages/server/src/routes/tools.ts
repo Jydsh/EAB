@@ -2376,8 +2376,29 @@ export async function executeTool(
         'menuList', 'menuClick',
         // 按需确认档里由助手自己发起的确认（只弹对话框、不执行动作）
         'confirm',
+        // 文件动作：不碰鼠标键盘，直接在本机项目工作区里列目录、读文本、写文本、局部替换
+        'fsList', 'fsRead', 'fsWrite', 'fsEdit',
+        // D358 画面变化门：不睡固定时长，拿画面指纹比对，变到阈值或画面稳住就立刻回截图
+        'waitForChange',
+        // D360 可见层：边界框/坐标先画在桌面上，用户看得见 Agent 要点哪里
+        'pointer', 'annotate', 'pointerHide', 'overlayStatus',
+        // D361 电脑记忆：按时间段回捞 Agent 之前看过的画面（只读本地索引）
+        'recall', 'memoryStats',
       ])
       if (!allowed.has(action)) throw new EabError(EC.VALIDATION, `不支持的电脑接管操作：${action}`)
+      if (['fsRead', 'fsWrite', 'fsEdit'].includes(action) && !String(args.path ?? '').trim()) {
+        throw new EabError(EC.VALIDATION, `action=${action} 需要 path（相对项目根的路径）`)
+      }
+      if (action === 'fsWrite' && args.text === undefined) {
+        throw new EabError(EC.VALIDATION, 'action=fsWrite 需要 text')
+      }
+      if (action === 'fsEdit') {
+        const edits = Array.isArray(args.edits) ? args.edits : null
+        const single = args.find !== undefined
+        if (!edits && !single) throw new EabError(EC.VALIDATION, 'action=fsEdit 需要 edits（每项含 find 与 replace）')
+        if (edits && edits.length === 0) throw new EabError(EC.VALIDATION, 'edits 不能为空')
+        if (edits && edits.length > 50) throw new EabError(EC.VALIDATION, '一次最多替换 50 处')
+      }
       if (action === 'launch' && !String(args.target ?? '').trim()) {
         throw new EabError(EC.VALIDATION, 'action=launch 需要 target')
       }

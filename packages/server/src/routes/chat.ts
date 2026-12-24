@@ -194,7 +194,7 @@ import {
   readChatConversationMessages,
   readChatConversationReference,
 } from '../chat/conversation-reference.js'
-import { callModelStream, callTranscription, callSpeech, callSpeechStream, type CallResult, type ChatMessage as LlmMessage, type LlmToolCall, type ModelStreamEvent, type ModelStreamOptions } from '../llm.js'
+import { callModelStream, callTranscription, callSpeech, callSpeechStream, ttsBusyOfModel, ttsSchemeOf, type CallResult, type ChatMessage as LlmMessage, type LlmToolCall, type ModelStreamEvent, type ModelStreamOptions } from '../llm.js'
 import { planSubAgentModelsWithDecision } from '../agent/agent-model-router.js'
 import { hotReadVersioned } from '../runtime/hot-cache.js'
 import { effectiveAgentTeamSettings } from '../agent/agent-team-settings.js'
@@ -1511,6 +1511,18 @@ function compileSystemPrompt(opts: {
 
 export type BuildSystemPromptOptions = Parameters<typeof compileSystemPrompt>[0]
 
+/**
+ * §291 手机端通话页顶上那颗「选择情景」对应的说话口径。
+ * 键是前端 CALL_SCENES 里的 id；空串表示不干预（日常聊天）。
+ * 只在通话发起的那一轮拼到系统提示末尾：换了情景不影响已经说过的话。
+ */
+export const CALL_SCENE_HINTS: Record<string, string> = {
+  chat: '',
+  coach: '【本次是语音通话·口语陪练】先接住用户的意思，再把他说的话改成更顺的一句回给他，然后接着聊；不解释语法术语，不列条目。',
+  interview: '【本次是语音通话·面试练习】你在当面试官：一次只问一个问题，问完停下来等他答，不要自问自答，也不要替他回答。',
+  focus: '【本次是语音通话·专注工作】用户在办正事：直接给结论和下一步，不寒暄、不复述他的问题、不加客套收尾。',
+}
+
 export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
   return compileSystemPrompt(opts).text
 }
@@ -2251,6 +2263,8 @@ export async function resolveChatAttachments(
       type,
       text,
       dataUrl: dataUrl || undefined,
+      // §295 通话里那一帧：只给这一轮用，attachmentMeta 会把它挡在库外
+      ephemeral: item.ephemeral === true ? true : undefined,
       source: item.source === 'local-ref' ? 'local-ref' : undefined,
       relPath: item.source === 'local-ref' ? String(item.relPath ?? '') : undefined,
       folderName: item.source === 'local-ref' ? String(item.folderName ?? '') : undefined,
@@ -7102,7 +7116,8 @@ export async function runAgentTurn(opts: {
         // 会被收成摘要，避免只靠首轮压缩把 32K 模型顶爆。
         const candidateContext = promptContextFor(candidateMaxContext, turnDataQuestion)
         const candidateToolTokens = estimateTokens(JSON.stringify(tools))
-        const candidateMessages = candidateProfile?.contextCompression === false
+        // 上下文上限 0 表示不设限：原样送历史，交给上游按模型真实窗口裁。
+        const candidateMessages = candidateProfile?.contextCompression === false || candidateMaxContext === 0
           ? messages
           : compactMessagesForModelCall(messages, {
               maxContext: candidateContext,
@@ -7479,7 +7494,7 @@ export async function runAgentTurn(opts: {
             repairProfile?.maxContext ?? DEFAULT_MODEL_MAX_CONTEXT,
             turnDataQuestion,
           )
-          const repairMessages = repairProfile?.contextCompression === false
+          const repairMessages = repairProfile?.contextCompression === false || repairMaxContext === 0
             ? messages
             : compactMessagesForModelCall(messages, {
                 maxContext: repairMaxContext,
@@ -8610,6 +8625,8 @@ export async function runAgentTurn(opts: {
                       risk: request.risk,
                       argsSummary: request.argsSummary,
                       expiresAt: request.expiresAt,
+                      createdAt: request.createdAt ?? null,
+                      autoAllowAt: request.autoAllowAt ?? null,
                       status: 'pending',
                       reason: null,
                     },
@@ -9172,7 +9189,7 @@ export async function runAgentTurn(opts: {
         const base = gateMessage
           ? [...finalizeBase, { role: 'user' as const, content: gateMessage }]
           : finalizeBase
-        const finalizeMessages = finalizeProfile?.contextCompression === false
+        const finalizeMessages = finalizeProfile?.contextCompression === false || activeMaxContext === 0
           ? base
           : compactMessagesForModelCall(base, {
               maxContext: promptContextFor(activeMaxContext, turnDataQuestion),
@@ -9760,6 +9777,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       audio: `data:${result.mime};base64,${Buffer.from(result.audio).toString('base64')}`,
       modelId: model.id,
       modelName: model.name,
+      // 音色方案指纹：前端本地音频缓存按它分桶，换声音/换描述/换 seed 后不会放出旧音色的片段。
+      scheme: ttsSchemeOf(model, { voice: profile.voice, instructions: profile.instructions, seed: profile.seed }),
     })
   })
 
@@ -9791,21 +9810,81 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       model.id,
       profile,
     )
-    const upstream = await callSpeechStream(deps.db, deps.config.dbPath, actor.subject.companyId, model.id, text, {
-      voice: profile.voice,
-      instructions: profile.instructions,
-      seed: profile.seed,
-      anchor,
-    })
-    if (!/audio\/(pcm|x-pcm|raw)/i.test(upstream.mime)) {
-      throw new EabError(EC.VALIDATION, `流式语音端点返回了 ${upstream.mime || '未知格式'}，当前网页只接受裸 PCM`, {
-        hint: '把用途路由指向支持 audio/pcm 流式输出的 TTS 端点',
+    // D395：上游被上一次「掐断」留在坏状态时，症状有两种：
+    //   a) 直接回 409 / 5xx（供应商还在收尾上一段，fetchTtsWithRetry 连试几次也不回血）；
+    //   b) 回 200 + 空 body（实测恢复要 3–6 秒，长句被打断更久）。
+    // 两种都不是这一句的错，所以统一按「等一会儿再打」处理；等过一个截止点还拿不到音频，
+    // 就按「本句不播」收尾（200 + x-tts-skip）——前端弹红条比少播一句更糟。
+    const speechStartedAt = Date.now()
+    const SPEECH_RETRY_DEADLINE_MS = 9_000
+    const upstreamBusy = (err: unknown) =>
+      /HTTP (409|425|429|5\d\d)/.test(String((err as { message?: string } | undefined)?.message || ''))
+    const callUpstream = () =>
+      callSpeechStream(deps.db, deps.config.dbPath, actor.subject.companyId, model.id, text, {
+        voice: profile.voice,
+        instructions: profile.instructions,
+        seed: profile.seed,
+        anchor,
       })
+    const upstreamWithinDeadline = async (): Promise<Awaited<ReturnType<typeof callUpstream>> | null> => {
+      for (;;) {
+        try {
+          return await callUpstream()
+        } catch (err) {
+          if (!upstreamBusy(err)) throw err
+          if (Date.now() - speechStartedAt >= SPEECH_RETRY_DEADLINE_MS) return null
+          await new Promise((resolve) => setTimeout(resolve, 900))
+        }
+      }
     }
-    const reader = upstream.body.getReader()
+    let active = await upstreamWithinDeadline()
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
+    let firstChunk: Uint8Array | null = null
+    let sampleRate = 24_000
+    let skipped = false
+    for (;;) {
+      if (!active) {
+        skipped = true
+        break
+      }
+      sampleRate = active.sampleRate
+      if (!/audio\/(pcm|x-pcm|raw)/i.test(active.mime)) {
+        throw new EabError(EC.VALIDATION, `流式语音端点返回了 ${active.mime || '未知格式'}，当前网页只接受裸 PCM`, {
+          hint: '把用途路由指向支持 audio/pcm 流式输出的 TTS 端点',
+        })
+      }
+      const reader = active.body.getReader()
+      // 上游被掐断后 socket 会被判死，读第一块时 undici 直接抛 `terminated: other side closed`。
+      // 这跟「200 + 空 body」是同一个意思（它还在收尾上一段），所以这里一并当成「等会儿再打」。
+      let first: { done: boolean; value?: Uint8Array } | null = null
+      try {
+        first = await reader.read()
+      } catch {
+        first = null
+      }
+      if (first && !first.done && first.value?.length) {
+        activeReader = reader
+        firstChunk = first.value
+        break
+      }
+      try {
+        void reader.cancel().catch(() => undefined)
+      } catch {
+        /* 已经死掉的流 cancel 会同步抛，忽略。 */
+      }
+      if (Date.now() - speechStartedAt >= SPEECH_RETRY_DEADLINE_MS) {
+        skipped = true
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 900))
+      active = await upstreamWithinDeadline()
+    }
+    const reader = activeReader
     let finished = false
+    // 客户端走人（关窗、换会话、硬打断）就掐断上游：留一个半截的转发现在最省事。
+    // 槽位那边有「按剩余时长延迟释放」兜底，不会因为掐断就一直占着上游。
     const cancelUpstream = () => {
-      if (finished) return
+      if (finished || !reader) return
       finished = true
       void reader.cancel().catch(() => {})
     }
@@ -9814,33 +9893,144 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     reply.raw.writeHead(200, {
       'content-type': 'audio/pcm',
       'cache-control': 'no-store, no-transform',
-      'x-audio-sample-rate': String(upstream.sampleRate),
+      'x-audio-sample-rate': String(sampleRate),
       'x-audio-channels': '1',
       'x-audio-format': 's16le',
+      'x-tts-scheme': ttsSchemeOf(model, { voice: profile.voice, instructions: profile.instructions, seed: profile.seed }),
       'x-accel-buffering': 'no',
+      ...(skipped ? { 'x-tts-skip': '1' } : {}),
     })
     reply.raw.socket?.setNoDelay(true)
     reply.raw.flushHeaders?.()
     try {
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        if (reply.raw.destroyed || reply.raw.writableEnded) {
-          cancelUpstream()
-          break
-        }
-        if (!reply.raw.write(Buffer.from(value))) {
-          await once(reply.raw, 'drain')
+      if (reader && firstChunk && !reply.raw.write(Buffer.from(firstChunk)) && !reply.raw.destroyed) {
+        await once(reply.raw, 'drain')
+      }
+      if (reader) {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (reply.raw.destroyed || reply.raw.writableEnded) {
+            cancelUpstream()
+            break
+          }
+          if (value?.length && !reply.raw.write(Buffer.from(value))) {
+            await once(reply.raw, 'drain')
+          }
         }
       }
     } catch (err) {
       if (!reply.raw.destroyed) {
         console.warn(`[eab] 流式语音转发中断：${String((err as Error)?.message || err).slice(0, 160)}`)
       }
+      if (!finished) void reader?.cancel().catch(() => {})
     } finally {
       finished = true
       if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.end()
     }
+  })
+
+  /**
+   * 语音合成预热：第一次合成往往要 3–7 秒（上游模型冷、连接要重建、还要先建锚点），后面只要 300ms。
+   * 进语音对话那一刻先拿一句最短的话（「嗯」）把链路、锚点和模型热起来，用户说完第一句时就不用再等这一下。
+   *
+   * 约定：
+   * - 去重键带音色方案指纹——换了「我的声音」/音色描述，锚点其实也换了，这时允许再热一次；
+   * - 同一方案 5 分钟内只热一次，失败也算热过（不要每轮都去撞一个坏端点）；
+   * - 上游只有一个合成槽，所以只合成 1 个字，尽量不占用户真正要播的句子；
+   * - 返回 `stageMs` 把「首字节之前」的账拆开，便于后面继续压。
+   */
+  const speechWarmAt = new Map<string, number>()
+  app.post('/api/chat/speech/warm', async (req) => {
+    const t0 = Date.now()
+    const actor = resolveActor(deps.db, deps.config, req, deps.companyId)
+    if (!scopeAllows(actor.subject.scopes, SC.CHAT_USE)) {
+      throw new EabError(EC.SCOPE_DENIED, '当前身份没有对话权限（chat:use）')
+    }
+    const tActor = Date.now()
+    const model = resolveModelForPurpose(deps.db, actor.subject.companyId, 'tts.default')
+    if (!model) return ok({ warmed: false, reason: 'no-model', firstChunkMs: null, stageMs: { actor: tActor - t0 } })
+    const profile = await resolveVoiceProfile(relationalStoreFor(deps.db), actor.subject.companyId, actor.person.id)
+    const tProfile = Date.now()
+    const scheme = ttsSchemeOf(model, { voice: profile.voice, instructions: profile.instructions, seed: profile.seed })
+    const warmKey = `${actor.subject.companyId}|${actor.person.id}|${scheme}`
+    const recent = speechWarmAt.get(warmKey)
+    if (recent && tProfile - recent < 5 * 60_000) {
+      return ok({
+        warmed: false,
+        reason: 'recent',
+        firstChunkMs: null,
+        scheme,
+        stageMs: { actor: tActor - t0, profile: tProfile - tActor },
+      })
+    }
+    // D395：上游只有一路合成槽。队列非空说明用户已经在听播报，这时插一句预热
+    // 只会把真实播报往后排 1.2 秒；预热的用处是给「还没开口」的那几秒占位，队列忙就没意义了。
+    // 注意不能记账（下面那行 5 分钟去重），否则忙过一次就 5 分钟不再预热。
+    if (ttsBusyOfModel(deps.db, actor.subject.companyId, model.id)) {
+      return ok({
+        warmed: false,
+        reason: 'busy',
+        firstChunkMs: null,
+        scheme,
+        stageMs: { actor: tActor - t0, profile: tProfile - tActor },
+      })
+    }
+    speechWarmAt.set(warmKey, tProfile)
+    const anchor = await ensureVoiceAnchor(deps.db, deps.config.dbPath, actor.subject.companyId, actor.person.id, model.id, profile)
+    const tAnchor = Date.now()
+    const startedAt = Date.now()
+    let firstChunkMs: number | null = null
+    let readMs: number | null = null
+    let bytes = 0
+    const stageMs = () => ({
+      actor: tActor - t0,
+      profile: tProfile - tActor,
+      anchor: tAnchor - tProfile,
+      tts: firstChunkMs ?? Date.now() - startedAt,
+      read: readMs ?? Date.now() - startedAt,
+    })
+    // 最多等 20 秒：真出不来就放弃，别把预热的请求一直挂在内存里。
+    try {
+      const upstream = await callSpeechStream(deps.db, deps.config.dbPath, actor.subject.companyId, model.id, '嗯', {
+        voice: profile.voice,
+        instructions: profile.instructions,
+        seed: profile.seed,
+        anchor,
+      })
+      const reader = upstream.body.getReader()
+      // 必须读到流尾再返回：上游 vllmtts 是单路合成，客户端断开它也不会停，
+      // 直接 cancel 只会让「我们的槽」先松、上游还忙，紧接着用户第一句撞 409（实测 stream 回来空 body）。
+      // 首块和读尾分开计时，这样能看清「1.25 秒里哪一段是首块、哪一段是收尾」。
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (firstChunkMs === null) firstChunkMs = Date.now() - startedAt
+        bytes += value?.byteLength ?? 0
+        if (Date.now() - startedAt > 20_000) {
+          void reader.cancel().catch(() => undefined)
+          break
+        }
+      }
+      readMs = Date.now() - startedAt
+    } catch (error) {
+      return ok({
+        warmed: false,
+        reason: 'error',
+        firstChunkMs,
+        message: String((error as Error)?.message || error).slice(0, 160),
+        scheme,
+        stageMs: stageMs(),
+      })
+    }
+    return ok({
+      warmed: true,
+      firstChunkMs,
+      bytes,
+      // 同一个方案指纹下热过一次就够了；客户端可以顺手把这句进口播报缓存。
+      scheme,
+      stageMs: stageMs(),
+    })
   })
 
   app.get('/api/chat/sessions', async (req) => {
@@ -11783,6 +11973,11 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       clarifyStep?: number
       /** 引导流根 assistant 消息 id；续跑消息靠它归并回同一条气泡 */
       clarifyRootMessageId?: string
+      /**
+       * §291 手机端语音通话顶上选的情景（chat / coach / interview / focus）。
+       * 只影响这一轮的说话口径（拼在系统提示末尾），不写进会话记忆。
+       */
+      scene?: string
       /** 本轮思考档位；不传时沿用会话保存的档位 */
       reasoningEffort?: string | null
       /** 对话能力模式：新会话随首条消息落库，老会话以库内为准（切换走 session mode 接口） */
@@ -12160,7 +12355,12 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
         : chooseAutoChatModel(available, speedStats)
     }
     if (!model) throw new EabError(EC.VALIDATION, '当前身份没有可用模型')
-    if (hasImageAttachments && !modelSupportsVision(model.tags, model.capabilities)) {
+    const canSeeImages = modelSupportsVision(model.tags, model.capabilities)
+    /* §295 通话里抓的帧只是这一轮的“眼睛”：模型看不见图就安静地不喂它，
+       别为了系统自己抓的一帧把用户这句话挡回去（通话还在进行，断了更糟） */
+    const promptAttachments = canSeeImages ? attachments : attachments.filter((item) => !item.ephemeral)
+    const hardImages = attachments.some((item) => Boolean(item.dataUrl) && !item.ephemeral)
+    if (hardImages && !canSeeImages) {
       throw new EabError(EC.VALIDATION, `模型「${model.name}」没有开启图片识别能力`, {
         hint: '请切换到带「图片识别 / 多模态」能力的模型，或在控制台的模型接入页给它勾选图片能力。',
         details: { modelId: model.id, requiredCapability: 'vision' },
@@ -12636,7 +12836,10 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       currentModelId: model.id,
       chatMode,
     })
-    const system = systemPromptCompiled.text
+    /* §291 语音通话里选的那个情景：只改这一轮的说话口径，不写进会话记忆。
+       怎么接话是产品口径，放在系统提示末尾一句，比在每个场景里各写一套提示轻。 */
+    const callSceneHint = CALL_SCENE_HINTS[String(req.body?.scene ?? '').trim()] || ''
+    const system = callSceneHint ? `${systemPromptCompiled.text}\n\n${callSceneHint}` : systemPromptCompiled.text
     // 取数轮与系统提示用同一套判定：问句里有数据名词，或工具表里有贴题的排班接口。
     // 命中时把历史回答里的名单整行摘掉，避免模型把上一轮结果当现状直接复述。
     const historyDataTurn = wantsBusinessDataAnswer(text)
@@ -12645,7 +12848,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
     const messages: LlmMessage[] = [
       { role: 'system', content: system },
       ...promptHistory,
-      { role: 'user', content: buildUserContent(text, attachments) },
+      { role: 'user', content: buildUserContent(text, promptAttachments) },
     ]
 
     const now = Date.now()
@@ -12655,7 +12858,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: ServerDeps): void
       /^msg_[A-Za-z0-9-]{8,80}$/.test(requestedUserMessageId) &&
       !deps.db.prepare('SELECT 1 FROM chat_messages WHERE id = ?').get(requestedUserMessageId)
     const userMessageId = reusableUserMessageId ? requestedUserMessageId : `msg_${randomUUID()}`
-    const userText = text || `（附件：${attachments.map((item) => item.name).join('、')}）`
+    const userText = text || `（附件：${promptAttachments.map((item) => item.name).join('、')}）`
     stageProfiler.mark('persist')
     const userMeta = {
       channel: 'web',

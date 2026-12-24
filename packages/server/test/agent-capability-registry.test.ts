@@ -4,9 +4,14 @@ import {
   agentCardBrief,
   builtinAgentCards,
   listAgentCards,
+  listCompanyTemplateKeys,
+  listPersonalTemplateKeys,
   resolvePreferredRoles,
   runtimeAgentCard,
+  saveTemplateCard,
 } from '../src/agent/agent-capability-registry.js'
+import { findExpertTemplate } from '../src/agent/agent-templates.js'
+import { listExpertMarketItems } from '../src/marketplace/expert-projection.js'
 
 const handles: Db[] = []
 
@@ -176,5 +181,71 @@ describe('Agent 能力卡注册表', () => {
       status: 'retired',
     })
     expect(retired).toMatchObject({ health: 'offline', enabled: false })
+  })
+
+  it('采用内置模板落库为公司卡，重复采用按唯一键覆盖', () => {
+    const db = makeDb()
+    const template = findExpertTemplate('customer-support')
+    expect(template).not.toBeNull()
+    const card = saveTemplateCard(db, 'c1', template!, null)
+    expect(card).toMatchObject({
+      agentKey: 'tmpl:customer-support',
+      kind: 'runtime',
+      source: 'company',
+      enabled: true,
+      ownerUserId: null,
+    })
+    expect(card.endpoint).toMatchObject({ source: 'template', templateKey: 'customer-support' })
+    expect(listCompanyTemplateKeys(db, 'c1')).toContain('customer-support')
+
+    const stored = listAgentCards(db, 'c1').find((item) => item.agentKey === 'tmpl:customer-support')
+    expect(stored).toMatchObject({ name: template!.name, ownerUserId: null })
+
+    const again = saveTemplateCard(db, 'c1', template!, null)
+    expect(again.agentKey).toBe(card.agentKey)
+  })
+
+  it('个人模板仅本人目录可见，公司级对全员可见，同名可并存', () => {
+    const db = makeDb()
+    const template = findExpertTemplate('customer-support')!
+    // 员工 alice 个人采用
+    const personal = saveTemplateCard(db, 'c1', template, 'u-alice')
+    expect(personal.ownerUserId).toBe('u-alice')
+    expect(listPersonalTemplateKeys(db, 'c1', 'u-alice')).toContain('customer-support')
+    expect(listCompanyTemplateKeys(db, 'c1')).not.toContain('customer-support')
+
+    // alice 可见本人个人模板；bob 看不到；管理侧（只公司级）也看不到个人模板
+    const aliceCards = listAgentCards(db, 'c1', { ownerUserId: 'u-alice' })
+    expect(aliceCards.find((c) => c.agentKey === 'tmpl:customer-support')).toMatchObject({ ownerUserId: 'u-alice' })
+    const bobCards = listAgentCards(db, 'c1', { ownerUserId: 'u-bob' })
+    expect(bobCards.find((c) => c.agentKey === 'tmpl:customer-support')).toBeUndefined()
+    const companyCards = listAgentCards(db, 'c1', { ownerUserId: null })
+    expect(companyCards.find((c) => c.agentKey === 'tmpl:customer-support')).toBeUndefined()
+
+    // alice 个人采用与公司级同名可并存
+    saveTemplateCard(db, 'c1', template, null)
+    expect(listCompanyTemplateKeys(db, 'c1')).toContain('customer-support')
+    const aliceMerged = listAgentCards(db, 'c1', { ownerUserId: 'u-alice' })
+    expect(aliceMerged.filter((c) => c.agentKey === 'tmpl:customer-support')).toHaveLength(2)
+  })
+
+  it('专家市场投影把未采用模板标 installed=false，采用后标 installed=true', () => {
+    const db = makeDb()
+    const before = listExpertMarketItems(db, 'c1', '')
+    expect(before.find((item) => item.sourceRef === 'customer-support')).toMatchObject({ installed: false })
+
+    saveTemplateCard(db, 'c1', findExpertTemplate('customer-support')!, null)
+    const after = listExpertMarketItems(db, 'c1', '')
+    expect(after.find((item) => item.sourceRef === 'customer-support')?.installed).toBe(true)
+  })
+
+  it('员工视角投影带出本人个人模板条目，公司级未采用模板不外泄', () => {
+    const db = makeDb()
+    saveTemplateCard(db, 'c1', findExpertTemplate('customer-support')!, 'u-alice')
+    const mine = listExpertMarketItems(db, 'c1', '', { ownerUserId: 'u-alice' })
+    expect(mine.find((item) => item.id === 'tmpl:u:customer-support')).toMatchObject({ installed: true, personal: true })
+    // bob 视角看不到 alice 的个人模板
+    const theirs = listExpertMarketItems(db, 'c1', '', { ownerUserId: 'u-bob' })
+    expect(theirs.find((item) => item.id === 'tmpl:u:customer-support')).toBeUndefined()
   })
 })

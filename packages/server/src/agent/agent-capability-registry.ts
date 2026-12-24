@@ -6,8 +6,10 @@
  * - 主 Agent 编队时只看到技能摘要、工具 id 和限制，不拿完整工具 schema 或系统提示词；
  * - 运行时子 Agent 的卡按岗位和团队现场生成，不落库。
  */
+import { EC, EabError, ulid } from '@eab/domain'
 import type { Db } from '@eab/storage'
 import type { TaskBudget } from './agent-protocol.js'
+import type { ExpertTemplate } from './agent-templates.js'
 
 export type AgentCardKind = 'builtin' | 'runtime' | 'a2a'
 export type AgentCardHealth = 'healthy' | 'degraded' | 'offline' | 'unknown'
@@ -35,6 +37,8 @@ export interface AgentCard {
   source: AgentCardSource
   /** 公司行覆盖了同名内置卡时为 true，供管理端标「公司覆盖」 */
   overridden?: boolean
+  /** 个人模板归属员工 id；NULL/缺省为公司级。仅本人个人级模板为非空。 */
+  ownerUserId?: string | null
 }
 
 interface AgentCardRow {
@@ -51,6 +55,7 @@ interface AgentCardRow {
   endpoint_json: string | null
   health: string
   enabled: number
+  owner_user_id: string | null
   created_at: number
   updated_at: number
 }
@@ -228,6 +233,7 @@ function cardFromRow(row: AgentCardRow): AgentCard | null {
     health: healthOf(String(row.health ?? '')),
     enabled: Number(row.enabled) !== 0,
     source: 'company',
+    ownerUserId: row.owner_user_id ?? null,
   }
 }
 
@@ -237,12 +243,22 @@ function cardFromRow(row: AgentCardRow): AgentCard | null {
  * - `a2a` 行作为额外远端卡追加；
  * - 空字段回落到内置卡，避免一行只改名称就把技能清空。
  */
-export function listAgentCards(db: Db, companyId: string): AgentCard[] {
+export function listAgentCards(
+  db: Db,
+  companyId: string,
+  opts?: { ownerUserId?: string | null },
+): AgentCard[] {
   let rows: AgentCardRow[]
   try {
-    rows = db
-      .prepare('SELECT * FROM agent_cards WHERE company_id = ? ORDER BY updated_at DESC, agent_key ASC')
-      .all(companyId) as unknown as AgentCardRow[]
+    const owner = opts?.ownerUserId
+    const order = 'ORDER BY updated_at DESC, agent_key ASC'
+    if (owner === undefined) {
+      rows = db.prepare(`SELECT * FROM agent_cards WHERE company_id = ? ${order}`).all(companyId) as unknown as AgentCardRow[]
+    } else if (owner === null) {
+      rows = db.prepare(`SELECT * FROM agent_cards WHERE company_id = ? AND owner_user_id IS NULL ${order}`).all(companyId) as unknown as AgentCardRow[]
+    } else {
+      rows = db.prepare(`SELECT * FROM agent_cards WHERE company_id = ? AND (owner_user_id IS NULL OR owner_user_id = ?) ${order}`).all(companyId, owner) as unknown as AgentCardRow[]
+    }
   } catch (err) {
     if (/no such table: agent_cards/.test(err instanceof Error ? err.message : String(err))) rows = []
     else throw err
@@ -278,6 +294,145 @@ export function listAgentCards(db: Db, companyId: string): AgentCard[] {
     }
   })
   return [...merged, ...extra]
+}
+
+/**
+ * 采用一个内置专家模板，落库为 extra 卡。
+ * kind 复用既有 runtime 枚举（CHECK 约束内），endpoint.source 标记为 template；
+ * ownerUserId 为 NULL 落公司级（全员可见），非空落个人级（仅本人可见）。
+ * 重复采用按 (company_id, 归属, agent_key) 覆盖更新。
+ */
+/**
+ * 外部索引来源标记：落在 endpoint.catalog 里，用于"已采用模板跟随远端更新"。
+ * - catalogId：市场条目 id（`catalog:<slug>`），回索引复核时按它取条目；
+ * - promptHash：采用时提示词的指纹，和索引当前指纹不一致即"远端已更新"；
+ * - fetchedAt：采用（或上次刷新）时间，给前端显示"多久前的版本"。
+ */
+export interface TemplateCatalogProvenance {
+  catalogId: string
+  promptHash: string
+  fetchedAt: number
+}
+
+export function saveTemplateCard(
+  db: Db,
+  companyId: string,
+  template: ExpertTemplate,
+  ownerUserId: string | null,
+  provenance?: TemplateCatalogProvenance,
+): AgentCard {
+  const agentKey = `tmpl:${template.templateKey}`
+  const now = Date.now()
+  const description = [template.description, template.prompt].filter(Boolean).join('\n')
+  const endpoint: Record<string, unknown> = { kind: 'internal', source: 'template', templateKey: template.templateKey }
+  if (provenance) endpoint.catalog = { ...provenance }
+  const id = ulid()
+  try {
+    db.prepare(`
+      INSERT INTO agent_cards
+        (id, company_id, agent_key, kind, name, version, description, skills_json,
+         tools_json, limits_json, endpoint_json, health, enabled, owner_user_id, created_at, updated_at)
+      VALUES (?, ?, ?, 'runtime', ?, '1', ?, ?, ?, ?, ?, 'healthy', 1, ?, ?, ?)
+      ON CONFLICT(company_id, COALESCE(owner_user_id, ''), agent_key) DO UPDATE SET
+        name = excluded.name,
+        description = excluded.description,
+        skills_json = excluded.skills_json,
+        tools_json = excluded.tools_json,
+        limits_json = excluded.limits_json,
+        endpoint_json = excluded.endpoint_json,
+        health = excluded.health,
+        enabled = excluded.enabled,
+        updated_at = excluded.updated_at
+    `).run(
+      id, companyId, agentKey, template.name, description,
+      JSON.stringify([...template.skills]), JSON.stringify([...template.tools]),
+      JSON.stringify(template.limits), JSON.stringify(endpoint),
+      ownerUserId, now, now,
+    )
+  } catch (error) {
+    throw new EabError(EC.INTERNAL, '专家模板保存失败', { cause: error })
+  }
+  return {
+    id,
+    agentKey,
+    kind: 'runtime',
+    name: template.name,
+    version: '1',
+    description,
+    skills: [...template.skills],
+    tools: [...template.tools],
+    limits: { ...template.limits },
+    endpoint,
+    health: 'healthy',
+    enabled: true,
+    source: 'company',
+    ownerUserId,
+  }
+}
+
+/** 公司级已采用的模板 templateKey 集合，用于市场条目标记公司级 installed。 */
+export function listCompanyTemplateKeys(db: Db, companyId: string): Set<string> {
+  const keys = new Set<string>()
+  let rows: { agent_key: string; owner_user_id: string | null }[]
+  try {
+    rows = db.prepare('SELECT agent_key, owner_user_id FROM agent_cards WHERE company_id = ? AND owner_user_id IS NULL').all(companyId) as unknown as typeof rows
+  } catch {
+    return keys
+  }
+  for (const row of rows) {
+    const match = /^tmpl:(.+)$/.exec(row.agent_key)
+    if (match) keys.add(match[1])
+  }
+  return keys
+}
+
+/** 某员工个人已采用的模板 templateKey 集合；个人级仅本人可见。 */export function listPersonalTemplateKeys(db: Db, companyId: string, userId: string): Set<string> {
+  const keys = new Set<string>()
+  let rows: { agent_key: string }[]
+  try {
+    rows = db.prepare('SELECT agent_key FROM agent_cards WHERE company_id = ? AND owner_user_id = ?').all(companyId, userId) as unknown as typeof rows
+  } catch {
+    return keys
+  }
+  for (const row of rows) {
+    const match = /^tmpl:(.+)$/.exec(row.agent_key)
+    if (match) keys.add(match[1])
+  }
+  return keys
+}
+
+/** 读某张已采用模板的外部索引进度标记（endpoint.catalog）；不是索引来源或没记录时返回 null。 */
+export function readTemplateCatalogProvenance(
+  db: Db,
+  companyId: string,
+  ownerUserId: string | null,
+  templateKey: string,
+): TemplateCatalogProvenance | null {
+  let row: { endpoint_json: string | null } | undefined
+  try {
+    row = db
+      .prepare(
+        `SELECT endpoint_json FROM agent_cards
+         WHERE company_id = ? AND agent_key = ? AND COALESCE(owner_user_id, '') = ?`,
+      )
+      .get(companyId, `tmpl:${templateKey}`, ownerUserId ?? '') as unknown as typeof row
+  } catch {
+    return null
+  }
+  if (!row?.endpoint_json) return null
+  try {
+    const endpoint = JSON.parse(row.endpoint_json) as { catalog?: unknown }
+    const catalog = endpoint?.catalog
+    if (!catalog || typeof catalog !== 'object') return null
+    const record = catalog as Record<string, unknown>
+    const catalogId = String(record.catalogId ?? '').trim()
+    const promptHash = String(record.promptHash ?? '').trim()
+    const fetchedAt = Number(record.fetchedAt ?? 0)
+    if (!catalogId || !promptHash || !Number.isFinite(fetchedAt)) return null
+    return { catalogId, promptHash, fetchedAt }
+  } catch {
+    return null
+  }
 }
 
 /** 主 Agent 编队用的紧凑摘要：只给技能、岗位名和工具 id，不给 schema。 */

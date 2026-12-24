@@ -1,18 +1,30 @@
-﻿param()
+﻿param([switch]$AsHost)
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
+# ── D359 常驻宿主 ───────────────────────────────────────────────────
+# 以前每条动作现起一次 pwsh，光「启动 + Add-Type 现场编译 C# + 装 UIA」就 3.7s。
+# -AsHost 时同一个进程反复接动作（stdin/stdout 一行一 JSON，协议和虚拟桌面宿主一致），
+# Reply 改成抛内部信号把回包交给主循环，不再 exit；一次性 CLI 模式保持原样，排障和回归还要它。
+class EabHostReply : System.Exception {
+  [string]$Json
+  EabHostReply([string]$json) { $this.Json = $json }
+}
+
+$script:HostMode = [bool]$AsHost
+$script:EabReady = $false
+
 function Reply($payload) {
-  $payload | ConvertTo-Json -Depth 8 -Compress
+  $json = $payload | ConvertTo-Json -Depth 8 -Compress
+  if ($script:HostMode) { throw [EabHostReply]::new($json) }
+  $json
   exit 0
 }
 
-try {
-  $raw = [Console]::In.ReadToEnd()
-  if (-not $raw.Trim()) { Reply @{ ok = $false; error = '缺少操作参数' } }
-  $request = $raw | ConvertFrom-Json
-  $action = [string]$request.action
+# 一次性初始化：现场编译的 C# 类型与 UIA 组装只做一遍。宿主里这也是最贵的一段。
+function Initialize-EabComputer {
+  if ($script:EabReady) { return }
 
   Add-Type -AssemblyName System.Windows.Forms
   Add-Type -AssemblyName System.Drawing
@@ -423,6 +435,27 @@ public class EabWin {
   # 尽早声明 DPI 感知：之后窗口矩形 / 光标 / 鼠标坐标都是物理像素，和 UIA、截图同一坐标空间。
   try { [void][EabWin]::SetProcessDPIAware() } catch { }
 
+  # UIA 装配也从动作体里提上来，宿主内只装一次（这是原来第二个固定开销）。
+  $script:UiaOk = $false
+  try {
+    Add-Type -AssemblyName WindowsBase
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    $script:AE = [System.Windows.Automation.AutomationElement]
+    $script:TScope = [System.Windows.Automation.TreeScope]
+    $script:UiaOk = $true
+  } catch {
+    $script:UiaOk = $false
+  }
+  $script:AxCacheDir = Join-Path $env:LOCALAPPDATA 'EAB\ax-cache'
+
+  $script:EabReady = $true
+}
+
+# 单次动作：一次请求一个作用域；动作函数留在里面（重定义成本微秒级，换来的是一份源码不用拆两处）。
+function Invoke-EabComputerRequest($request) {
+  $action = [string]$request.action
+
   # ── 独立桌面（P2）：desktop=isolated 时，窗口枚举 / 输入 / 截图全部落到隐藏桌面 ──
   # 实测约束：跨桌面读 UIA、PrintWindow 都直接可用（不需要 SetThreadDesktop，pwsh 主线程调它必报 170）；
   # SendInput 只会送到「当前输入桌面」，所以隐藏桌面上的输入一律走 PostMessage。
@@ -743,21 +776,9 @@ public class EabWin {
   }
 
   # ── D11 AX-first：UIA 快照 + 控件动作（坐标只兜底） ──────────────────
-  # 每条动作都是一次独立的 pwsh 进程，元素引用 e1… 靠「窗口内子节点下标路径」持久化到
-  # %LOCALAPPDATA%\EAB\ax-cache\win-<窗口id>.json，下次进来按路径重新定位，路径对不上
-  # 再用 AutomationId / 名称在窗口里搜一次。这样模型可以跨调用稳定地点同一个控件。
-  $script:UiaOk = $false
-  try {
-    Add-Type -AssemblyName WindowsBase
-    Add-Type -AssemblyName UIAutomationClient
-    Add-Type -AssemblyName UIAutomationTypes
-    $script:AE = [System.Windows.Automation.AutomationElement]
-    $script:TScope = [System.Windows.Automation.TreeScope]
-    $script:UiaOk = $true
-  } catch {
-    $script:UiaOk = $false
-  }
-  $script:AxCacheDir = Join-Path $env:LOCALAPPDATA 'EAB\ax-cache'
+  # 元素引用 e1… 靠「窗口内子节点下标路径」持久化到 %LOCALAPPDATA%\EAB\ax-cache\win-<窗口id>.json，
+  # 下次进来按路径重新定位，路径对不上再用 AutomationId / 名称在窗口里搜一次。
+  # D359：UIA 装配已提到 Initialize-EabComputer，这里只留动作函数。
 
   function Ax-ControlName($element) {
     try { return (([string]$element.Current.ControlType.ProgrammaticName) -replace '^ControlType\.', '') } catch { return 'Unknown' }
@@ -1217,7 +1238,363 @@ public class EabWin {
     try { return $script:AE::FocusedElement } catch { return $null }
   }
 
+  # ── D360 可见层 v2：AI 光标与标注（形状裁剪窗口版）──
+  # 窗口就活在这个宿主进程里，不另起子进程。宿主是 STA，窗口消息用 Application.DoEvents 手动泵。
+  if (-not $script:OverlayInit) {
+    $script:OverlayInit = $true
+    $script:OverlayForm = $null
+    $script:OvPointer = $null
+    $script:OvAnno = $null
+    $script:OvChip = $null
+    $script:OvChipFont = $null
+    $script:OvChipW = 0; $script:OvChipH = 0
+    $script:OvChipText = ''
+    $script:OvAnnoKey = ''
+    $script:OverlayVX = 0; $script:OverlayVY = 0; $script:OverlayVW = 0; $script:OverlayVH = 0
+    $script:PointerOn = $false
+    $script:PointerX = 0; $script:PointerY = 0
+    $script:PointerPulseAt = [DateTime]::MinValue
+    $script:AnnoOn = $false
+    $script:AnnoX = 0; $script:AnnoY = 0; $script:AnnoW = 0; $script:AnnoH = 0
+    $script:AnnoLabel = ''
+    $script:AnnoUntil = [DateTime]::MinValue
+  }
+
+  # ── D360 可见层 v2：AI 光标与标注（形状裁剪窗口版）──
+  # v1 用整屏分层窗口 + UpdateLayeredWindow 推 2560×1440 位图：动作返回 ok，但屏上取不到像素。
+  # 根因是 AC_SRC_ALPHA 要求预乘 alpha，GDI+ 直存 RGBA 会半透明/整块被磨掉；而且每帧推 3.7M 像素也不跟手。
+  # v2 改成「按形状裁剪的小窗口」：光标=22×22 椭圆窗口、标注=镂空圆角矩形窗口、气泡=小圆角窗口。
+  # 都是区域裁剪的实心窗口，像素不经过 alpha 运算，必然落屏；移动只改窗口位置，成帧成本几乎为零。
+  function Initialize-EabOverlayNative {
+    if ($script:OverlayNative) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public class EabOverlayNative {
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+  [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+}
+'@
+    $script:OverlayNative = $true
+  }
+
+  function Get-EabRoundPath([single]$x, [single]$y, [single]$w, [single]$h, [single]$r) {
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $path.AddArc($x, $y, $r * 2, $r * 2, 180, 90)
+    $path.AddArc($x + $w - $r * 2, $y, $r * 2, $r * 2, 270, 90)
+    $path.AddArc($x + $w - $r * 2, $y + $h - $r * 2, $r * 2, $r * 2, 0, 90)
+    $path.AddArc($x, $y + $h - $r * 2, $r * 2, $r * 2, 90, 90)
+    $path.CloseFigure()
+    return $path
+  }
+
+  function New-EabOverlayWindow([int]$w, [int]$h) {
+    $form = New-Object System.Windows.Forms.Form
+    $form.FormBorderStyle = 'None'
+    $form.StartPosition = 'Manual'
+    $form.ShowInTaskbar = $false
+    $form.TopMost = $true
+    $form.MinimizeBox = $false
+    $form.MaximizeBox = $false
+    $form.Text = ''
+    $form.Size = [System.Drawing.Size]::new($w, $h)
+    [void]$form.Handle
+    # TRANSPARENT(点得穿) | TOOLWINDOW(不进 Alt-Tab) | NOACTIVATE(不抢焦点) | TOPMOST(压在别的窗口上)
+    [void][EabOverlayNative]::SetWindowLong($form.Handle, -20, 0x20 -bor 0x80 -bor 0x08000000 -bor 0x8)
+    return $form
+  }
+
+  function Set-EabEllipseRegion($form, [int]$w, [int]$h) {
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    [void]$path.AddEllipse(0, 0, $w, $h)
+    $region = [System.Drawing.Region]::new($path)
+    $form.Region = $region
+    $region.Dispose()
+    $path.Dispose()
+  }
+
+  function Set-EabRoundRegion($form, [int]$w, [int]$h, [int]$rad) {
+    $path = Get-EabRoundPath 0 0 ([single]$w) ([single]$h) ([single]$rad)
+    $region = [System.Drawing.Region]::new($path)
+    $form.Region = $region
+    $region.Dispose()
+    $path.Dispose()
+  }
+
+  function Ensure-EabPointerWindow {
+    if ($script:OvPointer) { return }
+    $form = New-EabOverlayWindow 22 22
+    $form.BackColor = [System.Drawing.Color]::FromArgb(255, 255, 255, 255)
+    Set-EabEllipseRegion $form 22 22
+    # 白环 + 深色实心圆：底色是字节里那套「无渐变、单主色、其余黑白灰」
+    $form.Add_Paint({
+      param($s, $e)
+      $g = $e.Graphics
+      $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+      $pw = $s.ClientSize.Width; $ph = $s.ClientSize.Height
+      $g.Clear([System.Drawing.Color]::White)
+      $core = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 17, 17, 17))
+      $g.FillEllipse($core, (($pw - 12) / 2), (($ph - 12) / 2), 12, 12)
+      $core.Dispose()
+    })
+    $script:OvPointer = $form
+    $script:OverlayForm = $form
+  }
+
+  function Place-EabPointer([int]$x, [int]$y) {
+    if (-not $script:OvPointer) { return }
+    $script:OvPointer.Location = [System.Drawing.Point]::new(($x - 11), ($y - 11))
+  }
+
+  function Show-EabPointer {
+    if (-not $script:OvPointer) { return }
+    if (-not $script:OvPointer.Visible) { $script:OvPointer.Show() }
+    $script:OvPointer.Invalidate()
+  }
+
+  function Dispose-EabAnnoWindows {
+    if ($script:OvChipFont) {
+      try { $script:OvChipFont.Dispose() } catch { }
+      $script:OvChipFont = $null
+    }
+    if ($script:OvAnno) { try { $script:OvAnno.Dispose() } catch { }; $script:OvAnno = $null }
+    if ($script:OvChip) { try { $script:OvChip.Dispose() } catch { }; $script:OvChip = $null }
+    $script:OvAnnoKey = ''
+  }
+
+  function Ensure-EabAnnoWindow([int]$w, [int]$h) {
+    if ($script:OvAnno) { Dispose-EabAnnoWindows }
+    $form = New-EabOverlayWindow ($w + 4) ($h + 4)
+    $form.BackColor = [System.Drawing.Color]::FromArgb(255, 17, 17, 17)
+    # 外圈圆角矩形挖掉内圈 → 只剩 2px 的框，框内透出下面的屏幕
+    $outer = Get-EabRoundPath 0 0 ([single]($w + 4)) ([single]($h + 4)) ([single]8)
+    $inner = Get-EabRoundPath 2 2 ([single]$w) ([single]$h) ([single]6)
+    $rOuter = [System.Drawing.Region]::new($outer)
+    $rInner = [System.Drawing.Region]::new($inner)
+    $rOuter.Exclude($rInner)
+    $form.Region = $rOuter
+    $rOuter.Dispose(); $rInner.Dispose(); $outer.Dispose(); $inner.Dispose()
+    $form.Add_Paint({
+      param($s, $e)
+      $g = $e.Graphics
+      $g.Clear([System.Drawing.Color]::FromArgb(255, 17, 17, 17))
+    })
+    $script:OvAnno = $form
+  }
+
+  function Ensure-EabChipWindow([string]$label, [int]$vw) {
+    if ($script:OvChip) { Dispose-EabAnnoWindows }
+    if (-not $label) { return }
+    $font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+    $bmp = New-Object System.Drawing.Bitmap(4, 4)
+    $mg = [System.Drawing.Graphics]::FromImage($bmp)
+    $measured = $mg.MeasureString($label, $font)
+    $mg.Dispose(); $bmp.Dispose()
+    $cw = [int][Math]::Ceiling($measured.Width) + 16
+    $ch = [int][Math]::Ceiling($measured.Height) + 10
+    if ($cw -lt 44) { $cw = 44 }
+    if ($cw -gt ($vw - 8)) { $cw = $vw - 8 }
+    $form = New-EabOverlayWindow $cw $ch
+    $form.BackColor = [System.Drawing.Color]::White
+    Set-EabRoundRegion $form $cw $ch 5
+    $script:OvChipText = $label
+    # 注意：Paint 回调是延迟执行的，闭包里不能指望函数局部变量（$text/$w/$font 出了函数就没了，
+    # 回调会在重绘时抛错、被 WinForms 吞掉，最后退回默认白底 —— 气泡看起来就「没画出来」）。
+    # 所以字号、文案、尺寸一律走脚本作用域的 $script: 变量，尺寸还能直接从窗口拿。
+    $form.Add_Paint({
+      param($s, $e)
+      $g = $e.Graphics
+      $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+      $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+      $cw2 = $s.ClientSize.Width; $ch2 = $s.ClientSize.Height
+      $g.Clear([System.Drawing.Color]::White)
+      $border = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 208, 210, 214), 1)
+      $g.DrawRectangle($border, 1, 1, ($cw2 - 3), ($ch2 - 3))
+      $border.Dispose()
+      if ($script:OvChipFont -and $script:OvChipText) {
+        $tb = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 17, 17, 17))
+        $g.DrawString($script:OvChipText, $script:OvChipFont, $tb, [single]8, [single]5)
+        $tb.Dispose()
+      }
+    })
+    $script:OvChip = $form
+    $script:OvChipFont = $font
+    $script:OvChipW = $cw
+    $script:OvChipH = $ch
+  }
+
+  function Ensure-EabOverlay {
+    Initialize-EabOverlayNative
+    $script:OverlayVX = [EabOverlayNative]::GetSystemMetrics(76)
+    $script:OverlayVY = [EabOverlayNative]::GetSystemMetrics(77)
+    $script:OverlayVW = [EabOverlayNative]::GetSystemMetrics(78)
+    $script:OverlayVH = [EabOverlayNative]::GetSystemMetrics(79)
+    if ($script:OverlayVW -le 0 -or $script:OverlayVH -le 0) { throw '读不到虚拟屏幕尺寸，画不了可见层' }
+    Ensure-EabPointerWindow
+  }
+
+  function Render-EabOverlay {
+    if (-not $script:OverlayNative) { Ensure-EabOverlay }
+    Ensure-EabPointerWindow
+
+    if ($script:PointerOn) {
+      Place-EabPointer $script:PointerX $script:PointerY
+      Show-EabPointer
+    } elseif ($script:OvPointer -and $script:OvPointer.Visible) {
+      $script:OvPointer.Hide()
+    }
+
+    if ($script:AnnoOn -and (Get-Date) -gt $script:AnnoUntil) { $script:AnnoOn = $false }
+
+    if ($script:AnnoOn) {
+      $key = "$($script:AnnoX),$($script:AnnoY),$($script:AnnoW),$($script:AnnoH),$($script:AnnoLabel)"
+      if ($script:OvAnnoKey -ne $key) {
+        $script:OvAnnoKey = $key
+        Ensure-EabAnnoWindow ([int]$script:AnnoW) ([int]$script:AnnoH)
+        Ensure-EabChipWindow $script:AnnoLabel ([int]$script:OverlayVW)
+        $script:OvAnno.Location = [System.Drawing.Point]::new(($script:AnnoX - 2), ($script:AnnoY - 2))
+        if ($script:OvChip) {
+          $chipX = $script:AnnoX + 4
+          if (($chipX + $script:OvChipW) -gt ($script:OverlayVX + $script:OverlayVW - 8)) {
+            $chipX = $script:OverlayVX + $script:OverlayVW - $script:OvChipW - 8
+          }
+          $chipY = $script:AnnoY - $script:OvChipH - 6
+          if ($chipY -lt ($script:OverlayVY + 4)) { $chipY = $script:AnnoY + $script:AnnoH + 6 }
+          $script:OvChip.Location = [System.Drawing.Point]::new($chipX, $chipY)
+        }
+      }
+      if (-not $script:OvAnno.Visible) { $script:OvAnno.Show() }
+      if ($script:OvChip -and -not $script:OvChip.Visible) { $script:OvChip.Show() }
+    } else {
+      if ($script:OvAnno -and $script:OvAnno.Visible) { $script:OvAnno.Hide() }
+      if ($script:OvChip -and $script:OvChip.Visible) { $script:OvChip.Hide() }
+    }
+
+    [System.Windows.Forms.Application]::DoEvents()
+  }
+
+  function Start-EabPointerPulse {
+    if (-not $script:OvPointer) { return }
+    $steps = 10
+    for ($i = 0; $i -le $steps; $i++) {
+      $p = $i / $steps
+      $script:OvPointer.Opacity = 1 - 0.55 * [Math]::Sin([Math]::PI * $p)
+      [System.Windows.Forms.Application]::DoEvents()
+      Start-Sleep -Milliseconds 26
+    }
+    $script:OvPointer.Opacity = 1
+    [System.Windows.Forms.Application]::DoEvents()
+  }
+
+  function Move-EabPointer([int]$toX, [int]$toY, [int]$durationMs, [bool]$pulse) {
+    Ensure-EabOverlay
+    $wasOn = $script:PointerOn
+    $script:PointerOn = $true
+    if (-not $wasOn -or $durationMs -le 0) {
+      $script:PointerX = $toX; $script:PointerY = $toY
+      Render-EabOverlay
+    } else {
+      $fromX = $script:PointerX; $fromY = $script:PointerY
+      $frames = [Math]::Max(1, [int]($durationMs / 16))
+      for ($i = 1; $i -le $frames; $i++) {
+        # easeOutCubic：起步快、收尾软，看起来像滑过去而不是瞬移
+        $p = $i / $frames
+        $e = 1 - [Math]::Pow(1 - $p, 3)
+        $script:PointerX = [int]($fromX + ($toX - $fromX) * $e)
+        $script:PointerY = [int]($fromY + ($toY - $fromY) * $e)
+        Place-EabPointer $script:PointerX $script:PointerY
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 14
+      }
+      $script:PointerX = $toX; $script:PointerY = $toY
+      Render-EabOverlay
+    }
+    if ($pulse) { Start-EabPointerPulse }
+  }
+
+  function Hide-EabOverlay {
+    $script:PointerOn = $false
+    $script:AnnoOn = $false
+    $script:PointerPulseAt = [DateTime]::MinValue
+    if ($script:OvPointer -and $script:OvPointer.Visible) { $script:OvPointer.Hide() }
+    Dispose-EabAnnoWindows
+    [System.Windows.Forms.Application]::DoEvents()
+  }
+
+  function Close-EabOverlay {
+    $script:PointerOn = $false
+    $script:AnnoOn = $false
+    Dispose-EabAnnoWindows
+    if ($script:OvPointer) { try { $script:OvPointer.Dispose() } catch { }; $script:OvPointer = $null }
+    $script:OverlayForm = $null
+  }
+
   switch ($action) {
+    # ── 可见层：把 Agent 下一步要点哪里先画出来 ──
+    'pointer' {
+      # 独立桌面是隐藏桌面，用户看不见；在它上面画光标只会白花时间
+      if ($script:Isolated) {
+        Reply @{ ok = $true; skipped = 'isolated'; desktop = 'isolated'; note = '独立桌面是隐藏桌面，AI 光标只画在用户看得见的当前桌面' }
+      }
+      if ($null -eq $request.x -or $null -eq $request.y) { Reply @{ ok = $false; error = 'pointer 需要 x/y（屏幕物理像素坐标）' } }
+      $toX = [int]$request.x
+      $toY = [int]$request.y
+      $duration = 180
+      if ($null -ne $request.ms) { $duration = [int]$request.ms }
+      $doPulse = ($request.pulse -eq $true)
+      Move-EabPointer $toX $toY $duration $doPulse
+      Reply @{
+        ok = $true
+        desktop = 'current'
+        pointer = @{ x = $toX; y = $toY }
+        note = '光标已画在当前桌面；它点得穿、也不抢焦点，可以直接在它下面继续 click'
+      }
+    }
+    # ── 可见层：框出目标区域并带一句说明 ──
+    'annotate' {
+      if ($script:Isolated) {
+        Reply @{ ok = $true; skipped = 'isolated'; desktop = 'isolated'; note = '独立桌面是隐藏桌面，标注只画在当前桌面' }
+      }
+      if ($null -eq $request.x -or $null -eq $request.y -or $null -eq $request.width -or $null -eq $request.height) {
+        Reply @{ ok = $false; error = 'annotate 需要 x/y/width/height（屏幕物理像素）' }
+      }
+      if ([int]$request.width -le 0 -or [int]$request.height -le 0) { Reply @{ ok = $false; error = 'annotate 的 width/height 必须大于 0' } }
+      Ensure-EabOverlay
+      $script:AnnoOn = $true
+      $script:AnnoX = [int]$request.x; $script:AnnoY = [int]$request.y
+      $script:AnnoW = [int]$request.width; $script:AnnoH = [int]$request.height
+      $script:AnnoLabel = [string]$request.label
+      $hold = 2500
+      if ($null -ne $request.holdMs) { $hold = [int]$request.holdMs }
+      $script:AnnoUntil = (Get-Date).AddMilliseconds($hold)
+      Render-EabOverlay
+      [System.Windows.Forms.Application]::DoEvents()
+      Reply @{
+        ok = $true
+        desktop = 'current'
+        annotation = @{ x = $script:AnnoX; y = $script:AnnoY; width = $script:AnnoW; height = $script:AnnoH }
+        note = '标注停在屏幕上，到下一条动作或 holdMs 到期才消失'
+      }
+    }
+    # ── 可见层：收手 ──
+    'pointerHide' {
+      Hide-EabOverlay
+      Reply @{ ok = $true; desktop = $(if ($script:Isolated) { 'isolated' } else { 'current' }) }
+    }
+    'overlayStatus' {
+      Reply @{
+        ok = $true
+        overlayReady = [bool]($script:OverlayForm)
+        pointerWin = @{ visible = [bool]($script:OvPointer -and $script:OvPointer.Visible); x = $(if ($script:OvPointer) { $script:OvPointer.Location.X } else { 0 }); y = $(if ($script:OvPointer) { $script:OvPointer.Location.Y } else { 0 }) }
+        annoWin = @{ visible = [bool]($script:OvAnno -and $script:OvAnno.Visible); x = $(if ($script:OvAnno) { $script:OvAnno.Location.X } else { 0 }); y = $(if ($script:OvAnno) { $script:OvAnno.Location.Y } else { 0 }) }
+        chipWin = @{ exists = [bool]$script:OvChip; visible = [bool]($script:OvChip -and $script:OvChip.Visible); x = $(if ($script:OvChip) { $script:OvChip.Location.X } else { 0 }); y = $(if ($script:OvChip) { $script:OvChip.Location.Y } else { 0 }); w = $script:OvChipW; h = $script:OvChipH; label = $script:AnnoLabel }
+        screen = @{ x = $script:OverlayVX; y = $script:OverlayVY; width = $script:OverlayVW; height = $script:OverlayVH }
+        pointerVisible = [bool]$script:PointerOn
+        annotationVisible = [bool]$script:AnnoOn
+      }
+    }
     'windows' {
       $windows = @(Get-TopWindows)
       # 模态对话框（「导出为」「另存为」「确认」）是带属主的窗口，常规枚举收不到，
@@ -1246,9 +1623,14 @@ public class EabWin {
       $window = Find-Window
       if ($window -eq [IntPtr]::Zero) { Reply @{ ok = $false; error = '没有找到目标窗口' } }
       [void][EabWin]::ShowWindow($window, 9)
-      [void][EabWin]::SetForegroundWindow($window)
-      Start-Sleep -Milliseconds 180
-      Reply @{ ok = $true; windowId = $window.ToInt64() }
+      # D374：单纯 SetForegroundWindow 在宿主（后台进程）里常被系统拒绝——返回 true 但前台没换，
+      # 半句「切到 xxx」看着成功其实没切。改走 Restore-Foreground（SetForegroundWindow → ALT 解锁
+      # → SwitchToThisWindow 三级），并用 GetForegroundWindow 复验后才回 ok。
+      Start-Sleep -Milliseconds 40
+      $took = Restore-Foreground $window
+      Start-Sleep -Milliseconds 120
+      $now = [EabWin]::GetForegroundWindow()
+      Reply @{ ok = $true; windowId = $window.ToInt64(); foreground = ($now -eq $window); actualWindowId = $now.ToInt64() }
     }
     'window' {
       $window = Find-Window
@@ -1266,11 +1648,38 @@ public class EabWin {
       if (-not $target.Trim()) { Reply @{ ok = $false; error = 'launch 需要 target' } }
       $args = [string]$request.arguments
       $cwd = [string]$request.cwd
+      # noWait：只要「发出去了」就行（语音半句早动作、连着做好几步时用）。
+      # 默认仍等窗口出现，因为模型下一步 type/key 需要一个 windowId。
+      $noWait = ($request.noWait -eq $true)
+      # D372：目录（文件夹）交给资源管理器打开。直接 Start-Process 一个目录会报
+      # 「无法完全运行此命令，因为系统找不到所需的全部信息」——实测 15/35ms 就这么失败。
+      if (Test-Path -LiteralPath $target -PathType Container) {
+        $startedDir = Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + ($target -replace '"', '') + '"') -PassThru
+        if ($noWait) {
+          Reply @{ ok = $true; target = $target; via = 'explorer'; pid = $startedDir.Id; noWait = $true }
+        }
+        Start-Sleep -Milliseconds 300
+        Reply @{ ok = $true; target = $target; via = 'explorer'; pid = $startedDir.Id }
+      }
+      # D369：快捷方式（.lnk）在 noWait 下交给 cmd 的 start 解析。
+      # 为什么不用 Start-Process：
+      #   1) 资源管理器那条 File Explorer.lnk 用 Start-Process 直接报「系统找不到所需的全部信息」；
+      #   2) 注册表编辑器这类启动慢的 .lnk，Start-Process -PassThru 实测 1.4–3.7 秒，还会把宿主卡到超时。
+      # cmd start 两个都认，实测 199–243ms。
+      if ($noWait -and $target -match '\.lnk$') {
+        $quoted = '"' + ($target -replace '"', '') + '"'
+        $out = & cmd.exe /c "start `"`" $quoted" 2>&1
+        if ($LASTEXITCODE -ne 0) {
+          Reply @{ ok = $false; target = $target; error = (($out | Out-String).Trim() -replace '\s+', ' '); via = 'shell' }
+        }
+        Reply @{ ok = $true; target = $target; via = 'shell'; noWait = $true }
+      }
       # 协议地址（ms-settings:、shell:、控制面板 cpl、http…）Start-Process 认不出来，
       # 一律报“找不到所需信息”。交给 cmd 的 start 解析，系统设置这类页面才打得开。
       if ($target -match '^[a-zA-Z][a-zA-Z0-9+.\-]*:' -and -not [System.IO.Path]::IsPathRooted($target)) {
         $quoted = '"' + ($target -replace '"', '') + '"'
         $null = & cmd.exe /c "start `"`" $quoted" 2>&1
+        if ($noWait) { Reply @{ ok = $true; target = $target; via = 'shell'; noWait = $true } }
         Start-Sleep -Milliseconds 260
         Reply @{ ok = $true; target = $target; via = 'shell' }
       }
@@ -1278,6 +1687,9 @@ public class EabWin {
       if ($args.Trim()) { $startArgs['ArgumentList'] = $args }
       if ($cwd.Trim()) { $startArgs['WorkingDirectory'] = $cwd }
       $started = Start-Process -FilePath $target -PassThru @startArgs
+      if ($noWait) {
+        Reply @{ ok = $true; pid = $started.Id; target = $target; windowId = $null; noWait = $true; note = 'noWait 模式下不等窗口；下一步要动手先用 windows 按标题找 windowId' }
+      }
       Start-Sleep -Milliseconds 220
       # 把新窗口的 windowId 一起带回：模型下一步 type/key 不带窗口时只能打给前台，
       # 而前台常常是 EAB 自己的聊天窗口（实测把「hello eab」打进了聊天输入框）。
@@ -2116,7 +2528,58 @@ public class EabWin {
       Reply @{ ok = $false; error = "不支持的电脑操作：$action" }
     }
   }
-} catch {
-  Reply @{ ok = $false; error = $_.Exception.Message }
+}
+
+# ── 入口：-AsHost 常驻循环；默认仍是一次性 CLI（读完 stdin 一条、回一条、退出）──
+if ($AsHost) {
+  $script:HostMode = $true
+  Initialize-EabComputer
+  while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    $line = $line.Trim()
+    if (-not $line) { continue }
+    try { $req = $line | ConvertFrom-Json } catch {
+      [Console]::Out.WriteLine((@{ ok = $false; error = '宿主收到坏行（不是合法 JSON）' } | ConvertTo-Json -Depth 8 -Compress))
+      [Console]::Out.Flush()
+      continue
+    }
+    if ([string]$req.cmd -eq 'quit') {
+      # 可见层是本进程里的窗口，退之前收掉：不然进程没了，屏幕上那一帧还会挂着
+      try {
+        if ($script:OverlayForm -or $script:OvAnno) { Close-EabOverlay }
+      } catch { }
+      break
+    }
+    $isPing = ([string]$req.action -eq 'ping' -or [string]$req.cmd -eq 'ping')
+    $reply = $null
+    try {
+      if ($isPing) {
+        # 健康探测：不碰桌面、不跑动作，只证明进程活着且类型已就绪。
+        $reply = @{ ok = $true; pong = $true; pid = $PID; ready = $script:EabReady } | ConvertTo-Json -Depth 8 -Compress
+      } else {
+        # 动作体里的零散输出必须吞掉，否则会把 stdout 的「一行一 JSON」搅坏。
+        $null = Invoke-EabComputerRequest $req
+      }
+    } catch [EabHostReply] {
+      $reply = $_.Exception.Json
+    } catch {
+      $reply = @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Depth 8 -Compress
+    }
+    if ($reply) {
+      [Console]::Out.WriteLine($reply)
+      [Console]::Out.Flush()
+    }
+  }
+} else {
+  try {
+    $raw = [Console]::In.ReadToEnd()
+    if (-not $raw.Trim()) { Reply @{ ok = $false; error = '缺少操作参数' } }
+    $request = $raw | ConvertFrom-Json
+    Initialize-EabComputer
+    Invoke-EabComputerRequest $request
+  } catch {
+    Reply @{ ok = $false; error = $_.Exception.Message }
+  }
 }
 

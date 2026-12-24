@@ -7,10 +7,14 @@ import { desktopBridge, type TerminalSessionView, type TerminalShellOption } fro
 interface TerminalPaneProps {
   /** 终端按对话隔离；同一个对话重新打开时恢复同一条 PTY。 */
   sessionId: string
+  /** 这一枚终端页签的身份：同一对话里多开终端时，靠它各连各的 PTY。 */
+  tabKey?: string
   /** 页签被切走时 xterm 容器尺寸为 0，重新显示后必须再 fit 一次。 */
   active: boolean
   /** 用键盘切到终端页签时不要抢焦点：抢走之后方向键就打不到页签栏了。 */
   autoFocus?: boolean
+  /** 把当前 PTY id 抛给上层：页签被 ✕ 掉时由外层负责真正关掉这条壳。 */
+  onSessionId?: (id: string) => void
   onClose: () => void
 }
 
@@ -117,6 +121,7 @@ export function TerminalPane(props: TerminalPaneProps) {
       setSession(view)
       setStatus('ready')
       setError('')
+      props.onSessionId?.(view.id)
       if (view.shellId) {
         setShellId(view.shellId)
         try {
@@ -137,6 +142,7 @@ export function TerminalPane(props: TerminalPaneProps) {
         // 先按对话取已有 PTY：Agent 正在执行命令时也能直接接上，不会因 shell 不同被拒绝重启。
         const view = await bridge.terminalCreate!({
           conversationId: sessionIdRef.current,
+          tabKey: props.tabKey,
           cols: Math.max(20, term.cols || 80),
           rows: Math.max(5, term.rows || 24),
         })
@@ -151,6 +157,7 @@ export function TerminalPane(props: TerminalPaneProps) {
           // 全新会话才按用户上次选择切 shell；已有历史说明 Agent 或上屏已经在用，不打断。
           const switched = await bridge.terminalCreate!({
             conversationId: sessionIdRef.current,
+            tabKey: props.tabKey,
             shellId: preferred,
             cols: Math.max(20, term.cols || 80),
             rows: Math.max(5, term.rows || 24),
@@ -242,7 +249,7 @@ export function TerminalPane(props: TerminalPaneProps) {
     }
     // 终端只跟当前对话绑定；active 变化不重启 PTY，只重新 fit。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.sessionId])
+  }, [props.sessionId, props.tabKey])
 
   useEffect(() => {
     if (!props.active) {
@@ -274,6 +281,7 @@ export function TerminalPane(props: TerminalPaneProps) {
     try {
       const view = await bridge.terminalCreate({
         conversationId: props.sessionId,
+        tabKey: props.tabKey,
         shellId: next,
         cols: Math.max(20, term?.cols || 80),
         rows: Math.max(5, term?.rows || 24),
@@ -294,6 +302,7 @@ export function TerminalPane(props: TerminalPaneProps) {
       term?.reset()
       sessionRef.current = view.id
       setSession(view)
+      props.onSessionId?.(view.id)
       setShellId(next)
       setStatus('ready')
       try {
@@ -324,6 +333,7 @@ export function TerminalPane(props: TerminalPaneProps) {
         ? await bridge.terminalRestart(id)
         : await bridge.terminalCreate({
           conversationId: props.sessionId,
+          tabKey: props.tabKey,
           shellId: shellId || undefined,
           cols: Math.max(20, term.cols || 80),
           rows: Math.max(5, term.rows || 24),
@@ -334,6 +344,7 @@ export function TerminalPane(props: TerminalPaneProps) {
         return
       }
       sessionRef.current = view.id
+      props.onSessionId?.(view.id)
       setSession(view)
       setStatus('ready')
       if (view.history) term.write(view.history)

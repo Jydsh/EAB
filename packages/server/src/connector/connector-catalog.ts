@@ -157,6 +157,7 @@ function toMcpViews(db: Db, dbPath: string, actor?: ConnectorActor): ConnectorVi
       connectionId: null,
       accounts: [],
       tools: [tool],
+      personal: entry.server.ownerUserId !== null,
     })
   }
   return [...byServer.values()]

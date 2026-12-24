@@ -397,7 +397,7 @@ function writePeerCard(db: Db, peer: A2APeerConfig, card: A2AAgentCard, now: num
       (id, company_id, agent_key, kind, name, version, description, skills_json,
        tools_json, limits_json, endpoint_json, health, enabled, created_at, updated_at)
     VALUES (?, ?, ?, 'a2a', ?, ?, ?, ?, '[]', '{}', ?, ?, ?, ?, ?)
-    ON CONFLICT(company_id, agent_key) DO UPDATE SET
+    ON CONFLICT(company_id, COALESCE(owner_user_id, ''), agent_key) DO UPDATE SET
       name = excluded.name,
       version = excluded.version,
       description = excluded.description,

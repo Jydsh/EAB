@@ -19,6 +19,7 @@ import { dispatchPluginRpc, dispatchPluginWeb, listPluginHostStatuses, pluginHos
 import { invalidatePluginToolSpecsEverywhere, pluginToolCatalogFor } from '../plugin/plugin-tools.js'
 import { userScope } from '../plugin/plugin-scope.js'
 import {
+  installPluginFromArchiveUrl,
   installPluginFromGithub,
   installPluginFromNpm,
   installPluginPackage,
@@ -466,6 +467,7 @@ export function registerPluginRoutes(app: FastifyInstance, deps: ServerDeps): vo
       repo?: string
       ref?: string
       subdir?: string
+      url?: string
       overwrite?: boolean
       pluginId?: string
     }
@@ -500,6 +502,14 @@ export function registerPluginRoutes(app: FastifyInstance, deps: ServerDeps): vo
         ...options,
         repo,
         ref: typeof req.body?.ref === 'string' ? req.body.ref : '',
+        subdir: typeof req.body?.subdir === 'string' ? req.body.subdir : '',
+      })
+    } else if (source === 'archive') {
+      const archiveUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : ''
+      if (!archiveUrl) throw new EabError(EC.VALIDATION, '请填压缩包直链（.tgz / .tar.gz）')
+      result = await installPluginFromArchiveUrl(deps.db, {
+        ...options,
+        url: archiveUrl,
         subdir: typeof req.body?.subdir === 'string' ? req.body.subdir : '',
       })
     } else if (source === 'catalog') {
@@ -757,6 +767,7 @@ export function registerPluginRoutes(app: FastifyInstance, deps: ServerDeps): vo
       repo?: string
       ref?: string
       subdir?: string
+      url?: string
       overwrite?: boolean
       enable?: boolean
     }
@@ -786,6 +797,16 @@ export function registerPluginRoutes(app: FastifyInstance, deps: ServerDeps): vo
         companyId: subject.companyId,
         repo,
         ref: typeof req.body?.ref === 'string' ? req.body.ref : '',
+        subdir: typeof req.body?.subdir === 'string' ? req.body.subdir : '',
+        overwrite,
+        installedBy,
+      })
+    } else if (source === 'archive') {
+      const archiveUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : ''
+      if (!archiveUrl) throw new EabError(EC.VALIDATION, '请填压缩包直链（.tgz / .tar.gz）')
+      result = await installPluginFromArchiveUrl(deps.db, {
+        companyId: subject.companyId,
+        url: archiveUrl,
         subdir: typeof req.body?.subdir === 'string' ? req.body.subdir : '',
         overwrite,
         installedBy,

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import type { LibraryInstallInput, MarketItem, MyConnector, MyExpert, MyPlugin, MyPluginPage, MySkill, PluginTool, PluginToolProperty } from './api'
+import type { LibraryInstallInput, MarketItem, MarketMeta, MyConnector, MyExpert, MyPlugin, MyPluginPage, MySkill, PluginTool, PluginToolProperty } from './api'
 import { createClient } from './api'
 import { desktopBridge } from './desktop'
 import { Icon } from './Icons'
@@ -7,11 +7,12 @@ import { InlinePage, type InlinePageTab } from './InlinePage'
 import { PageSkeleton, useDelayedLoading } from './Skeleton'
 import { tablistKeyDown } from './tablist'
 import { captureOverlayTrigger, closeOverlayOnEscape, restoreOverlayTrigger, trapOverlayTab } from './overlayTrap'
+import { ExpertImportDialog } from './ExpertImportDialog'
 
 type Client = ReturnType<typeof createClient>
 type LibraryKind = 'plugin' | 'skill' | 'expert' | 'connector'
 type PluginTab = 'overview' | 'pages' | 'tools' | 'versions' | 'settings'
-type InstallSource = 'browser-dir' | 'npm' | 'github' | 'url'
+type InstallSource = 'browser-dir' | 'npm' | 'github' | 'url' | 'archive'
 
 interface LibraryPageProps {
   client: Client
@@ -37,6 +38,7 @@ const PLUGIN_SOURCE_LABEL: Record<string, string> = {
   'browser-dir': '本机文件夹',
   npm: 'npm 包',
   github: 'GitHub 仓库',
+  archive: '压缩包',
   catalog: '服务器插件目录',
 }
 
@@ -54,11 +56,20 @@ const SKILL_RISK_LABEL: Record<string, string> = {
   critical: '严重风险',
 }
 
-export function LibraryPage(props: LibraryPageProps) {
-  const [plugins, setPlugins] = useState<MyPlugin[]>([])
+/** 专家市场每页条数：与服务端默认一致，翻页按已加载的外部候选数取 offset。 */
+const EXPERT_PAGE = 60
+
+export function LibraryPage(props: LibraryPageProps) {  const [plugins, setPlugins] = useState<MyPlugin[]>([])
   const [skills, setSkills] = useState<MySkill[]>([])
   const [internalExperts, setInternalExperts] = useState<MyExpert[]>([])
   const [remoteExperts, setRemoteExperts] = useState<MyExpert[]>([])
+  const [expertTemplates, setExpertTemplates] = useState<MarketItem[]>([])
+  const [expertMarketMeta, setExpertMarketMeta] = useState<MarketMeta | null>(null)
+  const [expertQuery, setExpertQuery] = useState('')
+  const [expertMoreBusy, setExpertMoreBusy] = useState(false)
+  const [expertImportOpen, setExpertImportOpen] = useState(false)
+  const [expertImportBusy, setExpertImportBusy] = useState(false)
+  const [expertImportError, setExpertImportError] = useState('')
   const [connectors, setConnectors] = useState<MyConnector[]>([])
   const [selectedConnectorKey, setSelectedConnectorKey] = useState('')
   const [revokeTarget, setRevokeTarget] = useState<{ connector: MyConnector; accountId: string } | null>(null)
@@ -93,7 +104,7 @@ export function LibraryPage(props: LibraryPageProps) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [installOpen, setInstallOpen] = useState(false)
-  const [installKind, setInstallKind] = useState<'plugin' | 'skill'>('plugin')
+  const [installKind, setInstallKind] = useState<'plugin' | 'skill' | 'expert'>('plugin')
   const [source, setSource] = useState<InstallSource>('browser-dir')
   const sourceTabsRef = useRef<HTMLDivElement | null>(null)
   const [installRepo, setInstallRepo] = useState('')
@@ -111,6 +122,7 @@ export function LibraryPage(props: LibraryPageProps) {
   const folderInputRef = useRef<HTMLInputElement | null>(null)
   const [uninstallTarget, setUninstallTarget] = useState<{ kind: 'plugin' | 'skill'; id: string; name: string } | null>(null)
   const [marketItems, setMarketItems] = useState<MarketItem[]>([])
+  const [marketMeta, setMarketMeta] = useState<MarketMeta | null>(null)
   const [marketQuery, setMarketQuery] = useState('')
   const [marketLoading, setMarketLoading] = useState(false)
   const installTriggerRef = useRef<HTMLElement | null>(null)
@@ -133,6 +145,7 @@ export function LibraryPage(props: LibraryPageProps) {
       props.client.listMySkills(),
       props.client.listExperts(),
       props.client.listConnectors(),
+      props.client.listMarket('expert', '', { limit: EXPERT_PAGE, offset: 0 }),
     ])
     const failures: string[] = []
     if (results[0].status === 'fulfilled') {
@@ -168,8 +181,124 @@ export function LibraryPage(props: LibraryPageProps) {
       const data = results[3].value
       setConnectors(data.connectors || [])
     } else failures.push(`连接器：${(results[3].reason as Error).message}`)
+    if (results[4].status === 'fulfilled') {
+      const data = results[4].value
+      setExpertTemplates(data.items || [])
+      setExpertMarketMeta(data.meta ?? null)
+    }
     setError(failures.join(' · '))
     setLoading(false)
+  }
+
+  async function refreshExperts() {
+    const [expertRes, marketRes] = await Promise.allSettled([
+      props.client.listExperts(),
+      props.client.listMarket('expert', expertQuery, { limit: EXPERT_PAGE, offset: 0 }),
+    ])
+    if (expertRes.status === 'fulfilled') {
+      setInternalExperts(expertRes.value.experts?.internal || [])
+      setRemoteExperts(expertRes.value.experts?.remote || [])
+    }
+    if (marketRes.status === 'fulfilled') {
+      setExpertTemplates(marketRes.value.items || [])
+      setExpertMarketMeta(marketRes.value.meta ?? null)
+    }
+  }
+
+  /** 专家市场按关键词重新搜索（第一页）；输入防抖在 ExpertRail 内做，这里只负责请求。 */
+  async function searchExperts(q: string) {
+    setExpertQuery(q)
+    try {
+      const data = await props.client.listMarket('expert', q, { limit: EXPERT_PAGE, offset: 0 })
+      setExpertTemplates(data.items || [])
+      setExpertMarketMeta(data.meta ?? null)
+    } catch {
+      setExpertTemplates([])
+      setExpertMarketMeta(null)
+    }
+  }
+
+  /** 专家市场翻页：只追加外部候选，按已加载条数取 offset。 */
+  async function loadMoreExperts() {
+    const loaded = expertTemplates.filter((item) => item.source === 'expert-catalog').length
+    setExpertMoreBusy(true)
+    try {
+      const data = await props.client.listMarket('expert', expertQuery, { limit: EXPERT_PAGE, offset: loaded })
+      const more = data.items || []
+      setExpertTemplates((current) => {
+        const seen = new Set(current.map((item) => item.id))
+        return [...current, ...more.filter((item) => !seen.has(item.id))]
+      })
+      setExpertMarketMeta(data.meta ?? null)
+    } catch {
+      setNotice('加载更多失败')
+    } finally {
+      setExpertMoreBusy(false)
+    }
+  }
+
+  async function adoptExpertTemplate(item: MarketItem) {
+    const key = item.sourceRef || ''
+    try {
+      // 外部索引候选用条目 id 让服务端回索引取提示词；内置模板仍按 templateKey 采用。
+      if (item.source === 'expert-catalog') await props.client.adoptCatalogExpert(item.id)
+      else if (key) await props.client.adoptExpertTemplate(key)
+      else return
+      await refreshExperts()
+    } catch {
+      setNotice('采用专家模板失败')
+    }
+  }
+
+  async function adoptExpertBatch(ids: string[]) {
+    if (!ids.length) return
+    try {
+      const res = await props.client.adoptCatalogBatch(ids)
+      const skipped = res?.skipped || []
+      const already = skipped.filter((item) => item.reason === 'already').length
+      setNotice(`已收录 ${res?.count ?? 0} 位专家${already ? `，${already} 位已存在` : ''}`)
+      await refreshExperts()
+    } catch {
+      setNotice('批量收录失败')
+    }
+  }
+
+  async function refreshExpertCatalog(item: MarketItem) {
+    try {
+      const res = await props.client.refreshCatalogExperts([item.id])
+      setNotice(res?.count ? '已更新为索引当前版本' : '索引版本未变')
+      await refreshExperts()
+    } catch {
+      setNotice('更新专家失败')
+    }
+  }
+
+  async function removeExpertTemplate(item: MarketItem) {
+    const key = item.sourceRef || ''
+    if (!key) return
+    try {
+      await props.client.removeExpertTemplate(key)
+      await refreshExperts()
+    } catch {
+      setNotice('解除专家模板失败')
+    }
+  }
+
+  async function importExpertTemplate(payload: Record<string, unknown>) {
+    setExpertImportBusy(true)
+    setExpertImportError('')
+    try {
+      const result = await props.client.importExpertTemplate(payload)
+      setExpertImportOpen(false)
+      const count = Number((result as { count?: number } | null)?.count ?? 1)
+      setNotice(count > 1 ? `已导入 ${count} 位专家` : '已导入 1 位专家')
+      await refreshExperts()
+    } catch (error) {
+      // 解析失败的具体原因由服务端给出（哪一行不是 JSON、表格只有表头等），直接透出。
+      setExpertImportError(error instanceof Error && error.message ? error.message : '导入失败，请检查模板内容')
+    } finally {
+      setExpertImportBusy(false)
+    }
   }
 
   useEffect(() => {
@@ -410,24 +539,42 @@ export function LibraryPage(props: LibraryPageProps) {
     if (kind === 'expert') return
     setMarketQuery(keyword)
     const q = keyword.trim()
-    if (!q) {
-      setMarketItems([])
-      return
-    }
     setMarketLoading(true)
     try {
       const marketKind = kind === 'connector' ? 'connector' : kind
       const data = await props.client.listMarket(marketKind, q)
       setMarketItems(data.items || [])
+      setMarketMeta(data.meta ?? null)
     } catch {
       setMarketItems([])
+      setMarketMeta(null)
     } finally {
       setMarketLoading(false)
     }
   }
 
-  function installFromMarket(item: MarketItem) {
-    if (item.kind === 'connector') return
+  async function installMarketMcp(item: MarketItem) {
+    if (!item.endpoint) { setNotice('该服务暂不支持直接接入'); return }
+    try {
+      await props.client.installPersonalMcp({
+        name: item.title || item.name,
+        transport: item.transport || 'http',
+        endpoint: item.endpoint,
+        authType: item.authType || 'none',
+      })
+      setNotice('已接入')
+      const data = await props.client.listConnectors()
+      setConnectors(data.connectors || [])
+    } catch (failed) {
+      setNotice((failed as Error).message || '接入失败')
+    }
+  }
+
+  async function installFromMarket(item: MarketItem) {
+    if (item.kind === 'connector') {
+      await installMarketMcp(item)
+      return
+    }
     setInstallKind(item.kind)
     setInstallRepo('')
     setInstallRef('')
@@ -550,6 +697,7 @@ export function LibraryPage(props: LibraryPageProps) {
       payload = {
         source,
         packageName: npmName.trim(),
+        package: npmName.trim(),
         version: npmVersion.trim(),
         registry: npmRegistry.trim(),
         overwrite: installOverwrite,
@@ -561,6 +709,16 @@ export function LibraryPage(props: LibraryPageProps) {
       }
       payload = {
         source,
+        url: installUrl.trim(),
+        overwrite: installOverwrite,
+      }
+    } else if (source === 'archive') {
+      if (!installUrl.trim()) {
+        setInstallError('请填写插件压缩包链接（.tgz / .tar.gz）')
+        return
+      }
+      payload = {
+        source: 'archive',
         url: installUrl.trim(),
         overwrite: installOverwrite,
       }
@@ -650,6 +808,17 @@ export function LibraryPage(props: LibraryPageProps) {
       setError((failed as Error).message || '解绑失败')
     } finally {
       setRevokeBusy(false)
+    }
+  }
+
+  async function removeMcpConnector(connector: MyConnector) {
+    try {
+      await props.client.removePersonalMcp(connector.id)
+      const data = await props.client.listConnectors()
+      setConnectors(data.connectors || [])
+      setNotice('已解绑')
+    } catch (failed) {
+      setError((failed as Error).message || '解绑失败')
     }
   }
 
@@ -776,13 +945,25 @@ export function LibraryPage(props: LibraryPageProps) {
                 <ExpertRail
                   personName={props.personName}
                   experts={experts}
+                  templates={expertTemplates}
+                  marketMeta={expertMarketMeta}
+                  query={expertQuery}
+                  moreBusy={expertMoreBusy}
                   selectedKey={expert ? expertKey(expert) : ''}
                   onSelect={setSelectedExpertKey}
+                  onQuery={(q) => void searchExperts(q)}
+                  onLoadMore={() => void loadMoreExperts()}
+                  onAdopt={(item) => void adoptExpertTemplate(item)}
+                  onAdoptBatch={(ids) => void adoptExpertBatch(ids)}
+                  onRefresh={(item) => void refreshExpertCatalog(item)}
+                  onRemove={(item) => void removeExpertTemplate(item)}
+                  onImport={() => setExpertImportOpen(true)}
                 />
               )}
               {kind !== 'expert' && (
                 <MarketRail
                   items={marketItems}
+                  meta={marketMeta}
                   loading={marketLoading}
                   query={marketQuery}
                   canInstall={kind === 'connector' ? true : pluginPermissions.install || skillPermissions.install}
@@ -846,7 +1027,7 @@ export function LibraryPage(props: LibraryPageProps) {
                 expert ? <ExpertDetail expert={expert} isRemote={remoteExperts.includes(expert)} /> : <ExpertWelcome />
               )}
               {kind === 'connector' && (
-                connector ? <ConnectorDetail connector={connector} onRevokeAccount={(accountId) => setRevokeTarget({ connector, accountId })} onConnect={() => void connectConnector(connector)} /> : <ConnectorWelcome />
+                connector ? <ConnectorDetail connector={connector} onRevokeAccount={(accountId) => setRevokeTarget({ connector, accountId })} onConnect={() => void connectConnector(connector)} onRevokeMcp={() => void removeMcpConnector(connector)} /> : <ConnectorWelcome />
               )}
             </main>
           </div>
@@ -880,6 +1061,7 @@ export function LibraryPage(props: LibraryPageProps) {
                 ['browser-dir', '本机文件夹', '上传安装', '推荐'],
                 ['npm', 'npm 包', '包名直装', '联网'],
                 ['github', 'GitHub', '公开仓库直装', '联网'],
+                ['archive', '压缩包', '.tgz / .tar.gz 直链', '联网'],
               ] as Array<[InstallSource, string, string, string]>) : ([
                 ['browser-dir', '本机文件夹', '上传安装', '推荐'],
                 ['github', 'GitHub', '公开仓库直装', '联网'],
@@ -896,7 +1078,7 @@ export function LibraryPage(props: LibraryPageProps) {
                   autoFocus={source === value}
                   onClick={() => { setSource(value); setInstallError('') }}
                 >
-                  <span className="install-source-icon"><Icon name={value === 'github' || value === 'url' ? 'layers' : value === 'npm' ? 'grid' : 'folder'} /></span>
+                  <span className="install-source-icon"><Icon name={value === 'github' || value === 'url' || value === 'archive' ? 'layers' : value === 'npm' ? 'grid' : 'folder'} /></span>
                   <span><strong>{title}<em className="install-badge">{badge}</em></strong><small>{desc}</small></span>
                 </button>
               ))}
@@ -948,11 +1130,11 @@ export function LibraryPage(props: LibraryPageProps) {
               </div>
             )}
 
-            {source === 'url' && (
+            {(source === 'url' || source === 'archive') && (
               <div className="install-panel">
                 <label className="install-field">
-                  <span>技能压缩包 URL</span>
-                  <input className="mono" value={installUrl} onChange={(event) => setInstallUrl(event.target.value)} placeholder="https://…/skill.zip" disabled={installBusy} autoFocus />
+                  <span>{source === 'archive' ? '插件压缩包链接' : '技能压缩包 URL'}</span>
+                  <input className="mono" value={installUrl} onChange={(event) => setInstallUrl(event.target.value)} placeholder={source === 'archive' ? 'https://example.com/plugin-oncall.tgz' : 'https://…/skill.zip'} disabled={installBusy} autoFocus />
                 </label>
               </div>
             )}
@@ -1082,6 +1264,14 @@ export function LibraryPage(props: LibraryPageProps) {
           onImport={importPluginHistory}
         />
       )}
+      {expertImportOpen && (
+        <ExpertImportDialog
+          busy={expertImportBusy}
+          error={expertImportError}
+          onClose={() => setExpertImportOpen(false)}
+          onImport={(payload) => void importExpertTemplate(payload)}
+        />
+      )}
       {inlinePage && (
         <InlinePage
           pageId={inlinePage.pageId}
@@ -1207,7 +1397,39 @@ function SkillRail(props: {
   )
 }
 
-function ExpertRail(props: { personName?: string; experts: MyExpert[]; selectedKey: string; onSelect: (key: string) => void }) {
+function ExpertRail(props: {
+  personName?: string
+  experts: MyExpert[]
+  templates: MarketItem[]
+  marketMeta: MarketMeta | null
+  query: string
+  moreBusy: boolean
+  selectedKey: string
+  onSelect: (key: string) => void
+  onQuery: (q: string) => void
+  onLoadMore: () => void
+  onAdopt: (item: MarketItem) => void
+  onAdoptBatch: (ids: string[]) => void
+  onRefresh: (item: MarketItem) => void
+  onRemove: (item: MarketItem) => void
+  onImport: () => void
+}) {
+  // 内置模板（tmpl:）+ 外部提示词索引候选（expert-catalog）；后者采用后同样是本人个人级模板。
+  const templateRows = props.templates.filter((item) => item.id.startsWith('tmpl:') || item.source === 'expert-catalog')
+  // 批量收录只针对"当前列表里还没采用的外部候选"，上限与服务端单批一致。
+  const bulkIds = templateRows
+    .filter((item) => item.source === 'expert-catalog' && !item.installed)
+    .map((item) => item.id)
+    .slice(0, 50)
+  const total = Number(props.marketMeta?.total ?? 0)
+  const externalLoaded = templateRows.filter((item) => item.source === 'expert-catalog').length
+  // 搜索框防抖：只在这里收敛输入节奏，请求由上层发；卸载时清掉未触发的定时器。
+  const timer = useRef<number | null>(null)
+  useEffect(() => () => { if (timer.current) window.clearTimeout(timer.current) }, [])
+  const onQueryChange = (value: string) => {
+    if (timer.current) window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => props.onQuery(value), 300)
+  }
   return (
     <>
       <div className="plugin-rail-top">
@@ -1243,6 +1465,70 @@ function ExpertRail(props: { personName?: string; experts: MyExpert[]; selectedK
           )
         }) : <div className="plugin-empty">还没有可协作伙伴</div>}
       </div>
+      <div className="plugins-history-search conn-searchbar">
+        <Icon name="search" />
+        <input
+          defaultValue={props.query}
+          aria-label="搜索专家模板"
+          placeholder="搜索专家模板"
+          onChange={(event) => onQueryChange(event.target.value)}
+        />
+      </div>
+      {templateRows.length > 0 && (
+        <>
+          <div className="plugin-rail-head expert-templates-head">
+            <span>专家模板 <span>{templateRows.length}</span></span>
+            <span className="plugin-rail-acts">
+              {bulkIds.length > 0 && (
+                <button type="button" className="plugin-btn ghost sm" onClick={() => props.onAdoptBatch(bulkIds)}>批量收录</button>
+              )}
+              <button type="button" className="plugin-btn ghost sm" onClick={props.onImport}>导入模板</button>
+            </span>
+          </div>
+          <div className="plugin-rail-list">
+            {templateRows.map((item) => {
+              const isCatalog = item.source === 'expert-catalog'
+              const isPersonal = item.id.startsWith('tmpl:u:')
+              return (
+                <div key={item.id} className="plugin-rail-item">
+                  <span className="plugin-rail-avatar">{item.name.slice(0, 1).toUpperCase()}</span>
+                  <span className="plugin-rail-text">
+                    <strong>{item.name}</strong>
+                    <small>{item.author || (isCatalog ? '外部索引' : '内置模板')}</small>
+                  </span>
+                  {isPersonal || (isCatalog && item.installed) ? (
+                    <>
+                      {isCatalog && item.updateAvailable && (
+                        <button type="button" className="plugin-btn primary sm" onClick={() => props.onRefresh(item)}>更新</button>
+                      )}
+                      <button type="button" className="plugin-btn ghost sm" onClick={() => props.onRemove(item)}>解除</button>
+                    </>
+                  ) : item.installed ? (
+                    <span className="plugin-pill ok">已采用</span>
+                  ) : (
+                    <button type="button" className="plugin-btn primary sm" onClick={() => props.onAdopt(item)}>采用</button>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          {total > 0 && (
+            <div className="plugin-market-more">
+              <span>已显示 {externalLoaded} / {total}</span>
+              {props.marketMeta?.hasMore && (
+                <button
+                  type="button"
+                  className="plugin-btn ghost sm"
+                  disabled={props.moreBusy}
+                  onClick={props.onLoadMore}
+                >
+                  {props.moreBusy ? '加载中…' : '加载更多'}
+                </button>
+              )}
+            </div>
+          )}
+        </>
+      )}
     </>
   )
 }
@@ -3974,16 +4260,39 @@ const MARKET_SOURCE_LABEL: Record<MarketItem['source'], string> = {
   npm: 'npm',
   github: 'GitHub',
   'mcp-registry': 'MCP',
+  'mcp-community': 'MCP 社区',
+  internal: '内置',
+  'expert-catalog': '外部索引',
+}
+
+/** 星标数格式化：>=1000 用 k；0 / 缺省返回空串不展示。 */
+function starsLabel(stars?: number): string {
+  const n = Number(stars ?? 0)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n < 1000) return `★ ${Math.floor(n)}`
+  const k = n / 1000
+  return `★ ${k >= 100 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, '')}k`
+}
+
+/** 结果来自最近快照时的说明；非快照返回空串，不额外占位。 */
+function marketSnapshotLabel(meta?: MarketMeta | null): string {
+  if (!meta || !meta.stale) return ''
+  const at = Number(meta.fetchedAt ?? 0)
+  if (!Number.isFinite(at) || at <= 0) return '外部来源暂时不可用 · 显示最近快照'
+  const minutes = Math.max(0, Math.round((Date.now() - at) / 60000))
+  return minutes < 1 ? '外部来源暂时不可用 · 显示刚刚的快照' : `外部来源暂时不可用 · 显示 ${minutes} 分钟前的快照`
 }
 
 function MarketRail(props: {
   items: MarketItem[]
+  meta?: MarketMeta | null
   loading: boolean
   query: string
   canInstall: boolean
   onSearch: (q: string) => void
   onInstall: (item: MarketItem) => void
 }) {
+  const snapshotNote = marketSnapshotLabel(props.meta)
   return (
     <div className="market-rail">
       <div className="plugins-history-search conn-searchbar">
@@ -3995,6 +4304,7 @@ function MarketRail(props: {
           onChange={(event) => props.onSearch(event.target.value)}
         />
       </div>
+      {snapshotNote ? <div className="market-note">{snapshotNote}</div> : null}
       {props.loading ? (
         <div className="plugin-empty">搜索中…</div>
       ) : props.items.length ? (
@@ -4004,11 +4314,11 @@ function MarketRail(props: {
               <span className="plugin-rail-avatar ghost">{(item.title || item.name || item.id).slice(0, 1).toUpperCase()}</span>
               <span className="plugin-rail-text">
                 <strong>{item.title || item.name}</strong>
-                <small>{MARKET_SOURCE_LABEL[item.source]}{item.version ? ` · v${item.version}` : ''}</small>
+                <small>{[MARKET_SOURCE_LABEL[item.source], item.version ? `v${item.version}` : '', starsLabel(item.stars)].filter(Boolean).join(' · ')}</small>
               </span>
               {item.installed ? (
                 <span className="market-installed">已装</span>
-              ) : item.source === 'mcp-registry' ? (
+              ) : item.source === 'mcp-registry' || item.source === 'mcp-community' ? (
                 item.websiteUrl ? (
                   <a className="plugin-btn ghost sm" href={item.websiteUrl} target="_blank" rel="noreferrer">官网</a>
                 ) : null
@@ -4025,13 +4335,14 @@ function MarketRail(props: {
   )
 }
 
-function ConnectorDetail({ connector, onRevokeAccount, onConnect }: { connector: MyConnector; onRevokeAccount?: (accountId: string) => void; onConnect?: () => void }) {
+function ConnectorDetail({ connector, onRevokeAccount, onConnect, onRevokeMcp }: { connector: MyConnector; onRevokeAccount?: (accountId: string) => void; onConnect?: () => void; onRevokeMcp?: () => void }) {
   const healthy = connectorHealthy(connector.health)
   const typeLabel = CONNECTOR_TYPE_LABEL[connector.type] || connector.type
   const iconName = CONNECTOR_TYPE_ICON[connector.type] || 'grid'
   const accounts = connector.accounts ?? []
   const canRevoke = connector.type === 'oauth' && connector.connected === true && accounts.length > 0
   const canConnect = connector.type === 'oauth' && connector.connected !== true && accounts.length === 0
+  const canRevokeMcp = connector.type === 'mcp' && connector.personal === true
   return (
     <section className="plugin-detail">
       <div className="plugin-detail-head">
@@ -4060,6 +4371,11 @@ function ConnectorDetail({ connector, onRevokeAccount, onConnect }: { connector:
           {canConnect && (
             <div className="conn-detail-actions">
               <button className="plugin-btn primary" type="button" onClick={onConnect}>连接</button>
+            </div>
+          )}
+          {canRevokeMcp && (
+            <div className="conn-detail-actions">
+              <button className="plugin-btn danger" type="button" onClick={onRevokeMcp}>解绑</button>
             </div>
           )}
         </div>
@@ -4203,4 +4519,5 @@ const SOURCE_NOTE: Record<InstallSource, string> = {
   npm: '从 registry 拉 tarball 后校验；不执行 npm install、prepare 或生命周期脚本。',
   github: '下载仓库 tarball 后校验；私有仓库暂不支持匿名下载。',
   url: '下载技能压缩包后做静态安全扫描；高风险包会被拦截并写入隔离记录。',
+  archive: '下载 .tgz / .tar.gz 后解包校验；不执行包里脚本，仅公网地址。',
 }

@@ -40,6 +40,8 @@ export interface McpActor {
 export interface McpServerConfig {
   readonly id: string
   readonly companyId: string
+  /** NULL 表示公司级登记（全员可见）；非空表示该员工个人接入，仅本人可见。 */
+  readonly ownerUserId: string | null
   readonly name: string
   readonly transport: McpTransport
   readonly endpoint: string
@@ -114,6 +116,7 @@ export interface McpSyncOutcome {
 interface McpServerRow {
   id: string
   company_id: string
+  owner_user_id: string | null
   name: string
   transport: string
   endpoint: string
@@ -185,6 +188,7 @@ function toServer(row: McpServerRow): McpServerConfig {
   return {
     id: row.id,
     companyId: row.company_id,
+    ownerUserId: row.owner_user_id ?? null,
     name: row.name,
     transport: transportOf(row.transport),
     endpoint: row.endpoint,
@@ -363,11 +367,26 @@ function missingMcpTable(error: unknown): boolean {
   return /no such table: mcp_(servers|tools)/.test(error instanceof Error ? error.message : String(error))
 }
 
-export function listMcpServers(db: Db, companyId: string): McpServerConfig[] {
+/**
+ * 列出公司内 MCP Server。
+ * - 不传 visibleForUserId：全量（管理侧目录用），含员工个人接入；
+ * - 传 userId：只返回公司级（owner 为空）与该员工本人个人接入。
+ */
+export function listMcpServers(db: Db, companyId: string, visibleForUserId?: string): McpServerConfig[] {
   try {
-    const rows = db
-      .prepare('SELECT * FROM mcp_servers WHERE company_id = ? ORDER BY updated_at DESC, name ASC')
-      .all(companyId) as unknown as McpServerRow[]
+    let rows: McpServerRow[]
+    if (visibleForUserId === undefined) {
+      rows = db
+        .prepare('SELECT * FROM mcp_servers WHERE company_id = ? ORDER BY updated_at DESC, name ASC')
+        .all(companyId) as unknown as McpServerRow[]
+    } else {
+      rows = db
+        .prepare(
+          `SELECT * FROM mcp_servers WHERE company_id = ? AND (owner_user_id IS NULL OR owner_user_id = ?)
+             ORDER BY updated_at DESC, name ASC`,
+        )
+        .all(companyId, visibleForUserId) as unknown as McpServerRow[]
+    }
     return rows.map(toServer)
   } catch (error) {
     // 迁移尚未跑完或嵌入式调用只建了部分表时，MCP 目录按空处理，不影响原有工具。
@@ -415,8 +434,8 @@ function serverView(db: Db, dbPath: string, server: McpServerConfig): McpServerV
   }
 }
 
-export function listMcpCatalogView(db: Db, dbPath: string, companyId: string): McpServerView[] {
-  return listMcpServers(db, companyId).map((server) => serverView(db, dbPath, server))
+export function listMcpCatalogView(db: Db, dbPath: string, companyId: string, visibleForUserId?: string): McpServerView[] {
+  return listMcpServers(db, companyId, visibleForUserId).map((server) => serverView(db, dbPath, server))
 }
 
 export function getMcpServerView(db: Db, dbPath: string, companyId: string, id: string): McpServerView {
@@ -435,6 +454,7 @@ export interface McpServerInput {
   readonly clearSecret?: unknown
   readonly allowedTools?: unknown
   readonly enabled?: unknown
+  readonly ownerUserId?: unknown
 }
 
 function writeSecretIfPresent(
@@ -467,20 +487,21 @@ export function createMcpServer(
   const authType = authTypeInput(input.authType)
   const allowedTools = allowedToolsInput(input.allowedTools)
   const enabled = input.enabled === false || input.enabled === 0 || input.enabled === '0' ? 0 : 1
+  const ownerUserId = typeof input.ownerUserId === 'string' && input.ownerUserId.trim() ? input.ownerUserId.trim() : null
   const now = Date.now()
   const id = ulid()
   const secretRef = writeSecretIfPresent(dbPath, '', input, name)
   try {
     db.prepare(`INSERT INTO mcp_servers
-      (id, company_id, name, transport, endpoint, auth_type, secret_ref, allowed_tools_json, enabled, health, last_sync_at, last_error, failure_count, cooldown_until, created_by, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', NULL, '', 0, NULL, ?, ?, ?)`)
+      (id, company_id, owner_user_id, name, transport, endpoint, auth_type, secret_ref, allowed_tools_json, enabled, health, last_sync_at, last_error, failure_count, cooldown_until, created_by, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', NULL, '', 0, NULL, ?, ?, ?)`)
       .run(
-        id, companyId, name, transport, endpoint, authType, secretRef,
+        id, companyId, ownerUserId, name, transport, endpoint, authType, secretRef,
         JSON.stringify(allowedTools), enabled, createdBy, now, now,
       )
   } catch (error) {
     if (String(error instanceof Error ? error.message : error).includes('UNIQUE')) {
-      throw new EabError(EC.VALIDATION, `公司里已有同名的 MCP Server：${name}`)
+      throw new EabError(EC.VALIDATION, ownerUserId ? `你已接入同名的 MCP Server：${name}` : `公司里已有同名的 MCP Server：${name}`)
     }
     throw error
   }
@@ -632,7 +653,7 @@ export function buildMcpCatalog(db: Db, companyId: string, actor?: McpActor): Mc
   const now = Date.now()
   const roleAccess = actor ? readToolRoleAccessMap(db, companyId) : new Map()
   const entries: McpCatalogEntry[] = []
-  for (const server of listMcpServers(db, companyId)) {
+  for (const server of listMcpServers(db, companyId, actor?.subject.userId)) {
     if (!server.enabled || server.health === 'offline' || server.health === 'unknown') continue
     if (server.cooldownUntil !== null && server.cooldownUntil > now) continue
     for (const tool of listMcpToolsForServer(db, server.id)) {

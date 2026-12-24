@@ -120,6 +120,7 @@ import {
 } from '../model/model-registry.js'
 import {
   assertModelTokenLimits,
+  contextLimitField,
   normalizeModelConfig,
   nonNegativeIntField,
   optionalIntField,
@@ -4588,7 +4589,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
             ? ['text', 'video']
             : ['text'])
     const outputModalities = stringArrayField(req.body?.outputModalities, 'outputModalities') ?? ['text']
-    const maxContext = optionalIntField(req.body?.maxContext, 'maxContext') ?? null
+    const maxContext = contextLimitField(req.body?.maxContext, 'maxContext') ?? null
     const maxOutputTokens = optionalIntField(req.body?.maxOutputTokens, 'maxOutputTokens') ?? null
     assertModelTokenLimits(maxContext, maxOutputTokens, endpointKind)
     const contextCompression = req.body?.contextCompression === false ? 0 : 1
@@ -4775,7 +4776,7 @@ export function registerConsoleRoutes(app: FastifyInstance, deps: ServerDeps): v
     const maxContext =
       req.body?.maxContext === undefined
         ? row.max_context ?? null
-        : optionalIntField(req.body.maxContext, 'maxContext') ?? null
+        : contextLimitField(req.body.maxContext, 'maxContext') ?? null
     const maxOutputTokens =
       req.body?.maxOutputTokens === undefined
         ? row.max_output_tokens ?? null

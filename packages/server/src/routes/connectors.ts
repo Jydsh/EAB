@@ -27,6 +27,7 @@ interface ConnectorGroup {
   readonly health: string
   readonly connected: boolean
   readonly installed: boolean
+  readonly personal: boolean
   readonly tools: ConnectorTool[]
 }
 
@@ -45,6 +46,7 @@ export function registerConnectorRoutes(app: FastifyInstance, deps: ServerDeps):
       health: view.health,
       connected: view.connected,
       installed: view.installed,
+      personal: view.personal === true,
       tools: view.tools.map((tool) => ({
         toolId: tool.toolId,
         name: tool.name,

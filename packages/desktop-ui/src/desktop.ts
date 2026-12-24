@@ -1,4 +1,4 @@
-export interface ServerInfo {
+﻿export interface ServerInfo {
   serverUrl: string
   version: string
   platform: string
@@ -23,6 +23,12 @@ export interface DesktopPreferences {
   voiceWake: boolean
   /** 唤醒词（助手名字），留空只认 EAB。 */
   wakeName: string
+  /** D378 唤醒后做什么：conversation 直接进语音对话，input 只写进输入框。 */
+  wakeAction?: 'conversation' | 'input'
+  /** D363 语音半句早动作：说话还没完，先开应用或网站。默认关闭。 */
+  voiceEarlyAction: boolean
+  /** D385/D386 播报分段：short 超过 40 字按次级停顿再切（开口更快），sentence 按整句，hybrid 首句短后续整句。 */
+  speechSegmentMode?: 'short' | 'hybrid' | 'sentence'
   wakeActive?: boolean
   wakeError?: string
   notificationCategories: Record<'done' | 'failed' | 'approval' | 'clarify', boolean>
@@ -238,6 +244,8 @@ export interface EabDesktopBridge {
     conversationId?: string
     resumeId?: string
     shellId?: string
+    /** 右栏终端页签的身份：同一个对话多开终端时，一枚页签一条 PTY。 */
+    tabKey?: string
   }): Promise<TerminalSessionView>
   terminalAdopt?(id: string, conversationId: string): Promise<TerminalSessionView>
   terminalInput?(id: string, data: string): void
@@ -306,8 +314,26 @@ export interface EabDesktopBridge {
   setComputerControl?(payload: { mode: 'off' | 'session' | 'always'; sessionId?: string; confirmSensitive?: boolean }): Promise<ComputerControlState>
   setComputerPause?(payload: { sessionId: string; paused: boolean }): Promise<ComputerControlState>
   onComputerControlChanged?(callback: () => void): () => void
+  /** D361 电脑记忆：统计、开关、清空。画面本体不下发给渲染层。 */
+  getComputerMemory?(): Promise<{ enabled?: boolean; count?: number; bytes?: number; dir?: string; retentionMs?: number; maxBytes?: number; brokenLines?: number }>
+  setComputerMemory?(payload: { enabled: boolean }): Promise<{ ok?: boolean; enabled?: boolean; stats?: { count?: number; bytes?: number } }>
+  clearComputerMemory?(): Promise<{ ok?: boolean; stats?: { count?: number; bytes?: number } }>
   /** 虚拟桌面自检：默认只读（宿主开着读运行时矩阵，没开核对打包资源）；传 deep 会真起一次宿主读完再收掉。 */
   virtualDesktopProbe?(options?: { desktopName?: string; deep?: boolean }): Promise<VirtualDesktopProbe>
+  /** D350 应用内虚拟桌面：画面、输入、应用清单都与独立预览窗同源。 */
+  vdList?(): Promise<{ ok?: boolean; desktops?: Array<{ name: string; pid?: number | null; idle?: boolean }> }>
+  vdEnsure?(options?: { desktopName?: string; target?: string; arguments?: string }): Promise<VirtualDesktopStatus>
+  vdStatus?(desktopName?: string): Promise<VirtualDesktopStatus>
+  vdFrame?(options?: { desktopName?: string; mode?: string; windowId?: number; maxDimension?: number }): Promise<VirtualDesktopFrame>
+  vdInput?(payload: VirtualDesktopInput): Promise<{ ok?: boolean; error?: string }>
+  vdStartApps?(desktopName?: string): Promise<{ ok?: boolean; apps?: VirtualDesktopApp[]; error?: string }>
+  vdOpenApp?(payload: { desktopName?: string; appId: string; name?: string }): Promise<{ ok?: boolean; error?: string }>
+  vdOpenFile?(desktopName?: string): Promise<{ ok?: boolean; opened?: boolean; name?: string; error?: string }>
+  vdFocusWindow?(payload: { desktopName?: string; windowId: number }): Promise<{ ok?: boolean; error?: string }>
+  vdClose?(desktopName?: string): Promise<{ ok?: boolean; closed?: boolean; error?: string }>
+  vdWatch?(watching: boolean): Promise<{ ok?: boolean; watchers?: number; error?: string }>
+  /** 右栏窄，看不清就把同一块桌面开到独立的大窗口里操作。 */
+  openVirtualDesktopPreview?(desktopName?: string): Promise<{ ok?: boolean; provider?: string; error?: string }>
   /** 桌面能力租约：项目目录、文件预览等本机动作必须先拿到租约，主进程才放行。 */
   getLeaseState?(): Promise<{
     ok: boolean
@@ -345,6 +371,12 @@ export interface EabDesktopBridge {
   /** 跨应用语音输入：Ctrl+Alt+M 说话，文字写进当前输入框。 */
   voiceStatus?(): Promise<Record<string, unknown>>
   voiceToggle?(): Promise<Record<string, unknown>>
+  /** D379：语音对话相位回推主进程，主进程据此让语音输入与半句早动作让位。 */
+  voiceConversationState?(payload: { active?: boolean; phase?: string }): Promise<Record<string, unknown>>
+  /** D376：主进程每换一次语音相位（recording/thinking/idle）回推一次，按钮亮灭由它决定。 */
+  onVoicePhase?(handler: (payload: { phase?: string }) => void): () => void
+  /** D376：EAB 在前台时，识别结论直接追加进输入框草稿。 */
+  onVoiceText?(handler: (payload: { text?: string }) => void): () => void
   /** D18 端侧离线语音：模型状态只问主进程，渲染层不猜路径也不缓存。 */
   voiceModelStatus?(): Promise<VoiceModelStatus>
   voiceModelDownload?(): Promise<{ ok?: boolean; status?: VoiceModelStatus; error?: string }>
@@ -353,8 +385,13 @@ export interface EabDesktopBridge {
   voiceModelImport?(options?: { path?: string }): Promise<{ ok?: boolean; canceled?: boolean; status?: VoiceModelStatus; error?: string }>
   onVoiceModelProgress?(handler: (payload: VoiceModelProgress) => void): () => void
   /** D278 语音唤醒：状态只问主进程（是否开启、是否真的在听、失败原因）。 */
-  wakeStatus?(): Promise<{ enabled?: boolean; active?: boolean; error?: string; modelPresent?: boolean }>
+  wakeStatus?(): Promise<{ enabled?: boolean; active?: boolean; error?: string; modelPresent?: boolean; action?: 'conversation' | 'input' }>
   onWakeError?(handler: (payload: { message?: string }) => void): () => void
+  /** D378：唤醒命中后主进程把「进语音对话」交给前台窗口，说了名字之后那句话一起带过来。 */
+  onVoiceConversationOpen?(handler: (payload: { command?: string }) => void): () => void
+  /** D378：语音对话独占麦克风，进对话先收唤醒监听、退出再接回来。 */
+  wakePause?(): Promise<{ ok?: boolean; active?: boolean }>
+  wakeResume?(): Promise<{ ok?: boolean; active?: boolean }>
   quitApp(): Promise<unknown>
 }
 
@@ -396,6 +433,74 @@ export interface VirtualDesktopProbe {
   resources?: Record<string, boolean>
   limits?: string[]
   error?: string
+}
+
+/** 虚拟桌面里的一扇窗：windowId 是宿主侧的 Win32 句柄，切换靠它。 */
+export interface VirtualDesktopWindowInfo {
+  windowId?: number
+  title?: string
+  process?: string
+  className?: string
+  active?: boolean
+  width?: number
+  height?: number
+}
+
+/** 宿主状态回包：exists=false 表示这块桌面还没起。 */
+export interface VirtualDesktopStatus {
+  ok?: boolean
+  exists?: boolean
+  created?: boolean
+  desktopName?: string
+  desktopWidth?: number
+  desktopHeight?: number
+  windowCount?: number
+  windows?: VirtualDesktopWindowInfo[]
+  hostPid?: number
+  provider?: string
+  error?: string
+}
+
+/** 一帧画面：data 是 base64（不带 data: 前缀），mime 告诉渲染层按什么解。 */
+export interface VirtualDesktopFrame {
+  ok?: boolean
+  unavailable?: boolean
+  desktopName?: string
+  desktopWidth?: number
+  desktopHeight?: number
+  width?: number
+  height?: number
+  mime?: string
+  data?: string
+  windowCount?: number
+  activeWindowId?: number
+  title?: string
+  error?: string
+}
+
+/** 指针 / 键盘动作：和独立预览窗走同一条 IPC，坐标系是归一化比例。 */
+export interface VirtualDesktopInput {
+  desktopName?: string
+  kind?: 'pointer' | 'key'
+  action?: string
+  xRatio?: number
+  yRatio?: number
+  buttons?: number
+  detail?: number
+  delta?: number
+  axis?: 'vertical' | 'horizontal'
+  key?: string
+  text?: string
+  modifiers?: string[]
+}
+
+/** 开始面板里的一条应用。 */
+export interface VirtualDesktopApp {
+  appId?: string
+  name?: string
+  path?: string
+  kind?: string
+  icon?: string
 }
 
 export interface VoiceModelProgress {

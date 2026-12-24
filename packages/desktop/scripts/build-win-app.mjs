@@ -59,7 +59,7 @@ async function main() {
   signFileIfConfigured(electronExe)
 
   // 2. 应用代码（只复制运行所需文件，不带 devDependencies）
-  for (const file of ['main.mjs', 'desktop-session-provider.mjs', 'desktop-deep-link.mjs', 'preload.cjs', 'local-files.mjs', 'archive-codec.mjs', 'lease-guard.mjs', 'project-git.mjs', 'file-bridge.mjs', 'computer-idempotency.mjs', 'computer-approval.mjs', 'virtual-desktop-manager.mjs', 'virtual-desktop-host.ps1', 'virtual-desktop-frame-health.ps1', 'virtual-desktop-cleanup.ps1', 'virtual-desktop-preview.html', 'virtual-desktop-preview-preload.cjs', 'setup.html', 'recovery.html', 'launcher.html', 'launcher-preload.cjs', 'launcher-context.ps1', 'local-preview.html', 'local-preview-preload.cjs', 'file-browser.html', 'file-browser-preload.cjs', 'terminal-host.mjs', 'computer-control.ps1', 'doctor.mjs', 'recorder.mjs', 'voice-input.html', 'voice-input.js', 'voice-input-preload.cjs', 'asr-model.mjs', 'asr-host.mjs', 'capability-sandbox.mjs', 'capability-run.mjs', 'local-tools.mjs']) {
+  for (const file of ['main.mjs', 'desktop-session-provider.mjs', 'desktop-deep-link.mjs', 'preload.cjs', 'local-files.mjs', 'archive-codec.mjs', 'lease-guard.mjs', 'project-git.mjs', 'file-bridge.mjs', 'computer-idempotency.mjs', 'computer-approval.mjs', 'computer-memory.mjs', 'voice-early-action.mjs', 'installed-apps.mjs', 'virtual-desktop-manager.mjs', 'computer-host-manager.mjs', 'virtual-desktop-host.ps1', 'virtual-desktop-frame-health.ps1', 'virtual-desktop-cleanup.ps1', 'virtual-desktop-preview.html', 'virtual-desktop-preview-preload.cjs', 'computer-bar.html', 'computer-bar-preload.cjs', 'wake-listener.html', 'wake-listener.js', 'wake-preload.cjs', 'setup.html', 'recovery.html', 'launcher.html', 'launcher-preload.cjs', 'launcher-context.ps1', 'local-preview.html', 'local-preview-preload.cjs', 'file-browser.html', 'file-browser-preload.cjs', 'terminal-host.mjs', 'computer-control.ps1', 'doctor.mjs', 'recorder.mjs', 'voice-input.html', 'voice-input.js', 'voice-input-preload.cjs', 'asr-model.mjs', 'asr-host.mjs', 'capability-sandbox.mjs', 'capability-run.mjs', 'local-tools.mjs']) {
     await cp(path.join(packageRoot, file), path.join(appResources, file))
   }
 
@@ -70,6 +70,17 @@ async function main() {
   const missingImports = localImports.filter((file) => !existsSync(path.join(appResources, file)))
   if (missingImports.length > 0) {
     throw new Error(`桌面应用缺少 main.mjs 导入的本地文件：${missingImports.join(', ')}`)
+  }
+  // 预加载与页面是路径引用而不是 import，漏拷不会报错、只会让窗口变空壳（顶部条按钮全哑）。
+  // 只校验「源目录里真有、且应随包发布」的文件；运行时生成的（配置、日志、dist 目录）不在此列。
+  const hereRefs = [...new Set([...source.matchAll(/path\.join\(here, '([^']+)'\)/g)].map((match) => match[1]))]
+  const missingRefs = hereRefs
+    // 带斜杠或点前缀的是开发期落盘位置（日志、探针结果），不是随包发布的资源。
+    .filter((file) => !file.includes('/') && !file.includes('\\') && !file.startsWith('.'))
+    .filter((file) => existsSync(path.join(packageRoot, file)))
+    .filter((file) => !existsSync(path.join(appResources, file)))
+  if (missingRefs.length > 0) {
+    throw new Error(`桌面应用缺少 main.mjs 按路径引用的本地文件：${missingRefs.join(', ')}`)
   }
 
   // 2.1 桌面端本机渲染层：新窗口加载 app://eab/index.html，不再依赖远端 /chat。

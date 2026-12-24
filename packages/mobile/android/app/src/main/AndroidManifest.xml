@@ -73,9 +73,10 @@
            Capacitor 的 WebView 麦克风授权流程会把 RECORD_AUDIO 和它放进同一组去申请，
            只要这一组里有一个没在清单里声明，整组都返回"拒绝"，于是系统设置里麦克风明明开着，
            getUserMedia 仍然报 NotAllowedError —— 2026-12-12 真机反馈的就是这个坑。
+        7 CAMERA               §291 通话页开摄像头（对着镜头给 AI 看东西），点那颗键才申请
       已移除：USE_FULL_SCREEN_INTENT —— 只在"钉钉授权后自动弹到前台"用过一次，
       属于敏感特权权限，通知点击已经能完成同一件事，不留。
-      不申请：通讯录、位置、相机、存储读取、短信、通话状态、后台定位等，没有任何业务用到。
+      不申请：通讯录、位置、存储读取、短信、通话状态、后台定位等，没有任何业务用到。
     -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -85,4 +86,12 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!--
+      §291 语音通话开了摄像头才用（对着镜头给 AI 看东西）。
+      WebView 的 getUserMedia({video}) 走 Capacitor 的 BridgeWebChromeClient：
+      它看到 VIDEO_CAPTURE 就会自己弹这一个运行时权限，所以清单里必须有 CAMERA。
+      required=false：没有摄像头的平板也能装，用不了这颗键而已。
+    -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 </manifest>

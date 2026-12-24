@@ -3,6 +3,7 @@
  *
  * 复用既有 PLUGIN_REGISTRIES 镜像配置；只做发现与字段映射，安装仍走既有 npm 安装链路。
  * 外部包是否为合法 EAB 插件，由基座清单校验把关，市场层不放宽。
+ * 空关键词也取一批按流行度排序的包（市场进门要有一屏真东西）；排序权重取 popularity。
  */
 import { PLUGIN_REGISTRIES } from '../plugin/plugins.js'
 import type { MarketAdapter, MarketItem, MarketKind, MarketSearchInput } from './types.js'
@@ -26,8 +27,12 @@ interface NpmPackage {
   readonly maintainers?: ReadonlyArray<{ readonly username?: string }>
 }
 
+interface NpmScore {
+  readonly detail?: { readonly popularity?: number }
+}
+
 interface NpmSearchResponse {
-  readonly objects?: ReadonlyArray<{ readonly package?: NpmPackage }>
+  readonly objects?: ReadonlyArray<{ readonly package?: NpmPackage; readonly score?: NpmScore }>
 }
 
 function registryUrl(source?: string): string {
@@ -61,7 +66,7 @@ async function fetchJson<T>(url: string, timeoutMs = 20_000): Promise<T> {
   return JSON.parse(text) as T
 }
 
-function toItem(pkg: NpmPackage, kind: MarketKind): MarketItem | null {
+function toItem(pkg: NpmPackage, kind: MarketKind, popularity: number): MarketItem | null {
   const name = (pkg.name ?? '').trim()
   if (!name) return null
   return {
@@ -77,6 +82,7 @@ function toItem(pkg: NpmPackage, kind: MarketKind): MarketItem | null {
     source: 'npm',
     sourceRef: name,
     installed: false,
+    score: Number.isFinite(popularity) ? Math.min(Math.max(popularity, 0), 1) : undefined,
   }
 }
 
@@ -86,20 +92,18 @@ function makeAdapter(kind: MarketKind): MarketAdapter {
     kinds: [kind],
     async search(input: MarketSearchInput): Promise<MarketItem[]> {
       const q = (input.q ?? '').trim()
-      if (!q) return []
-      const limit = Math.min(Math.max(input.limit ?? 20, 1), 50)
+      const limit = Math.min(Math.max(input.limit ?? 24, 1), 50)
       const url = `${registryUrl(input.source)}${SEARCH_PATH}?text=${encodeURIComponent(q)}&size=${limit}`
-      let body: NpmSearchResponse
-      try {
-        body = await fetchJson<NpmSearchResponse>(url)
-      } catch {
-        return []
-      }
+      // 来源侧错误向上抛：由路由按来源隔离（部分失败仍返回其它来源结果，全挂才回退快照）。
+      const body = await fetchJson<NpmSearchResponse>(url)
       const items: MarketItem[] = []
       for (const entry of body.objects ?? []) {
-        const item = toItem(entry.package ?? {}, kind)
+        const popularity = entry.score?.detail?.popularity ?? 0
+        const item = toItem(entry.package ?? {}, kind, popularity)
         if (item) items.push(item)
       }
+      // 外部源默认按流行度优先；同分保持源侧顺序。
+      items.sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
       return items
     },
   }

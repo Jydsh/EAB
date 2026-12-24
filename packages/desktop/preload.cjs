@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer, webUtils } = require('electron')
+﻿const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
 contextBridge.exposeInMainWorld('eabDesktop', {
   isDesktop: true,
@@ -49,6 +49,10 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       sessionId: String(payload?.sessionId || ''),
       paused: payload?.paused === true,
     }),
+  getComputerMemory: () => ipcRenderer.invoke('eab:computer-memory-get'),
+  setComputerMemory: (payload) =>
+    ipcRenderer.invoke('eab:computer-memory-set', { enabled: payload?.enabled === true }),
+  clearComputerMemory: () => ipcRenderer.invoke('eab:computer-memory-clear'),
   openVirtualDesktopPreview: (desktopName = '') =>
     ipcRenderer.invoke('eab:virtual-desktop-preview-open', { desktopName: String(desktopName || '') }),
   virtualDesktopProbe: (options = {}) => {
@@ -58,6 +62,59 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       deep: payload.deep === true,
     })
   },
+  /**
+   * D350：右栏「虚拟桌面」面板。画面与输入跟独立预览窗同源，
+   * 只是把窗口搬进应用内，用户不用另开一个窗口盯 Agent 干活。
+   */
+  vdList: () => ipcRenderer.invoke('eab:virtual-desktop-list'),
+  vdEnsure: (options = {}) =>
+    ipcRenderer.invoke('eab:virtual-desktop-ensure', {
+      desktopName: String(options?.desktopName || ''),
+      target: String(options?.target || ''),
+      arguments: String(options?.arguments || ''),
+    }),
+  vdStatus: (desktopName = '') =>
+    ipcRenderer.invoke('eab:virtual-desktop-status', { desktopName: String(desktopName || '') }),
+  vdFrame: (options = {}) =>
+    ipcRenderer.invoke('eab:virtual-desktop-frame', {
+      desktopName: String(options?.desktopName || ''),
+      mode: String(options?.mode || 'desktop'),
+      windowId: Number(options?.windowId) || 0,
+      maxDimension: Number(options?.maxDimension) || 1400,
+    }),
+  vdInput: (payload = {}) =>
+    ipcRenderer.invoke('eab:virtual-desktop-input', {
+      desktopName: String(payload?.desktopName || ''),
+      kind: payload?.kind === 'key' ? 'key' : 'pointer',
+      action: String(payload?.action || ''),
+      xRatio: Number(payload?.xRatio) || 0,
+      yRatio: Number(payload?.yRatio) || 0,
+      buttons: Number(payload?.buttons) || 0,
+      detail: Number(payload?.detail) || 1,
+      delta: Number(payload?.delta) || 0,
+      axis: payload?.axis === 'horizontal' ? 'horizontal' : 'vertical',
+      key: String(payload?.key || ''),
+      text: String(payload?.text || ''),
+      modifiers: Array.isArray(payload?.modifiers) ? payload.modifiers.map(String).slice(0, 4) : [],
+    }),
+  vdStartApps: (desktopName = '') =>
+    ipcRenderer.invoke('eab:virtual-desktop-start-apps', { desktopName: String(desktopName || '') }),
+  vdOpenApp: (payload = {}) =>
+    ipcRenderer.invoke('eab:virtual-desktop-open-app', {
+      desktopName: String(payload?.desktopName || ''),
+      appId: String(payload?.appId || ''),
+      name: String(payload?.name || ''),
+    }),
+  vdOpenFile: (desktopName = '') =>
+    ipcRenderer.invoke('eab:virtual-desktop-open-file', { desktopName: String(desktopName || '') }),
+  vdFocusWindow: (payload = {}) =>
+    ipcRenderer.invoke('eab:virtual-desktop-focus-window', {
+      desktopName: String(payload?.desktopName || ''),
+      windowId: Number(payload?.windowId) || 0,
+    }),
+  vdClose: (desktopName = '') =>
+    ipcRenderer.invoke('eab:virtual-desktop-close', { desktopName: String(desktopName || '') }),
+  vdWatch: (watching) => ipcRenderer.invoke('eab:virtual-desktop-watch', { watching: watching === true }),
   onComputerControlChanged: (callback) => {
     if (typeof callback !== 'function') return () => undefined
     const handler = () => callback()
@@ -85,6 +142,24 @@ contextBridge.exposeInMainWorld('eabDesktop', {
       voiceInput: typeof patch?.voiceInput === 'boolean' ? patch.voiceInput : undefined,
       voiceWake: typeof patch?.voiceWake === 'boolean' ? patch.voiceWake : undefined,
       wakeName: typeof patch?.wakeName === 'string' ? patch.wakeName : undefined,
+      // D378 唤醒后做什么：conversation 直接进语音对话，input 只写进输入框
+      wakeAction:
+        patch?.wakeAction === 'conversation' || patch?.wakeAction === 'input'
+          ? patch.wakeAction
+          : undefined,
+      // D363 语音半句早动作：说话未完先开应用或网站，默认关闭
+      voiceEarlyAction:
+        typeof patch?.voiceEarlyAction === 'boolean' ? patch.voiceEarlyAction : undefined,
+      // D375 半句投机：早动作之上再给模型一次猜一步的机会
+      voiceSpeculate:
+        typeof patch?.voiceSpeculate === 'boolean' ? patch.voiceSpeculate : undefined,
+      // D385/D386 播报分段：short 短句优先、sentence 整句优先、hybrid 首句短后续整句
+      speechSegmentMode:
+        patch?.speechSegmentMode === 'short'
+        || patch?.speechSegmentMode === 'sentence'
+        || patch?.speechSegmentMode === 'hybrid'
+          ? patch.speechSegmentMode
+          : undefined,
       notificationCategories: Object.keys(categories).length ? categories : undefined,
       quietHours: Object.keys(quietHours).length ? quietHours : undefined,
     })
@@ -162,10 +237,48 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   devAgentBrowser: (args) => ipcRenderer.invoke('eab:dev-agent-browser', args || {}),
   // 仅开发自检：直接跑一条电脑接管任务（同样只在 dev 主进程注册）。
   devComputerJob: (args) => ipcRenderer.invoke('eab:dev-computer-job', args || {}),
+  // 仅开发自检：把一条 Agent 活动灌进虚拟桌面预览窗（dev 主进程才注册该通道）。
+  devVdActivity: (args) => ipcRenderer.invoke('eab:dev-vd-activity', args || {}),
+  // 仅开发自检：喂一次「Agent 正在动手」，验顶部控制条（dev 主进程才注册该通道）。
+  devComputerBar: (args) => ipcRenderer.invoke('eab:dev-computer-bar', args || {}),
+  // D364 接管自检：置/清「用户接管」，验接管期间驱动类动作被拦的返回
+  devVirtualDesktopTakeover: (args) => ipcRenderer.invoke('eab:dev-vd-takeover', args || {}),
   // 仅开发自检：语音输入的录制/转写/写入探针（dev 主进程才注册该通道）。
   devVoice: (args) => ipcRenderer.invoke('eab:dev-voice', args || {}),
+  // D363 半句早动作自检：不经过麦克风把一段 PCM 当作半句送进去
+  devVoicePartial: (args) => ipcRenderer.invoke('eab:dev-voice-partial', args || {}),
+  // D373 候选点选自检：等价于点浮层里的第 N 行
+  devVoicePick: (index) => ipcRenderer.invoke('eab:dev-voice-pick', { index }),
+  devVoiceSearchCache: () => ipcRenderer.invoke('eab:dev-voice-search-cache'),
+  devVoiceHud: () => ipcRenderer.invoke('eab:dev-voice-hud'),
+  // D375 半句投机自检：看这一句猜了几次、上次猜的是什么、模型往返多久
+  devVoiceSpeculate: () => ipcRenderer.invoke('eab:dev-voice-speculate'),
+  // D378 自检：模拟一次唤醒命中（只走生产路径，不经过麦克风）
+  devWakeHit: (text) => ipcRenderer.invoke('eab:dev-wake-hit', { text }),
   // D18 端侧离线语音：模型查询 / 下载 / 删除，打包版可用。
   voiceModelStatus: () => ipcRenderer.invoke('eab:voice-model-status'),
+  // D376 输入框麦克风走主进程那条链路：查状态 / 开录或结束 / 跟随相位亮灭
+  voiceStatus: () => ipcRenderer.invoke('eab:voice-status'),
+  voiceToggle: () => ipcRenderer.invoke('eab:voice-toggle'),
+  // D379 语音对话相位回推：主进程据此让语音输入与半句早动作让位
+  voiceConversationState: (payload) =>
+    ipcRenderer.invoke('eab:voice-conversation-state', {
+      active: payload?.active === true,
+      phase: String(payload?.phase || ''),
+    }),
+  onVoicePhase: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = (_event, payload) => handler(payload || {})
+    ipcRenderer.on('eab:voice-phase', listener)
+    return () => ipcRenderer.removeListener('eab:voice-phase', listener)
+  },
+  // 识别结论回填：EAB 在前台时直接追加进输入框草稿（不动剪贴板、不模拟按键）
+  onVoiceText: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = (_event, payload) => handler(payload || {})
+    ipcRenderer.on('eab:voice-text', listener)
+    return () => ipcRenderer.removeListener('eab:voice-text', listener)
+  },
   voiceModelDownload: () => ipcRenderer.invoke('eab:voice-model-download'),
   voiceModelRemove: () => ipcRenderer.invoke('eab:voice-model-remove'),
   voiceModelImport: (options) => ipcRenderer.invoke('eab:voice-model-import', options || {}),
@@ -177,6 +290,15 @@ contextBridge.exposeInMainWorld('eabDesktop', {
   },
   // D278 语音唤醒：状态查询 + 失败通知（麦克风被拒这类）
   wakeStatus: () => ipcRenderer.invoke('eab:wake-status'),
+  // D378 唤醒直接进语音对话：主进程叫前台窗口，渲染层起引擎
+  wakePause: () => ipcRenderer.invoke('eab:wake-pause'),
+  wakeResume: () => ipcRenderer.invoke('eab:wake-resume'),
+  onVoiceConversationOpen: (handler) => {
+    if (typeof handler !== 'function') return () => {}
+    const listener = (_event, payload) => handler(payload || {})
+    ipcRenderer.on('eab:voice-conversation-open', listener)
+    return () => ipcRenderer.removeListener('eab:voice-conversation-open', listener)
+  },
   onWakeError: (handler) => {
     if (typeof handler !== 'function') return () => {}
     const listener = (_event, payload) => handler(payload || {})

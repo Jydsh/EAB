@@ -191,6 +191,9 @@ export interface ChatLiveApprovalEvent {
     risk: 'read' | 'write' | 'exec' | 'irreversible'
     argsSummary: string
     expiresAt: number
+    /** 建卡时间与「到点自动允许」的时刻；不可逆动作没有自动允许，autoAllowAt 为 null */
+    createdAt?: number | null
+    autoAllowAt?: number | null
     status: 'pending' | 'approved' | 'rejected' | 'expired'
     reason?: string | null
     scope?: 'once' | 'session' | null

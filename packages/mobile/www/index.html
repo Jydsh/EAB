@@ -129,6 +129,9 @@
   button.danger { color: var(--bad); }
   .actions { display: grid; grid-template-columns: 1.25fr 1fr; gap: 10px; margin-top: 14px; }
   .actions.single { grid-template-columns: 1fr; }
+  /* button 自带 display:inline-flex，会把 [hidden] 的 display:none 顶掉，这里显式收口 */
+  .diag-offline { width: 100%; margin-top: 10px; }
+  .diag-offline[hidden] { display: none; }
 
   /* ---------- 环境列表 ---------- */
   #list { margin-top: 26px; }
@@ -276,6 +279,7 @@
       <button class="primary" id="diag-switch" type="button">换一个地址</button>
       <button id="diag-retry" type="button">重试</button>
     </div>
+    <button class="diag-offline" id="diag-offline" type="button" hidden>离线打开</button>
   </section>
 
   <section id="list">
@@ -628,6 +632,20 @@
     try { return new URL(url).origin } catch { return String(url || '').replace(/\/+$/, '') }
   }
 
+  /**
+   * 这台环境在本机登录过没有。
+   * 凭据可能只躺在系统安全区里（localStorage 里只剩 tokenAt），所以只认"登录过"的记号，
+   * 不去读 token 本身 —— 有没有真数据由 app 自己按本机那份判断。
+   */
+  function canOpenOffline(url) {
+    try {
+      const signed = localStorage.getItem('eab.shell.tokenAt') || localStorage.getItem('eab.shell.token')
+      if (!signed) return false
+      const base = localStorage.getItem('eab.shell.base') || ''
+      return !base || base === originOf(url)
+    } catch { return false }
+  }
+
   /** 连之前先探一下 /healthz：不通就立刻说，不让用户盯着白屏等半分钟 */
   async function probe(url, timeoutMs) {
     const controller = new AbortController()
@@ -840,6 +858,8 @@
     $('diag-more').open = false
     $('diag-host').textContent = hostOf(url)
     $('diag-title').textContent = '连不上'
+    // 登录过的环境：连不上也让人进得去，本机存着的那几段照样能看
+    $('diag-offline').hidden = !canOpenOffline(url)
     $('diag-sum').dataset.kind = 'bad'
     $('diag-sum').textContent = reason ? reason : '正在逐段检查网络…'
     $('diag-tip').textContent = ''
@@ -919,6 +939,11 @@
       const state = ensureState()
       const item = state.items.find((it) => it.url === diagUrl)
       connectWithProbe(diagUrl, item ? item.name : '')
+    })
+    $('diag-offline').addEventListener('click', () => {
+      if (!diagUrl) return
+      // 不预检、直接进：app 会先拿本机那份铺屏，再自己决定要不要联网
+      commitConnect(diagUrl)
     })
     $('diag-copy').addEventListener('click', async () => {
       const text = JSON.stringify({ at: new Date().toISOString(), ua: navigator.userAgent, url: diagUrl, result: lastResult }, null, 2)

@@ -221,12 +221,16 @@ export function consoleApiRuleFor(method: string, path: string): ConsoleApiRule 
   if (/^\/api\/console\/agent-runs(?:\/|$)/.test(path)) {
     return { pages: P('system'), section: 'agents', actions }
   }
+  // 市场检索是跨四类只读浏览：插件/技能归工具页，连接器/专家归 Agent 管理页；可见即可检索。
+  if (/^\/api\/console\/market(?:\/|$)/.test(path)) {
+    return { pages: P('tools', 'system'), actions }
+  }
   // MCP Server 与 A2A Peer / 入站端点都放在「Agent 管理」页，按该二级页可见放行。
   if (/^\/api\/console\/(?:mcp|a2a)(?:\/|$)/.test(path)) {
     return { pages: P('system'), section: 'agents', actions }
   }
-  // 远程专家与 REST/OAuth 连接器同属「Agent 管理」区块，按该二级页可见放行。
-  if (/^\/api\/console\/(?:remote-bots|connectors)(?:\/|$)/.test(path)) {
+  // 远程专家与 REST/OAuth 连接器、专家模板同属「Agent 管理」区块，按该二级页可见放行。
+  if (/^\/api\/console\/(?:remote-bots|connectors|experts)(?:\/|$)/.test(path)) {
     return { pages: P('system'), section: 'agents', actions }
   }
   if (/^\/api\/console\/jobs(?:\/|$)/.test(path)) {

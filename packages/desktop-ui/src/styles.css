@@ -1683,6 +1683,57 @@ a { color: var(--brand); }
 .session-rename-foot button.primary { background: var(--brand); color: #fff; }
 .session-rename-foot button.primary:disabled { opacity: 0.55; }
 .session-rename-foot button:focus-visible { outline: 1px solid var(--brand); outline-offset: 1px; }
+.eab-dialog-layer.is-expert-import { z-index: 97; }
+.expert-import-card {
+  width: min(440px, 100%);
+  padding: 16px 18px 18px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.expert-import-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.expert-import-head h2 { margin: 0; font-size: var(--fs-body); font-weight: 600; }
+.expert-import-card textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: var(--fs-sub);
+  line-height: 1.5;
+  outline: none;
+  font-family: inherit;
+}
+.expert-import-card textarea:focus { border-color: var(--brand); }
+.expert-import-card input {
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: var(--fs-sub);
+  outline: none;
+  font-family: inherit;
+}
+.expert-import-card input:focus { border-color: var(--brand); }
+.expert-import-tabs { display: inline-flex; gap: 2px; padding: 2px; background: var(--bg); border-radius: 8px; align-self: flex-start; }
+.expert-import-tab { border: 0; background: transparent; color: var(--text-soft); font: inherit; font-size: var(--fs-sub); padding: 6px 12px; border-radius: 6px; cursor: pointer; }
+.expert-import-tab.is-on { background: var(--bg-elevated); color: var(--text); font-weight: 600; }
+.expert-import-error { margin: -4px 0 0; color: var(--danger); font-size: var(--fs-micro); }
+.expert-import-file-row { display: flex; }
+.expert-import-file-row button { height: 32px; padding: 0 12px; border: 1px solid var(--border); background: none; color: var(--text); border-radius: 8px; font-size: var(--fs-sub); cursor: pointer; }
+.expert-import-foot { display: flex; justify-content: flex-end; gap: 8px; }
+.expert-import-foot button { min-width: 72px; height: 32px; border-radius: 8px; font-size: var(--fs-sub); }
+.expert-import-foot button.primary { background: var(--brand); color: #fff; }
+.expert-import-foot button.primary:disabled { opacity: 0.55; }
+.expert-import-foot button:focus-visible { outline: 1px solid var(--brand); outline-offset: 1px; }
 .chat-title-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--brand); flex: 0 0 6px; }
 .chat-title h1 {
   margin: 0;
@@ -2437,11 +2488,6 @@ a { color: var(--brand); }
 .tool-button:hover { background: #eceef0; color: var(--text); }
 .tool-button.is-live { background: var(--danger-soft); color: var(--danger); }
 .tool-button svg { width: 16px; height: 16px; }
-
-.voice-icon { width: 13px; height: 16px; position: relative; display: block; }
-.voice-icon::before { content: ''; position: absolute; left: 4px; top: 0; width: 5px; height: 9px; border: 1.2px solid currentColor; border-radius: 4px; }
-.voice-icon i { position: absolute; left: 2px; bottom: 2px; width: 9px; height: 7px; border: 1.2px solid currentColor; border-top: 0; border-radius: 0 0 5px 5px; }
-.voice-icon i::after { content: ''; position: absolute; left: 3px; bottom: -3px; width: 1px; height: 3px; background: currentColor; }
 
 .model-pop-wrap { position: relative; }
 /* 右段模型 chip：服务端是透明文字按钮（只留名字与 caret），不占底色。 */
@@ -6148,6 +6194,10 @@ body.is-resizing-split * { cursor: col-resize !important; }
   font-size: var(--fs-micro);
 }
 .plugin-rail-head span { color: var(--text-soft); font-weight: 600; }
+.expert-templates-head { justify-content: space-between; }
+.expert-templates-head .plugin-btn { margin-left: auto; }
+.expert-templates-head .plugin-rail-acts { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
+.expert-templates-head .plugin-rail-acts .plugin-btn { margin-left: 0; }
 .plugin-rail-list { display: flex; gap: 8px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .plugin-rail-list::-webkit-scrollbar { display: none; }
 .plugin-rail-item {
@@ -6197,6 +6247,10 @@ body.is-resizing-split * { cursor: col-resize !important; }
 .market-item .plugin-rail-text { flex: 1; min-width: 0; }
 .market-installed { flex: 0 0 auto; color: var(--text-faint); font-size: var(--fs-micro); }
 .market-item a.plugin-btn, .market-item button.plugin-btn { flex: 0 0 auto; }
+/* 市场取数状态：只在外部来源不可用、回退最近快照时出现一行 */
+.market-note { color: var(--text-faint); font-size: var(--fs-micro); }
+/* 专家市场页脚：已显示 x / y 与"加载更多" */
+.plugin-market-more { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; color: var(--text-faint); font-size: var(--fs-micro); font-variant-numeric: tabular-nums; }
 .conn-detail-actions { margin-top: 16px; display: flex; }
 .conn-account-list { display: flex; flex-direction: column; gap: 8px; }
 .conn-account-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; }
@@ -9665,3 +9719,77 @@ button.run-head:hover { color: #61666b; }
 .composer-send .model-chip { max-width: 100%; min-width: 0; overflow: hidden; }
 .composer-send .model-chip > .model-chip-sub { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-send .model-chip > svg { flex: none; }
+/* D350 右栏「虚拟桌面」：画面是隐藏桌面的实时帧，工具条不带解释性文字，
+   只有状态点 + 桌面名 + 几个动作。尺寸全部落在 8 的倍数上。 */
+
+/* ---- 语音对话坞（D377）：输入框正上方，蓝本是网页版 #voice-dock ---- */
+/* 只改状态，不解释用法：标题一句话说明现在在做什么，详情只在需要时出现一行。 */
+.composer-voice-mode.is-live { background: var(--brand-soft); color: var(--brand); }
+
+.voice-dock {
+  max-width: var(--composer-max);
+  margin: 0 auto 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.voice-dock-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+
+.voice-dock-orb { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; }
+.voice-dock-orb i {
+  width: 5px; height: 5px; border-radius: 50%;
+  background: var(--brand);
+  opacity: 0.35;
+}
+.voice-dock.phase-listening .voice-dock-orb i,
+.voice-dock.phase-transcribing .voice-dock-orb i,
+.voice-dock.phase-thinking .voice-dock-orb i,
+.voice-dock.phase-speaking .voice-dock-orb i {
+  animation: voice-dock-dot 1.2s ease-in-out infinite;
+}
+.voice-dock.phase-error .voice-dock-orb i { background: var(--danger); opacity: 0.6; animation: none; }
+.voice-dock.phase-paused .voice-dock-orb i { animation: none; opacity: 0.25; }
+
+.voice-dock-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.voice-dock-text strong {
+  font-size: 13px; font-weight: 600; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.voice-dock-text span {
+  font-size: 12px; color: var(--text-soft); line-height: 1.4;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* 五格电平：只反映麦克风电平，播报时回到静止，避免看起来还在收声。 */
+.voice-dock-meter { display: inline-flex; align-items: flex-end; gap: 3px; height: 16px; flex: 0 0 auto; }
+.voice-dock-meter i {
+  width: 3px; border-radius: 2px;
+  background: var(--brand);
+  opacity: 0.28;
+  height: calc(4px + 12px * var(--voice-level, 0));
+  transition: height 0.09s linear;
+}
+.voice-dock.phase-speaking .voice-dock-meter i { height: 6px; opacity: 0.16; }
+
+.voice-dock-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.voice-dock-actions button {
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--surface-sunken);
+}
+.voice-dock-actions button:hover { background: var(--border-strong); }
+.voice-dock-actions .voice-dock-exit { color: var(--text-soft); background: transparent; }
+.voice-dock-actions .voice-dock-exit:hover { background: var(--surface-sunken); color: var(--text); }
+
+@keyframes voice-dock-dot {
+  0%, 100% { opacity: 0.28; transform: translateY(0); }
+  50% { opacity: 1; transform: translateY(-2px); }
+}

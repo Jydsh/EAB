@@ -2502,8 +2502,11 @@ const state = {
   pluginTab: 'overview',
   pluginPageKey: null,
   workspaceKind: 'plugins',
-  market: { plugin: [], skill: [] },
-  marketQuery: { plugin: '', skill: '' },
+  market: { plugin: [], skill: [], expert: [] },
+  marketQuery: { plugin: '', skill: '', expert: '' },
+  /** 各市场的取数元信息（{ fetchedAt, cached, stale }）；stale 表示结果来自最近快照。 */
+  marketMeta: { plugin: null, skill: null, expert: null },
+  connectorMarketMeta: null,
   /** 工作台总览的聚合数据；只在独立工作台页打开时刷新。 */
   workspaceSummary: { loaded: false, plugins: 0, skills: 0, activeSchedules: 0 },
   workspaceSummaryLoading: false,
@@ -7078,6 +7081,7 @@ function closePluginsPage(options = {}) {
 function loadWorkspaceKindContent() {
   if (state.workspaceKind === 'skills') void loadMySkills()
   else if (state.workspaceKind === 'connectors') void loadMyConnectors()
+  else if (state.workspaceKind === 'experts') void loadMyExperts()
   else void loadMyPlugins()
 }
 
@@ -29299,37 +29303,95 @@ function setChatMode(mode) {
 }
 
 function marketKind() {
-  return state.workspaceKind === 'skills' ? 'skill' : 'plugin'
+  if (state.workspaceKind === 'skills') return 'skill'
+  if (state.workspaceKind === 'experts') return 'expert'
+  return 'plugin'
 }
 
 function marketSourceLabel(source) {
-  return source === 'github' ? 'GitHub' : source === 'mcp-registry' ? 'MCP' : 'npm'
+  if (source === 'github') return 'GitHub'
+  if (source === 'mcp-registry') return 'MCP'
+  if (source === 'mcp-community') return 'MCP 社区'
+  if (source === 'internal') return '内置'
+  return 'npm'
 }
+
+/** 星标数格式化：>=1000 用 k；0 / 缺省返回空串不展示。 */
+function starsLabel(stars) {
+  const n = Number(stars ?? 0)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n < 1000) return `★ ${Math.floor(n)}`
+  const k = n / 1000
+  return `★ ${k >= 100 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, '')}k`
+}
+
+/** 结果来自最近快照时的说明文案；非快照返回空串，不额外占位。 */
+function marketSnapshotLabel(meta) {
+  if (!meta || !meta.stale) return ''
+  const at = Number(meta.fetchedAt ?? 0)
+  if (!Number.isFinite(at) || at <= 0) return '外部来源暂时不可用 · 显示最近快照'
+  const minutes = Math.max(0, Math.round((Date.now() - at) / 60000))
+  return minutes < 1 ? '外部来源暂时不可用 · 显示刚刚的快照' : `外部来源暂时不可用 · 显示 ${minutes} 分钟前的快照`
+}
+
+/** 专家市场每页条数；与服务端默认一致，翻页按已加载的外部候选数取 offset。 */
+const EXPERT_PAGE_SIZE = 60
 
 async function searchMarket(q) {
   const kind = marketKind()
   const keyword = String(q || '').trim()
   state.marketQuery[kind] = keyword
-  if (!keyword) {
-    state.market[kind] = []
-    renderMarket()
-    return
-  }
+  const page = kind === 'expert' ? `&limit=${EXPERT_PAGE_SIZE}&offset=0` : ''
   try {
-    const data = await api(`/api/my/market?kind=${kind}&q=${encodeURIComponent(keyword)}`)
+    const data = await api(`/api/my/market?kind=${kind}&q=${encodeURIComponent(keyword)}${page}`)
     state.market[kind] = Array.isArray(data?.items) ? data.items : []
+    state.marketMeta[kind] = data?.meta ?? null
   } catch {
     state.market[kind] = []
+    state.marketMeta[kind] = null
   }
   renderMarket()
+}
+
+/** 专家市场加载下一页：只追加外部候选，已加载的条目不重复。 */
+async function loadMoreExperts() {
+  const current = state.market.expert || []
+  const loaded = current.filter((item) => item.source === 'expert-catalog').length
+  const keyword = state.marketQuery.expert || ''
+  const btn = document.getElementById('expert-more-btn')
+  if (btn) btn.disabled = true
+  try {
+    const data = await api(
+      `/api/my/market?kind=expert&q=${encodeURIComponent(keyword)}&limit=${EXPERT_PAGE_SIZE}&offset=${loaded}`,
+    )
+    const more = Array.isArray(data?.items) ? data.items : []
+    const seen = new Set(current.map((item) => item.id))
+    state.market.expert = [...current, ...more.filter((item) => !seen.has(item.id))]
+    state.marketMeta.expert = data?.meta ?? state.marketMeta.expert
+    renderMarket()
+  } catch (err) {
+    banner(err?.message ? `加载更多失败：${err.message}` : '加载更多失败', 'err')
+    if (btn) btn.disabled = false
+  }
 }
 
 function renderMarket() {
   const list = $('#my-market-list')
   if (!list) return
   const kind = marketKind()
+  if (kind === 'expert') {
+    renderExperts(list)
+    return
+  }
   const items = state.market[kind]
   list.innerHTML = ''
+  const snapshotNote = marketSnapshotLabel(state.marketMeta[kind])
+  if (snapshotNote) {
+    const note = document.createElement('div')
+    note.className = 'muted'
+    note.textContent = snapshotNote
+    list.append(note)
+  }
   if (!items.length) return
   for (const item of items) {
     const row = document.createElement('div')
@@ -29341,7 +29403,7 @@ function renderMarket() {
     t.textContent = item.title || item.name
     const m = document.createElement('span')
     m.className = 'muted'
-    m.textContent = [marketSourceLabel(item.source), item.version ? `v${item.version}` : ''].filter(Boolean).join(' · ')
+    m.textContent = [marketSourceLabel(item.source), item.version ? `v${item.version}` : '', starsLabel(item.stars)].filter(Boolean).join(' · ')
     main.append(t, m)
     row.append(main)
     if (item.installed) {
@@ -29371,6 +29433,339 @@ function renderMarket() {
   }
 }
 
+function renderExperts(list) {
+  list.innerHTML = ''
+  const items = state.market.expert
+  const snapshotNote = marketSnapshotLabel(state.marketMeta.expert)
+  if (snapshotNote) {
+    const note = document.createElement('div')
+    note.className = 'muted'
+    note.textContent = snapshotNote
+    list.append(note)
+  }
+  if (!items.length) {
+    if (!snapshotNote) list.innerHTML = '<div class="plugin-empty muted">暂无可用专家</div>'
+    return
+  }
+  for (const item of items) {
+    const row = document.createElement('div')
+    row.className = 'plugin-market-row'
+    const main = document.createElement('button')
+    main.type = 'button'
+    main.className = 'plugin-market-main'
+    const t = document.createElement('strong')
+    t.textContent = item.name
+    const m = document.createElement('span')
+    m.className = 'muted'
+    m.textContent = [marketSourceLabel(item.source), item.author].filter(Boolean).join(' · ')
+    main.append(t, m)
+    row.append(main)
+    if (item.description) {
+      const desc = document.createElement('div')
+      desc.className = 'conn-tool-desc'
+      desc.textContent = item.description
+      row.append(desc)
+    }
+
+    const key = item.sourceRef || ''
+    const isPersonal = item.id.startsWith('tmpl:u:')
+    const isTemplate = item.id.startsWith('tmpl:')
+    if (item.source === 'expert-catalog') {
+      // 外部提示词索引候选：采用后落为本人个人级模板，可按个人模板解除；
+      // 索引侧改过提示词时（updateAvailable）先给"更新"，一键换成索引当前版本。
+      if (item.updateAvailable) {
+        const upd = document.createElement('button')
+        upd.className = 'btn primary sm'
+        upd.type = 'button'
+        upd.textContent = '更新'
+        upd.dataset.expertCatalogRefresh = item.id
+        row.append(upd)
+      }
+      const act = document.createElement('button')
+      act.className = item.installed ? 'btn ghost sm' : 'btn primary sm'
+      act.type = 'button'
+      act.textContent = item.installed ? '解除' : '采用'
+      if (item.installed) act.dataset.expertRemove = key
+      else act.dataset.expertCatalogAdopt = item.id
+      row.append(act)
+    } else if (isPersonal) {
+      const act = document.createElement('button')
+      act.className = 'btn ghost sm'
+      act.type = 'button'
+      act.textContent = '解除'
+      act.dataset.expertRemove = key
+      row.append(act)
+    } else if (isTemplate) {
+      if (item.installed) {
+        const tag = document.createElement('span')
+        tag.className = 'pill ok'
+        tag.textContent = '已采用'
+        row.append(tag)
+      } else {
+        const act = document.createElement('button')
+        act.className = 'btn primary sm'
+        act.type = 'button'
+        act.textContent = '采用'
+        act.dataset.expertAdopt = key
+        row.append(act)
+      }
+    }
+
+    row.querySelectorAll('[data-expert-adopt]').forEach((btn) => {
+      btn.onclick = () => void adoptPersonalExpert(btn.dataset.expertAdopt)
+    })
+    row.querySelectorAll('[data-expert-catalog-adopt]').forEach((btn) => {
+      btn.onclick = () => void adoptCatalogExpert(btn.dataset.expertCatalogAdopt)
+    })
+    row.querySelectorAll('[data-expert-catalog-refresh]').forEach((btn) => {
+      btn.onclick = () => void refreshCatalogExpert(btn.dataset.expertCatalogRefresh)
+    })
+    row.querySelectorAll('[data-expert-remove]').forEach((btn) => {
+      btn.onclick = () => void removePersonalExpert(btn.dataset.expertRemove)
+    })
+    list.append(row)
+  }
+  syncExpertBulkButton()
+  renderExpertMore(list, items)
+}
+
+/** 专家列表页脚：共多少、已显示多少；还有下一页时给"加载更多"。 */
+function renderExpertMore(list, items) {
+  const meta = state.marketMeta.expert
+  const total = Number(meta?.total ?? 0)
+  if (!Number.isFinite(total) || total <= 0) return
+  const foot = document.createElement('div')
+  foot.className = 'plugin-market-more'
+  const note = document.createElement('span')
+  note.className = 'muted'
+  note.textContent = `已显示 ${items.length} / ${total}`
+  foot.append(note)
+  if (meta?.hasMore) {
+    const btn = document.createElement('button')
+    btn.id = 'expert-more-btn'
+    btn.className = 'btn ghost sm'
+    btn.type = 'button'
+    btn.textContent = '加载更多'
+    btn.onclick = () => void loadMoreExperts()
+    foot.append(btn)
+  }
+  list.append(foot)
+}
+
+async function adoptPersonalExpert(key) {
+  if (!key) return
+  try {
+    await api('/api/my/experts/templates/adopt', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ templateKey: key }),
+    })
+    await loadMyExperts()
+  } catch (err) {
+    banner('采用专家模板失败', 'err')
+  }
+}
+
+async function removePersonalExpert(key) {
+  if (!key) return
+  try {
+    await api(`/api/my/experts/templates/${encodeURIComponent(key)}`, { method: 'DELETE' })
+    await loadMyExperts()
+    await searchMarket(state.marketQuery?.expert ?? '')
+  } catch (err) {
+    banner('解除专家模板失败', 'err')
+  }
+}
+
+/** 采用外部提示词索引候选：只传 id，提示词由服务端回索引取，客户端不持有正文。 */
+async function adoptCatalogExpert(id) {
+  if (!id) return
+  try {
+    await api('/api/my/experts/catalog/adopt', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id }),
+    })
+    await loadMyExperts()
+    await searchMarket(state.marketQuery?.expert ?? '')
+  } catch (err) {
+    banner(err?.message ? `采用专家失败：${err.message}` : '采用专家失败', 'err')
+  }
+}
+
+/** 已采用的索引候选跟随远端更新：只刷新本人真正采用过的条目。 */
+async function refreshCatalogExpert(id) {
+  if (!id) return
+  try {
+    const data = await api('/api/my/experts/catalog/refresh', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [id] }),
+    })
+    banner(data?.count ? '已更新为索引当前版本' : '索引版本未变', 'ok')
+    await loadMyExperts()
+    await searchMarket(state.marketQuery?.expert ?? '')
+  } catch (err) {
+    banner(err?.message ? `更新失败：${err.message}` : '更新失败', 'err')
+  }
+}
+
+/** 批量收录：把当前列表里尚未采用的外部候选一次收进来（服务端复核去重，上限 50）。 */
+const CATALOG_BULK_LIMIT = 50
+
+function catalogBulkIds() {
+  const items = state.market.expert || []
+  return items
+    .filter((item) => item.source === 'expert-catalog' && !item.installed)
+    .map((item) => item.id)
+    .slice(0, CATALOG_BULK_LIMIT)
+}
+
+function syncExpertBulkButton() {
+  const btn = document.getElementById('expert-bulk-btn')
+  if (!btn) return
+  btn.hidden = catalogBulkIds().length === 0
+}
+
+async function adoptCatalogBatch() {
+  const ids = catalogBulkIds()
+  if (!ids.length) return
+  const btn = document.getElementById('expert-bulk-btn')
+  if (btn) btn.disabled = true
+  try {
+    const data = await api('/api/my/experts/catalog/adopt-batch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    })
+    const adopted = Number(data?.count ?? 0)
+    const already = (data?.skipped || []).filter((item) => item.reason === 'already').length
+    banner(`已收录 ${adopted} 位${already ? `，${already} 位已存在` : ''}`, adopted ? 'ok' : 'warn')
+    await loadMyExperts()
+    await searchMarket(state.marketQuery?.expert ?? '')
+  } catch (err) {
+    banner(err?.message ? `批量收录失败：${err.message}` : '批量收录失败', 'err')
+  } finally {
+    if (btn) btn.disabled = false
+  }
+}
+
+function openExpertImportModal() {
+  const overlay = document.createElement('div')
+  overlay.className = 'modal-overlay'
+  overlay.innerHTML = `<div class="modal">
+    <div class="modal-head"><h3>导入专家模板</h3><button class="modal-x" type="button">×</button></div>
+    <div class="expert-import-tabs">
+      <button type="button" class="expert-import-tab is-on" data-mode="json">粘贴内容</button>
+      <button type="button" class="expert-import-tab" data-mode="url">链接</button>
+    </div>
+    <div class="form-grid" data-pane="json"><label><span>模板内容</span><textarea id="expert-import-input" rows="8" placeholder='{"name":"角色名","description":"职责","prompt":"角色提示词","skills":["技能"],"tools":["工具 id"]}'></textarea></label><div class="expert-import-file-row"><button type="button" class="btn ghost sm" id="expert-import-file">选择本地文件</button><input type="file" id="expert-import-file-input" accept=".json,.jsonl,.md,.markdown,.csv,.tsv,.txt,application/json,text/markdown,text/csv,text/plain" hidden /></div></div>
+    <div class="form-grid" data-pane="url" hidden><label><span>模板链接</span><input id="expert-import-url" type="url" placeholder="https://example.com/agent.json" /></label></div>
+    <div class="modal-state" id="expert-import-state"></div>
+    <div class="modal-actions"><button class="btn ghost" type="button" id="expert-import-cancel">取消</button><button class="btn primary" type="button" id="expert-import-save">导入</button></div>
+  </div>`
+  document.body.appendChild(overlay)
+  const close = () => overlay.remove()
+  const input = overlay.querySelector('#expert-import-input')
+  const urlInput = overlay.querySelector('#expert-import-url')
+  const stateEl = overlay.querySelector('#expert-import-state')
+  const saveBtn = overlay.querySelector('#expert-import-save')
+  const cancelBtn = overlay.querySelector('#expert-import-cancel')
+  const closeBtn = overlay.querySelector('.modal-x')
+  let busy = false
+  let mode = 'json'
+  /** 本地文件的文件名：服务端按后缀识别 Markdown / CSV / JSONL。 */
+  let sourceFileName = ''
+  const tabs = overlay.querySelectorAll('.expert-import-tab')
+  const panes = { json: overlay.querySelector('[data-pane="json"]'), url: overlay.querySelector('[data-pane="url"]') }
+  const setMode = (next) => {
+    mode = next
+    tabs.forEach((t) => t.classList.toggle('is-on', t.dataset.mode === next))
+    panes.json.hidden = mode !== 'json'
+    panes.url.hidden = mode !== 'url'
+    (mode === 'json' ? input : urlInput).focus()
+  }
+  tabs.forEach((t) => (t.onclick = () => setMode(t.dataset.mode)))
+  const setBusy = (b) => {
+    busy = b
+    saveBtn.disabled = b
+    cancelBtn.disabled = b
+    closeBtn.disabled = b
+    input.disabled = b
+    urlInput.disabled = b
+  }
+  closeBtn.addEventListener('click', close)
+  cancelBtn.addEventListener('click', close)
+  const fileInput = overlay.querySelector('#expert-import-file-input')
+  const fileBtn = overlay.querySelector('#expert-import-file')
+  fileBtn.onclick = () => fileInput.click()
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files && fileInput.files[0]
+    fileInput.value = ''
+    if (!file) return
+    if (file.size > 1_000_000) {
+      stateEl.className = 'modal-state bad'
+      stateEl.textContent = '文件过大（限 1MB）'
+      return
+    }
+    let text
+    try {
+      text = await file.text()
+    } catch {
+      stateEl.className = 'modal-state bad'
+      stateEl.textContent = '读取文件失败'
+      return
+    }
+    sourceFileName = file.name
+    input.value = text
+    setMode('json')
+    stateEl.className = 'modal-state muted'
+    stateEl.textContent = `已载入 ${file.name}，可继续编辑`
+  })
+  input.focus()
+  saveBtn.addEventListener('click', async () => {
+    if (busy) return
+    let payload
+    if (mode === 'url') {
+      const u = String(urlInput.value || '').trim()
+      if (!u) {
+        stateEl.className = 'modal-state bad'
+        stateEl.textContent = '请填写模板链接'
+        return
+      }
+      payload = { url: u }
+    } else {
+      const raw = String(input.value || '').trim()
+      if (!raw) {
+        stateEl.className = 'modal-state bad'
+        stateEl.textContent = '请先粘贴或载入模板内容'
+        return
+      }
+      // 服务端统一识别 JSON / Markdown / CSV / 纯文本，前端不再抢先解析。
+      payload = { text: raw, ...(sourceFileName ? { filename: sourceFileName } : {}) }
+    }
+    setBusy(true)
+    stateEl.className = 'modal-state muted'
+    stateEl.textContent = '正在导入…'
+    try {
+      const res = await api('/api/my/experts/templates/import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const count = Number(res?.count ?? 1)
+      close()
+      banner(count > 1 ? `已导入 ${count} 位专家` : '已导入 1 位专家')
+      await loadMyExperts()
+    } catch (err) {
+      setBusy(false)
+      stateEl.className = 'modal-state bad'
+      // 解析失败的具体原因（哪一行不是 JSON、表格只有表头等）由服务端给出，直接透出。
+      stateEl.textContent = err && err.message ? err.message : '导入失败，请检查模板内容'
+    }
+  })
+}
+
 function bindMarketSearch() {
   const el = $('#my-market-search')
   if (!el) return
@@ -29382,6 +29777,7 @@ function installFromMarket(item) {
   if (item.kind === 'connector') return
   if (item.kind === 'skill') {
     if (item.source === 'github') showSkillInstall({ source: 'github', ref: item.sourceRef })
+    else if (item.source === 'npm') showSkillInstall({ source: 'npm', ref: item.sourceRef })
     return
   }
   if (item.source === 'npm') showPluginInstall({ source: 'npm', ref: item.sourceRef })
@@ -29390,37 +29786,45 @@ function installFromMarket(item) {
 
 async function searchConnectorMarket(q) {
   const keyword = String(q || '').trim()
-  if (!keyword) {
-    state.connectorMarket = []
-    return
-  }
   try {
     const data = await api(`/api/my/market?kind=connector&q=${encodeURIComponent(keyword)}`)
     state.connectorMarket = Array.isArray(data?.items) ? data.items : []
+    state.connectorMarketMeta = data?.meta ?? null
   } catch {
     state.connectorMarket = []
+    state.connectorMarketMeta = null
   }
 }
 
 function connectorMarketHtml() {
   if (state.connectorTab === 'installed' || !state.connectorMarket.length) return ''
   const items = state.connectorMarket.map((item) => {
-    const tag = item.source === 'mcp-registry' ? 'MCP' : item.source
-    const link = item.websiteUrl
-      ? `<a class="conn-connect" href="${esc(item.websiteUrl)}" target="_blank" rel="noreferrer">官网</a>`
-      : ''
+    const tag = marketSourceLabel(item.source)
+    const stars = starsLabel(item.stars)
+    let action = ''
+    if (item.installed) {
+      action = '<span class="pill ok">已接入</span>'
+    } else if (item.endpoint) {
+      const payload = esc(JSON.stringify({ name: item.title || item.name, endpoint: item.endpoint, transport: item.transport || 'http', authType: item.authType || 'none' }))
+      action = `<button type="button" class="conn-connect" data-mcp-personal-install data-payload="${payload}">接入</button>`
+    } else if (item.websiteUrl) {
+      action = `<a class="conn-connect" href="${esc(item.websiteUrl)}" target="_blank" rel="noreferrer">官网</a>`
+    }
     return `<div class="conn-group">
       <div class="conn-group-head">
         <span class="conn-group-left">
           <span class="conn-group-name">${esc(item.title || item.name)}</span>
           <span class="conn-kind">${tag}</span>
+          ${stars ? `<span class="conn-kind">${stars}</span>` : ''}
         </span>
-        <span class="conn-group-right">${link}</span>
+        <span class="conn-group-right">${action}</span>
       </div>
       ${item.description ? `<div class="conn-tool-desc">${esc(item.description)}</div>` : ''}
     </div>`
   }).join('')
-  return `<div class="expert-group-title">外部服务</div>${items}`
+  const snapshotNote = marketSnapshotLabel(state.connectorMarketMeta)
+  const noteHtml = snapshotNote ? `<div class="muted">${esc(snapshotNote)}</div>` : ''
+  return `${noteHtml}<div class="expert-group-title">外部服务</div>${items}`
 }
 
 async function loadMyPlugins() {
@@ -29450,6 +29854,7 @@ const MY_PLUGIN_SOURCE_LABEL = {
   'browser-dir': '本机文件夹',
   npm: 'npm 包',
   github: 'GitHub 仓库',
+  archive: '压缩包',
   catalog: '服务器插件目录',
 }
 
@@ -30343,6 +30748,33 @@ async function loadMySkills() {
   }
 }
 
+async function loadMyExperts() {
+  const rail = $('#my-plugin-rail')
+  const detail = $('#my-plugin-detail')
+  if (!rail || !detail) return
+  detail.innerHTML = ''
+  rail.innerHTML = `
+    <div class="plugin-rail-head"><span>专家</span><span class="plugin-rail-acts"><button id="expert-bulk-btn" class="btn ghost sm" type="button" hidden>批量收录</button><button id="expert-import-btn" class="btn ghost sm" type="button">导入模板</button></span></div>
+    <div class="market-search-row">
+      <input id="my-market-search" type="search" placeholder="搜索专家" autocomplete="off" aria-label="搜索专家" />
+    </div>
+    <div id="my-market-list" class="plugin-rail-list"></div>`
+  bindMarketSearch()
+  const importBtn = $('#expert-import-btn')
+  if (importBtn) importBtn.onclick = () => openExpertImportModal()
+  const bulkBtn = $('#expert-bulk-btn')
+  if (bulkBtn) bulkBtn.onclick = () => void adoptCatalogBatch()
+  try {
+    const data = await api(`/api/my/market?kind=expert&limit=${EXPERT_PAGE_SIZE}&offset=0`)
+    state.market.expert = Array.isArray(data?.items) ? data.items : []
+    state.marketMeta.expert = data?.meta ?? null
+  } catch {
+    state.market.expert = []
+    state.marketMeta.expert = null
+  }
+  renderMarket()
+}
+
 /** 读取并清理回调 302 带回的连接器授权标记；非标记路径返回 null，避免刷新重复触发 */
 function consumeConnectorReturnQuery() {
   const params = new URLSearchParams(location.search)
@@ -30456,6 +30888,9 @@ function renderConnectorMenu() {
         const connectBtn = canConnect
           ? `<button type="button" class="conn-connect" data-conn-connect data-id="${esc(conn.id)}">连接</button>`
           : ''
+        const mcpRevokeBtn = conn.type === 'mcp' && conn.personal === true
+          ? `<button type="button" class="conn-revoke" data-mcp-personal-remove data-id="${esc(conn.id)}">解绑</button>`
+          : ''
         return `<div class="conn-group">
           <div class="conn-group-head">
             <span class="conn-group-left">
@@ -30463,7 +30898,7 @@ function renderConnectorMenu() {
               <span class="conn-group-name">${esc(conn.name)}</span>
               <span class="conn-kind">${meta?.label || g.fallback}</span>
             </span>
-            <span class="conn-group-right">${status}${connectBtn}</span>
+            <span class="conn-group-right">${status}${connectBtn}${mcpRevokeBtn}</span>
           </div>
           ${desc ? `<div class="conn-tool-desc">${esc(desc)}</div>` : ''}
           ${toolsHtml}${emptyNote}
@@ -30508,6 +30943,64 @@ function renderConnectorMenu() {
       if (conn) void connectConnector(conn)
     })
   })
+  panel.querySelectorAll('[data-mcp-personal-install]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      let payload = {}
+      try { payload = JSON.parse(btn.dataset.payload || '{}') } catch { payload = {} }
+      void installPersonalMcp(payload)
+    })
+  })
+  panel.querySelectorAll('[data-mcp-personal-remove]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const conn = state.connectors.find((c) => c.id === btn.dataset.id)
+      if (conn) void removePersonalMcp(conn)
+    })
+  })
+}
+
+/** 员工个人接入一个远程 MCP；成功重拉目录，失败内部消化 */
+async function installPersonalMcp(payload) {
+  if (!payload?.endpoint) { banner('该服务暂不支持直接接入', 'err'); return }
+  try {
+    await api('/api/my/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: payload.name,
+        transport: payload.transport || 'http',
+        endpoint: payload.endpoint,
+        authType: payload.authType || 'none',
+        enabled: true,
+      }),
+    })
+    banner('已接入', 'ok')
+    state.connectorsLoaded = false
+    await loadMyConnectors()
+  } catch (err) {
+    banner(err?.message || '接入失败', 'err')
+  }
+}
+
+/** 解绑本人名下一个 MCP；确认后调 DELETE，成功重拉目录 */
+async function removePersonalMcp(conn) {
+  const confirmed = await openConfirmCard({
+    eyebrow: '解绑连接器',
+    title: '解绑后断开该服务',
+    targetLabel: '连接器',
+    target: conn.name || '未命名',
+    message: '解绑后当前账号不再使用该 MCP 服务，需要时可重新接入。',
+    confirmText: '解绑',
+    cancelText: '取消',
+  })
+  if (!confirmed) return
+  try {
+    await api(`/api/my/mcp/${encodeURIComponent(conn.id)}`, { method: 'DELETE' })
+    banner('已解绑', 'ok')
+    state.connectorsLoaded = false
+    await loadMyConnectors()
+  } catch (err) {
+    banner(err?.message || '解绑失败', 'err')
+  }
 }
 
 /** 发起 OAuth 授权：取授权页地址后新窗打开，回调 302 回到 /chat 并由入口检测刷新目录 */
@@ -30601,6 +31094,9 @@ function showSkillInstall(preset) {
       <button class="install-source-tab" type="button" data-si-source="http">
         <span class="install-source-icon">⇣</span><span><strong>压缩包 URL</strong><small>tar.gz / zip 直链</small></span>
       </button>
+      <button class="install-source-tab" type="button" data-si-source="npm">
+        <span class="install-source-icon">⌘</span><span><strong>npm 包</strong><small>技能包名 + 版本</small></span>
+      </button>
     </div>
     <div class="install-panel" data-si-panel="browser-dir">
       <input id="si-folder-input" type="file" webkitdirectory directory multiple hidden />
@@ -30628,6 +31124,19 @@ function showSkillInstall(preset) {
       <label class="install-field"><span class="install-label">技能压缩包 URL</span>
         <input id="si-http-url" placeholder="https://example.com/skills/fixed-field-edit.tar.gz" autocomplete="off" />
       </label>
+    </div>
+    <div class="install-panel is-hidden" data-si-panel="npm">
+      <div class="install-grid">
+        <label class="install-field install-span-2"><span class="install-label">npm 包名</span>
+          <input id="si-npm-package" placeholder="scope/package" autocomplete="off" />
+        </label>
+        <label class="install-field"><span class="install-label">版本</span>
+          <input id="si-npm-version" placeholder="留空 = 最新" autocomplete="off" />
+        </label>
+        <label class="install-field"><span class="install-label">注册表</span>
+          <input id="si-npm-registry" placeholder="可选，留空用默认镜像" autocomplete="off" />
+        </label>
+      </div>
     </div>
     <div class="install-options">
       <label class="install-check">
@@ -30678,7 +31187,7 @@ function showSkillInstall(preset) {
   const tabs = Array.from(overlay.querySelectorAll('[data-si-source]'))
   const panels = Array.from(overlay.querySelectorAll('[data-si-panel]'))
   let entries = []
-  let source = preset?.source === 'github' ? 'git' : preset?.source === 'http' ? 'http' : 'browser-dir'
+  let source = preset?.source === 'github' ? 'git' : preset?.source === 'http' ? 'http' : preset?.source === 'npm' ? 'npm' : 'browser-dir'
   let progressTimer = null
   let progressStartedAt = 0
   let previewData = null
@@ -30759,6 +31268,10 @@ function showSkillInstall(preset) {
       body.subdir = overlay.querySelector('#si-git-subdir').value.trim()
     } else if (source === 'http') {
       body.url = overlay.querySelector('#si-http-url').value.trim()
+    } else if (source === 'npm') {
+      body.package = overlay.querySelector('#si-npm-package').value.trim()
+      body.version = overlay.querySelector('#si-npm-version').value.trim()
+      body.registry = overlay.querySelector('#si-npm-registry').value.trim()
     }
     return body
   }
@@ -30831,6 +31344,7 @@ function showSkillInstall(preset) {
   })
   syncSource(source)
   if (preset?.source === 'github') overlay.querySelector('#si-git-repo').value = preset.ref || ''
+  if (preset?.source === 'npm') overlay.querySelector('#si-npm-package').value = preset.ref || ''
   bindHintTips(overlay)
 
   const runPreview = async () => {
@@ -30843,6 +31357,11 @@ function showSkillInstall(preset) {
     if (source === 'http' && !body.url) {
       stateEl.className = 'modal-state bad'
       stateEl.textContent = '请填写技能压缩包 URL'
+      return
+    }
+    if (source === 'npm' && !body.package) {
+      stateEl.className = 'modal-state bad'
+      stateEl.textContent = '请填 npm 包名'
       return
     }
     if (source === 'browser-dir' && !entries.length) {
@@ -30970,7 +31489,7 @@ function bindMySkillWorkspace() {
 }
 
 function syncWorkspaceKindChrome() {
-  const next = state.workspaceKind === 'skills' ? 'skills' : state.workspaceKind === 'connectors' ? 'connectors' : 'plugins'
+  const next = state.workspaceKind === 'skills' ? 'skills' : state.workspaceKind === 'connectors' ? 'connectors' : state.workspaceKind === 'experts' ? 'experts' : 'plugins'
   for (const button of document.querySelectorAll('#workspace-kind-switch [data-workspace-kind]')) {
     const active = button.dataset.workspaceKind === next
     button.classList.toggle('is-active', active)
@@ -30982,6 +31501,7 @@ function syncWorkspaceKindChrome() {
   const copyMap = {
     skills: { eyebrow: '个人技能工作区', title: '技能', badge: '仅本人技能', tip: '只显示你自己安装的技能。安装、启停、卸载和风险详情都只影响你本人；高风险包会被拦截并写入隔离记录。' },
     connectors: { eyebrow: '个人连接器工作区', title: '连接器', badge: '已连接账号', tip: '管理你本人连接的外部服务账号。连接、解绑和健康状态只影响你自己；外部工具由企业在后台统一登记。' },
+    experts: { eyebrow: '专家目录', title: '专家', badge: '内置与远端', tip: '展示当前公司可用的内置岗位卡与已登记的 A2A 远端 Agent；派遣由主 Agent 按任务决定。' },
     plugins: { eyebrow: '个人插件工作区', title: '插件', badge: '仅本人可见', tip: '只显示你自己安装的插件。启停、卸载、查看详情和打开插件页面都只影响你本人，不会碰公司和别人的安装。' },
   }
   const copy = copyMap[next]
@@ -30994,11 +31514,13 @@ function syncWorkspaceKindChrome() {
 }
 
 function setWorkspaceKind(kind) {
-  state.workspaceKind = kind === 'skills' || kind === 'connectors' ? kind : 'plugins'
+  state.workspaceKind = ['skills', 'connectors', 'experts'].includes(kind) ? kind : 'plugins'
   state.market.plugin = []
   state.market.skill = []
+  state.market.expert = []
   state.marketQuery.plugin = ''
   state.marketQuery.skill = ''
+  state.marketQuery.expert = ''
   syncWorkspaceKindChrome()
   if (state.view === 'plugins') {
     loadWorkspaceKindContent()
@@ -31258,6 +31780,10 @@ function showPluginInstall(preset) {
         <span class="install-source-icon"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="4.4" cy="3.4" r="1.7" stroke="currentColor" stroke-width="1.1"/><circle cx="11.6" cy="3.4" r="1.7" stroke="currentColor" stroke-width="1.1"/><circle cx="8" cy="12.8" r="1.7" stroke="currentColor" stroke-width="1.1"/><path d="M4.4 5.1v2.4c0 1.3 1.1 2.4 2.4 2.4h2.4c1.3 0 2.4-1.1 2.4-2.4V5.1" stroke="currentColor" stroke-width="1.1"/><path d="M8 9.9v1.2" stroke="currentColor" stroke-width="1.1"/></svg></span>
         <span><strong>GitHub <em class="install-tab-badge">联网</em></strong><small>公开仓库直装</small></span>
       </button>
+      <button class="install-source-tab" type="button" data-install-source="archive">
+        <span class="install-source-icon"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 3.5h11l-1.6 9.2H4.1L2.5 3.5Z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/><path d="M5.5 7.5h5M5.5 10h3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg></span>
+        <span><strong>压缩包 <em class="install-tab-badge">联网</em></strong><small>.tgz / .tar.gz 直链</small></span>
+      </button>
     </div>
     <div class="install-panel" data-install-panel="browser-dir">
       <div class="install-section-head">
@@ -31281,6 +31807,13 @@ function showPluginInstall(preset) {
       <div class="install-grid">
         <label class="install-field install-span-2"><span class="install-field-label">GitHub 仓库 <span class="hint-badge icon-only" data-tip="公开仓库可直接装；私有仓库暂不支持匿名下载。默认分支和仓库根目录会自动识别。" tabindex="0" aria-label="GitHub 安装说明"><svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.1"/><path d="M8 7.4v3.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".8" fill="currentColor"/></svg></span></span>
           <input id="pi-github-repo" class="mono" placeholder="owner/repo，例如 your-name/eab-plugin-oncall" />
+        </label>
+      </div>
+    </div>
+    <div class="install-panel" data-install-panel="archive">
+      <div class="install-grid">
+        <label class="install-field install-span-2"><span class="install-field-label">压缩包链接 <span class="hint-badge icon-only" data-tip=".tgz / .tar.gz 直链；下载解包后校验清单，不执行包里的任何脚本。仅公网地址，内网/本机来源需服务端开启私网开关。" tabindex="0" aria-label="压缩包安装说明"><svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.1"/><path d="M8 7.4v3.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".8" fill="currentColor"/></svg></span></span>
+          <input id="pi-archive-url" class="mono" type="url" placeholder="https://example.com/plugin-oncall.tgz" />
         </label>
       </div>
     </div>
@@ -31380,6 +31913,7 @@ function showPluginInstall(preset) {
     'browser-dir': '本机文件夹：浏览器选中你电脑上的插件文件夹，把文件副本上传给服务端校验后安装；适合自己开发和离线安装。',
     npm: 'npm / 镜像：从 registry 拉 tarball 后校验；不执行 npm install、prepare 或任何生命周期脚本。',
     github: 'GitHub：下载仓库 tarball 后校验；仓库里必须有 plugin.json，构建产物需随仓库提交。',
+    archive: '压缩包直链：下载 .tgz / .tar.gz 后解包校验；不执行包里的脚本。仅公网地址。',
   }
 
   const syncFolderStatus = () => {
@@ -31470,11 +32004,21 @@ function showPluginInstall(preset) {
         return
       }
     }
+    if (source === 'archive') {
+      body.url = overlay.querySelector('#pi-archive-url').value.trim()
+      if (!body.url) {
+        stateEl.className = 'modal-state bad'
+        stateEl.textContent = '请填压缩包链接（.tgz / .tar.gz）'
+        return
+      }
+    }
     const initialText = source === 'browser-dir'
       ? '正在读取文件夹并上传…'
       : source === 'npm'
         ? '正在从 npm 拉取并校验…'
-        : '正在从 GitHub 下载并校验…'
+        : source === 'archive'
+          ? '正在下载压缩包并校验…'
+          : '正在从 GitHub 下载并校验…'
     startProgress(initialText)
     submit.disabled = true
     submit.textContent = '安装中…'

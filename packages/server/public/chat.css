@@ -10145,6 +10145,27 @@ body.is-side-peek .session-menu { z-index: 2147483500; }
   margin: 13px 0 7px;
 }
 
+.plugin-rail-head .plugin-rail-acts {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 作者样式里的 display:inline-flex 会压过 [hidden] 的 UA 规则，这里显式兜住。 */
+.plugin-rail-head .plugin-rail-acts .btn[hidden] {
+  display: none;
+}
+
+/* 市场列表页脚：已显示 x / y，右侧"加载更多" */
+.plugin-market-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+}
+
 .plugin-rail-head-hint {
   margin-left: -3px;
   align-self: center;
@@ -41329,3 +41350,10 @@ body.is-tab-dragging {
     background: color-mix(in srgb, #ffffff 10%, transparent);
   }
 }
+
+.expert-import-tabs { display: inline-flex; gap: 2px; padding: 2px; background: #f2f4f3; border-radius: 8px; margin: 0 0 10px; }
+.expert-import-tab { border: 0; background: transparent; color: #6b7280; font: inherit; font-size: 12px; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
+.expert-import-tab.is-on { background: #ffffff; color: #1f2937; font-weight: 600; }
+[data-theme="dark"] .expert-import-tabs { background: #1c2530; }
+[data-theme="dark"] .expert-import-tab.is-on { background: #28323e; color: #f2f6f5; }
+.expert-import-file-row { display: flex; margin-top: 8px; }

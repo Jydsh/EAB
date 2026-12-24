@@ -15,6 +15,7 @@
     "@eab/storage": "workspace:*",
     "@eab/workspace": "workspace:*",
     "@fastify/multipart": "^9.4.0",
+    "@fastify/websocket": "^11.3.8",
     "@larksuiteoapi/node-sdk": "1.73.0",
     "@napi-rs/canvas": "^1.1.1",
     "dingtalk-stream": "2.1.6-beta.1",
@@ -31,6 +32,7 @@
     "redis": "^6.3.1"
   },
   "devDependencies": {
-    "@types/pg": "^8.23.1"
+    "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2"
   }
 }

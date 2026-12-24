@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+﻿import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { radioGroupKeyDown } from './radiogroup'
 import { createPortal } from 'react-dom'
 import type { DoctorReport, DoctorStatus, DesktopPreferences, DesktopPreferencesPatch, DesktopUpdateState, ServerInfo, CapabilityItem, CapabilityTrustKey, LocalToolInfo, VoiceModelStatus, VoiceModelProgress, ComputerControlState, VirtualDesktopProbe } from './desktop'
@@ -260,6 +260,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const [computerBusy, setComputerBusy] = useState('')
   const [vdProbe, setVdProbe] = useState<VirtualDesktopProbe | null>(null)
   const [vdBusy, setVdBusy] = useState(false)
+  const [memory, setMemory] = useState<{ enabled: boolean; count: number; bytes: number } | null>(null)
+  const [memoryBusy, setMemoryBusy] = useState('')
   const [remoteExec, setRemoteExec] = useState<boolean | null>(null)
   const [remoteExecBusy, setRemoteExecBusy] = useState(false)
   // 网页版进「诊断」页自动跑一次快速体检（chat.js@44802-44805），用户不用先点按钮才知道状态。
@@ -276,6 +278,14 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const [quietEnd, setQuietEnd] = useState('08:00')
   const [voiceBusyKey, setVoiceBusyKey] = useState('')
   const [previewBusy, setPreviewBusy] = useState('')
+  // 播报总开关：与手机端顶栏那颗喇叭同一键（eab.speech.auto），默认关，只看本轮起效
+  const [autoSpeak, setAutoSpeakState] = useState(() => {
+    try { return localStorage.getItem('eab.speech.auto') === '1' } catch { return false }
+  })
+  const setAutoSpeak = (on: boolean) => {
+    setAutoSpeakState(on)
+    try { localStorage.setItem('eab.speech.auto', on ? '1' : '0') } catch { /* 存不进去就按关处理 */ }
+  }
   const [voiceEditor, setVoiceEditor] = useState<{ id?: string; name: string; instructions: string } | null>(null)
   const [voiceEditorError, setVoiceEditorError] = useState('')
   const [voiceEditorBusy, setVoiceEditorBusy] = useState(false)
@@ -345,6 +355,24 @@ export function SettingsPanel(props: SettingsPanelProps) {
   }, [props.open, tab, props.sessionId])
 
   // 进「客户端」页跑一次只读自检：宿主没开就只核对资源，不新起桌面。
+  useEffect(() => {
+    if (!props.open || tab !== 'client') return
+    const bridge = desktopBridge()
+    if (!bridge?.getComputerMemory) return
+    let alive = true
+    void bridge.getComputerMemory()
+      .then((state) => {
+        if (!alive || !state) return
+        setMemory({ enabled: state.enabled !== false, count: Number(state.count) || 0, bytes: Number(state.bytes) || 0 })
+      })
+      .catch(() => {
+        if (alive) setMemory(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [props.open, tab])
+
   useEffect(() => {
     if (!props.open || tab !== 'client' || vdProbe || vdBusy) return
     void runVdProbe()
@@ -418,6 +446,36 @@ export function SettingsPanel(props: SettingsPanelProps) {
       setVdProbe({ ok: false, error: String((error as Error).message || '检测失败') })
     } finally {
       setVdBusy(false)
+    }
+  }
+
+  async function saveMemory(enabled: boolean) {
+    const bridge = desktopBridge()
+    if (!bridge?.setComputerMemory || memoryBusy) return
+    setMemoryBusy('toggle')
+    try {
+      const result = await bridge.setComputerMemory({ enabled })
+      setMemory({ enabled: result?.enabled !== false, count: Number(result?.stats?.count) || 0, bytes: Number(result?.stats?.bytes) || 0 })
+      setNotice({ tone: 'ok', text: enabled ? '已开启电脑记忆' : '已关闭电脑记忆并清空记录' })
+    } catch (error) {
+      setNotice({ tone: 'error', text: `电脑记忆没生效：${(error as Error).message || '桌面端未响应'}` })
+    } finally {
+      setMemoryBusy('')
+    }
+  }
+
+  async function clearMemory() {
+    const bridge = desktopBridge()
+    if (!bridge?.clearComputerMemory || memoryBusy) return
+    setMemoryBusy('clear')
+    try {
+      const result = await bridge.clearComputerMemory()
+      setMemory((prev) => ({ enabled: prev?.enabled !== false, count: Number(result?.stats?.count) || 0, bytes: Number(result?.stats?.bytes) || 0 }))
+      setNotice({ tone: 'ok', text: '已清空电脑记忆' })
+    } catch (error) {
+      setNotice({ tone: 'error', text: `清空失败：${(error as Error).message || '桌面端未响应'}` })
+    } finally {
+      setMemoryBusy('')
     }
   }
 
@@ -1398,7 +1456,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
                       <div className="set-card-head"><h4>语音</h4></div>
                       <SettingRow
                         title="语音回复"
-                        value={!voice.speechAvailable ? '还没有配置语音合成模型，暂时只回复文字' : voice.enabled ? '用语音对话时，回答会自动转成语音' : '已关闭：输入区的语音对话按钮会隐藏，只回复文字'}
+                        value={!voice.speechAvailable ? '还没有配置语音合成模型，暂时只回复文字' : voice.enabled ? '输入区的语音对话按钮可用' : '已关闭：输入区的语音对话按钮会隐藏，只回复文字'}
                         control={(
                           <div className="set-segments" role="radiogroup" aria-label="语音回复" ref={voiceEnabledRef} onKeyDown={(event) => radioGroupKeyDown(event, voiceEnabledRef.current)}>
                             <button type="button" role="radio" aria-checked={voice.enabled} tabIndex={voice.enabled ? 0 : -1} className={voice.enabled ? 'is-active' : ''} aria-disabled={voiceBusyKey === 'enabled'} onClick={() => { if (voiceBusyKey === 'enabled' || voice.enabled) return; void patchVoice({ enabled: true }, 'enabled') }}>开启</button>
@@ -1417,12 +1475,59 @@ export function SettingsPanel(props: SettingsPanelProps) {
                         )}
                       />
                       <SettingRow
+                        title="自动播报"
+                        value={autoSpeak ? '每轮回答写完后自动念出来' : '只在点消息上的朗读时念'}
+                        control={(
+                          <div className="set-segments" role="group" aria-label="自动播报">
+                            <button type="button" aria-pressed={!autoSpeak} className={autoSpeak ? '' : 'is-active'} onClick={() => setAutoSpeak(false)}>关闭</button>
+                            <button type="button" aria-pressed={autoSpeak} className={autoSpeak ? 'is-active' : ''} onClick={() => setAutoSpeak(true)}>开启</button>
+                          </div>
+                        )}
+                      />
+                      <SettingRow
                         title="语音唤醒"
                         value={wakeHint}
                         control={(
                           <div className="set-segments" role="group" aria-label="语音唤醒">
                             <button type="button" aria-pressed={Boolean(prefs?.voiceWake)} className={prefs?.voiceWake ? 'is-active' : ''} disabled={!prefs || Boolean(savingKey) || !asrModel?.present} onClick={() => void enableWake()}>开启</button>
                             <button type="button" aria-pressed={!prefs?.voiceWake} className={prefs?.voiceWake ? '' : 'is-active'} disabled={!prefs || Boolean(savingKey) || !asrModel?.present} onClick={() => void refreshPrefs({ voiceWake: false }, 'voiceWake')}>关闭</button>
+                          </div>
+                        )}
+                      />
+                      <SettingRow
+                        title="唤醒后"
+                        value={prefs?.wakeAction === 'input'
+                          ? '只做语音输入：说完写进当前输入框'
+                          : '直接进语音对话：说完会自动发送、回答自动播报'}
+                        control={(
+                          <div className="set-segments" role="group" aria-label="唤醒后">
+                            <button type="button" aria-pressed={prefs?.wakeAction !== 'input'} className={prefs?.wakeAction !== 'input' ? 'is-active' : ''} disabled={!prefs || Boolean(savingKey)} onClick={() => { if (prefs?.wakeAction === 'conversation') return; void refreshPrefs({ wakeAction: 'conversation' }, 'wakeAction') }}>语音对话</button>
+                            <button type="button" aria-pressed={prefs?.wakeAction === 'input'} className={prefs?.wakeAction === 'input' ? 'is-active' : ''} disabled={!prefs || Boolean(savingKey)} onClick={() => { if (prefs?.wakeAction === 'input') return; void refreshPrefs({ wakeAction: 'input' }, 'wakeAction') }}>语音输入</button>
+                          </div>
+                        )}
+                      />
+                      <SettingRow
+                        title="播报分段"
+                        value={prefs?.speechSegmentMode === 'short'
+                          ? '短句优先：长句按停顿再切，开口最快'
+                          : prefs?.speechSegmentMode === 'sentence'
+                            ? '整句优先：按整句合成，语气最连贯'
+                            : '首句短：第一段切短先出声，之后按整句'}
+                        control={(
+                          <div className="set-segments" role="group" aria-label="播报分段">
+                            <button type="button" aria-pressed={prefs?.speechSegmentMode === 'short'} className={prefs?.speechSegmentMode === 'short' ? 'is-active' : ''} disabled={!prefs || Boolean(savingKey)} onClick={() => { if (prefs?.speechSegmentMode === 'short') return; void refreshPrefs({ speechSegmentMode: 'short' }, 'speechSegmentMode') }}>短句</button>
+                            <button type="button" aria-pressed={prefs?.speechSegmentMode !== 'short' && prefs?.speechSegmentMode !== 'sentence'} className={prefs?.speechSegmentMode !== 'short' && prefs?.speechSegmentMode !== 'sentence' ? 'is-active' : ''} disabled={!prefs || Boolean(savingKey)} onClick={() => { if (prefs?.speechSegmentMode === 'hybrid' || (!prefs?.speechSegmentMode)) return; void refreshPrefs({ speechSegmentMode: 'hybrid' }, 'speechSegmentMode') }}>首句短</button>
+                            <button type="button" aria-pressed={prefs?.speechSegmentMode === 'sentence'} className={prefs?.speechSegmentMode === 'sentence' ? 'is-active' : ''} disabled={!prefs || Boolean(savingKey)} onClick={() => { if (prefs?.speechSegmentMode === 'sentence') return; void refreshPrefs({ speechSegmentMode: 'sentence' }, 'speechSegmentMode') }}>整句</button>
+                          </div>
+                        )}
+                      />
+                      <SettingRow
+                        title="语音半句早动作"
+                        value={asrModel?.present ? '' : '需先装离线语音模型'}
+                        control={(
+                          <div className="set-segments" role="group" aria-label="语音半句早动作">
+                            <button type="button" aria-pressed={!prefs?.voiceEarlyAction} className={prefs?.voiceEarlyAction ? '' : 'is-active'} disabled={!prefs || Boolean(savingKey) || !asrModel?.present} onClick={() => void refreshPrefs({ voiceEarlyAction: false }, 'voiceEarlyAction')}>关闭</button>
+                            <button type="button" aria-pressed={Boolean(prefs?.voiceEarlyAction)} className={prefs?.voiceEarlyAction ? 'is-active' : ''} disabled={!prefs || Boolean(savingKey) || !asrModel?.present} onClick={() => void refreshPrefs({ voiceEarlyAction: true }, 'voiceEarlyAction')}>开启</button>
                           </div>
                         )}
                       />
@@ -1641,6 +1746,16 @@ export function SettingsPanel(props: SettingsPanelProps) {
                           <div className="set-segments" role="radiogroup" aria-label="高危操作确认" onKeyDown={(event) => radioGroupKeyDown(event, event.currentTarget)}>
                             <button type="button" role="radio" aria-checked={(computer?.confirmSensitive ?? true) !== false} tabIndex={(computer?.confirmSensitive ?? true) !== false ? 0 : -1} className={(computer?.confirmSensitive ?? true) !== false ? 'is-active' : ''} aria-disabled={computerBusy === 'confirm'} onClick={() => { if (computerBusy) return; void saveComputerConfirm(true) }}>每次确认</button>
                             <button type="button" role="radio" aria-checked={computer?.confirmSensitive === false} tabIndex={computer?.confirmSensitive === false ? 0 : -1} className={computer?.confirmSensitive === false ? 'is-active' : ''} aria-disabled={computerBusy === 'confirm'} onClick={() => { if (computerBusy) return; void saveComputerConfirm(false) }}>不确认</button>
+                          </div>
+                        )}
+                      />
+                      <SettingRow
+                        title="电脑记忆"
+                        value={memory ? (memory.count ? `${memory.count} 帧 · ${memory.bytes >= 1024 * 1024 ? `${(memory.bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(memory.bytes / 1024))} KB`}` : '暂无记录') : ''}
+                        control={(
+                          <div className="set-inline-actions">
+                            <button type="button" className="settings-action" disabled={Boolean(memoryBusy) || !memory?.count} onClick={() => void clearMemory()}>清空</button>
+                            <Switch label="电脑记忆" checked={memory?.enabled !== false} disabled={Boolean(memoryBusy)} onChange={(next) => void saveMemory(next)} />
                           </div>
                         )}
                       />

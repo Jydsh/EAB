@@ -31,6 +31,8 @@
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; background: transparent; overflow: hidden; }
   body {
+    display: flex;
+    flex-direction: column;
     font: 13px/1.45 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
     color: var(--fg);
     -webkit-font-smoothing: antialiased;
@@ -38,7 +40,8 @@
     cursor: default;
   }
   .hud {
-    height: 100%;
+    flex: none;
+    height: 64px;
     display: flex;
     align-items: center;
     gap: 12px;
@@ -99,6 +102,54 @@
   .hud[data-state="error"] .wave i { height: 4px; opacity: .3; transition: height .2s ease, opacity .2s ease; }
   .hud[data-state="done"] .wave { display: none; }
   .hud[data-state="error"] .wave { display: none; }
+  .picks {
+    margin-top: 8px;
+    padding: 6px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 240px;
+    overflow: hidden;
+  }
+  .picks[hidden] { display: none; }
+  .pick {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+  }
+  .pick:hover { background: rgba(47, 107, 255, 0.1); }
+  .pick .name {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pick .where {
+    flex: none;
+    max-width: 45%;
+    font-size: 11px;
+    color: var(--fg-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 </style>
 </head>
 <body>
@@ -109,12 +160,13 @@
         <span class="title" id="title">听你说…</span>
         <span class="timer" id="timer">0.0s</span>
       </div>
-      <div class="sub" id="sub">再按一次快捷键结束并写入当前输入框</div>
+      <div class="sub" id="sub"></div>
     </div>
     <div class="wave" id="wave" aria-hidden="true">
       <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
     </div>
   </div>
+  <div class="picks" id="picks" hidden></div>
   <script src="./voice-input.js"></script>
 </body>
 </html>

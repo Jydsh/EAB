@@ -11,6 +11,7 @@ const hud = document.getElementById('hud')
 const titleEl = document.getElementById('title')
 const subEl = document.getElementById('sub')
 const timerEl = document.getElementById('timer')
+const picksEl = document.getElementById('picks')
 const bars = Array.from(document.querySelectorAll('#wave i'))
 
 const MIME_CANDIDATES = [
@@ -34,11 +35,53 @@ let generation = 0
 let captureMode = 'server'
 let pcmChunks = []
 let processor = null
+// D363 语音半句早动作：本地采集时每 600ms 把已说到的音频送一次识别，
+// 命中的「打开某应用 / 某网站」由主进程先执行，整句到达时不再重复。
+let earlyAction = false
+let partialTimer = 0
+const PARTIAL_INTERVAL_MS = 600
+const PARTIAL_WINDOW_SAMPLES = 16000 * 6
 
 function setState(state, title, sub) {
   hud.dataset.state = state
   if (typeof title === 'string') titleEl.textContent = title
   if (typeof sub === 'string') subEl.textContent = sub
+}
+
+/**
+ * D373 候选列表：半句检索到的东西只摆出来，点谁由用户决定。
+ * 悬浮窗本身不抢焦点（focusable:false），点一行就发一条「选了第几条」回主进程，
+ * 主进程只认缓存里的路径，别的一概拒绝。
+ */
+function clearPicks() {
+  picksEl.innerHTML = ''
+  picksEl.hidden = true
+}
+
+function renderPicks(items) {
+  clearPicks()
+  const list = Array.isArray(items) ? items.slice(0, 8) : []
+  if (!list.length) return
+  list.forEach((item, index) => {
+    const row = document.createElement('button')
+    row.type = 'button'
+    row.className = 'pick'
+    const name = document.createElement('span')
+    name.className = 'name'
+    name.textContent = String(item?.name || item?.path || '')
+    const where = document.createElement('span')
+    where.className = 'where'
+    const full = String(item?.path || '')
+    const dir = full.replace(/[\\/][^\\/]+$/, '')
+    where.textContent = dir.length > 46 ? `…${dir.slice(-44)}` : dir
+    row.append(name, where)
+    row.addEventListener('click', () => {
+      if (api.pick) api.pick({ index })
+      clearPicks()
+    })
+    picksEl.append(row)
+  })
+  picksEl.hidden = false
 }
 
 function pickMime() {
@@ -84,6 +127,7 @@ function drawWave() {
 
 async function releaseAudio() {
   stopTimer()
+  stopPartials()
   if (rafId) cancelAnimationFrame(rafId)
   rafId = 0
   analyser = null
@@ -106,11 +150,12 @@ async function releaseAudio() {
   recorder = null
 }
 
-async function beginCapture(mode = 'server') {
+async function beginCapture(mode = 'server', options = {}) {
   const myGeneration = ++generation
   stopping = false
   captureMode = mode === 'local' ? 'local' : 'server'
-  setState('recording', '听你说…', '再按一次快捷键结束并写入当前输入框')
+  earlyAction = captureMode === 'local' && options?.earlyAction === true
+  setState('recording', '听你说…', '说完再按一次，结束并写入')
   timerEl.textContent = '0.0s'
   try {
     if (api.ready) api.ready({ mime: captureMode === 'local' ? 'audio/pcm' : (pickMime() || 'default'), mode: captureMode })
@@ -159,6 +204,7 @@ async function beginCapture(mode = 'server') {
       pcmSink.connect(audioContext.destination)
       startedAt = Date.now()
       startTimer()
+      if (earlyAction) startPartials()
       return
     }
 
@@ -179,7 +225,7 @@ async function beginCapture(mode = 'server') {
       }
       const blob = new Blob(chunks, { type })
       if (blob.size < 1200) {
-        if (api.fail) api.fail({ message: '录音太短，按住说话时间稍长一点' })
+        if (api.fail) api.fail({ message: '录音太短，再多说一句' })
         return
       }
       setState('thinking', '识别中…', `已录到 ${(durationMs / 1000).toFixed(1)} 秒声音`)
@@ -217,6 +263,53 @@ function floatToBase64(samples) {
   return btoa(binary)
 }
 
+/**
+ * D363 半句：把「从开口到现在」的音频（最多前 6 秒）按 600ms 一拍送主进程。
+ * 只取句首很重要——命令的主体通常在开头，尾巴变长会让每次重识别的耗时线性上涨。
+ */
+function partialWindow() {
+  const total = pcmChunks.reduce((sum, chunk) => sum + chunk.length, 0)
+  if (!total) return null
+  const take = Math.min(total, PARTIAL_WINDOW_SAMPLES)
+  const merged = new Float32Array(take)
+  let offset = 0
+  for (const chunk of pcmChunks) {
+    const room = take - offset
+    if (room <= 0) break
+    const piece = chunk.length <= room ? chunk : chunk.subarray(0, room)
+    merged.set(piece, offset)
+    offset += piece.length
+  }
+  return merged
+}
+
+function emitPartial() {
+  if (!earlyAction || captureMode !== 'local') return
+  const merged = partialWindow()
+  if (!merged || merged.length < 16000 * 0.5) return
+  if (!api.partial) return
+  try {
+    api.partial({
+      pcm: floatToBase64(merged),
+      sampleRate: 16000,
+      samples: merged.length,
+      elapsedMs: Date.now() - startedAt,
+    })
+  } catch {
+    // 送不出去就等下一拍，不影响整句识别
+  }
+}
+
+function startPartials() {
+  stopPartials()
+  partialTimer = setInterval(emitPartial, PARTIAL_INTERVAL_MS)
+}
+
+function stopPartials() {
+  if (partialTimer) clearInterval(partialTimer)
+  partialTimer = 0
+}
+
 /** D18：本地识别收口——把 16k PCM 拼起来交给主进程，不落盘也不编码成 webm。 */
 async function flushLocal() {
   const myGeneration = generation
@@ -232,7 +325,7 @@ async function flushLocal() {
   if (myGeneration !== generation) return
   const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0)
   if (!total || durationMs < 300) {
-    if (api.fail) api.fail({ message: '录音太短，按住说话时间稍长一点' })
+    if (api.fail) api.fail({ message: '录音太短，再多说一句' })
     return
   }
   const merged = new Float32Array(total)
@@ -299,19 +392,27 @@ if (api.onCommand) {
   api.onCommand((command) => {
     const type = String(command?.type || '')
     if (type === 'start') {
-      void beginCapture(String(command?.mode || 'server'))
+      void beginCapture(String(command?.mode || 'server'), { earlyAction: command?.earlyAction === true })
       return
     }
     if (type === 'stop') {
+      clearPicks()
       void finishCapture()
       return
     }
     if (type === 'cancel') {
+      clearPicks()
       void cancelCapture()
       return
     }
     if (type === 'state') {
       setState(String(command.state || 'idle'), command.title, command.sub)
+      return
+    }
+    if (type === 'candidates') {
+      const count = Array.isArray(command.items) ? command.items.length : 0
+      if (count) setState('recording', '听你说…', `先检索到 ${count} 个`)
+      renderPicks(command.items)
     }
   })
 }

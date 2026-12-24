@@ -23,6 +23,7 @@ import {
   type SessionSpaceKind,
   type SessionSummary,
   type SkillCatalogItem,
+  type SpeechClip,
   type TerminalApprovalMode,
   type VoiceSettings,
   type WorkTask,
@@ -38,6 +39,9 @@ import { desktopBridge, type DesktopUpdateState, type ServerInfo, type WindowChr
 import { Icon } from './Icons'
 import { MessageCard } from './MessageCard'
 import type { ImagePreviewTarget } from './MessageAttachments'
+import { DEFAULT_PREBUFFER_SEC as SPEECH_PREBUFFER, pcmStreamFromSamples, playPcmStream } from './pcm-player'
+import { speechCacheKey } from './speech-cache-key'
+import { createVoiceConversation, MAX_SEGMENT_CHARS as SPEECH_SEGMENT_SHORT, SEGMENT_CHARS_OPENER as SPEECH_SEGMENT_OPENER, SEGMENT_CHARS_SENTENCE as SPEECH_SEGMENT_SENTENCE, SEGMENT_CHARS_STREAM as SPEECH_SEGMENT_STREAM, type VoiceConvSnapshot, type VoiceConversation } from './voice-conversation'
 import { ProjectPage } from './ProjectPage'
 import { RightRail } from './RightRail'
 import { SettingsPanel } from './SettingsPanel'
@@ -66,6 +70,12 @@ const SIDEBAR_WIDTH_KEY = 'eab.desktop.sidebar-width'
 const RAIL_WIDTH_KEY = 'eab.desktop.rail-width'
 /** 用户对「右栏只剩对话摘要」时的收起偏好，对应网页版 eab.chat.workbenchCollapsed.v2。 */
 const RAIL_SUMMARY_COLLAPSED_KEY = 'eab.desktop.railSummaryCollapsed'
+/** 语音播报总开关：跟手机端顶栏那颗喇叭同一个键、同一套值（'1' 开 / 其他算关）。 */
+const AUTO_SPEAK_KEY = 'eab.speech.auto'
+
+function autoSpeakOn() {
+  try { return localStorage.getItem(AUTO_SPEAK_KEY) === '1' } catch { return false }
+}
 
 function storedWidth(key: string, fallback: number, min: number, max: number) {
   const value = Number(localStorage.getItem(key) || '')
@@ -296,7 +306,6 @@ export default function App() {
   const projectChipRef = useRef<HTMLButtonElement | null>(null)
   const settingsWriteRef = useRef(false)
   const approvalRegisteredRef = useRef<Set<string>>(new Set())
-  const recognitionRef = useRef<{ start: () => void; stop: () => void; abort: () => void } | null>(null)
   const focusComposerAfterBusyRef = useRef(false)
   const historyRef = useRef<string[]>([])
   const historyIndexRef = useRef(-1)
@@ -479,6 +488,14 @@ export default function App() {
   /** 网页版输入框左段第一个胶囊是「对话 / 工作任务」会话模式，这里跟着同一口径。 */
   const [modeMenuOpen, setModeMenuOpen] = useState(false)
   const [voiceActive, setVoiceActive] = useState(false)
+  /**
+   * 连续语音对话（蓝本是服务端网页版 state.voiceConversation）：
+   * 聆听 → 停顿自动发送 → 回答按句播报 → 开口打断 → 回到聆听。
+   */
+  const [voiceConv, setVoiceConv] = useState<VoiceConvSnapshot>({ active: false, phase: 'idle', title: '', detail: '' })
+  const voiceConvRef = useRef<VoiceConversation | null>(null)
+  const voiceConvActiveRef = useRef(false)
+  const voiceDockRef = useRef<HTMLDivElement | null>(null)
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettings | null>(null)
   const [speakingId, setSpeakingId] = useState('')
   const voiceSettingsRef = useRef<VoiceSettings | null>(null)
@@ -486,6 +503,56 @@ export default function App() {
   const speechCancelRef = useRef<(() => void) | null>(null)
   const speechChainRef = useRef<Promise<void>>(Promise.resolve())
   const speechTokenRef = useRef(0)
+  /** 句级合成缓存：预合成与正式播报共用同一份 promise，同一句不会合成两次。 */
+  const speechClipCacheRef = useRef(new Map<string, Promise<SpeechClip>>())
+  /** 流式播报：拿到的每一个 AudioContext 都挂在这里，停播时一起关掉，避免攒下多个上下文。 */
+  const speechPcmRef = useRef<{ ctx: AudioContext; sources: AudioBufferSourceNode[]; abort: AbortController } | null>(null)
+  /** 流式播报复用的音频上下文（整轮一句一个上下文太浪费）。 */
+  const speechPcmCtxRef = useRef<AudioContext | null>(null)
+  /** 流式起播前攒多少音频：上一句饿死过就加深，一直顺畅就慢慢回落。 */
+  const speechPrebufferRef = useRef<number>(SPEECH_PREBUFFER)
+  /**
+   * 已播完的 PCM 片段（键 = 声音 + 文本）：同一句再播（用户点朗读、打断后重说）直接本地出，
+   * 不用再等 0.3 秒首块 + 0.8 秒预缓冲。按总采样量封顶，超了踢最久没用的。
+   */
+  const speechPcmCacheRef = useRef(new Map<string, { pcm: Int16Array; sampleRate: number }>())
+  /**
+   * D395 段间流水线：下一句的流式请求在上一句刚开口时就发出去，服务端按单槽排队，
+   * 等这句播完，下一句的首块音频已经躺在手里，句间那 300ms 就不见了。
+   * 只允许一格（见 `prefetchStreamSegment`），多提只会让前面的句子在队列里空等。
+   */
+  const speechPendingStreamRef = useRef(new Map<string, {
+    sampleRate: number
+    body: ReadableStream<Uint8Array>
+    scheme: string
+    at: number
+  }>())
+  /**
+   * 当前音色方案指纹（服务端按端点 + 声音 + 描述 + seed + 格式算的短哈希）。
+   * 同一句话换个「我的声音」或换段描述，音色就变了，本地缓存必须按它分桶，
+   * 否则换配音后重播会放出一段旧音色的音频。拿不到就留空，只按声音 id 分桶。
+   */
+  const speechSchemeRef = useRef('')
+  /** 记下服务端这次合成用的音色方案；换方案后旧片段自然落到另一个键上，不再被命中。 */
+  const rememberSpeechScheme = useCallback((scheme?: string) => {
+    const next = String(scheme || '').trim()
+    if (next) speechSchemeRef.current = next
+  }, [])
+  /** 语音缓存键：声音 + 音色方案 + 文本。方案未知时用 `-` 占位。 */
+  const speechCacheKeyOf = useCallback((text: string) => {
+    return speechCacheKey(voiceSettingsRef.current?.activeVoiceId, speechSchemeRef.current, text)
+  }, [])
+  /** 上一次流式合成失败过就整轮退回整段 mp3，不再每句都去撞同一个不可用的端点。 */
+  const speechStreamBrokenRef = useRef(false)
+  /** D385/D386 播报分段上限：短句优先 40 / 整句优先 600；混合档首句 40、之后 600。每轮开始时刷新一次。 */
+  const speechSegmentCharsRef = useRef<number>(SPEECH_SEGMENT_SHORT)
+  const speechFirstCharsRef = useRef<number>(SPEECH_SEGMENT_SHORT)
+  /** 语音对话引擎要调当前这一次渲染的 deliver，用 ref 拿最新闭包。 */
+  const deliverRef = useRef<((text?: string, files?: ChatAttachmentInput[], options?: {
+    preserveComposer?: boolean
+    replaceMessageId?: string
+    clarify?: { flowId?: string; step?: number; rootMessageId?: string }
+  }) => Promise<void>) | null>(null)
   const [historyIndex, setHistoryIndex] = useState(-1)
   const [attachMenuOpen, setAttachMenuOpen] = useState(false)
   const nativeLeaseRef = useRef<{ scopes: string[]; expiresAt: number; mode: string } | null>(null)
@@ -919,22 +986,234 @@ export default function App() {
     setError('登录已过期，请重新登录。')
   }, [])
 
-  const stopSpeech = useCallback(() => {
+  /**
+   * 停播。默认是「软停」：只停声，不掐请求（见 `speakPcmStream`），这样被打断那句还能收完整、进缓存。
+   * 只有换会话 / 重开一轮语音对话这种「肯定不要了」的场景才传 `hard`，真正掐掉连接释放上游。
+   */
+  const stopSpeech = useCallback((hard = false) => {
     speechTokenRef.current += 1
     speechCancelRef.current?.()
     speechCancelRef.current = null
+    const pcm = speechPcmRef.current
+    if (pcm) {
+      if (hard) pcm.abort.abort()
+      for (const source of pcm.sources) {
+        try { source.stop() } catch { /* 已播完的 source 再 stop 会抛错，忽略。 */ }
+      }
+      speechPcmRef.current = null
+    }
     speechAudioRef.current?.pause()
     speechAudioRef.current = null
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel()
+    // 预取但还没轮到的下一句：这一轮都停了，它再合完也没人放，直接放掉把槽让出去。
+    const pendingStreams = speechPendingStreamRef.current
+    if (pendingStreams.size) {
+      for (const item of pendingStreams.values()) void item.body.cancel().catch(() => undefined)
+      pendingStreams.clear()
+    }
     setSpeakingId('')
   }, [])
+
+  /**
+   * 句级合成缓存（最多 12 句）：预合成把下一句提前送去合成，播报时直接取这份结果。
+   * 失败即从缓存里摘掉，避免一句合成失败以后永远取到同一个 reject。
+   */
+  const obtainSpeechClip = useCallback((text: string): Promise<SpeechClip> => {
+    const client = clientRef.current
+    if (!client) return Promise.reject(new Error('连接已断开，重新登录后再试'))
+    const key = speechCacheKeyOf(text)
+    const cache = speechClipCacheRef.current
+    const hit = cache.get(key)
+    if (hit) {
+      // 命中即提到队尾，淘汰的是最久没用的句子。
+      cache.delete(key)
+      cache.set(key, hit)
+      return hit
+    }
+    const pending = client.speak(text)
+    cache.set(key, pending)
+    // 第一句之前还不知道方案指纹，拿到后记下来，后面的句子就能按方案分桶。
+    void pending.then((clip) => rememberSpeechScheme(clip?.scheme), () => undefined)
+    while (cache.size > 12) {
+      const oldest = cache.keys().next().value
+      if (oldest === undefined) break
+      cache.delete(oldest)
+    }
+    void pending.catch(() => {
+      if (cache.get(key) === pending) cache.delete(key)
+    })
+    return pending
+  }, [rememberSpeechScheme, speechCacheKeyOf])
+
+  /** 预合成下一句：当前这句还在播，下一句可以先合成好，播完立刻接上。 */
+  const prefetchSpeech = useCallback((text: string) => {
+    if (!text.trim()) return
+    if (!voiceSettingsRef.current?.speechAvailable) return
+    void obtainSpeechClip(text).catch(() => undefined)
+  }, [obtainSpeechClip])
+
+  /**
+   * D395 流式档的预取：把「下一句」的流式请求提前发出去，服务端排在单槽后面慢慢合成。
+   * 只提前一句：单槽下提前两句等于让第二句在队列里空等，还会占着槽不让新的句子进。
+   */
+  const prefetchStreamSegment = useCallback((text: string) => {
+    const client = clientRef.current
+    if (!client || !text.trim()) return
+    if (voiceSettingsRef.current?.speechMode === 'whole') return
+    if (speechStreamBrokenRef.current) return
+    const pending = speechPendingStreamRef.current
+    if (pending.size >= 1) return
+    const token = speechTokenRef.current
+    const key = speechCacheKeyOf(text)
+    if (pending.has(key) || speechPcmCacheRef.current.has(key)) return
+    void client.streamSpeech(text)
+      .then((streamed) => {
+        // 取回来时这一轮已经停了（用户打断 / 退出）：直接放掉，别让它继续占着服务端合成槽。
+        if (token !== speechTokenRef.current) {
+          void streamed.body.cancel().catch(() => undefined)
+          return
+        }
+        pending.set(key, {
+          sampleRate: streamed.sampleRate,
+          body: streamed.body,
+          scheme: streamed.scheme,
+          at: Date.now(),
+        })
+      })
+      .catch(() => undefined)
+  }, [speechCacheKeyOf])
+
+  /**
+   * 流式播报（`speechMode = stream`）：一句一次请求，服务端回裸 PCM，边收边按时间轴排进 WebAudio。
+   * 上游 TTS 合成一句 40 字要 9–10 秒、首块音频却 300ms 就回，所以这条路径是首声时延的主要来源。
+   */
+  const speakPcmStream = useCallback(async (text: string, token: number) => {
+    const client = clientRef.current
+    if (!client) throw new Error('连接已断开，重新登录后再试')
+    const abort = new AbortController()
+    // 请求还在等服务端回头的阶段也要能被打断，所以先挂一个只管 abort 的取消函数。
+    // 音频一到手就换成「只停播、不断请求」的软打断（见下），那时 aborts 已经没用了。
+    speechCancelRef.current = () => abort.abort()
+    let cacheKey = speechCacheKeyOf(text)
+    const cache = speechPcmCacheRef.current
+    const cached = cache.get(cacheKey)
+    const pending = speechPendingStreamRef.current.get(cacheKey)
+    let pendingHit = false
+    let soft = false
+    let sampleRate: number
+    let body: ReadableStream<Uint8Array>
+    if (cached) {
+      // 命中本地 PCM：不再请求合成，直接把整段排进时间轴。
+      cache.delete(cacheKey)
+      cache.set(cacheKey, cached)
+      sampleRate = cached.sampleRate
+      body = pcmStreamFromSamples(cached.pcm)
+    } else if (pending) {
+      // D395 段间流水线：上一句开口时就把这句发出去了，服务端排在单槽后面，首块此刻已经在手里。
+      speechPendingStreamRef.current.delete(cacheKey)
+      pendingHit = true
+      sampleRate = pending.sampleRate
+      body = pending.body
+      rememberSpeechScheme(pending.scheme)
+      cacheKey = speechCacheKeyOf(text)
+    } else {
+      const streamed = await client.streamSpeech(text, { signal: abort.signal })
+      sampleRate = streamed.sampleRate
+      body = streamed.body
+      // 服务端在这句里给了新的音色方案就记下来，缓存改成按新方案存。
+      rememberSpeechScheme(streamed.scheme)
+      cacheKey = speechCacheKeyOf(text)
+    }
+    // 合成一路一句、采样率固定 24kHz，所以整轮复用同一个上下文，省掉每句新建 AudioContext 的开销。
+    let ctx = speechPcmCtxRef.current
+    if (!ctx || ctx.sampleRate !== sampleRate) {
+      void ctx?.close().catch(() => undefined)
+      ctx = new AudioContext({ sampleRate })
+      speechPcmCtxRef.current = ctx
+    }
+    if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined)
+    const sources: AudioBufferSourceNode[] = []
+    speechPcmRef.current = { ctx, sources, abort }
+    speechCancelRef.current = () => {
+      // D395 软打断：只停播、不断请求。上游 vllmtts 是单路合成，客户端断开它也不会停，
+      // 提前 abort 只会让服务端白松槽、下一句撞 409；把剩下这段收完还能进缓存，重说直接命中。
+      soft = true
+      for (const source of sources) {
+        try { source.stop() } catch { /* 已经播完的 source 再 stop 会抛错，忽略。 */ }
+      }
+    }
+
+    try {
+      // 一段音频约 0.2 秒/字、上游比播放慢约 12%，所以这段要攒的缓冲 ≈ 字数 × 0.028 秒，
+      // 再加 0.2 秒余量：实测 26 字、6 秒音频在 0.65 秒缓冲时，正好在句尾连续饿死 4 次（gap 91ms）。
+      const wanted = Math.min(1.4, Math.max(SPEECH_PREBUFFER, text.length * 0.028 + 0.2))
+      const prebuffer = cached ? 0 : Math.max(wanted, speechPrebufferRef.current)
+      const played = await playPcmStream({
+        body,
+        sampleRate,
+        context: ctx,
+        prebufferSec: prebuffer,
+        sources,
+        collect: !cached,
+        drainOnCancel: true,
+        isCancelled: () => token !== speechTokenRef.current || soft,
+      })
+      if (!cached) {
+        if (played.pcm) {
+          cache.set(cacheKey, { pcm: played.pcm, sampleRate })
+          // 本地 PCM 缓存按采样量封顶（约 90 秒音频），超了踢最久没用的，避免长会话把内存吃掉。
+          while (cache.size > 6) {
+            const oldest = cache.keys().next().value
+            if (oldest === undefined) break
+            cache.delete(oldest)
+          }
+        }
+        // 上一句缓冲见底过，下一句起播前多攒一点；连续顺畅就逐步回落到默认。
+        // 软打断的句子只收不放，它的 underruns 没有参考价值，不动这个系数。
+        if (!soft) {
+          speechPrebufferRef.current = played.underruns > 0
+            ? Math.min(1.5, Math.max(prebuffer, speechPrebufferRef.current) + 0.3)
+            : Math.max(SPEECH_PREBUFFER, speechPrebufferRef.current - 0.2)
+        }
+      }
+      ;(window as unknown as { __eabSpeechDebug?: unknown }).__eabSpeechDebug = {
+        mode: cached ? 'stream-cache' : 'stream',
+        scheme: speechSchemeRef.current || '',
+        chars: text.length,
+        prebufferSec: Number(prebuffer.toFixed(2)),
+        firstChunkMs: Math.round(played.firstChunkMs),
+        firstSoundMs: Math.round(played.firstSoundMs),
+        audioSec: Number(played.audioSec.toFixed(2)),
+        underruns: played.underruns,
+        gapMs: played.gapMs,
+        softCancel: soft,
+        pendingHit,
+        at: Date.now(),
+      }
+    } finally {
+      speechCancelRef.current = null
+      if (speechPcmRef.current?.ctx === ctx) speechPcmRef.current = null
+    }
+  }, [rememberSpeechScheme, speechCacheKeyOf])
 
   const speakOnce = useCallback(async (text: string, token: number) => {
     if (!text.trim() || token !== speechTokenRef.current) return
     const settings = voiceSettingsRef.current
     const client = clientRef.current
     if (settings?.speechAvailable && client) {
-      const clip = await client.speak(text)
+      /* 边生成边播（默认档）：先走流式 PCM，端点不可用才退回整段 mp3。 */
+      if (settings.speechMode !== 'whole' && !speechStreamBrokenRef.current) {
+        try {
+          await speakPcmStream(text, token)
+          return
+        } catch (error) {
+          if ((error as Error)?.name === 'AbortError' || token !== speechTokenRef.current) throw error
+          speechStreamBrokenRef.current = true
+        }
+      }
+      /* 真机取证：记下这一句走的是服务端语音还是系统朗读。 */
+      ;(window as unknown as { __eabSpeechDebug?: unknown }).__eabSpeechDebug = { mode: 'server', chars: text.length, at: Date.now() }
+      const clip = await obtainSpeechClip(text)
       if (token !== speechTokenRef.current) return
       await new Promise<void>((resolve, reject) => {
         const audio = new Audio(clip.audio)
@@ -955,6 +1234,7 @@ export default function App() {
       throw new Error('服务端没有配置语音合成，本机也不支持系统朗读')
     }
     await new Promise<void>((resolve, reject) => {
+      ;(window as unknown as { __eabSpeechDebug?: unknown }).__eabSpeechDebug = { mode: 'system', chars: text.length, at: Date.now() }
       const utterance = new SpeechSynthesisUtterance(text)
       utterance.lang = 'zh-CN'
       utterance.onend = () => resolve()
@@ -963,7 +1243,7 @@ export default function App() {
       window.speechSynthesis.speak(utterance)
     })
     speechCancelRef.current = null
-  }, [])
+  }, [obtainSpeechClip, speakPcmStream])
 
   const enqueueSpeech = useCallback((text: string, messageId: string, token: number) => {
     if (!text.trim() || token !== speechTokenRef.current) return
@@ -1001,6 +1281,146 @@ export default function App() {
         if (token === speechTokenRef.current) setSpeakingId('')
       })
   }, [fail, speakingId, speakOnce, stopSpeech])
+
+  /**
+   * 语音对话引擎按需创建一次：deps 全部读 ref，避免把某一次渲染的闭包钉进引擎里。
+   * 真机探针可以用 `window.__eabVoiceConv` 直接驱动它（引擎内部已挂）。
+   */
+  const ensureVoiceConv = useCallback(() => {
+    if (voiceConvRef.current) return voiceConvRef.current
+    const engine = createVoiceConversation({
+      transcribe: async (dataUrl) => {
+        const client = clientRef.current
+        if (!client) throw new Error('连接已断开，重新登录后再试')
+        const result = await client.transcribeVoice(dataUrl)
+        return String(result?.text || '')
+      },
+      speakSegment: async (text) => {
+        await speakOnce(text, speechTokenRef.current)
+      },
+      prefetchSegment: (text) => {
+        // 整段档：整段 mp3 一次合成，提前拿回来就是缓存的「音」。
+        // 流式档：D395 改成把下一句的流式请求提前发出去（服务端单槽排队，播完首块已在手里）。
+        if (voiceSettingsRef.current?.speechMode === 'whole' || speechStreamBrokenRef.current) prefetchSpeech(text)
+        else prefetchStreamSegment(text)
+      },
+      segmentChars: () => speechSegmentCharsRef.current,
+      firstSegmentChars: () => speechFirstCharsRef.current,
+      stopSpeaking: () => stopSpeech(),
+      canSpeak: () => Boolean(voiceSettingsRef.current?.speechAvailable)
+        || (typeof window !== 'undefined' && 'speechSynthesis' in window),
+      onSubmit: async (text) => {
+        setDraft(text)
+        await new Promise<void>((resolve) => { window.requestAnimationFrame(() => resolve()) })
+        setDraft('')
+        await deliverRef.current?.(text, undefined, { preserveComposer: true })
+      },
+      onStatus: (snapshot) => {
+        // D379：把对话相位回推主进程，语音输入与半句早动作在对话期间整体让位。
+        const reported = bridgeRef.current?.voiceConversationState?.({ active: snapshot.active, phase: snapshot.phase })
+        if (reported && typeof reported.catch === 'function') void reported.catch(() => undefined)
+        // 对话结束就把唤醒监听按偏好接回来（进对话前由主进程收掉，麦克风同一时间只给一路）。
+        if (!snapshot.active && voiceConvActiveRef.current) {
+          void bridgeRef.current?.wakeResume?.().catch(() => undefined)
+        }
+        voiceConvActiveRef.current = snapshot.active
+        setVoiceConv(snapshot)
+      },
+      onLevel: (level) => {
+        voiceDockRef.current?.style.setProperty('--voice-level', level.toFixed(3))
+      },
+    })
+    voiceConvRef.current = engine
+    return engine
+  }, [prefetchStreamSegment, prefetchSpeech, speakOnce, stopSpeech])
+
+  /**
+   * 起一次语音对话（入口按钮与唤醒词共用一条）。
+   * 麦克风同一时间只给一路：先把语音输入（悬浮窗）收掉，再让主进程停唤醒监听，
+   * 退出对话时引擎回调里会把唤醒接回来。
+   */
+  async function startVoiceConversation(command = '') {
+    if (voiceConvRef.current?.isActive()) return
+    // 上一轮可能是软打断收尾，那句还在后台往缓存里收；新一轮要用槽，先把旧连接掐干净。
+    stopSpeech(true)
+    const bridge = bridgeRef.current
+    const status = await bridge?.voiceStatus?.().catch(() => null) as { phase?: string } | null
+    if (String(status?.phase || '') === 'recording') {
+      await bridge?.voiceToggle?.().catch(() => undefined)
+      setVoiceActive(false)
+    }
+    // D385/D386 每轮开始读一次「播报分段」口径，设置页改完下一轮就生效，不用重建引擎。
+    const prefs = await bridge?.getDesktopPreferences?.().catch(() => null) as { speechSegmentMode?: string } | null
+    const mode = prefs?.speechSegmentMode === 'short' || prefs?.speechSegmentMode === 'sentence'
+      ? prefs.speechSegmentMode
+      : 'hybrid'
+    speechSegmentCharsRef.current = mode === 'short' ? SPEECH_SEGMENT_SHORT : SPEECH_SEGMENT_SENTENCE
+    // 首句短：第一段压到 12 字（只在有停顿可切时生效），其余档位首段跟本档一致。
+    speechFirstCharsRef.current = mode === 'hybrid'
+      ? SPEECH_SEGMENT_OPENER
+      : speechSegmentCharsRef.current
+    // 流式档段长要收窄：上游交付比播放慢约 10%，长段尾巴上的缺口会把播报切成断续。
+    if (voiceSettingsRef.current?.speechMode !== 'whole') {
+      speechSegmentCharsRef.current = SPEECH_SEGMENT_STREAM
+      speechFirstCharsRef.current = SPEECH_SEGMENT_OPENER
+    }
+    // 预缓冲按默认起，下一句根据上一句饿死次数自动加深或回落。
+    speechPrebufferRef.current = SPEECH_PREBUFFER
+    // 上一轮若因端点不可用退回过整段 mp3，新的一轮再试一次流式（链路可能已经恢复）。
+    speechStreamBrokenRef.current = false
+    // 进对话先热一句「嗯」：第一次合成要 3–7 秒，趁用户还在说话把冷启消化掉；
+    // 服务端自己按「同一员工 5 分钟一次」去重，这里不用管开关。
+    if (voiceSettingsRef.current?.speechAvailable) {
+      void clientRef.current?.warmSpeech?.()
+        .then((result) => { if (result?.scheme) rememberSpeechScheme(result.scheme) })
+        .catch(() => undefined)
+    }
+    await bridge?.wakePause?.().catch(() => undefined)
+    await ensureVoiceConv().start(command ? { command } : {})
+  }
+
+  async function toggleVoiceConversation() {
+    setModelMenuOpen(false)
+    setThinkingMenuOpen(false)
+    setRuntimeMenuOpen(false)
+    setApprovalMenuOpen(false)
+    setProjectMenuOpen(false)
+    setModeMenuOpen(false)
+    setAttachMenuOpen(false)
+    if (voiceConvRef.current?.isActive()) {
+      voiceConvRef.current.exit()
+      return
+    }
+    await startVoiceConversation()
+  }
+
+  // 工作台重载后主进程那份相位可能是上一轮的，进页面先报一次「没在对话」。
+  useEffect(() => {
+    const reported = bridgeRef.current?.voiceConversationState?.({ active: false, phase: 'idle' })
+    if (reported && typeof reported.catch === 'function') void reported.catch(() => undefined)
+  }, [])
+
+  // 唤醒命中：主进程把前台窗口亮出来并叫一声，这里直接进对话；带了指令就一并发出这一轮。
+  useEffect(() => {
+    const bridge = bridgeRef.current
+    if (!bridge?.onVoiceConversationOpen) return undefined
+    return bridge.onVoiceConversationOpen((payload) => {
+      void startVoiceConversation(String(payload?.command || ''))
+    })
+    // 只在挂载时订阅一次，闭包里只用到 ref
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 页面卸载必须收掉麦克风，否则 Windows 的收音指示会一直亮着。
+  useEffect(() => () => {
+    voiceConvRef.current?.exit({ silent: true })
+  }, [])
+
+  // 引擎不占麦克风，只在启动时建一次，界面与真机探针都能拿到同一个实例。
+  useEffect(() => {
+    ensureVoiceConv()
+  }, [ensureVoiceConv])
+
 
   /**
    * 桌面本机动作由主进程的租约守卫把关。项目目录、文件预览这类 fs 动作
@@ -1685,7 +2105,8 @@ export default function App() {
     closePages()
     setProjectPage(null)
     if (sessionId === activeIdRef.current) return
-    stopSpeech()
+    // 换会话肯定不要这一轮的声音了：硬掐连接，别让上一轮的音还在后台占着合成槽。
+    stopSpeech(true)
     setActiveId(sessionId)
     activeIdRef.current = sessionId
     clearConversationRefs()
@@ -3141,6 +3562,41 @@ export default function App() {
     if (target?.file) void uploadAttachment(target)
   }
 
+  /**
+   * D376：语音输入的相位与结果都听主进程的。
+   * 麦克风按钮不再自己维护「我在录音」——开录/结束、甚至快捷键和语音唤醒起的那一轮，
+   * 主进程换相都会推过来，这里跟着亮灭；识别结论由主进程判定「EAB 在前台」后直接回填草稿。
+   */
+  useEffect(() => {
+    const bridge = bridgeRef.current
+    if (!bridge) return
+    let alive = true
+    void bridge.voiceStatus?.()
+      .then((status) => {
+        if (!alive || !status) return
+        setVoiceActive(String((status as { phase?: string }).phase || '') === 'recording')
+      })
+      .catch(() => { /* 拿不到就当没在录 */ })
+    const offPhase = bridge.onVoicePhase?.((payload) => {
+      setVoiceActive(String(payload?.phase || '') === 'recording')
+    })
+    const offText = bridge.onVoiceText?.((payload) => {
+      const text = String(payload?.text || '').trim()
+      if (!text) return
+      setDraft((current) => {
+        if (!current) return text
+        return /\s$/.test(current) ? `${current}${text}` : `${current} ${text}`
+      })
+      setVoiceActive(false)
+      composerRef.current?.focus()
+    })
+    return () => {
+      alive = false
+      offPhase?.()
+      offText?.()
+    }
+  }, [])
+
   /** 「＋ → 截图提问」：由壳层抓一张当前屏幕，直接当图片附件塞进输入区（网页版这条只提示 Ctrl+V）。 */
   async function captureScreenshot() {
     const bridge = desktopBridge()
@@ -3230,49 +3686,30 @@ export default function App() {
     if (fileInputRef.current) fileInputRef.current.value = ''
   }
 
-  function toggleVoice() {
-    if (voiceActive) {
-      recognitionRef.current?.stop()
-      recognitionRef.current = null
-      setVoiceActive(false)
+  /**
+   * D376：输入框麦克风接主进程的语音链路（和快捷键、语音唤醒同一条）。
+   * 原来这里用的是浏览器 SpeechRecognition，Electron 没有这个 API，
+   * 点下去只会弹「没有可用的语音识别」；现在识别、半句早动作都走主进程，
+   * 按钮的亮灭由主进程回推的 phase 决定，不再自己猜。
+   */
+  async function toggleVoice() {
+    const api = window.eabDesktop
+    if (!api?.voiceToggle) {
+      fail('当前桌面环境没有接入语音输入。')
       return
-    }
-    const Ctor = (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionLike; webkitSpeechRecognition?: new () => SpeechRecognitionLike }).SpeechRecognition
-      || (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionLike }).webkitSpeechRecognition
-    if (!Ctor) {
-      fail('当前桌面环境没有可用的语音识别，请改用文字输入。')
-      return
-    }
-    const recognition = new Ctor()
-    recognition.lang = 'zh-CN'
-    recognition.continuous = true
-    recognition.interimResults = true
-    let base = draft
-    recognition.onresult = (event: SpeechRecognitionEventLike) => {
-      let finalText = ''
-      let interim = ''
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
-        const result = event.results[index]
-        if (result.isFinal) finalText += result[0]?.transcript || ''
-        else interim += result[0]?.transcript || ''
-      }
-      if (finalText) base = `${base}${finalText}`
-      setDraft(`${base}${interim}`)
-    }
-    recognition.onerror = () => {
-      setVoiceActive(false)
-      recognitionRef.current = null
-    }
-    recognition.onend = () => {
-      setVoiceActive(false)
-      recognitionRef.current = null
     }
     try {
-      recognition.start()
-      recognitionRef.current = recognition
-      setVoiceActive(true)
-    } catch {
-      fail('语音识别启动失败，请重试。')
+      const result = await api.voiceToggle()
+      if (result && result.ok === false) {
+        const phase = String(result.phase || '')
+        if (phase === 'recording') fail('语音输入还在识别，请稍等')
+        else fail(String(result.error || '语音输入没有启动'))
+        setVoiceActive(phase === 'recording')
+        return
+      }
+      setVoiceActive(String(result?.phase || '') === 'recording')
+    } catch (error) {
+      fail(error instanceof Error ? error.message : '语音输入没有启动')
     }
   }
 
@@ -3444,7 +3881,8 @@ export default function App() {
       return
     }
     const turnReasoningEffort = activeReasoningEffort
-    const autoRead = Boolean(voiceSettingsRef.current?.enabled)
+    // 播报总开关跟手机端共用同一个键：关着就不开口，语音对话仍可用（只回文字）
+    const autoRead = Boolean(voiceSettingsRef.current?.enabled) && autoSpeakOn()
     const autoSpeechMode = voiceSettingsRef.current?.speechMode || 'whole'
     stopSpeech()
     const speechToken = speechTokenRef.current
@@ -3587,11 +4025,14 @@ export default function App() {
           return
         }
         if (event === 'delta') {
-          assistantText += String(data.text || '')
+          const piece = String(data.text || '')
+          assistantText += piece
           setMessages((current) => current.map((message) => (
             message.id === assistantId ? { ...message, text: assistantText } : message
           )))
-          if (autoRead && autoSpeechMode === 'stream') {
+          // 语音对话自己按句播报，这里把增量喂给引擎即可（不再走「朗读」那条 autoRead 链路）。
+          if (piece && voiceConvRef.current?.isActive()) voiceConvRef.current.feed(piece)
+          if (autoRead && autoSpeechMode === 'stream' && !voiceConvRef.current?.isActive()) {
             const boundary = Math.max(
               assistantText.lastIndexOf('。'),
               assistantText.lastIndexOf('！'),
@@ -3693,10 +4134,12 @@ export default function App() {
               : message
           )))
           setStatusText('')
+          // 语音对话：本轮回答收尾，把可能没切完的尾巴补进播报队列。
+          if (voiceConvRef.current?.isActive()) voiceConvRef.current.endReply(finalText)
           setSessions((current) => current.map((session) => (
             session.id === sessionId ? { ...session, title: session.title || sessionTitle, updatedAt: new Date().toISOString() } : session
           )))
-          if (autoRead) {
+          if (autoRead && !voiceConvRef.current?.isActive()) {
             if (autoSpeechMode === 'whole') {
               enqueueSpeech(finalText, assistantId, speechToken)
             } else {
@@ -3713,6 +4156,8 @@ export default function App() {
         }
         if (event === 'error') {
           setStatusText('')
+          // 本轮没有 done，语音对话要自己收尾，否则会一直停在「正在思考」。
+          if (voiceConvRef.current?.isActive()) voiceConvRef.current.endReply('')
           fail(String(data.message || '回答生成失败'))
         }
       }, controller.signal, clientMessageId, turnReasoningEffort, pinnedSkillIds, clarifyForTurn)
@@ -3722,6 +4167,7 @@ export default function App() {
       } else {
         fail((error as Error).message || '发送失败')
       }
+      if (voiceConvRef.current?.isActive()) voiceConvRef.current.endReply('')
       setMessages((current) => current.map((message) => (
         message.pending ? { ...message, pending: false, text: message.text || '（本轮没有生成内容）' } : message
       )))
@@ -3747,6 +4193,8 @@ export default function App() {
       }
     }
   }
+
+  deliverRef.current = deliver
 
   /**
    * 当前还挂着的一张待答澄清卡：桌面端没有网页的浮层坞，
@@ -4271,6 +4719,37 @@ export default function App() {
                     ))}
                   </div>
                 )}
+                {voiceConv.active && (
+                  <div
+                    className={`voice-dock phase-${voiceConv.phase}`}
+                    ref={voiceDockRef}
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <div className="voice-dock-main">
+                      <span className="voice-dock-orb" aria-hidden="true"><i /><i /><i /></span>
+                      <span className="voice-dock-text">
+                        <strong>{voiceConv.title}</strong>
+                        {voiceConv.detail ? <span>{voiceConv.detail}</span> : null}
+                      </span>
+                      <span className="voice-dock-meter" aria-hidden="true">
+                        {Array.from({ length: 5 }, (_, index) => <i key={index} style={{ animationDelay: `${index * 90}ms` }} />)}
+                      </span>
+                    </div>
+                    <div className="voice-dock-actions">
+                      {voiceConv.phase === 'listening' && (
+                        <button type="button" onClick={() => voiceConvRef.current?.finishTurn()}>结束这句</button>
+                      )}
+                      {voiceConv.phase === 'speaking' && (
+                        <button type="button" onClick={() => voiceConvRef.current?.interrupt()}>打断播报</button>
+                      )}
+                      {(voiceConv.phase === 'paused' || voiceConv.phase === 'error') && (
+                        <button type="button" onClick={() => voiceConvRef.current?.interrupt()}>继续聆听</button>
+                      )}
+                      <button type="button" className="voice-dock-exit" onClick={() => voiceConvRef.current?.exit()}>退出</button>
+                    </div>
+                  </div>
+                )}
                 <div className="composer">
                   <textarea
                     ref={composerRef}
@@ -4310,15 +4789,25 @@ export default function App() {
                       >
                         <Icon name="mic" />
                       </button>
+                      <button
+                        type="button"
+                        className={`tool-button composer-voice-mode${voiceConv.active ? ' is-live' : ''}`}
+                        aria-label={voiceConv.active ? '退出语音对话' : '语音对话'}
+                        title={voiceConv.active ? '退出语音对话' : '语音对话'}
+                        aria-pressed={voiceConv.active}
+                        onClick={() => { void toggleVoiceConversation() }}
+                      >
+                        <Icon name="voice" />
+                      </button>
                       <div className="model-pop-wrap composer-setting attach-setting" ref={attachMenuRef}>
                         <button
                           ref={attachButtonRef}
                           type="button"
-                          className={`tool-button${voiceActive ? ' is-live' : ''}`}
+                          className="tool-button"
                           aria-haspopup="menu"
                           aria-expanded={attachMenuOpen}
                           aria-label="添加内容"
-                          title={voiceActive ? '语音输入中' : '添加内容'}
+                          title="添加内容"
                           onClick={() => {
                             setModelMenuOpen(false)
                             setThinkingMenuOpen(false)
@@ -4332,7 +4821,7 @@ export default function App() {
                             }
                           }}
                         >
-                          {voiceActive ? <span className="voice-icon"><i /></span> : <Icon name="plus" />}
+                          <Icon name="plus" />
                         </button>
                         {attachMenuOpen && (
                           <div className={`model-pop composer-setting-pop attach-pop${skillMenuOpen || fileRefMenuOpen ? ' is-wide' : ''}`} role="menu" aria-label="添加内容">
@@ -5245,22 +5734,6 @@ function Frame({ chrome, children }: { chrome: WindowChromeState; children: Reac
       <div className="frame-body">{children}</div>
     </div>
   )
-}
-
-interface SpeechRecognitionLike {
-  lang: string
-  continuous: boolean
-  interimResults: boolean
-  start: () => void
-  stop: () => void
-  abort: () => void
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null
-  onerror: (() => void) | null
-  onend: (() => void) | null
-}
-interface SpeechRecognitionEventLike {
-  resultIndex: number
-  results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }>
 }
 
 function safeHost(value: string) {

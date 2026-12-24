@@ -22,6 +22,14 @@ contextBridge.exposeInMainWorld('eabVoice', {
   submit(payload) {
     ipcRenderer.send('eab:voice-audio', payload || {})
   },
+  // D363 半句早动作：录音途中的半句话是「已说到的音频」，只给主进程做前置判断
+  partial(payload) {
+    ipcRenderer.send('eab:voice-partial', payload || {})
+  },
+  // D373 候选点选：只回传「选了第几条」，路径一律留在主进程
+  pick(payload) {
+    ipcRenderer.send('eab:voice-pick', payload || {})
+  },
   fail(payload) {
     ipcRenderer.send('eab:voice-failed', payload || {})
   },

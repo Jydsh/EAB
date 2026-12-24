@@ -14,6 +14,7 @@ import { SUMMARY_THUMB_EXTS, fileExtOf, visibleSummaryFiles } from './summaryFil
 import { tablistKeyDown } from './tablist'
 import { TaskDetailPane } from './TaskWorkspace'
 
+
 /** xterm 只在用户点开终端时加载，避免给普通对话首屏背 300KB。 */
 const TerminalPane = lazy(() => import('./TerminalPane').then((module) => ({ default: module.TerminalPane })))
 
@@ -76,14 +77,27 @@ interface RightRailProps {
 }
 
 type Tab = 'summary' | 'team' | 'plan' | 'process' | 'task' | 'changes' | 'cloud' | 'perm' | 'terminal' | 'newtab'
-/** 右栏正在显示谁：业务视图、一条原生网页/文件标签（`native:<pageId>`），或一枚空白标签页（`blank:<id>`）。
- *  空白标签页跟网页版 browserTabs 里的 newtab 同口径：可以同时开多枚，每枚各自独立。 */
-type RailView = Tab | `native:${string}` | `blank:${string}`
+/** 右栏正在显示谁：业务视图、一条原生网页/文件标签（`native:<pageId>`）、一枚空白标签页（`blank:<id>`），
+ *  或终端 / 云空间的某一枚实例页签（`terminal:<id>` / `cloud:<id>`）。
+ *  空白标签页、终端、云空间都能同时开多枚，每枚各自独立。 */
+type RailView = Tab | `native:${string}` | `blank:${string}` | `terminal:${string}` | `cloud:${string}`
 function isNativeView(view: RailView): view is `native:${string}` {
   return view.startsWith('native:')
 }
 function isBlankView(view: RailView): view is `blank:${string}` {
   return view.startsWith('blank:')
+}
+function isTerminalView(view: RailView): view is `terminal:${string}` {
+  return view.startsWith('terminal:')
+}
+function isCloudView(view: RailView): view is `cloud:${string}` {
+  return view.startsWith('cloud:')
+}
+function terminalKeyOf(id: string): RailView {
+  return `terminal:${id}`
+}
+function cloudKeyOf(id: string): RailView {
+  return `cloud:${id}`
 }
 /**
  * 头部 ≡ 面板里的分组：豆包点开图标后是"灰色分组标题 + 组内条目"，不是一串平铺菜单，
@@ -105,6 +119,7 @@ const RAIL_TAB_ICON: Record<string, string> = {
   cloud: 'cloud',
   perm: 'shield',
   terminal: 'terminal',
+
   process: 'clock',
   newtab: 'monitor',
 }
@@ -164,7 +179,14 @@ function fileBadgeOf(name: string): { label: string; tone: string } {
 }
 /** 右栏标签跟着会话走：网页版把「这条对话开着哪些标签」按会话存，切回来再恢复。 */
 const RAIL_SESSION_KEY = 'eab.desktop.railSessionState'
-type RailSessionState = { tab: RailView; teamEnabled: boolean; dismissed: Record<string, boolean> }
+/** 终端 / 云空间页签是按实例存的：几枚页签、各自 id 都要留住，切回对话时才接得上同一条壳。 */
+type RailSessionState = {
+  tab: RailView
+  teamEnabled: boolean
+  dismissed: Record<string, boolean>
+  terminals?: string[]
+  clouds?: string[]
+}
 /** 网页版右栏只有摘要/团队/任务详情/本轮改动/云空间/审批/文件/网页/终端这几类视图，其余历史键一律回落到摘要。 */
 const RAIL_TAB_KEYS: Tab[] = ['summary', 'team', 'task', 'changes', 'cloud', 'perm', 'terminal', 'newtab']
 /** 一枚空白标签页：地址框内容各自独立，关掉只影响自己。 */
@@ -175,6 +197,7 @@ function blankKeyOf(id: string): RailView {
 function sanitizeRailTab(value: unknown): RailView {
   if (typeof value === 'string' && value.startsWith('native:')) return value as RailView
   if (typeof value === 'string' && value.startsWith('blank:')) return value as RailView
+  if (typeof value === 'string' && (value.startsWith('terminal:') || value.startsWith('cloud:'))) return value as RailView
   return RAIL_TAB_KEYS.includes(value as Tab) ? (value as Tab) : 'summary'
 }
 /**
@@ -304,8 +327,36 @@ export function RightRail(props: RightRailProps) {
   const initialViewRef = useRef<{ view: RailView; blanks: RailBlankTab[] } | null>(null)
   /** 由顶栏 ＋ 的初始视图顺带建出来的那枚空白标签页：随后到的同一个信号只聚焦它，不再叠一枚。 */
   const signalBlankIdRef = useRef('')
+  /** 终端 / 云空间页签的 id 序号：同空白标签页，只用来区分同一毫秒连开的多枚。 */
+  const instanceSeqRef = useRef(0)
+  function createInstanceId(prefix: 't' | 'c') {
+    instanceSeqRef.current += 1
+    return `${prefix}${Date.now().toString(36)}${instanceSeqRef.current}`
+  }
+  /** 挂载时按会话存档把终端 / 云空间的实例页签一并还原。 */
+  const initialInstancesRef = useRef<{ terminals: string[]; clouds: string[] } | null>(null)
   if (!initialViewRef.current) {
     const raw = sanitizeRailTab(props.initialView || initialSessionState?.tab)
+    const storedTerminals = (initialSessionState?.terminals || []).filter((id): id is string => typeof id === 'string' && Boolean(id))
+    const storedClouds = (initialSessionState?.clouds || []).filter((id): id is string => typeof id === 'string' && Boolean(id))
+    let view: RailView = raw
+    // 旧存档里终端 / 云空间是单例键：按新模型补成一枚实例页签，正文不至于打不开。
+    if (raw === 'terminal') {
+      const id = createInstanceId('t')
+      storedTerminals.push(id)
+      view = terminalKeyOf(id)
+    } else if (raw === 'cloud') {
+      const id = createInstanceId('c')
+      storedClouds.push(id)
+      view = cloudKeyOf(id)
+    } else if (isTerminalView(raw)) {
+      const id = raw.slice('terminal:'.length)
+      if (!storedTerminals.includes(id)) storedTerminals.push(id)
+    } else if (isCloudView(raw)) {
+      const id = raw.slice('cloud:'.length)
+      if (!storedClouds.includes(id)) storedClouds.push(id)
+    }
+    initialInstancesRef.current = { terminals: storedTerminals, clouds: storedClouds }
     if (isBlankView(raw)) {
       initialViewRef.current = { view: raw, blanks: [{ id: raw.slice('blank:'.length), url: '', error: '' }] }
     } else if (raw === 'newtab') {
@@ -314,11 +365,14 @@ export function RightRail(props: RightRailProps) {
       signalBlankIdRef.current = id
       initialViewRef.current = { view: blankKeyOf(id), blanks: [{ id, url: '', error: '' }] }
     } else {
-      initialViewRef.current = { view: raw, blanks: [] }
+      initialViewRef.current = { view, blanks: [] }
     }
   }
   const [tab, setTab] = useState<RailView>(initialViewRef.current.view)
   const [blankTabs, setBlankTabs] = useState<RailBlankTab[]>(initialViewRef.current.blanks)
+  /** 终端 / 云空间的实例页签：跟空白标签页同一个模型，一枚页签一份独立状态（终端各连一条 PTY）。 */
+  const [terminalTabs, setTerminalTabs] = useState<string[]>(() => initialInstancesRef.current?.terminals || [])
+  const [cloudTabs, setCloudTabs] = useState<string[]>(() => initialInstancesRef.current?.clouds || [])
   const [teamEnabled, setTeamEnabled] = useState(Boolean(initialSessionState?.teamEnabled))
   const [visited, setVisited] = useState<Record<string, boolean>>({ summary: true })
   /** 头部 ≡ 的视图菜单：面板态切换摘要/执行过程/审批这些业务视图。 */
@@ -388,6 +442,8 @@ export function RightRail(props: RightRailProps) {
   const lastActiveNativeRef = useRef('')
   /** 挂载后的第一次清单只用来登记基线，不拿它判断「刚打开新页」，否则一挂载就被顶到旧网页上。 */
   const nativeBaselineRef = useRef(false)
+  /** 终端页签 → 当前 PTY id：关页签时按它把壳真正关掉。 */
+  const terminalSessionRef = useRef<Record<string, string>>({})
 
   // 原生网页 / 文件标签列表：主进程是唯一真源，这里跟着事件重拉，清单和主区标签条保持一致。
   useEffect(() => {
@@ -515,6 +571,21 @@ export function RightRail(props: RightRailProps) {
       setTab(kind)
       return
     }
+    // 侧栏入口是「打开这个面板」：已经开着就聚焦最后一枚，没有才新建，不因为连点堆出一排同样的页签。
+    if (kind === 'terminal') {
+      setDismissed((prev) => (prev.terminal ? { ...prev, terminal: false } : prev))
+      const open = terminalTabs[terminalTabs.length - 1]
+      if (open) setTab(terminalKeyOf(open))
+      else openTerminalTab()
+      return
+    }
+    if (kind === 'cloud') {
+      setDismissed((prev) => (prev.cloud ? { ...prev, cloud: false } : prev))
+      const open = cloudTabs[cloudTabs.length - 1]
+      if (open) setTab(cloudKeyOf(open))
+      else openCloudTab()
+      return
+    }
     setDismissed((prev) => (prev[kind] ? { ...prev, [kind]: false } : prev))
     setTab(kind)
   }, [props.paneRequest])
@@ -595,13 +666,13 @@ export function RightRail(props: RightRailProps) {
   /** 摘要信号的挂载基线：信号只表示「顶栏点了摘要」，挂载时不能把已打开的视图顶回摘要。 */
   const summarySignalRef = useRef(props.summarySignal || 0)
   useEffect(() => {
-    writeRailSessionState(railSessionRef.current, { tab, teamEnabled, dismissed })
-  }, [tab, teamEnabled, dismissed])
+    writeRailSessionState(railSessionRef.current, { tab, teamEnabled, dismissed, terminals: terminalTabs, clouds: cloudTabs })
+  }, [tab, teamEnabled, dismissed, terminalTabs, cloudTabs])
   useEffect(() => {
     const next = props.sessionId || ''
     const previous = railSessionRef.current
     if (previous === next) return
-    writeRailSessionState(previous, { tab, teamEnabled, dismissed })
+    writeRailSessionState(previous, { tab, teamEnabled, dismissed, terminals: terminalTabs, clouds: cloudTabs })
     railSessionRef.current = next
     // 这次切换是顶栏刚打开的右栏带来的：保留刚开的那一页，不按历史还原。
     if (openIntentRef.current) {
@@ -611,13 +682,21 @@ export function RightRail(props: RightRailProps) {
     const restored = readRailSessionStates()[railStateKey(next)]
     // 草稿发出第一条消息后有了正式会话：这边没有存过的状态，就把当前视图带过去，别把刚开的网页/文件标签顶掉。
     if (!restored && !previous) {
-      writeRailSessionState(next, { tab, teamEnabled, dismissed })
+      writeRailSessionState(next, { tab, teamEnabled, dismissed, terminals: terminalTabs, clouds: cloudTabs })
       return
     }
-    setTab(sanitizeRailTab(restored?.tab))
+    const restoredTab = sanitizeRailTab(restored?.tab)
+    const restoredTerminals = (restored?.terminals || []).filter((id): id is string => typeof id === 'string' && Boolean(id))
+    const restoredClouds = (restored?.clouds || []).filter((id): id is string => typeof id === 'string' && Boolean(id))
+    setTerminalTabs(restoredTerminals)
+    setCloudTabs(restoredClouds)
+    // 存档里的实例页签已经不在了（比如终端页签被别处关掉）：正文回落到摘要，别停在空壳上。
+    if (isTerminalView(restoredTab) && !restoredTerminals.includes(restoredTab.slice('terminal:'.length))) setTab('summary')
+    else if (isCloudView(restoredTab) && !restoredClouds.includes(restoredTab.slice('cloud:'.length))) setTab('summary')
+    else setTab(restoredTab)
     setTeamEnabled(Boolean(restored?.teamEnabled))
     setDismissed(restored?.dismissed || defaultDismissed())
-  }, [props.sessionId, tab, teamEnabled, dismissed])
+  }, [props.sessionId, tab, teamEnabled, dismissed, terminalTabs, cloudTabs])
 
   const { questions } = useMemo(() => summarise(props.messages), [props.messages])
 
@@ -849,10 +928,10 @@ export function RightRail(props: RightRailProps) {
         icon: 'file',
         badge: fileBadgeOf(file.name || file.relPath || ''),
         thumbUrl: fileThumbs[file.id],
-        onClick: () => setTab('cloud'),
+        onClick: () => openCloudTab(),
         onDelete: file.id ? () => setDeleteFile(file) : undefined,
       })),
-      onMore: () => setTab('cloud'),
+      onMore: () => openCloudTab(),
     })
   }
 
@@ -874,6 +953,7 @@ export function RightRail(props: RightRailProps) {
     if (typeof window !== 'undefined' && window.eabDesktop?.terminalCreate) {
       list.push({ key: 'terminal', label: '终端', icon: 'terminal', group: 'desk' })
     }
+    // D351：虚拟桌面是独立窗口，不占右栏页签；入口在「新标签页」和右键菜单里。
     return list
   }, [activeChangeCount, agentRuns.length, hasChanges, hasPlan, hasTask, permTodo, props.client, props.selfId, teamEnabled])
   /** 菜单里实际列出的条目：先过分类筛选，再按分组顺序铺开。 */
@@ -889,16 +969,32 @@ export function RightRail(props: RightRailProps) {
   const railTabs = useMemo(() => {
     const head: RailTabItem[] = []
     const tail: RailTabItem[] = []
+    // 云空间 / 终端是多实例：标签条上铺的是实例，不是那一枚菜单键，所以遇到这两种键先跳过去。
+    const cloudItems: RailTabItem[] = cloudTabs.map((id, index) => ({
+      key: cloudKeyOf(id),
+      label: cloudTabs.length > 1 ? `云空间 ${index + 1}` : '云空间',
+      icon: 'cloud',
+    }))
+    const terminalItems: RailTabItem[] = terminalTabs.map((id, index) => ({
+      key: terminalKeyOf(id),
+      label: terminalTabs.length > 1 ? `终端 ${index + 1}` : '终端',
+      icon: 'terminal',
+    }))
     for (const item of tabs) {
       if (item.key === 'summary') {
         head.push({ key: 'summary', label: '对话摘要', icon: 'chat' })
         continue
       }
+      if (item.key === 'cloud') {
+        head.push(...cloudItems)
+        continue
+      }
+      if (item.key === 'terminal') {
+        tail.push(...terminalItems)
+        continue
+      }
       if (dismissed[item.key]) continue
-      const entry: RailTabItem = { key: item.key, label: item.label, icon: item.icon || RAIL_TAB_ICON[item.key] || 'grid', count: item.count }
-      // 终端和执行过程排在网页/文件标签之后，跟服务端的分区次序一致。
-      if (item.key === 'terminal') tail.push(entry)
-      else head.push(entry)
+      head.push({ key: item.key, label: item.label, icon: item.icon || RAIL_TAB_ICON[item.key] || 'grid', count: item.count })
     }
     const natives: RailTabItem[] = nativeTabs.map((item) => ({
       key: `native:${item.pageId}`,
@@ -916,7 +1012,7 @@ export function RightRail(props: RightRailProps) {
     const blanks = list.filter((item) => blankKeys.has(item.key))
     const sorted = [...ranked].sort((left, right) => rankOf(left.key) - rankOf(right.key))
     return [...sorted, ...blanks]
-  }, [blankTabs, dismissed, nativeTabs, order, tabs])
+  }, [blankTabs, cloudTabs, dismissed, nativeTabs, order, tabs, terminalTabs])
   /** 被 ✕ 关掉的视图数：只有真有关掉的，标签条右边才需要那枚「切换视图」入口。 */
   const hiddenViewCount = useMemo(
     () => tabs.filter((item) => item.key !== 'summary' && dismissed[item.key]).length,
@@ -935,6 +1031,16 @@ export function RightRail(props: RightRailProps) {
       fallbackAfterClose()
       return
     }
+    if (isTerminalView(tab)) {
+      if (terminalTabs.some((id) => terminalKeyOf(id) === tab)) return
+      fallbackAfterClose({ instanceKey: tab })
+      return
+    }
+    if (isCloudView(tab)) {
+      if (cloudTabs.some((id) => cloudKeyOf(id) === tab)) return
+      fallbackAfterClose({ instanceKey: tab })
+      return
+    }
     if (!isNativeView(tab)) {
       if (tabs.some((item) => item.key === tab)) return
       setTab('summary')
@@ -945,7 +1051,7 @@ export function RightRail(props: RightRailProps) {
     if (!nativeTabs.length) return
     if (nativeTabs.some((item) => item.pageId === pageId)) return
     setTab('summary')
-  }, [blankTabs, nativeTabs, tabs, tab])
+  }, [blankTabs, cloudTabs, nativeTabs, tabs, tab, terminalTabs])
   /**
    * 摘要以外的标签（辅助面板）还剩几枚，报给主区；零枚时右栏按用户偏好收起，
    * 与网页版 hasAuxContent / summaryCollapsedPref 同一条规则。
@@ -971,13 +1077,25 @@ export function RightRail(props: RightRailProps) {
    * 关掉当前页签之后正文去哪儿：照网页端 removeBrowserTab 那一条规则——右栏里还有别的面板就切过去，
    * 一枚都不剩就直接收起右栏；不能把「对话摘要」当成兜底内容弹出来（用户没主动展开过它）。
    */
-  function fallbackAfterClose(options?: { nativePageId?: string; blankId?: string }) {
-    const open = tabs.filter((item) => item.key !== 'summary' && item.key !== tab && !dismissed[item.key])
-    for (const key of ['team', 'task', 'changes', 'cloud', 'perm', 'terminal']) {
+  function fallbackAfterClose(options?: { nativePageId?: string; blankId?: string; instanceKey?: string }) {
+    const closing = options?.instanceKey || tab
+    const open = tabs.filter((item) => item.key !== 'summary' && item.key !== closing && !dismissed[item.key])
+    for (const key of ['team', 'task', 'changes', 'perm']) {
       if (open.some((item) => item.key === key)) {
         setTab(key as RailView)
         return
       }
+    }
+    // 云空间 / 终端现在是多实例：关掉一枚先落到同类的另一枚，没有再落到别的面板。
+    const otherCloud = cloudTabs.filter((id) => cloudKeyOf(id) !== closing)
+    if (otherCloud.length) {
+      setTab(cloudKeyOf(otherCloud[otherCloud.length - 1]))
+      return
+    }
+    const otherTerminal = terminalTabs.filter((id) => terminalKeyOf(id) !== closing)
+    if (otherTerminal.length) {
+      setTab(terminalKeyOf(otherTerminal[otherTerminal.length - 1]))
+      return
     }
     const otherNative = nativeTabs.filter((item) => item.pageId && item.pageId !== (options?.nativePageId || ''))
     if (otherNative.length) {
@@ -1017,17 +1135,83 @@ export function RightRail(props: RightRailProps) {
       if (tab === key) fallbackAfterClose({ nativePageId: pageId })
       return
     }
+    if (key.startsWith('terminal:')) {
+      const id = key.slice('terminal:'.length)
+      closeTerminalInstance(id)
+      return
+    }
+    if (key.startsWith('cloud:')) {
+      const id = key.slice('cloud:'.length)
+      closeCloudInstance(id)
+      return
+    }
     // 摘要恒在，关不掉；关的若是当前视图，按同一条兜底规则走。
     if (key === 'summary') return
     setDismissed((current) => ({ ...current, [key]: true }))
     if (tab === key) fallbackAfterClose()
   }
+  /** 关掉一枚终端页签：页签摘掉，同时把这条 PTY 真正关掉，不留孤儿壳。 */
+  function closeTerminalInstance(id: string) {
+    const instanceKey = terminalKeyOf(id)
+    const termId = terminalSessionRef.current[id]
+    delete terminalSessionRef.current[id]
+    if (termId) void window.eabDesktop?.terminalClose?.(termId).catch(() => undefined)
+    setTerminalTabs((current) => {
+      const rest = current.filter((item) => item !== id)
+      // 最后一枚终端关掉后，把「终端」记进 dismissed，标签条右上的切换视图入口才会露出来。
+      if (rest.length === 0) setDismissed((prev) => (prev.terminal ? prev : { ...prev, terminal: true }))
+      return rest
+    })
+    if (tab === instanceKey) fallbackAfterClose({ instanceKey })
+  }
+  /** 关掉一枚云空间页签：只摘自己，不动别的实例。 */
+  function closeCloudInstance(id: string) {
+    const instanceKey = cloudKeyOf(id)
+    setCloudTabs((current) => {
+      const rest = current.filter((item) => item !== id)
+      if (rest.length === 0) setDismissed((prev) => (prev.cloud ? prev : { ...prev, cloud: true }))
+      return rest
+    })
+    if (tab === instanceKey) fallbackAfterClose({ instanceKey })
+  }
+  /** 打开一枚新终端页签：每次都是一条新的壳，不再覆盖已有的那枚。 */
+  function openTerminalTab() {
+    if (!window.eabDesktop?.terminalCreate) return
+    const id = createInstanceId('t')
+    setTerminalTabs((current) => [...current, id])
+    setDismissed((current) => (current.terminal ? { ...current, terminal: false } : current))
+    setTab(terminalKeyOf(id))
+    setViewMenuOpen(false)
+  }
+  /** 打开一枚新云空间页签：每枚页签各看各的目录。 */
+  function openCloudTab() {
+    if (!props.client) return
+    const id = createInstanceId('c')
+    setCloudTabs((current) => [...current, id])
+    setDismissed((current) => (current.cloud ? { ...current, cloud: false } : current))
+    setTab(cloudKeyOf(id))
+    setViewMenuOpen(false)
+  }
   // 任何方式切到某个业务视图（≡ 菜单、新标签页入口、壳层回调）都算重新打开它。
   useEffect(() => {
-    setDismissed((current) => (current[tab] ? { ...current, [tab]: false } : current))
+    // 终端 / 云空间的实例页签在主键上带实例 id，dismissed 记的是种类。
+    const key = isTerminalView(tab) ? 'terminal' : isCloudView(tab) ? 'cloud' : tab
+    setDismissed((current) => (current[key] ? { ...current, [key]: false } : current))
   }, [tab])
-  /** 打开某个业务视图：记成 visited 好让对应正文挂上，然后切过去。 */
-  function openRailTab(key: Tab) {
+  // 终端 / 云空间的实例正文挂在 visited 上：不管从菜单、标签条还是会话还原进来，切到就先登记一次。
+  useEffect(() => {
+    if (!isTerminalView(tab) && !isCloudView(tab)) return
+    setVisited((current) => (current[tab] ? current : { ...current, [tab]: true }))
+  }, [tab])
+  /** 打开某个业务视图：记成 visited 好让对应正文挂上，然后切过去。终端 / 云空间每次开一枚新实例。 */  function openRailTab(key: Tab) {
+    if (key === 'terminal') {
+      openTerminalTab()
+      return
+    }
+    if (key === 'cloud') {
+      openCloudTab()
+      return
+    }
     setVisited((current) => (current[key] ? current : { ...current, [key]: true }))
     setTab(key)
     setViewMenuOpen(false)
@@ -1040,6 +1224,13 @@ export function RightRail(props: RightRailProps) {
     setActiveNativeId(pageId)
     setTab(`native:${pageId}` as RailView)
   }
+  /** 页签多到装不下时标签条要能横向滚动：切到哪一枚就把它滚进可视范围，别让新开的页签藏在边界外。 */
+  useEffect(() => {
+    const strip = tabListRef.current
+    if (!strip) return
+    const active = strip.querySelector<HTMLElement>(`[data-tab-key="${tab}"]`)
+    active?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [tab, railTabs.length])
   function persistOrder(keys: string[]) {
     setOrder(keys)
     try {
@@ -1474,7 +1665,9 @@ export function RightRail(props: RightRailProps) {
                       role="menuitem"
                       tabIndex={viewActiveKey === item.key ? 0 : -1}
                       onFocus={() => setViewActiveKey(item.key)}
-                      className={`rail-view-item${tab === item.key ? ' is-current' : ''}`}
+                      className={`rail-view-item${
+                        item.key === 'terminal' ? (isTerminalView(tab) ? ' is-current' : '') : item.key === 'cloud' ? (isCloudView(tab) ? ' is-current' : '') : tab === item.key ? ' is-current' : ''
+                      }`}
                       onClick={() => openRailTab(item.key)}
                     >
                       <Icon name={item.icon || 'grid'} />
@@ -1489,7 +1682,7 @@ export function RightRail(props: RightRailProps) {
         )}
       </header>
 
-      <div className={`rail-body${tab === 'summary' ? ' is-summary' : ''}${tab === 'task' ? ' is-task' : ''}${tab === 'team' ? ' is-team' : ''}${tab === 'changes' ? ' is-changes' : ''}${tab === 'terminal' ? ' is-terminal' : ''}${blankView ? ' is-newtab' : ''}${nativeMode ? ' is-native' : ''}${tab === 'cloud' || tab === 'perm' ? ' is-embed' : ''}`}>
+      <div className={`rail-body${tab === 'summary' ? ' is-summary' : ''}${tab === 'task' ? ' is-task' : ''}${tab === 'team' ? ' is-team' : ''}${tab === 'changes' ? ' is-changes' : ''}${isTerminalView(tab) ? ' is-terminal' : ''}${blankView ? ' is-newtab' : ''}${nativeMode ? ' is-native' : ''}${isCloudView(tab) || tab === 'perm' ? ' is-embed' : ''}`}>
         {nativeView && <RailNativePane tab={nativeView} hidden={viewMenuOpen} />}
         {blankView && (
           <div className="rail-newtab" data-blank={blankView.id}>
@@ -1630,25 +1823,50 @@ export function RightRail(props: RightRailProps) {
                   <span className="newtab-action-shortcut" aria-hidden="true">Ctrl + `</span>
                 </button>
               )}
+              {window.eabDesktop?.openVirtualDesktopPreview && (
+                <button type="button" className="newtab-action" onClick={() => void window.eabDesktop?.openVirtualDesktopPreview?.('')}>
+                  <span className="newtab-action-icon" aria-hidden="true"><Icon name="monitor" /></span>
+                  <span className="newtab-action-text">
+                    <span className="newtab-action-title">虚拟桌面</span>
+                    <span className="newtab-action-desc">在独立窗口里打开智能体操作的那块桌面</span>
+                  </span>
+                </button>
+              )}
             </div>
           </div>
-        )}        {visited.terminal && window.eabDesktop?.terminalCreate && (
-          <div className={`rail-embed terminal-embed${tab === 'terminal' ? '' : ' is-hidden'}`}>
-            <Suspense fallback={<div className="terminal-loading" aria-label="终端加载中" />}>
-              <TerminalPane
-                sessionId={props.sessionId}
-                active={tab === 'terminal'}
-                autoFocus
-                onClose={() => setTab('summary')}
-              />
-            </Suspense>
-          </div>
-        )}
-        {visited.cloud && props.client && (
-          <div className={`rail-embed${tab === 'cloud' ? '' : ' is-hidden'}`}>
-            <CloudPage client={props.client} embedded onClose={() => setTab('summary')} />
-          </div>
-        )}
+        )}        {window.eabDesktop?.terminalCreate &&
+          terminalTabs.map((id) => {
+            const instanceKey = terminalKeyOf(id)
+            // 只挂打开过的：每枚终端背后都是一条真 PTY，不能为了保险先把壳全起起来。
+            if (!visited[instanceKey]) return null
+            return (
+              <div key={id} className={`rail-embed terminal-embed${tab === instanceKey ? '' : ' is-hidden'}`}>
+                <Suspense fallback={<div className="terminal-loading" aria-label="终端加载中" />}>
+                  <TerminalPane
+                    tabKey={id}
+                    sessionId={props.sessionId}
+                    active={tab === instanceKey}
+                    autoFocus
+                    onSessionId={(termId) => {
+                      terminalSessionRef.current[id] = termId
+                    }}
+                    onClose={() => closeTerminalInstance(id)}
+                  />
+                </Suspense>
+              </div>
+            )
+          })}
+        {props.client &&
+          cloudTabs.map((id) => {
+            const instanceKey = cloudKeyOf(id)
+            const client = props.client
+            if (!visited[instanceKey] || !client) return null
+            return (
+              <div key={id} className={`rail-embed${tab === instanceKey ? '' : ' is-hidden'}`}>
+                <CloudPage client={client} embedded onClose={() => closeCloudInstance(id)} />
+              </div>
+            )
+          })}
         {visited.perm && props.client && props.selfId && (
           <div className={`rail-embed${tab === 'perm' ? '' : ' is-hidden'}`}>
             <ApprovalsPage client={props.client} selfId={props.selfId} embedded onClose={() => setTab('summary')} />

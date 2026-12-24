@@ -58,6 +58,8 @@ export interface ConnectorView {
   /** 同提供方下绑定的全部外部账号（非账号型为空数组）。 */
   readonly accounts: readonly ConnectorAccountView[]
   readonly tools: readonly ConnectorTool[]
+  /** true 表示该条目归属当前员工个人（仅本人可见、可解绑）；false 为公司级登记。 */
+  readonly personal?: boolean
 }
 
 const HEALTH_VALUES = new Set<string>(CONNECTOR_HEALTH)

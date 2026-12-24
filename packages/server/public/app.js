@@ -12103,14 +12103,14 @@ async function openModelModal(model, providers, roles) {
       <section class="models-form-section">
         <div class="models-form-section-head">
           <strong>上下文与输出</strong>
-          ${fieldInfo('按模型真实窗口填写；留空按 32K / 4K 默认值。')}
+          ${fieldInfo('按模型真实窗口填写；留空按 32K / 4K 默认值，上下文填 0 表示不设限。')}
         </div>
         <div class="form-cols">
-          <label class="field"><span>上下文上限 <em>tokens</em> ${fieldInfo('模型的最大上下文窗口；留空按 32768（32K）处理。')}</span><input id="m-context" type="number" min="1" value="${model?.maxContext ?? ''}" placeholder="留空默认 32768（32K）" /></label>
+          <label class="field"><span>上下文上限 <em>tokens</em> ${fieldInfo('模型的最大上下文窗口；留空按 32768（32K）处理，填 0 表示不设限、不裁剪历史。')}</span><input id="m-context" type="number" min="0" value="${model?.maxContext ?? ''}" placeholder="留空 32768；0 = 不设限" /></label>
           <label class="field"><span>输出上限 <em>tokens</em> ${fieldInfo('单次回答最多生成多少 token；留空按 4096 处理，且必须小于上下文上限。')}</span><input id="m-output" type="number" min="1" value="${model?.maxOutputTokens ?? ''}" placeholder="留空默认 4096" /></label>
         </div>
         <div class="field models-compress-field">
-          <label class="check"><input id="m-compress" type="checkbox"${model ? (model.contextCompression !== false ? ' checked' : '') : ' checked'} /><span>上下文超限时自动压缩较早历史 ${fieldInfo('上下文上限留空时按 32768 生效；较早对话会压成摘要，最近消息保留原文，不会额外调用模型。')}</span></label>
+          <label class="check"><input id="m-compress" type="checkbox"${model ? (model.contextCompression !== false ? ' checked' : '') : ' checked'} /><span>上下文超限时自动压缩较早历史 ${fieldInfo('上下文上限留空时按 32768 生效；设为 0（不设限）时不压缩。较早对话会压成摘要，最近消息保留原文，不会额外调用模型。')}</span></label>
         </div>
       </section>
       <section class="models-form-section">
@@ -13239,7 +13239,13 @@ async function loadModels() {
       const type = modelTypeOf(model.tags)
       const readonly = model.readonly === true || model.source === 'plugin'
       const chatLike = model.endpointKind === 'chat' || model.endpointKind === 'systemone'
-      const contextLabel = model.maxContext ? tokenLimitLabel(model.maxContext) : chatLike ? '默认 32K' : '—'
+      const contextLabel = model.maxContext === 0
+        ? '不设限'
+        : model.maxContext
+          ? tokenLimitLabel(model.maxContext)
+          : chatLike
+            ? '默认 32K'
+            : '—'
       const outputLabel = model.maxOutputTokens ? tokenLimitLabel(model.maxOutputTokens) : chatLike ? '默认 4K' : '—'
       const thinkTag = model.thinking?.enabled
         ? `<span class="models-source-tag is-think" title="员工可在对话页切换思考档位">可调思考</span>`
@@ -15474,6 +15480,20 @@ async function loadSys() {
             </table>
           </div>
         </div>
+        <div class="agent-manage-block">
+          <div class="panel-head"><div class="panel-title-line"><h3 class="agent-manage-subtitle">连接器市场</h3>${hintBadge('连接器说明', '外部软件 / 服务通过 MCP 目录接入；后台检索现成社区目录，接入沿用既有 REST / OAuth 配置。')}</div></div>
+          <div class="console-market" data-market-panel="connector">
+            <input type="search" class="form-v" data-market-input="connector" placeholder="搜索连接器市场（MCP 目录）" aria-label="搜索连接器市场" autocomplete="off" />
+            <div class="console-market-list" data-market-list="connector"></div>
+          </div>
+        </div>
+        <div class="agent-manage-block">
+          <div class="panel-head"><div class="panel-title-line"><h3 class="agent-manage-subtitle">专家目录</h3>${hintBadge('专家说明', '收拢公司内部岗位卡与已登记的 A2A 远端 Agent；已在目录内的专家直接可用。')}</div><span class="panel-head-acts"><button class="btn ghost sm" type="button" data-expert-bulk disabled>批量收录</button><button class="btn ghost sm" type="button" data-expert-import>导入模板</button></span></div>
+          <div class="console-market" data-market-panel="expert">
+            <input type="search" class="form-v" data-market-input="expert" placeholder="搜索专家（内部岗位与 A2A 远端）" aria-label="搜索专家目录" autocomplete="off" />
+            <div class="console-market-list" data-market-list="expert"></div>
+          </div>
+        </div>
       </section>
       <section class="panel" data-section-panel="jobs">
         <div class="panel-head">
@@ -17509,6 +17529,9 @@ async function loadSys() {
     refreshUpdateView()
 
     refreshBackups()
+
+    bindConsoleMarket(view, 'connector')
+    bindConsoleMarket(view, 'expert')
   } catch (err) {
     renderConsoleError(view, err, () => loadSys())
   }
@@ -24285,6 +24308,7 @@ const PLUGIN_SOURCE_LABEL = {
   'local-dir': '本地目录',
   npm: 'npm · 镜像',
   github: 'GitHub',
+  archive: '压缩包',
   disk: '磁盘发现',
 }
 
@@ -24438,8 +24462,10 @@ async function openPluginInstall(prefill = {}) {
   const data = state.pluginData
   if (!data) return
   const existing = prefill.id ? data.plugins.find((plugin) => plugin.id === prefill.id) : null
-  const npmPrefill = parseNpmSourceRef(existing?.install?.sourceRef)
-  const githubPrefill = parseGithubSourceRef(existing?.install?.sourceRef)
+  let npmPrefill = parseNpmSourceRef(existing?.install?.sourceRef)
+  let githubPrefill = parseGithubSourceRef(existing?.install?.sourceRef)
+  if (prefill.source === 'npm') npmPrefill = parseNpmSourceRef(`npm:${prefill.sourceRef || ''}`) || npmPrefill
+  if (prefill.source === 'github') githubPrefill = parseGithubSourceRef(`github:${prefill.sourceRef || ''}`) || githubPrefill
   const registries = data.installer.registries?.length
     ? data.installer.registries
     : [{ id: 'npm', label: 'npm 官方', url: 'https://registry.npmjs.org', hint: '海外直连' }]
@@ -24447,7 +24473,7 @@ async function openPluginInstall(prefill = {}) {
   const prefillRegistry = npmPrefill?.registry || defaultRegistry
   const registryIsPreset = registries.some((item) => item.url === prefillRegistry)
   let source = prefill.source
-    || (existing?.install?.source === 'npm' ? 'npm' : existing?.install?.source === 'github' ? 'github' : 'local-dir')
+    || (existing?.install?.source === 'npm' ? 'npm' : existing?.install?.source === 'github' ? 'github' : existing?.install?.source === 'archive' ? 'archive' : 'local-dir')
   const localPrefill = prefill.sourcePath || (existing?.install?.source === 'local-dir' ? existing.install.sourceRef : '') || ''
 
   const registryOptions = registries
@@ -24479,6 +24505,10 @@ async function openPluginInstall(prefill = {}) {
       <button class="install-source-tab" type="button" data-install-source="github">
         <span class="install-source-icon">◐</span>
         <span><strong>GitHub</strong><small>仓库 + 分支 / 标签</small></span>
+      </button>
+      <button class="install-source-tab" type="button" data-install-source="archive">
+        <span class="install-source-icon">⇣</span>
+        <span><strong>压缩包</strong><small>.tgz / .tar.gz 直链</small></span>
       </button>
     </div>
 
@@ -24513,6 +24543,17 @@ async function openPluginInstall(prefill = {}) {
         </label>
         <label class="install-field">仓库内子目录
           <input id="pg-github-subdir" value="${esc(githubPrefill?.subdir || '')}" placeholder="可选，例如 packages/my-plugin" />
+        </label>
+      </div>
+    </div>
+
+    <div class="install-panel" data-install-panel="archive">
+      <div class="install-grid">
+        <label class="install-field install-span-2"><span class="install-label">压缩包链接 ${hintBadge('包要求', '.tgz / .tar.gz 直链；下载解包后校验清单，不执行包里脚本。仅公网地址，内网/本机来源需服务端开启私网开关。', '压缩包安装要求')}</span>
+          <input id="pg-archive-url" value="${esc(existing?.install?.source === 'archive' ? String(existing.install.sourceRef || '').replace(/^archive:/, '') : '')}" placeholder="https://example.com/plugin-oncall.tgz" />
+        </label>
+        <label class="install-field install-span-2">包内子目录
+          <input id="pg-archive-subdir" value="" placeholder="可选，例如 packages/my-plugin" />
         </label>
       </div>
     </div>
@@ -24615,6 +24656,7 @@ async function openPluginInstall(prefill = {}) {
     'local-dir': '本地目录：直接复制到 plugins/<id>，先落暂存区二次校验；适合离线或内网部署。',
     npm: 'npm / 镜像：从 registry 拉 tarball 后解包校验；不执行 npm install、prepare 或任何生命周期脚本。',
     github: 'GitHub：下载仓库 tarball 后解包；仓库里必须有 plugin.json，源码构建产物需随仓库一起提交。',
+    archive: '压缩包直链：下载 .tgz / .tar.gz 后解包校验；不执行包里脚本。仅公网地址。',
   }
 
   const syncRegistryHint = () => {
@@ -24674,7 +24716,7 @@ async function openPluginInstall(prefill = {}) {
         stateEl.textContent = '请填自定义 registry 地址'
         return
       }
-    } else {
+    } else if (source === 'github') {
       body.repo = overlay.querySelector('#pg-github-repo').value.trim()
       body.ref = overlay.querySelector('#pg-github-ref').value.trim()
       body.subdir = overlay.querySelector('#pg-github-subdir').value.trim()
@@ -24683,13 +24725,23 @@ async function openPluginInstall(prefill = {}) {
         stateEl.textContent = '请填 GitHub 仓库（owner/repo）'
         return
       }
+    } else if (source === 'archive') {
+      body.url = overlay.querySelector('#pg-archive-url').value.trim()
+      body.subdir = overlay.querySelector('#pg-archive-subdir').value.trim()
+      if (!body.url) {
+        stateEl.className = 'modal-state bad'
+        stateEl.textContent = '请填压缩包链接（.tgz / .tar.gz）'
+        return
+      }
     }
 
     const originText = source === 'npm'
       ? '正在从 npm 拉取 tarball 并解包（不执行安装脚本）…'
       : source === 'github'
         ? '正在从 GitHub 下载仓库 tarball 并解包…'
-        : '正在安装：复制 → 校验 → 登记…'
+        : source === 'archive'
+          ? '正在下载压缩包并解包校验…'
+          : '正在安装：复制 → 校验 → 登记…'
     startProgress(originText)
     saveBtn.disabled = true
     saveBtn.textContent = existing ? '更新中…' : '安装中…'
@@ -25314,6 +25366,10 @@ function pluginWelcomeHtml(data) {
       <button class="btn primary" type="button" data-install-plugin>安装插件…</button>
       <button class="btn ghost" type="button" data-reload-plugins>重新扫描</button>
     </div>
+    <div class="console-market" data-market-panel="plugin">
+      <input type="search" class="form-v" data-market-input="plugin" placeholder="搜索插件市场（npm / GitHub）" aria-label="搜索插件市场" autocomplete="off" />
+      <div class="console-market-list" data-market-list="plugin"></div>
+    </div>
   </section>`
 }
 
@@ -25356,6 +25412,362 @@ function pluginRailHtml(data) {
     </div>
     <div class="side-list plugin-rail-list plugin-personal-list" data-plugin-list="personal">${personalItems || '<div class="side-note">还没有员工安装个人插件</div>'}<div class="side-note" data-plugin-search-empty hidden>没有匹配的插件</div></div>
     `
+}
+
+const CONSOLE_MARKET_SOURCE_LABEL = { npm: 'npm', github: 'GitHub', 'mcp-registry': 'MCP', 'mcp-community': 'MCP 社区', internal: '内置', 'expert-catalog': '外部索引' }
+let consoleMarketTimer = 0
+
+/** 星标数格式化：>=1000 用 k；0 / 缺省返回空串不展示。 */
+function consoleStarsLabel(stars) {
+  const n = Number(stars ?? 0)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n < 1000) return `★ ${Math.floor(n)}`
+  const k = n / 1000
+  return `★ ${k >= 100 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, '')}k`
+}
+
+function consoleMarketRowHtml(item, kind) {
+  const source = item.source || ''
+  const label = CONSOLE_MARKET_SOURCE_LABEL[source] || source
+  const title = esc(item.title || item.name || item.id)
+  const desc = esc(item.description || '')
+  const meta = [label, item.version ? `v${item.version}` : '', consoleStarsLabel(item.stars), item.author || ''].filter(Boolean).join(' · ')
+  let action = ''
+  if (kind === 'expert') {
+    if (source === 'expert-catalog') {
+      // 外部提示词索引候选：采用时只传 id，正文由服务端回索引取；索引侧改过提示词时给"更新"。
+      if (!item.installed) {
+        action = `<button class="btn primary sm" type="button" data-catalog-adopt="${esc(item.id || '')}">采用</button>`
+      } else {
+        const refresh = item.updateAvailable
+          ? `<button class="btn primary sm" type="button" data-catalog-refresh="${esc(item.id || '')}">更新</button>`
+          : ''
+        action = `${refresh}<button class="btn ghost sm" type="button" data-catalog-remove="${esc(item.sourceRef || '')}">解除</button>`
+      }
+    } else if (String(item.id || '').startsWith('tmpl:')) {
+      if (item.installed) {
+        action = `<button class="btn ghost sm" type="button" data-template-remove="${esc(item.sourceRef || '')}">解除</button>`
+      } else {
+        action = `<button class="btn primary sm" type="button" data-template-adopt="${esc(item.sourceRef || '')}">采用</button>`
+      }
+    } else {
+      action = '<span class="pill ok">已可用</span>'
+    }
+  } else if (item.installed) {
+    action = '<span class="pill ok">已安装</span>'
+  } else if (source === 'mcp-registry' && item.endpoint) {
+    const payload = esc(JSON.stringify({
+      name: item.title || item.name,
+      endpoint: item.endpoint,
+      transport: item.transport || 'http',
+      authType: item.authType || 'none',
+      sourceRef: item.sourceRef || '',
+    }))
+    action = `<button class="btn primary sm" type="button" data-mcp-install='${payload}'>接入</button>`
+  } else if (source === 'mcp-registry' || source === 'mcp-community') {
+    action = item.websiteUrl ? `<a class="btn ghost sm" href="${esc(item.websiteUrl)}" target="_blank" rel="noreferrer">官网</a>` : ''
+  } else {
+    action = `<button class="btn primary sm" type="button" data-market-install="${esc(source)}::${esc(item.sourceRef || '')}">安装</button>`
+  }
+  return `<div class="console-market-row">
+    <div class="console-market-main">
+      <strong>${title}</strong>
+      <span class="muted">${meta}</span>
+      ${desc ? `<p class="console-market-desc">${desc}</p>` : ''}
+    </div>
+    <div class="console-market-act">${action}</div>
+  </div>`
+}
+
+function openConsoleExpertImportModal() {
+  const overlay = modelModal(`
+    <div class="modal-head"><h3>导入专家模板</h3></div>
+    <div class="expert-import-body">
+      <div class="expert-import-tabs">
+        <button type="button" class="expert-import-tab is-on" data-mode="json">粘贴内容</button>
+        <button type="button" class="expert-import-tab" data-mode="url">链接</button>
+      </div>
+      <textarea class="form-v expert-import-area" data-pane="json" rows="8" placeholder='{"name":"角色名","description":"职责","prompt":"角色提示词","skills":["技能"],"tools":["工具 id"]}'></textarea>
+      <div class="expert-import-file-row" data-pane="json"><button type="button" class="btn ghost sm expert-import-file-btn">选择本地文件</button><input type="file" class="expert-import-file-input" accept=".json,.jsonl,.md,.markdown,.csv,.tsv,.txt,application/json,text/markdown,text/csv,text/plain" hidden /></div>
+      <input class="form-v expert-import-url" data-pane="url" type="url" hidden placeholder="https://example.com/agent.json" />
+      <div class="expert-import-err" hidden></div>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost sm" data-expert-import-cancel>取消</button>
+      <button type="button" class="btn primary sm" data-expert-import-save>导入</button>
+    </div>
+  `)
+  const area = overlay.querySelector('[data-pane="json"]')
+  const fileRow = overlay.querySelector('.expert-import-file-row')
+  const fileInput = overlay.querySelector('.expert-import-file-input')
+  const fileBtn = overlay.querySelector('.expert-import-file-btn')
+  const urlInput = overlay.querySelector('[data-pane="url"]')
+  const err = overlay.querySelector('.expert-import-err')
+  const cancel = overlay.querySelector('[data-expert-import-cancel]')
+  const save = overlay.querySelector('[data-expert-import-save]')
+  let mode = 'json'
+  /** 本地文件名：服务端按后缀识别 Markdown / CSV / JSONL。 */
+  let sourceFileName = ''
+  const tabs = overlay.querySelectorAll('.expert-import-tab')
+  const setMode = (next) => {
+    mode = next
+    tabs.forEach((t) => t.classList.toggle('is-on', t.dataset.mode === next))
+    area.hidden = mode !== 'json'
+    fileRow.hidden = mode !== 'json'
+    urlInput.hidden = mode !== 'url'
+    ;(mode === 'json' ? area : urlInput).focus()
+  }
+  tabs.forEach((t) => t.addEventListener('click', () => setMode(t.dataset.mode)))
+  cancel.onclick = () => overlay.remove()
+  fileBtn.onclick = () => fileInput.click()
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files && fileInput.files[0]
+    fileInput.value = ''
+    if (!file) return
+    if (file.size > 1_000_000) {
+      err.hidden = false
+      err.textContent = '文件过大（限 1MB）'
+      return
+    }
+    let text
+    try {
+      text = await file.text()
+    } catch {
+      err.hidden = false
+      err.textContent = '读取文件失败'
+      return
+    }
+    sourceFileName = file.name
+    area.value = text
+    setMode('json')
+    err.hidden = true
+  })
+  save.onclick = async () => {
+    let payload
+    if (mode === 'url') {
+      const u = String(urlInput.value || '').trim()
+      if (!u) {
+        err.hidden = false
+        err.textContent = '请填写模板链接'
+        return
+      }
+      payload = { url: u }
+    } else {
+      const raw = String(area.value || '').trim()
+      if (!raw) {
+        err.hidden = false
+        err.textContent = '请先粘贴或载入模板内容'
+        return
+      }
+      // 服务端识别 JSON / Markdown / CSV / 纯文本，前端只负责把原文交上去。
+      payload = { text: raw, ...(sourceFileName ? { filename: sourceFileName } : {}) }
+    }
+    save.disabled = true
+    try {
+      const result = await apiPost('/api/console/experts/templates/import', payload)
+      const count = Number(result?.count ?? 1)
+      showTopToast(count > 1 ? `已导入 ${count} 位专家` : '专家模板已导入', { tone: 'ok' })
+      overlay.remove()
+      await PAGES.system.render()
+    } catch (e) {
+      err.hidden = false
+      err.textContent = e.message || '导入失败'
+      save.disabled = false
+    }
+  }
+  area.focus()
+}
+
+/** 结果来自最近快照时的说明；非快照返回空串，不额外占位。 */
+function marketSnapshotLabel(meta) {
+  if (!meta || !meta.stale) return ''
+  const at = Number(meta.fetchedAt ?? 0)
+  if (!Number.isFinite(at) || at <= 0) return '外部来源暂时不可用 · 显示最近快照'
+  const minutes = Math.max(0, Math.round((Date.now() - at) / 60000))
+  return minutes < 1 ? '外部来源暂时不可用 · 显示刚刚的快照' : `外部来源暂时不可用 · 显示 ${minutes} 分钟前的快照`
+}
+
+function bindConsoleMarket(root, kind) {
+  const input = root.querySelector(`[data-market-input="${kind}"]`)
+  const list = root.querySelector(`[data-market-list="${kind}"]`)
+  /** 当前列表结果：批量收录按它取"尚未采用的候选"。 */
+  let currentItems = []
+  if (kind === 'expert') {
+    const importBtn = root.querySelector('[data-expert-import]')
+    if (importBtn) importBtn.onclick = () => openConsoleExpertImportModal()
+    const bulkBtn = root.querySelector('[data-expert-bulk]')
+    if (bulkBtn) {
+      bulkBtn.disabled = true
+      bulkBtn.onclick = async () => {
+        const ids = currentItems
+          .filter((item) => item.source === 'expert-catalog' && !item.installed)
+          .map((item) => item.id)
+          .slice(0, 50)
+        if (!ids.length) return
+        bulkBtn.disabled = true
+        try {
+          const res = await apiPost('/api/console/experts/catalog/adopt-batch', { ids })
+          const already = (res?.skipped || []).filter((item) => item.reason === 'already').length
+          showTopToast(`已收录 ${res?.count ?? 0} 位${already ? `，${already} 位已存在` : ''}`, { tone: 'ok' })
+          await PAGES.system.render()
+        } catch (err) {
+          showTopToast(err.message || '批量收录失败', { tone: 'warn' })
+          bulkBtn.disabled = false
+        }
+      }
+    }
+  }
+  if (!input || !list) return
+  const render = async (offset = 0) => {
+    const q = input.value.trim()
+    if (offset === 0) list.innerHTML = '<div class="side-note">搜索中…</div>'
+    const page = kind === 'expert' ? `&limit=60&offset=${offset}` : ''
+    try {
+      const data = await api(`/api/console/market?kind=${kind}&q=${encodeURIComponent(q)}${page}`)
+      const items = Array.isArray(data?.items) ? data.items : []
+      currentItems = offset === 0 ? items : [...currentItems, ...items.filter((item) => !currentItems.some((seen) => seen.id === item.id))]
+      if (kind === 'expert') {
+        const bulkBtn = root.querySelector('[data-expert-bulk]')
+        if (bulkBtn) bulkBtn.disabled = !currentItems.some((item) => item.source === 'expert-catalog' && !item.installed)
+      }
+      // 外部来源不可用、结果回退最近快照时才出现这一行
+      const snapshotNote = marketSnapshotLabel(data?.meta)
+      const noteHtml = snapshotNote ? `<div class="side-note">${snapshotNote}</div>` : ''
+      if (!items.length && offset === 0) { list.innerHTML = `${noteHtml}<div class="side-note">没有匹配结果</div>`; return }
+      const rowsHtml = currentItems.map((item) => consoleMarketRowHtml(item, kind)).join('')
+      const total = Number(data?.meta?.total ?? 0)
+      const loaded = currentItems.filter((item) => item.source === 'expert-catalog').length
+      const moreHtml = kind === 'expert' && total > 0
+        ? `<div class="side-note console-market-more"><span>已显示 ${loaded} / ${total}</span>${data?.meta?.hasMore ? '<button class="btn ghost sm" type="button" data-market-more>加载更多</button>' : ''}</div>`
+        : ''
+      list.innerHTML = noteHtml + rowsHtml + moreHtml
+      const moreBtn = list.querySelector('[data-market-more]')
+      if (moreBtn) {
+        moreBtn.onclick = () => {
+          moreBtn.disabled = true
+          void render(loaded)
+        }
+      }
+      list.querySelectorAll('[data-market-install]').forEach((btn) => {
+        btn.onclick = () => {
+          const [source, sourceRef] = String(btn.dataset.marketInstall || '').split('::')
+          if (kind === 'skill') openSkillInstallModal('', { install: { source, sourceRef } })
+          else openPluginInstall({ source, sourceRef })
+        }
+      })
+      list.querySelectorAll('[data-mcp-install]').forEach((btn) => {
+        btn.onclick = async () => {
+          let payload = {}
+          try { payload = JSON.parse(btn.dataset.mcpInstall || '{}') } catch { payload = {} }
+          btn.disabled = true
+          try {
+            const result = await apiPost('/api/console/mcp', {
+              name: payload.name,
+              transport: payload.transport || 'http',
+              endpoint: payload.endpoint,
+              authType: payload.authType || 'none',
+              enabled: true,
+            })
+            const sync = result?.sync
+            showTopToast(
+              sync && !sync.ok ? `Server 已接入，但工具同步失败：${sync.error || '未知错误'}` : `已接入：${sync?.readOnlyToolCount ?? 0} 个只读工具可用`,
+              { tone: sync && !sync.ok ? 'warn' : 'ok' },
+            )
+            await PAGES.system.render()
+          } catch (err) {
+            showTopToast(err.message || 'MCP 接入失败', { tone: 'warn' })
+            btn.disabled = false
+          }
+        }
+      })
+      list.querySelectorAll('[data-template-adopt]').forEach((btn) => {
+        btn.onclick = async () => {
+          const templateKey = String(btn.dataset.templateAdopt || '')
+          btn.disabled = true
+          try {
+            await apiPost('/api/console/experts/templates/adopt', { templateKey })
+            showTopToast('专家模板已采用', { tone: 'ok' })
+            await PAGES.system.render()
+          } catch (err) {
+            showTopToast(err.message || '采用失败', { tone: 'warn' })
+            btn.disabled = false
+          }
+        }
+      })
+      list.querySelectorAll('[data-catalog-adopt]').forEach((btn) => {
+        btn.onclick = async () => {
+          const id = String(btn.dataset.catalogAdopt || '')
+          if (!id) return
+          btn.disabled = true
+          try {
+            await apiPost('/api/console/experts/catalog/adopt', { id })
+            showTopToast('已采用外部专家', { tone: 'ok' })
+            await PAGES.system.render()
+          } catch (err) {
+            showTopToast(err.message || '采用失败', { tone: 'warn' })
+            btn.disabled = false
+          }
+        }
+      })
+      list.querySelectorAll('[data-catalog-refresh]').forEach((btn) => {
+        btn.onclick = async () => {
+          const id = String(btn.dataset.catalogRefresh || '')
+          if (!id) return
+          btn.disabled = true
+          try {
+            const res = await apiPost('/api/console/experts/catalog/refresh', { ids: [id] })
+            showTopToast(res?.count ? '已更新为索引当前版本' : '索引版本未变', { tone: 'ok' })
+            await PAGES.system.render()
+          } catch (err) {
+            showTopToast(err.message || '更新失败', { tone: 'warn' })
+            btn.disabled = false
+          }
+        }
+      })
+      list.querySelectorAll('[data-catalog-remove]').forEach((btn) => {
+        btn.onclick = async () => {
+          const templateKey = String(btn.dataset.catalogRemove || '')
+          if (!templateKey) return
+          btn.disabled = true
+          try {
+            await fetch(`/api/console/experts/templates/${encodeURIComponent(templateKey)}`, {
+              method: 'DELETE',
+              headers: { accept: 'application/json', 'x-eab-console': '1' },
+            })
+            showTopToast('已解除采用', { tone: 'ok' })
+            await PAGES.system.render()
+          } catch (err) {
+            showTopToast(err.message || '解除失败', { tone: 'warn' })
+            btn.disabled = false
+          }
+        }
+      })
+      list.querySelectorAll('[data-template-remove]').forEach((btn) => {
+        btn.onclick = async () => {
+          const templateKey = String(btn.dataset.templateRemove || '')
+          btn.disabled = true
+          try {
+            await fetch(`/api/console/experts/templates/${encodeURIComponent(templateKey)}`, {
+              method: 'DELETE',
+              headers: { accept: 'application/json', 'x-eab-console': '1' },
+            })
+            showTopToast('已解除采用', { tone: 'ok' })
+            await PAGES.system.render()
+          } catch (err) {
+            showTopToast(err.message || '解除失败', { tone: 'warn' })
+            btn.disabled = false
+          }
+        }
+      })
+    } catch {
+      list.innerHTML = '<div class="side-note">市场暂时连不上</div>'
+    }
+  }
+  input.addEventListener('input', () => {
+    clearTimeout(consoleMarketTimer)
+    consoleMarketTimer = setTimeout(render, 280)
+  })
+  void render()
 }
 
 function bindPluginTabs() {
@@ -25477,6 +25889,7 @@ function renderPluginView() {
   // 详情只在点击插件后出现；默认/收起时是选择提示，不再把详情和全量生命周期铺在页面上
   view.innerHTML = plugin ? pluginDetailHtml(data, plugin) : pluginWelcomeHtml(data)
   bindPluginTabs()
+  bindConsoleMarket(view, 'plugin')
 }
 
 async function loadPlugins() {
@@ -25880,6 +26293,10 @@ function skillWelcomeHtml(data) {
       <button class="btn ghost${policy.enabled ? ' danger-text' : ''}" type="button" data-skill-policy-toggle data-next-enabled="${policy.enabled ? '0' : '1'}">${policy.enabled ? '停用全部技能' : '启用技能'}</button>
       <button class="btn ghost" type="button" data-skill-personal-approval-toggle data-next-enabled="${policy.requirePersonalInstallApproval ? '0' : '1'}">${policy.requirePersonalInstallApproval ? '关闭个人安装审批' : '开启个人安装审批'}</button>
     </div>
+    <div class="console-market" data-market-panel="skill">
+      <input type="search" class="form-v" data-market-input="skill" placeholder="搜索技能市场（npm / GitHub）" aria-label="搜索技能市场" autocomplete="off" />
+      <div class="console-market-list" data-market-list="skill"></div>
+    </div>
   </section>`
 }
 
@@ -26182,6 +26599,7 @@ function renderSkillsConsole() {
     view.innerHTML = skillWelcomeHtml(data)
   }
   bindSkillsConsole(view)
+  bindConsoleMarket(view, 'skill')
 }
 
 function bindSkillsConsole(root) {
@@ -26396,14 +26814,17 @@ function parseSkillUrlSourceRef(ref) {
 function openSkillInstallModal(prefillPath = '', prefillSkill = null) {
   const gitPrefill = parseGithubSourceRef(prefillSkill?.install?.sourceRef) || null
   const urlPrefill = parseSkillUrlSourceRef(prefillSkill?.install?.sourceRef)
+  const npmPrefill = parseNpmSourceRef(prefillSkill?.install?.sourceRef) || null
   const serverPathPrefill = (!prefillSkill || prefillSkill.install?.source === 'server-path') ? prefillPath : ''
-  const initialSource = gitPrefill
-    ? 'git'
-    : urlPrefill
-      ? 'http'
-      : serverPathPrefill || prefillSkill
-        ? 'server-path'
-        : 'git'
+  const initialSource = prefillSkill?.install?.source === 'npm' || npmPrefill
+    ? 'npm'
+    : gitPrefill
+      ? 'git'
+      : urlPrefill
+        ? 'http'
+        : serverPathPrefill || prefillSkill
+          ? 'server-path'
+          : 'git'
   const companyName = state.companies?.find((item) => item.id === state.skillConsoleData?.companyId)?.name
     || state.skillConsoleData?.companyId
     || '当前公司'
@@ -26424,6 +26845,10 @@ function openSkillInstallModal(prefillPath = '', prefillSkill = null) {
       <button class="install-source-tab" type="button" data-skill-install-source="http">
         <span class="install-source-icon">⇣</span>
         <span><strong>压缩包 URL</strong><small>tar.gz / zip 直链</small></span>
+      </button>
+      <button class="install-source-tab" type="button" data-skill-install-source="npm">
+        <span class="install-source-icon">⌘</span>
+        <span><strong>npm 包</strong><small>技能包名 + 版本</small></span>
       </button>
       <button class="install-source-tab" type="button" data-skill-install-source="server-path">
         <span class="install-source-icon">⌂</span>
@@ -26449,6 +26874,20 @@ function openSkillInstallModal(prefillPath = '', prefillSkill = null) {
       <label class="install-field"><span class="install-label">技能压缩包 URL ${hintBadge('下载边界', '只支持 .tar.gz / .tgz / .zip；默认只允许公网 https，压缩包和解压后都有体积上限。解包后会照常做静态安全扫描，高风险包不会落盘。', '压缩包下载边界')}</span>
         <input id="skill-http-url" value="${esc(urlPrefill)}" placeholder="https://example.com/skills/fixed-field-edit.tar.gz" autocomplete="off" />
       </label>
+    </div>
+
+    <div class="install-panel" data-skill-install-panel="npm">
+      <div class="install-grid">
+        <label class="install-field install-span-2"><span class="install-label">npm 包名 ${hintBadge('包要求', '包里必须带 skill.json / SKILL.md / 提示词 JSON 之一；只取内容，不执行 npm install 或生命周期脚本。默认取 registry 最新版本。', 'npm 技能包要求')}</span>
+          <input id="skill-npm-package" placeholder="scope/package" autocomplete="off" />
+        </label>
+        <label class="install-field"><span class="install-label">版本</span>
+          <input id="skill-npm-version" placeholder="留空 = 最新" autocomplete="off" />
+        </label>
+        <label class="install-field"><span class="install-label">注册表</span>
+          <input id="skill-npm-registry" placeholder="可选，留空用默认镜像" autocomplete="off" />
+        </label>
+      </div>
     </div>
 
     <div class="install-panel" data-skill-install-panel="server-path">
@@ -26493,6 +26932,7 @@ function openSkillInstallModal(prefillPath = '', prefillSkill = null) {
   const sourceNotes = {
     git: 'GitHub：下载仓库 tarball 后解包；支持 skill.json 原生清单、OpenClaw SKILL.md frontmatter、Coze 提示词 JSON 三种包格式。只取内容，不执行仓库脚本。',
     http: '压缩包 URL：只支持 tar.gz / zip；解包后照常静态扫描。默认只允许公网 https，内网来源需服务端显式开启。',
+    npm: 'npm 包：从 registry 下载 tarball 解包；取包内容不执行安装脚本，解包后照常静态扫描。',
     'server-path': '服务器目录：直接扫描本机绝对路径；目录名不必等于技能 id，安装后按清单 id 落盘。',
   }
 
@@ -26546,6 +26986,14 @@ function openSkillInstallModal(prefillPath = '', prefillSkill = null) {
 
   for (const tab of tabs) tab.addEventListener('click', () => syncSource(tab.dataset.skillInstallSource))
   syncSource(source)
+  if (npmPrefill) {
+    const pkgInput = overlay.querySelector('#skill-npm-package')
+    if (pkgInput) pkgInput.value = npmPrefill.packageName || ''
+    const verInput = overlay.querySelector('#skill-npm-version')
+    if (verInput) verInput.value = npmPrefill.version || ''
+    const regInput = overlay.querySelector('#skill-npm-registry')
+    if (regInput) regInput.value = npmPrefill.registry || ''
+  }
 
   overlay.querySelector('.modal-x').addEventListener('click', close)
   overlay.querySelector('#skill-install-cancel').addEventListener('click', close)
@@ -26567,6 +27015,15 @@ function openSkillInstallModal(prefillPath = '', prefillSkill = null) {
         stateEl.textContent = '请填写技能压缩包 URL'
         return
       }
+    } else if (source === 'npm') {
+      body.package = overlay.querySelector('#skill-npm-package').value.trim()
+      body.version = overlay.querySelector('#skill-npm-version').value.trim()
+      body.registry = overlay.querySelector('#skill-npm-registry').value.trim()
+      if (!body.package) {
+        stateEl.className = 'modal-state bad'
+        stateEl.textContent = '请填 npm 包名'
+        return
+      }
     } else {
       body.path = overlay.querySelector('#skill-install-path').value.trim()
       if (!body.path) {
@@ -26580,7 +27037,9 @@ function openSkillInstallModal(prefillPath = '', prefillSkill = null) {
       ? '正在从 GitHub 下载仓库 tarball 并解包…'
       : source === 'http'
         ? '正在下载技能压缩包并解包…'
-        : '正在读取服务器目录并做静态安全扫描…'
+        : source === 'npm'
+          ? '正在从 npm 下载技能包并解包…'
+          : '正在读取服务器目录并做静态安全扫描…'
     startProgress(originText)
     confirmBtn.disabled = true
     confirmBtn.textContent = prefillSkill ? '更新中…' : '安装中…'

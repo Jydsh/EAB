@@ -63,6 +63,12 @@ const APPROVAL_TTL_MS = 5 * 60_000
 const APPROVAL_WAIT_MS = 120_000
 const APPROVAL_POLL_MS = 300
 /**
+ * 长时间没人处理就自动放行，照豆包「待确认」那套体感：人不在屏幕前时，
+ * 一轮任务不该卡死在一张卡上。不可逆动作（删除、覆盖、终止进程一类）不参与，
+ * 它们等满 APPROVAL_WAIT_MS 后按超时失败，交给下一次明确授权。
+ */
+export const APPROVAL_AUTO_ALLOW_MS = 45_000
+/**
  * 一次批准覆盖整轮的批量型工具。
  * 只放这一类「用户已经看过并同意的那批文件操作」：审批卡上是具体文件名，
  * 而同轮后续调用仍然是同一个工具、同一批对象，再点一次没有新的知情价值。
@@ -96,6 +102,10 @@ export interface ToolApprovalRequest {
   readonly risk: ToolRisk
   readonly argsSummary: string
   readonly expiresAt: number
+  /** 建卡时间；前端拿它算「还有几秒自动允许」 */
+  readonly createdAt?: number
+  /** 到这个时刻还没人点就自动允许；不可逆动作为 null（不自动） */
+  readonly autoAllowAt?: number | null
   readonly messageId?: string
   readonly sessionId?: string
   readonly runId?: string
@@ -171,6 +181,7 @@ interface ApprovalRow {
   payload_json: string | null
   expires_at: number | null
   used_at: number | null
+  created_at?: number | null
 }
 
 export function toolRisk(tool: ToolRiskInput): ToolRisk {
@@ -321,6 +332,7 @@ function parsePayload(raw: string | null): Record<string, unknown> {
 
 function asRequest(row: ApprovalRow, toolId: string, toolName: string, risk: ToolRisk): ToolApprovalRequest {
   const payload = parsePayload(row.payload_json)
+  const createdAt = Number(row.created_at ?? 0)
   return {
     approvalId: row.id,
     toolId,
@@ -328,6 +340,8 @@ function asRequest(row: ApprovalRow, toolId: string, toolName: string, risk: Too
     risk,
     argsSummary: typeof payload.argsSummary === 'string' ? payload.argsSummary : '',
     expiresAt: row.expires_at ?? Date.now(),
+    createdAt,
+    autoAllowAt: risk === 'irreversible' ? null : createdAt + APPROVAL_AUTO_ALLOW_MS,
     messageId: typeof payload.messageId === 'string' ? payload.messageId : undefined,
     sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : undefined,
     runId: typeof payload.runId === 'string' ? payload.runId : undefined,
@@ -542,12 +556,31 @@ function waitForDecision(
         return
       }
       const row = db.prepare(
-        `SELECT id, requester_user_id, status, reason, payload_json, expires_at, used_at
+        `SELECT id, requester_user_id, status, reason, payload_json, expires_at, used_at, created_at
            FROM approvals WHERE id = ? AND company_id = ?`,
-      ).get(request.approvalId, subject.companyId) as ApprovalRow | undefined
+      ).get(request.approvalId, subject.companyId) as (ApprovalRow & { created_at?: number | null }) | undefined
       if (!row) {
         finish(() => reject(new EabError(EC.NOT_FOUND, '审批单不存在或已被撤销')))
         return
+      }
+      // 长时间没人点：照豆包「待确认」那套，到点自动允许，别让一轮任务卡死在一张卡上。
+      // 不可逆动作不自动，仍按超时失败处理。
+      if (row.status === 'pending' && request.risk !== 'irreversible') {
+        const autoAt = Number(row.created_at ?? 0) + APPROVAL_AUTO_ALLOW_MS
+        if (Date.now() >= autoAt) {
+          const bumped = db.prepare(
+            `UPDATE approvals SET status = 'approved', reason = ?, decided_by = 'system:auto', decided_at = ?
+              WHERE id = ? AND company_id = ? AND status = 'pending'`,
+          ).run('长时间未处理，自动允许', Date.now(), row.id, subject.companyId)
+          if (Number(bumped.changes ?? 0) === 1) {
+            audit(db, subject, 'tool.approval.auto_allowed', 'allow', {
+              toolId, risk: request.risk, approvalId: row.id, toolName: request.toolName,
+            }, undefined, request.channel)
+          }
+          timer = setTimeout(poll, 0)
+          timer.unref?.()
+          return
+        }
       }
       if (row.status === 'rejected') {
         finish(() => reject(new EabError(EC.FORBIDDEN, row.reason || '审批已被拒绝', {
@@ -769,8 +802,17 @@ export function listPendingToolApprovalsForSession(
 ): ToolApprovalRequest[] {
   if (!sessionId) return []
   const marker = `%"sessionId":"${sessionId}"%`
+  // 打开会话时顺手收口那些已经过了自动允许时间的卡：回合可能早就不在等了，
+  // 但状态还挂在 pending 上，抽屉就会一直亮着「待确认」。
+  db.prepare(
+    `UPDATE approvals SET status = 'approved', reason = ?, decided_by = 'system:auto', decided_at = ?
+      WHERE company_id = ? AND requester_user_id = ?
+        AND status = 'pending' AND payload_json LIKE ?
+        AND payload_json NOT LIKE '%"risk":"irreversible"%'
+        AND created_at + ? <= ?`,
+  ).run('长时间未处理，自动允许', now, subject.companyId, subject.userId, marker, APPROVAL_AUTO_ALLOW_MS, now)
   const rows = db.prepare(
-    `SELECT id, payload_json, expires_at
+    `SELECT id, payload_json, expires_at, created_at
        FROM approvals
       WHERE company_id = ? AND requester_user_id = ?
         AND status = 'pending' AND payload_json LIKE ?
@@ -780,19 +822,24 @@ export function listPendingToolApprovalsForSession(
     id: string
     payload_json: string | null
     expires_at: number | null
+    created_at: number | null
   }>
   return rows.flatMap((row) => {
     try {
       const payload = JSON.parse(String(row.payload_json ?? '{}')) as Record<string, unknown>
       const toolId = String(payload.toolId ?? '')
       if (!toolId) return []
+      const risk = String(payload.risk ?? 'write') as ToolRisk
+      const createdAt = Number(row.created_at ?? 0)
       return [{
         approvalId: row.id,
         toolId,
         toolName: String(payload.toolName ?? toolId),
-        risk: (String(payload.risk ?? 'write') as ToolRisk),
+        risk,
         argsSummary: String(payload.argsSummary ?? ''),
         expiresAt: Number(row.expires_at ?? payload.expiresAt ?? 0),
+        createdAt,
+        autoAllowAt: risk === 'irreversible' ? null : createdAt + APPROVAL_AUTO_ALLOW_MS,
         messageId: payload.messageId ? String(payload.messageId) : undefined,
         sessionId,
         runId: payload.runId ? String(payload.runId) : undefined,

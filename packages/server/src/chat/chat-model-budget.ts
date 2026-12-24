@@ -33,8 +33,12 @@ export function modelFailoverNotice(change: {
   return `当前模型「${change.fromModelName}」本次没有返回可用结果${reason ? `（${reason}）` : ''}，已临时切换到「${change.toModelName}」。下一条消息会继续优先尝试「${change.fromModelName}」。\n\n`
 }
 
-/** 单条工具结果可以注入多少字符；输入预算越大，允许的工具结果越大，但硬顶 32K。 */
+/**
+ * 单条工具结果可以注入多少字符；输入预算越大，允许的工具结果越大，但硬顶 32K。
+ * 上下文上限填 0 表示不设限，此时不能再按减法算出 0 而退化到最小预算，直接给硬顶。
+ */
 function toolResultBudgetFor(maxContext: number, maxOutputTokens: number): number {
+  if (maxContext <= 0) return 32_000
   const inputBudgetTokens = Math.max(0, maxContext - maxOutputTokens)
   return Math.max(4_000, Math.min(32_000, Math.floor(inputBudgetTokens * 0.8)))
 }

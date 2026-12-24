@@ -2141,6 +2141,107 @@ export async function installPluginFromGithub(
   }
 }
 
+/* ---------------- 远程来源：压缩包直链（.tgz / .tar.gz） ---------------- */
+
+function isPrivateIpv4(host: string): boolean {
+  const match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (!match) return false
+  const octets = match.slice(1).map(Number)
+  if (octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true
+  const [a, b] = octets
+  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)
+}
+
+function isPrivateIpv6(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '')
+  if (h === '::1' || h === '::') return true
+  if (/^(fc|fd)/.test(h)) return true
+  if (/^fe(8[0-9]|9[0-9]|a[0-9]|b[0-9])/.test(h)) return true
+  return false
+}
+
+function privateNetworkAllowed(): boolean {
+  return process.env.EAB_SKILL_ALLOW_PRIVATE_NETWORK === '1'
+}
+
+function assertPublicArchiveHost(host: string): void {
+  if (privateNetworkAllowed()) return
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '')
+  const local =
+    h === 'localhost' || h === 'localhost.' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.lan')
+  if (local || isPrivateIpv4(h) || isPrivateIpv6(h)) {
+    throw new EabError(EC.VALIDATION, '压缩包地址指向内网或本地，已拒绝。内网来源请由服务端设置 EAB_SKILL_ALLOW_PRIVATE_NETWORK=1', { details: { host } })
+  }
+}
+
+function assertArchiveUrl(raw: string): URL {
+  const trimmed = raw.trim()
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    throw new EabError(EC.VALIDATION, '压缩包地址格式不正确', { details: { url: trimmed } })
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new EabError(EC.VALIDATION, '压缩包地址仅支持 http/https', { details: { protocol: url.protocol } })
+  }
+  if (url.username || url.password || url.hash) {
+    throw new EabError(EC.VALIDATION, '压缩包地址不能带账号密码或 hash')
+  }
+  assertPublicArchiveHost(url.hostname)
+  const last = url.pathname.toLowerCase()
+  if (!last.endsWith('.tgz') && !last.endsWith('.tar.gz')) {
+    throw new EabError(EC.VALIDATION, '仅支持 .tgz / .tar.gz 压缩包直链')
+  }
+  return url
+}
+
+export interface ArchiveInstallOptions {
+  readonly companyId: string
+  readonly url: string
+  readonly subdir?: string
+  readonly overwrite?: boolean
+  readonly installedBy: string
+  readonly scope?: 'company' | 'user'
+  readonly userId?: string
+}
+
+/** 压缩包直链：下载解包后复用本地安装器；不执行包里的生命周期脚本或仓库脚本 */
+export async function installPluginFromArchiveUrl(
+  db: Db,
+  options: ArchiveInstallOptions,
+): Promise<InstallPluginResult> {
+  const url = assertArchiveUrl(options.url)
+  const temp = mkdtempSync(join(tmpdir(), 'eab-plugin-archive-'))
+  try {
+    const archive = join(temp, 'package.tgz')
+    const extractDir = join(temp, 'extract')
+    await downloadArchive(url.toString(), archive, 60_000)
+    extractArchive(archive, extractDir)
+    const root = options.subdir ? resolve(extractDir, options.subdir) : findPluginRoot(extractDir)
+    if (options.subdir && !root.startsWith(extractDir + sep)) {
+      throw new EabError(EC.VALIDATION, '压缩包内子目录越界')
+    }
+    if (!isPluginRoot(root)) {
+      throw new EabError(EC.VALIDATION, '压缩包里没有 plugin.json 或 DSH 插件的 package.json')
+    }
+    const logicalId = manifestIdOf(root) ?? basename(root)
+    const prepared = preparePackage(root, logicalId)
+    const sourceRef = `archive:${url.protocol}//${url.host}${url.pathname}`
+    return commitPluginPackage(db, root, prepared, {
+      companyId: options.companyId,
+      overwrite: options.overwrite,
+      installedBy: options.installedBy,
+      source: 'archive',
+      sourceRef,
+      scope: options.scope,
+      userId: options.userId,
+    })
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+}
+
 export interface UninstallPluginResult {
   readonly pluginId: string
   readonly version: string

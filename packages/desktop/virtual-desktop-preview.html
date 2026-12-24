@@ -353,14 +353,126 @@
     footer .note { display: none; }
     header button { padding: 0 8px; }
   }
+  /*
+   * D351 设计统一：跟主界面同一套色（品牌 #0e7a64）、同一套 8px 度量。
+   * 去掉渐变、点阵底、悬浮卡和橙色主色，标题旁不再挂说明性文案。
+   */
+  :root {
+    --bg: #ffffff;
+    --stage: #f2f4f7;
+    --panel: #ffffff;
+    --panel-solid: #ffffff;
+    --line: #e4e7ec;
+    --line-strong: #d0d5dd;
+    --text: #101828;
+    --muted: #667085;
+    --subtle: #98a2b3;
+    --accent: #0e7a64;
+    --accent-soft: #e7f4f0;
+    --accent-line: rgba(14, 122, 100, .28);
+    --green: #18a058;
+    --green-soft: rgba(24, 160, 88, .1);
+    --green-line: rgba(24, 160, 88, .28);
+    --danger: #d83931;
+    --danger-soft: #fff1f0;
+    --shadow: 0 12px 32px rgba(31, 35, 41, .14), 0 2px 8px rgba(31, 35, 41, .08);
+  }
+  body { font-size: 13px; color: var(--text); }
+  header {
+    height: 48px; gap: 8px; padding: 0 8px 0 16px;
+    background: #fff; backdrop-filter: none; border-bottom: 1px solid var(--line);
+  }
+  .dot { width: 6px; height: 6px; background: #d0d5dd; }
+  .dot.live { background: var(--green); box-shadow: none; }
+  .title { font-size: 13px; font-weight: 600; color: var(--text); letter-spacing: 0; }
+  .desk-name {
+    max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 12px; color: var(--muted);
+  }
+  .sub { font-size: 12px; font-weight: 500; color: var(--accent); }
+  .agent-state {
+    max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 12px; color: var(--accent);
+  }
+  .agent-state:empty { display: none; }
+  .agent-state.is-takeover { color: #475467; }
+  button.is-on { background: var(--accent-soft); color: var(--accent); }
+  button.is-on:hover { background: #d8ece6; color: var(--accent); }
+  .sub:empty { display: none; }
+  .provider { height: auto; padding: 0; border: 0; background: none; font-size: 12px; color: var(--muted); }
+  .provider:hover { background: none; color: var(--muted); }
+  button { height: 28px; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: 400; color: #344054; }
+  button:hover { background: #f2f4f7; color: var(--text); }
+  button:active { background: #e9edf2; }
+  button:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 1px; }
+  button.danger { color: var(--danger); }
+  button.danger:hover { background: var(--danger-soft); color: #b42318; }
+  button.primary { border-color: var(--line); background: #fff; color: var(--text); }
+  button.share-on { border-color: var(--green-line); background: var(--green-soft); color: #146c43; }
+  .header-divider { height: 16px; background: var(--line); }
+  .win-btn { width: 36px; height: 28px; border-radius: 6px; font-size: 14px; color: #475467; }
+  .win-btn:hover { background: #f2f4f7; color: var(--text); }
+  .win-btn.close:hover { background: var(--danger); color: #fff; }
+  main { padding: 16px; background-color: var(--stage); background-image: none; }
+  #frame {
+    border-radius: 8px;
+    box-shadow: 0 0 0 1px var(--line), 0 8px 24px rgba(16, 24, 40, .08);
+  }
+  .empty {
+    max-width: 360px; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none;
+    display: flex; flex-direction: column; gap: 4px; color: var(--muted);
+  }
+  .empty strong { font-size: 13px; font-weight: 600; color: var(--text); margin: 0; }
+  .empty span { font-size: 12px; line-height: 20px; }
+  .empty[hidden] { display: none; }
+  .hint {
+    left: 16px; bottom: 12px; padding: 4px 8px; border-radius: 6px;
+    background: rgba(255, 255, 255, .92); border: 1px solid var(--line);
+    color: #475467; font-size: 12px; box-shadow: none;
+  }
+  .badge { right: 16px; bottom: 12px; border-radius: 6px; box-shadow: none; font-size: 12px; color: #475467; }
+  footer {
+    height: 40px; padding: 0 8px 0 16px; gap: 8px;
+    border-top: 1px solid var(--line); background: #fff; font-size: 12px; color: var(--muted);
+  }
+  footer .note { display: none; }
+  footer .status-text { color: var(--muted); }
+  .vd-perf { border: 0; background: none; color: var(--muted); }
+  .vd-perf:hover { background: #f2f4f7; color: var(--text); }
+  .vd-perf b { color: #475467; font-weight: 500; }
+  .vd-perf .sep { background: var(--line); }
+  #start, #windowsPanel, #recentPanel, #perfPanel, #sharePanel, #menu, #submenu {
+    border-radius: 8px; border: 1px solid var(--line);
+    box-shadow: 0 8px 24px rgba(16, 24, 40, .1), 0 2px 6px rgba(16, 24, 40, .06);
+  }
+  .vd-start-head, .vd-windows-head { border-bottom: 1px solid var(--line); }
+  .vd-window-row { border-radius: 6px; }
+  .vd-window-row:hover, .vd-window-row.is-active { background: #f2f4f7; }
+  .vd-window-row.is-active .proc { color: var(--accent); }
+  .vd-start {
+    width: min(460px, calc(100vw - 36px)); min-height: 0;
+    max-height: min(520px, calc(100vh - 120px));
+    border-radius: 8px; background: #fff; backdrop-filter: none;
+  }
+  .vd-start-head { padding: 12px 14px 10px; font-size: 13px; font-weight: 600; }
+  .vd-start-head .count { font-size: 12px; }
+  .vd-start-search { padding: 0 14px 10px; }
+  .vd-start-search input {
+    height: 32px; border-radius: 6px; border-color: var(--line); background: #fff;
+  }
+  .vd-start-search input:focus { box-shadow: none; }
+  .vd-start-search input:focus-visible { outline: none; box-shadow: none; border-color: var(--accent); }
+  .vd-start-grid { padding: 4px 10px 12px; }
 </style>
 </head>
 <body>
 <div class="shell">
   <header>
     <span id="dot" class="dot"></span>
-    <span class="title">EAB 虚拟桌面</span>
-    <span id="subState" class="sub">Agent 自动操作 · 可点击</span>
+    <span class="title">虚拟桌面</span>
+    <span id="deskName" class="desk-name"></span>
+    <span id="agentState" class="agent-state"></span>
+    <span id="subState" class="sub"></span>
     <span id="provider" class="provider" title="当前执行环境"></span>
     <span class="grow"></span>
     <button id="windows" type="button" title="切换虚拟桌面里的窗口">窗口</button>
@@ -368,7 +480,8 @@
     <button id="apps" type="button" title="启动虚拟桌面里的应用">应用</button>
     <button id="openFile" type="button" title="在虚拟桌面里打开文件">文件</button>
     <button id="share" type="button" title="同账号可操作共享">共享</button>
-    <button id="stop" class="primary" type="button" title="结束虚拟桌面并关闭预览">停止</button>
+    <button id="takeover" type="button" title="从 Agent 手里接过鼠标键盘">接管</button>
+    <button id="stop" class="danger" type="button" title="结束虚拟桌面并关闭预览">停止</button>
     <span class="header-divider"></span>
     <div class="window-controls">
       <button id="minimize" class="win-btn" type="button" title="最小化" aria-label="最小化">–</button>
@@ -379,10 +492,10 @@
   <main id="stage">
     <img id="frame" alt="虚拟桌面画面" tabindex="0" />
     <div id="empty" class="empty">
-      <strong>Agent 正在准备虚拟桌面</strong>
-      <span>它会在独立桌面里打开资源管理器和应用，这里显示整块桌面。</span>
+      <strong>虚拟桌面还没启动</strong>
+      <span>启动后会在这里显示整块桌面</span>
     </div>
-    <span id="hint" class="hint">点击桌面上的窗口或图标即可操作，Alt 打开菜单</span>
+    <span id="hint" class="hint"></span>
     <span id="badge" class="badge" hidden></span>
     <div id="sharePanel" class="share-panel" hidden>
       <img id="shareQr" alt="手机扫码查看共享画面" width="116" height="116" />
@@ -448,7 +561,7 @@
   <footer>
     <span id="status" class="status-text">正在连接虚拟桌面…</span>
     <span id="meta"></span>
-    <span class="note">可直接点击 · 键盘输入发送到虚拟桌面</span>
+    <span class="grow"></span>
     <div class="footer-actions">
       <button id="computer" type="button" title="在虚拟桌面里打开此电脑">此电脑</button>
       <button id="pause" type="button" title="暂停或继续画面刷新">暂停</button>
@@ -477,6 +590,11 @@
   const subState = document.getElementById('subState')
   providerEl.textContent = providerLabels[provider] || '未知执行环境'
   providerEl.title = `执行环境：${provider}\n${provider === 'local-hidden' ? '与当前用户共享文件/网络，不是安全沙箱' : '尚未启用'}`
+  const deskNameEl = document.getElementById('deskName')
+  if (deskNameEl) deskNameEl.textContent = desktopName
+  const agentStateEl = document.getElementById('agentState')
+  const takeoverBtn = document.getElementById('takeover')
+  let agentTakeover = false
   const status = document.getElementById('status')
   const meta = document.getElementById('meta')
   const stage = document.getElementById('stage')
@@ -581,7 +699,7 @@
     sharing = Boolean(active)
     lastShareViewUrl = sharing ? String(info.viewUrl || '') : ''
     const remoteOperating = sharing && Boolean(info.controlActive)
-    subState.textContent = remoteOperating ? '手机/网页正在操作' : 'Agent 自动操作 · 可点击'
+    subState.textContent = remoteOperating ? '手机/网页正在操作' : ''
     subState.classList.toggle('remote', remoteOperating)
     shareBtn.textContent = sharing ? '停止共享' : '共享'
     shareBtn.classList.toggle('share-on', sharing)
@@ -1359,15 +1477,16 @@
         badge.textContent = `${result.desktopWidth || result.width} × ${result.desktopHeight || result.height}`
         const at = new Date(Number(result.capturedAt) || Date.now())
         const clock = at.toLocaleTimeString('zh-CN', { hour12: false })
-        const windowCount = Number(result.windowCount) || 0
         windowList = Array.isArray(result.windows) ? result.windows : []
         activeWindowId = Number(result.activeWindowId) || 0
+        // 口径跟「窗口」面板一致：任务栏、桌面壳这类不算用户看得见的窗口。
+        const windowCount = previewWindows().length
         if (!windowsEl.hidden) renderWindows()
         const unavailable = Array.isArray(result.unavailableWindows) ? result.unavailableWindows.length : 0
-        const note = windowCount > 1 ? ` · ${windowCount} 个窗口` : ''
         const hidden = unavailable > 0 ? ` · ${unavailable} 个窗口暂不可见` : ''
-        meta.textContent = `${result.title || '虚拟桌面'} · ${clock}${note}${hidden}${frameState === 'degraded' ? ' · 画面降级' : ''}`
-        setState(windowCount > 1 ? `运行中 · ${windowCount} 个窗口 · 可点击操作` : '运行中 · 可点击操作', true)
+        const activeTitle = result.title && result.title !== '虚拟桌面' ? `${result.title} · ` : ''
+        meta.textContent = `${activeTitle}${clock}${hidden}${frameState === 'degraded' ? ' · 画面降级' : ''}`
+        setState(windowCount > 1 ? `运行中 · ${windowCount} 个窗口` : '运行中', true)
       } else {
         const message = String(result && result.error || '虚拟桌面还没启动')
         if (frameState === 'failed') {
@@ -1379,7 +1498,7 @@
           // 任务收尾可能已经 virtualClose；保留最后一帧，别把“已结束”误写成“还没启动”。
           setState('桌面已关闭 · 保留最后一帧', false)
         } else {
-          showEmpty('虚拟桌面里没有可预览的窗口', message)
+          showEmpty('虚拟桌面还没启动', message === '虚拟桌面还没启动' ? '启动后这里显示整块桌面' : message)
           meta.textContent = ''
           setState('未连接', false)
         }
@@ -1774,10 +1893,50 @@
   document.getElementById('maximize').addEventListener('click', () => runWindowAction('toggle-maximize'))
   document.getElementById('closeWin').addEventListener('click', () => runWindowAction('close'))
 
+  /**
+   * D352：Agent 在桌面上的每一步都往状态位里写一条，用户点「接管」就把方向盘拿走。
+   * 接管期间主进程会退掉 Agent 的下一步动作，所以这里只管显示与切换。
+   */
+  function applyAgentActivity(info = {}) {
+    agentTakeover = Boolean(info && info.takeover)
+    const label = String((info && info.label) || '')
+    if (agentTakeover) {
+      agentStateEl.textContent = '你已接管'
+      agentStateEl.classList.add('is-takeover')
+    } else if (info && info.active && info.paused) {
+      // 顶部控制条按了暂停：这扇窗里也得看见同一结论，别让用户以为 Agent 还在动手。
+      agentStateEl.textContent = '已暂停'
+      agentStateEl.classList.add('is-takeover')
+    } else if (info && info.active && label) {
+      agentStateEl.textContent = `Agent ${label}`
+      agentStateEl.classList.remove('is-takeover')
+    } else {
+      agentStateEl.textContent = ''
+      agentStateEl.classList.remove('is-takeover')
+    }
+    takeoverBtn.textContent = agentTakeover ? '交还' : '接管'
+    takeoverBtn.classList.toggle('is-on', agentTakeover)
+  }
+
+  takeoverBtn.addEventListener('click', () => {
+    const next = !agentTakeover
+    void api.takeover({ desktopName, takeover: next })
+      .then((result) => {
+        if (result && result.ok) applyAgentActivity({ takeover: next, active: false })
+      })
+      .catch(() => { })
+  })
+  if (typeof api.onAgentActivity === 'function') api.onAgentActivity(applyAgentActivity)
+  // 窗口是 Agent 动起来之后才被带出来的，事件早发过了：开窗时补拉一次当前状态。
+  if (typeof api.agentState === 'function') {
+    void api.agentState().then((info) => {
+      if (info && info.ok) applyAgentActivity(info)
+    }).catch(() => { })
+  }
+
   setState('正在连接虚拟桌面…', false)
   tick()
   perfStatsTimer = setTimeout(pollPerf, 1000)
-  setTimeout(() => flashHint('可直接点击桌面上的窗口和图标'), 600)
 </script>
 </body>
 </html>

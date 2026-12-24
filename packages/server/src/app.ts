@@ -14,6 +14,7 @@ import { dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 import multipart from '@fastify/multipart'
+import websocket from '@fastify/websocket'
 import { EC, EabError, toEabError } from '@eab/domain'
 import type { ServerDeps } from './deps.js'
 import { createChatCapacity } from './chat/chat-capacity.js'
@@ -44,7 +45,9 @@ import { registerChatSyncRoutes } from './routes/chat-sync.js'
 import { registerConsoleDesktopReleaseRoutes } from './routes/console-desktop-releases.js'
 import { registerChannelRoutes } from './routes/channel.js'
 import { registerChatRoutes } from './routes/chat.js'
+import { registerVoiceDuplexRoutes } from './routes/voice-duplex.js'
 import { registerChatDraftRoutes } from './routes/chat-draft.js'
+import { registerVoiceSpeculateRoutes } from './routes/voice-speculate.js'
 import { registerChatShareRoutes } from './routes/chat-share.js'
 import { registerWorkTaskRoutes } from './routes/work-tasks.js'
 import { registerContentRoutes } from './routes/content.js'
@@ -59,11 +62,14 @@ import { registerConsoleDatabaseRoutes } from './routes/console-databases.js'
 import { registerConsoleMcpRoutes } from './routes/console-mcp.js'
 import { registerConsoleRemoteBotRoutes } from './routes/console-remote-bots.js'
 import { registerConnectorRoutes } from './routes/connectors.js'
+import { registerMyMcpRoutes } from './routes/my-mcp.js'
+import { registerMyExpertRoutes } from './routes/my-experts.js'
 import { registerConnectorConnectionRoutes } from './routes/connector-connections.js'
 import { registerConnectorOAuthRoutes } from './routes/connector-oauth.js'
 import { registerConsoleConnectorRoutes } from './routes/console-connectors.js'
 import { registerExpertRoutes } from './routes/experts.js'
 import { registerConsoleA2ARoutes } from './routes/console-a2a.js'
+import { registerConsoleExpertRoutes } from './routes/console-experts.js'
 import { registerA2AInboundRoutes } from './routes/a2a-inbound.js'
 import { registerConsoleOnlyOfficeRoutes } from './routes/console-onlyoffice.js'
 import { registerConsoleScheduleRoutes } from './routes/console-schedules.js'
@@ -197,7 +203,10 @@ function installShellCors(app: FastifyInstance, deps: ServerDeps): void {
       // 会在预检被拦成 Failed to fetch；新建本地项目正好两个头都带。
       'access-control-allow-headers':
         'authorization, content-type, x-eab-client, x-eab-client-version, x-eab-mobile-token, x-eab-device, x-eab-desktop, x-eab-desktop-device, x-eab-observe-control',
-      'access-control-expose-headers': 'x-eab-api-version, x-eab-version',
+      // 音频流的采样率、音色方案指纹都靠响应头回传；没 expose 的话跨源 fetch 读不到，
+      // 会静默掉回默认 24kHz、缓存永远分不清音色。
+      'access-control-expose-headers':
+        'x-eab-api-version, x-eab-version, x-audio-sample-rate, x-audio-channels, x-audio-format, x-tts-scheme',
       'access-control-max-age': '600',
       // Chromium 的 Private Network Access：壳页面在内网地址上请求同一内网的服务时，
       // 预检会带上 Access-Control-Request-Private-Network，不回这个头请求就被拦成 Failed to fetch。
@@ -458,6 +467,13 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
       fields: 20,
     },
   })
+  // §284 语音双工要一条长连接。@fastify/websocket 的 onRoute 钩子只在它自己的封装作用域内生效：
+  // 在顶层 app.get(..., { websocket: true }) 会被当成普通 HTTP 路由（handler 收到的是 req/reply，
+  // 一调 socket.send 就 500）。所以插件和这条路由必须一起放进同一个 register 作用域。
+  app.register(async (scope) => {
+    await scope.register(websocket, { options: { maxPayload: 512 * 1024 } })
+    registerVoiceDuplexRoutes(scope, bridgeDeps)
+  })
 
   installSurfaceGuard(app, surface)
   installShellCors(app, deps)
@@ -700,6 +716,8 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerKbRoutes(app, deps)
   registerChatRoutes(app, bridgeDeps)
   registerChatDraftRoutes(app, bridgeDeps)
+  // D375 半句投机：桌面端半句没命中本地规则表时来问一步（只回白名单短动作，不执行）
+  registerVoiceSpeculateRoutes(app, bridgeDeps)
   registerChatShareRoutes(app, bridgeDeps)
   registerWorkTaskRoutes(app, bridgeDeps)
   registerLocalProjectRoutes(app, bridgeDeps)
@@ -711,6 +729,8 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerPluginRoutes(app, deps)
   registerSkillRoutes(app, deps)
   registerConnectorRoutes(app, deps)
+  registerMyMcpRoutes(app, deps)
+registerMyExpertRoutes(app, deps)
   registerMarketplaceRoutes(app, deps)
   registerConnectorConnectionRoutes(app, deps)
   registerConnectorOAuthRoutes(app, deps)
@@ -722,6 +742,7 @@ export function buildApp(deps: ServerDeps, surface: AppSurface = 'all'): Fastify
   registerConsoleRemoteBotRoutes(app, deps)
   registerConsoleConnectorRoutes(app, deps)
   registerConsoleA2ARoutes(app, deps)
+registerConsoleExpertRoutes(app, deps)
   registerConsoleOnlyOfficeRoutes(app, deps)
   registerConsoleScheduleRoutes(app, deps)
   registerConsoleDesktopReleaseRoutes(app, deps)

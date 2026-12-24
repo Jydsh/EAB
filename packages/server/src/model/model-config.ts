@@ -31,6 +31,22 @@ export function optionalIntField(value: unknown, field: string): number | null |
   return Math.trunc(number)
 }
 
+/**
+ * 上下文上限允许 0，且 0 与留空含义不同：
+ * - 留空（null）→ 按 32K 默认值参与预算与压缩；
+ * - 0 → 不设限：不裁剪历史，交给上游按模型真实窗口处理。
+ * 只有在用户显式选择“不设限”时才走 0，所以不能靠默认值兜底。
+ */
+export function contextLimitField(value: unknown, field: string): number | null | undefined {
+  if (value === undefined) return undefined
+  if (value === null || value === '') return null
+  const number = Number(value)
+  if (!Number.isFinite(number) || !Number.isInteger(number) || number < 0) {
+    throw new EabError(EC.VALIDATION, `${field} 必须是 0 或正整数`)
+  }
+  return number
+}
+
 /** 单价允许 0（表示未配置）；负数和非整数一律拒绝，避免页面填出负数成本。 */
 export function nonNegativeIntField(value: unknown, field: string): number | undefined {
   if (value === undefined) return undefined
@@ -45,12 +61,14 @@ export function nonNegativeIntField(value: unknown, field: string): number | und
 /**
  * 对话模型留空时按 32K / 4K 默认值参与预算，因此校验也要按生效值比较；
  * 非对话端点只在两个值都填写时沿用原来的比较。
+ * 上下文上限为 0 表示不设限，此时不存在“输出顶到上下文”的冲突，直接放行。
  */
 export function assertModelTokenLimits(
   maxContext: number | null,
   maxOutputTokens: number | null,
   endpointKind: string,
 ): void {
+  if (maxContext === 0) return
   const effectiveMaxContext = maxContext ?? DEFAULT_MODEL_MAX_CONTEXT
   const effectiveMaxOutput = maxOutputTokens ?? DEFAULT_MODEL_MAX_OUTPUT
   const bothConfigured = maxContext !== null && maxOutputTokens !== null
@@ -60,7 +78,7 @@ export function assertModelTokenLimits(
     (chatLike && effectiveMaxOutput >= effectiveMaxContext)
   ) {
     throw new EabError(EC.VALIDATION, '输出上限必须小于上下文上限', {
-      hint: '上下文上限包含输入与输出；留空时上下文按 32768、输出按 4096 计算。',
+      hint: '上下文上限包含输入与输出；留空时上下文按 32768、输出按 4096 计算，上下文填 0 表示不设限。',
     })
   }
 }

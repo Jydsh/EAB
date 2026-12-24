@@ -376,6 +376,20 @@ code,
   font-weight: 600;
 }
 
+.panel-head-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.console-market-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+}
+
 .panel-head .hint {
   color: var(--muted);
   font-size: var(--type-xs);;
@@ -12575,3 +12589,24 @@ select.wf-input { padding-right: 3px; }
   .log-filter-actions { grid-column: 1 / -1; }
   .log-row { grid-template-columns: 78px 50px minmax(0, 1fr); }
 }
+
+/* 后台市场检索（插件 / 技能） */
+.console-market { margin-top: 16px; padding-top: 16px; border-top: 1px solid #eef0f2; }
+.console-market .form-v { width: 100%; }
+.console-market-list { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.console-market-row { display: flex; align-items: center; gap: 12px; padding: 12px; border: 1px solid #eef0f2; border-radius: 10px; background: #fff; }
+.console-market-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.console-market-main strong { font-size: 14px; }
+.console-market-main .muted { font-size: 12px; }
+.console-market-desc { margin: 0; font-size: 12px; color: #5a6670; line-height: 1.5; }
+.console-market-act { flex-shrink: 0; }
+.expert-import-body { display: flex; flex-direction: column; gap: 10px; padding: 0 22px; }
+.expert-import-area { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 13px; line-height: 1.5; resize: vertical; font-family: inherit; }
+.expert-import-area:focus { outline: none; border-color: var(--brand); }
+.expert-import-err { color: #b42318; font-size: 12px; }
+.expert-import-tabs { display: inline-flex; gap: 2px; padding: 2px; background: var(--bg); border-radius: 8px; align-self: flex-start; }
+.expert-import-tab { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
+.expert-import-tab.is-on { background: var(--surface); color: var(--text); font-weight: 600; }
+.expert-import-url { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 13px; font-family: inherit; }
+.expert-import-url:focus { outline: none; border-color: var(--brand); }
+.expert-import-file-row { display: flex; margin-top: 8px; }

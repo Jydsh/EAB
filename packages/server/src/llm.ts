@@ -4,6 +4,7 @@
  * 协议归三类：OpenAI 兼容 / Anthropic / Gemini，Azure 是 OpenAI 兼容的特例（部署名 + api-version）。
  * 密钥来自密钥文件（`EAB_PROVIDER_*`），只在服务端读取，绝不回传前端。
  */
+import { createHash } from 'node:crypto'
 import { EC, EabError } from '@eab/domain'
 import type { Db } from '@eab/storage'
 import { resolveSecret, secretConfigured } from './auth/secrets.js'
@@ -167,6 +168,11 @@ export interface ModelCallOptions {
   firstTokenMs?: number
   /** 本地 vLLM 上的 Qwen 清洗/抽取任务关闭思考，避免长输出被推理 token 拖到数分钟。 */
   disableThinking?: boolean
+  /**
+   * 只有思考没有正文时不许「拿 8192 预算再来一次」。
+   * 半句投机这种一拍只有几百毫秒的用途必须关掉，否则一次重试就把整拍等掉。
+   */
+  noThinkingRetry?: boolean
   /** 调用方中止（例如知识库文档清洗预算到点）。 */
   signal?: AbortSignal
 }
@@ -847,9 +853,9 @@ export async function callModel(
     // 推理模型把输出预算全花在 thinking 上时，content 为空但 reasoning 有内容。
     // 对这类结果用更大预算重试一次，避免小批次清洗被误判成“模型没有返回”。
     if (error instanceof EabError && error.message === '模型只输出了推理内容，没有生成最终答复') {
-      if (maxTokens < 8192) return callOpenAiWithBudget(8192)
+      if (maxTokens < 8192 && !options.noThinkingRetry) return callOpenAiWithBudget(8192)
       // 预算已经很大仍然只出思考时，加大预算通常无效，直接关模板思考兜底。
-      if (canToggleThinking(provider) && !disableThinking) {
+      if (canToggleThinking(provider) && !disableThinking && !options.noThinkingRetry) {
         return callOpenAiWithBudget(maxTokens, true)
       }
     }
@@ -1357,6 +1363,228 @@ export interface SpeechStreamResult {
 }
 
 /**
+ * 本机/内网 TTS 引擎同一时刻只合成一路：第二路立刻被上游判 409 Conflict，
+ * 内网 OpenAI 兼容 shim 还会把 409 再包一层变成 500 upstream_error。
+ * 桌面端按句播报、网页版与手机端各开一路时必然撞上，所以这里按「供应商 + 模型」串行：
+ * 同进程内的请求排队，跨进程/跨设备仍撞时就退避重试。
+ */
+const ttsQueues = new Map<string, Promise<void>>()
+
+async function acquireTtsSlot(key: string, waitMs = 30_000): Promise<() => void> {
+  const previous = ttsQueues.get(key) ?? Promise.resolve()
+  let release: () => void = () => undefined
+  const mine = new Promise<void>((resolve) => {
+    let done = false
+    release = () => {
+      if (done) return
+      done = true
+      resolve()
+    }
+  })
+  const tail = previous.then(() => mine)
+  ttsQueues.set(key, tail)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), waitMs)
+  })
+  const won = await Promise.race([previous.then(() => 'ok' as const), timeout])
+  if (timer) clearTimeout(timer)
+  if (won === 'timeout') {
+    release()
+    throw new EabError(EC.VALIDATION, '语音合成排队超时：上游引擎一直在合成别的音频', {
+      hint: '等当前播报结束后再试，或给 TTS 引擎加并发槽',
+    })
+  }
+  void tail.then(() => {
+    if (ttsQueues.get(key) === tail) ttsQueues.delete(key)
+  })
+  return release
+}
+
+function ttsSlotKey(provider: ProviderRow & { modelKey: string }): string {
+  return `tts:${provider.kind}:${trimBase(provider.base_url || DEFAULT_BASE[provider.kind] || '')}:${provider.modelKey}`
+}
+
+/**
+ * 这个合成槽当前是否有人在用。预热用它判断要不要让位：
+ * 队列非空说明用户已经在听播报，这时插一句预热只会把真实播报往后排。
+ */
+export function ttsBusyOfModel(db: Db, companyId: string, modelId: string): boolean {
+  try {
+    return ttsQueues.has(ttsSlotKey(providerOf(db, companyId, modelId)))
+  } catch {
+    return false
+  }
+}
+
+/** 上游忙（409/425/429）与 5xx 都是瞬时冲突，可以退避重试；其它 4xx 是请求本身有问题。 */
+function ttsRetryable(status: number): boolean {
+  return status === 409 || status === 425 || status === 429 || status >= 500
+}
+
+async function fetchTtsWithRetry(make: () => Promise<Response>, attempts = 4): Promise<Response> {
+  let res = await make()
+  for (let attempt = 1; attempt < attempts && !res.ok && ttsRetryable(res.status); attempt += 1) {
+    await res.text().catch(() => '')
+    await new Promise((resolve) => setTimeout(resolve, res.status === 429 ? 600 * attempt : 1_000 * attempt))
+    res = await make()
+  }
+  return res
+}
+
+/** 上游 409 在播放端只显示成一串「HTTP Error 409: Conflict」，换成能读的说明。 */
+function ttsErrorBody(status: number, body: string): string {
+  const text = String(body || '').trim()
+  if (/HTTP Error 409|conflict|busy|占用/i.test(text) || status === 409) {
+    return '语音合成通道被占用（上游 409），已自动重试仍未成功'
+  }
+  if (status === 429) return '语音合成被限流（429），已自动重试仍未成功'
+  return text
+}
+
+/**
+ * 流式合成要一直占着槽，直到音频流结束；客户端换句/打断时取消也要立刻释放，
+ * 否则下一次播报会排在这个永不放手的槽后面（兜底 180 秒硬释放，避免死锁）。
+ *
+ * D395：上游 vllmtts 是单路合成、客户端断开它也不会停，所以「提前松槽」只是让我们自己松了、
+ * 上游还忙，下一个请求必然撞 409。取消时按「这段音频还差多少」把槽多留一会儿：
+ * `expectedSec` 由调用方按字数估（约 0.2 秒/字），已收到的字节换算成秒数，
+ * 差值乘上游交付比 1.12 就是上游还要忙多久。自然播完（flush）照旧立即释放。
+ */
+function gateTtsStream(
+  body: ReadableStream<Uint8Array>,
+  release: () => void,
+  options: { sampleRate?: number; expectedSec?: number } = {},
+): ReadableStream<Uint8Array> {
+  const sampleRate = options.sampleRate && options.sampleRate > 0 ? options.sampleRate : 24_000
+  const expectedSec = Math.max(0, Number(options.expectedSec) || 0)
+  let released = false
+  let receivedBytes = 0
+  const hardTimer = setTimeout(() => {
+    if (released) return
+    released = true
+    release()
+  }, 180_000)
+  const finish = (delayMs: number) => {
+    if (released) return
+    if (delayMs > 0) {
+      setTimeout(() => {
+        if (released) return
+        released = true
+        clearTimeout(hardTimer)
+        release()
+      }, delayMs)
+      return
+    }
+    released = true
+    clearTimeout(hardTimer)
+    release()
+  }
+  const cancelDelayMs = () => {
+    if (!expectedSec) return 0
+    const receivedSec = receivedBytes / 2 / sampleRate
+    const remainingSec = expectedSec - receivedSec
+    // 尾巴超过 4 秒基本不会被复用，多留也就是白占；留 4 秒上限，别让下一次请求干等。
+    if (remainingSec <= 0.2) return 0
+    return Math.min(4_000, Math.round(remainingSec * 1.12 * 1000))
+  }
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        receivedBytes += chunk.byteLength
+        controller.enqueue(chunk)
+      },
+      flush() {
+        finish(0)
+      },
+      cancel() {
+        finish(cancelDelayMs())
+      },
+    }),
+  )
+}
+
+/**
+ * 句级合成缓存：播报里「你好」「好的，我来做」这类句子会反复出现，
+ * 命中后不必再排 TTS 单槽，也不再花 1.5–3 秒合成。按 LRU 限制条数与总字节，
+ * 只影响同一个进程，多实例各存一份。
+ */
+interface TtsCacheEntry {
+  readonly audio: Uint8Array
+  readonly mime: string
+  readonly modelKey: string
+  readonly durationMs?: number
+}
+
+const TTS_CACHE_MAX_ENTRIES = 64
+const TTS_CACHE_MAX_BYTES = 32 * 1024 * 1024
+const ttsCache = new Map<string, TtsCacheEntry>()
+let ttsCacheBytes = 0
+
+function ttsCacheGet(key: string): TtsCacheEntry | null {
+  const hit = ttsCache.get(key)
+  if (!hit) return null
+  // 命中就提到最新，保证淘汰的是最久没用过的句子。
+  ttsCache.delete(key)
+  ttsCache.set(key, hit)
+  return hit
+}
+
+function ttsCachePut(key: string, entry: TtsCacheEntry): void {
+  const previous = ttsCache.get(key)
+  if (previous) {
+    ttsCacheBytes -= previous.audio.byteLength
+    ttsCache.delete(key)
+  }
+  ttsCache.set(key, entry)
+  ttsCacheBytes += entry.audio.byteLength
+  while (ttsCache.size > TTS_CACHE_MAX_ENTRIES || ttsCacheBytes > TTS_CACHE_MAX_BYTES) {
+    const oldestKey = ttsCache.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = ttsCache.get(oldestKey)
+    ttsCache.delete(oldestKey)
+    if (oldest) ttsCacheBytes -= oldest.audio.byteLength
+  }
+}
+
+/**
+ * 音色方案标识：端点 + 声音 + 描述 + seed 的组合指纹，不含文本、也不含音频容器。
+ *
+ * 同一句文本换个「我的声音」或换段描述，听起来就是另一个人；前端把播过的 PCM 留在本地，
+ * 必须能分辨“这段音频是哪个方案合成的”，否则换配音后重播会放出一段旧音色的音频。
+ * 容器（mp3 / 裸 PCM）只是封装形式，同一音色两种格式必须算同一个指纹，
+ * 否则整段接口和流式接口会把同一句话记成两个方案。
+ */
+export function ttsSchemeOf(
+  provider: { modelKey?: string; kind?: string; base_url?: string; id?: string },
+  options: { voice?: string; instructions?: string; seed?: number },
+): string {
+  const material = [
+    // 端点 + 模型键就是「哪台引擎念」，和缓存槽 key 同一口径。
+    `tts:${provider.kind || ''}:${trimBase(provider.base_url || DEFAULT_BASE[(provider.kind || '') as ProviderRow['kind']] || '')}:${provider.modelKey || provider.id || ''}`,
+    String(options.voice || ''),
+    String(options.instructions || '').slice(0, 200),
+    Number.isFinite(options.seed) ? String(options.seed) : '',
+  ].join('\u0001')
+  return createHash('sha1').update(material).digest('hex').slice(0, 12)
+}
+
+function ttsCacheKeyOf(
+  provider: ProviderRow & { modelKey: string },
+  input: string,
+  options: { voice?: string; instructions?: string; seed?: number; format?: string },
+): string {
+  return [
+    ttsSlotKey(provider),
+    String(options.voice || ''),
+    String(options.instructions || '').slice(0, 200),
+    Number.isFinite(options.seed) ? String(options.seed) : '',
+    String(options.format || ''),
+    input,
+  ].join('\u0001')
+}
+
+/**
  * 本地 Breeze-TTS-2 官方 API（8110）与 OpenAI 兼容 shim（8100）不是同一套协议：
  * 官方 API 只接收 multipart 表单的 text/instruction/ref_audio/ref_text，
  * 播放端只给裸 PCM；shim 才接收 JSON input/voice/instructions。
@@ -1469,6 +1697,10 @@ export async function callSpeech(
   const base = provider.base_url || DEFAULT_BASE[provider.kind] || ''
   if (!base) throw new EabError(EC.VALIDATION, `供应商「${provider.name}」还没有填写端点`)
   const key = apiKeyOf(provider, dbPath)
+  const slot = ttsSlotKey(provider)
+  const cacheKey = ttsCacheKeyOf(provider, input, options)
+  const cached = ttsCacheGet(cacheKey)
+  if (cached) return { ...cached }
   if (isBreezeOfficialTts(provider)) {
     const url = `${trimBase(base)}/audio/speech`
     const headers: Record<string, string> = { accept: 'audio/pcm, audio/*' }
@@ -1480,20 +1712,25 @@ export async function callSpeech(
         body: breezeSpeechForm(input, options),
         signal: AbortSignal.timeout(90_000),
       })
-    let res = await requestOfficial()
-    if (!res.ok && (res.status === 409 || res.status === 429 || res.status >= 500)) {
-      await new Promise((resolve) => setTimeout(resolve, res.status === 409 ? 1_200 : 500))
-      res = await requestOfficial()
-    }
-    if (!res.ok) throw new EabError(EC.VALIDATION, `语音合成失败：HTTP ${res.status} ${await readError(res)}`.trim())
-    const pcm = new Uint8Array(await res.arrayBuffer())
-    if (pcm.byteLength === 0) throw new EabError(EC.VALIDATION, '语音合成返回空音频')
-    const sampleRate = 24_000
-    return {
-      audio: pcmToWav(pcm, sampleRate),
-      mime: 'audio/wav',
-      modelKey: provider.modelKey,
-      durationMs: Math.round((pcm.byteLength / (sampleRate * 2)) * 1000),
+    const release = await acquireTtsSlot(slot)
+    try {
+      const res = await fetchTtsWithRetry(requestOfficial)
+      if (!res.ok) {
+        throw new EabError(EC.VALIDATION, `语音合成失败：HTTP ${res.status} ${ttsErrorBody(res.status, await readError(res))}`.trim())
+      }
+      const pcm = new Uint8Array(await res.arrayBuffer())
+      if (pcm.byteLength === 0) throw new EabError(EC.VALIDATION, '语音合成返回空音频')
+      const sampleRate = 24_000
+      const result = {
+        audio: pcmToWav(pcm, sampleRate),
+        mime: 'audio/wav',
+        modelKey: provider.modelKey,
+        durationMs: Math.round((pcm.byteLength / (sampleRate * 2)) * 1000),
+      }
+      ttsCachePut(cacheKey, result)
+      return result
+    } finally {
+      release()
     }
   }
   const format = options.format ?? 'mp3'
@@ -1524,23 +1761,26 @@ export async function callSpeech(
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(60_000),
     })
-  let res = await requestSpeech()
-  // 本地 TTS 在并发/忙碌时会返回 409 Conflict，限流时会返回 429；这类是瞬时冲突，退避后重试一次。
-  // 其它 4xx 是请求本身有问题，不重试。
-  if (!res.ok && (res.status === 409 || res.status === 429 || res.status >= 500)) {
-    await new Promise((resolve) => setTimeout(resolve, res.status === 409 ? 1_200 : 500))
-    res = await requestSpeech()
-  }
-  if (!res.ok) throw new EabError(EC.VALIDATION, `语音合成失败：HTTP ${res.status} ${await readError(res)}`.trim())
-  const bytes = new Uint8Array(await res.arrayBuffer())
-  if (bytes.byteLength === 0) throw new EabError(EC.VALIDATION, '语音合成返回空音频')
-  const mime = speechMimeFromBytes(bytes, res.headers.get('content-type') || '', format)
-  const durationHeader = Number(res.headers.get('x-audio-duration-seconds'))
-  return {
-    audio: bytes,
-    mime,
-    modelKey: provider.modelKey,
-    durationMs: Number.isFinite(durationHeader) && durationHeader > 0 ? Math.round(durationHeader * 1000) : undefined,
+  const releaseSlot = await acquireTtsSlot(slot)
+  try {
+    const res = await fetchTtsWithRetry(requestSpeech)
+    if (!res.ok) {
+      throw new EabError(EC.VALIDATION, `语音合成失败：HTTP ${res.status} ${ttsErrorBody(res.status, await readError(res))}`.trim())
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    if (bytes.byteLength === 0) throw new EabError(EC.VALIDATION, '语音合成返回空音频')
+    const mime = speechMimeFromBytes(bytes, res.headers.get('content-type') || '', format)
+    const durationHeader = Number(res.headers.get('x-audio-duration-seconds'))
+    const result = {
+      audio: bytes,
+      mime,
+      modelKey: provider.modelKey,
+      durationMs: Number.isFinite(durationHeader) && durationHeader > 0 ? Math.round(durationHeader * 1000) : undefined,
+    }
+    ttsCachePut(cacheKey, result)
+    return result
+  } finally {
+    releaseSlot()
   }
 }
 
@@ -1579,6 +1819,7 @@ export async function callSpeechStream(
   if (!base) throw new EabError(EC.VALIDATION, `供应商「${provider.name}」还没有填写端点`)
   const key = apiKeyOf(provider, dbPath)
   const baseUrl = trimBase(base)
+  const slot = ttsSlotKey(provider)
   if (isBreezeOfficialTts(provider)) {
     const url = `${baseUrl}/audio/speech`
     const headers: Record<string, string> = { accept: 'audio/pcm, audio/*;q=0.9' }
@@ -1594,23 +1835,27 @@ export async function callSpeechStream(
         }),
         signal: AbortSignal.timeout(120_000),
       })
-    let res = await requestOfficial()
-    if (res.status === 409 || res.status === 429) {
-      await new Promise((resolve) => setTimeout(resolve, res.status === 409 ? 1_200 : 500))
-      res = await requestOfficial()
+    const release = await acquireTtsSlot(slot)
+    const res = await fetchTtsWithRetry(requestOfficial)
+    if (!res.ok) {
+      release()
+      throw new EabError(EC.VALIDATION, `流式语音合成失败：HTTP ${res.status} ${ttsErrorBody(res.status, await readError(res))}`.trim())
     }
-    if (!res.ok) throw new EabError(EC.VALIDATION, `流式语音合成失败：HTTP ${res.status} ${await readError(res)}`.trim())
-    if (!res.body) throw new EabError(EC.VALIDATION, '流式语音合成没有返回音频流')
+    if (!res.body) {
+      release()
+      throw new EabError(EC.VALIDATION, '流式语音合成没有返回音频流')
+    }
     const rawSampleRate = Number(
       res.headers.get('x-audio-sample-rate') ||
         res.headers.get('x-sample-rate') ||
         res.headers.get('x-audio-samplerate'),
     )
+    const sampleRate = Number.isFinite(rawSampleRate) && rawSampleRate > 0 ? Math.round(rawSampleRate) : 24_000
     return {
-      body: res.body,
+      body: gateTtsStream(res.body, release, { sampleRate, expectedSec: input.length * 0.2 }),
       mime: (res.headers.get('content-type') || 'audio/pcm').split(';')[0].trim().toLowerCase() || 'audio/pcm',
       modelKey: provider.modelKey,
-      sampleRate: Number.isFinite(rawSampleRate) && rawSampleRate > 0 ? Math.round(rawSampleRate) : 24_000,
+      sampleRate,
     }
   }
   const url = /\/audio\/speech\/stream$/i.test(baseUrl)
@@ -1642,22 +1887,25 @@ export async function callSpeechStream(
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(120_000),
     })
-  let res = await requestStream()
-  // 单推理槽在并发时返回 409；退避后重试一次，避免网页刚上一段播完就切下一段时撞上忙状态。
-  if (res.status === 409) {
-    await new Promise((resolve) => setTimeout(resolve, 1_200))
-    res = await requestStream()
+  const releaseStream = await acquireTtsSlot(slot)
+  const res = await fetchTtsWithRetry(requestStream)
+  if (!res.ok) {
+    releaseStream()
+    throw new EabError(EC.VALIDATION, `流式语音合成失败：HTTP ${res.status} ${ttsErrorBody(res.status, await readError(res))}`.trim())
   }
-  if (!res.ok) throw new EabError(EC.VALIDATION, `流式语音合成失败：HTTP ${res.status} ${await readError(res)}`.trim())
-  if (!res.body) throw new EabError(EC.VALIDATION, '流式语音合成没有返回音频流')
+  if (!res.body) {
+    releaseStream()
+    throw new EabError(EC.VALIDATION, '流式语音合成没有返回音频流')
+  }
   const rawSampleRate = Number(
     res.headers.get('x-audio-sample-rate') || res.headers.get('x-sample-rate') || res.headers.get('x-audio-samplerate'),
   )
+  const sampleRate = Number.isFinite(rawSampleRate) && rawSampleRate > 0 ? Math.round(rawSampleRate) : 24_000
   return {
-    body: res.body,
+    body: gateTtsStream(res.body, releaseStream, { sampleRate, expectedSec: input.length * 0.2 }),
     mime: (res.headers.get('content-type') || 'audio/pcm').split(';')[0].trim().toLowerCase() || 'audio/pcm',
     modelKey: provider.modelKey,
-    sampleRate: Number.isFinite(rawSampleRate) && rawSampleRate > 0 ? Math.round(rawSampleRate) : 24_000,
+    sampleRate,
   }
 }
 

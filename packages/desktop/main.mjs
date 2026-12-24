@@ -1,4 +1,4 @@
-import { app, BrowserWindow, WebContentsView, ipcMain, session, shell, Menu, clipboard, dialog, Tray, nativeImage, Notification, globalShortcut, screen, powerSaveBlocker, crashReporter, protocol, desktopCapturer, safeStorage } from 'electron'
+﻿import { app, BrowserWindow, WebContentsView, ipcMain, session, shell, Menu, clipboard, dialog, Tray, nativeImage, Notification, globalShortcut, screen, powerSaveBlocker, crashReporter, protocol, desktopCapturer, safeStorage } from 'electron'
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync, readdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
@@ -10,7 +10,7 @@ import crypto from 'node:crypto'
 import dns from 'node:dns'
 import http from 'node:http'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { DesktopLocalProjects } from './local-files.mjs'
+import { DesktopLocalProjects, listEntries, readText, writeText, editText, searchMachineByName } from './local-files.mjs'
 import { FileBridgeError, copyFileVerified, downloadToArtifact, resolveSourceFile } from './file-bridge.mjs'
 import { createLeaseGuard, scopeForChannel } from './lease-guard.mjs'
 import { gitCommit, gitDiff, gitDiscard, gitStage, gitStatus } from './project-git.mjs'
@@ -23,6 +23,10 @@ import {
 } from './computer-idempotency.mjs'
 import { runDoctor, formatDoctorReport } from './doctor.mjs'
 import { createVirtualDesktopManager, reapStaleVirtualDesktopHosts, DEFAULT_VIRTUAL_DESKTOP_NAME } from './virtual-desktop-manager.mjs'
+import { createComputerHostManager, reapStaleComputerHosts, HOST_UNAVAILABLE, adaptiveBootTimeoutMs } from './computer-host-manager.mjs'
+import { createComputerMemory } from './computer-memory.mjs'
+import { createEarlyActionGate, isSpeculateBlocked, cleanSpeculateText, mapSpeculateAction } from './voice-early-action.mjs'
+import { createInstalledAppIndex, isSensitiveAppTarget, matchInstalledApp, matchAliasApp } from './installed-apps.mjs'
 import { createLocalHiddenProvider, normalizeDesktopSessionKind } from './desktop-session-provider.mjs'
 import { parseDesktopDeepLink } from './desktop-deep-link.mjs'
 import {
@@ -278,6 +282,21 @@ let virtualPreviewDesktopName = ''
 let virtualPreviewProvider = 'local-hidden'
 // R3-B0：桌面主动发起的只读共享。帧只回传服务端内存，不落盘、不接受输入。
 let virtualShare = null
+/**
+ * D350：右栏「虚拟桌面」面板开着时算一个观察者。
+ * 之前只有独立预览窗能看这块隐藏桌面，Agent 一动电脑就凭空弹出一个窗口；
+ * 现在应用内也有同源面板，有观察者在就不要再弹独立窗。
+ */
+let virtualDesktopWatchers = 0
+/**
+ * D352：Agent 在虚拟桌面里的最近一次动作。
+ * 预览窗据此显示“Agent 正在做什么”，也让用户随时按「接管」把方向盘抢回来。
+ */
+let virtualDesktopAgentActivity = { at: 0, action: '', label: '', desktopName: '', sessionId: '', paused: false }
+let virtualDesktopAgentTimer = null
+let virtualDesktopTopTimer = null
+/** 用户接管期间挂在这里的会话；命中时 Agent 的动作直接退回，不跟用户抢鼠标。 */
+let virtualDesktopTakeover = { sessionId: '', at: 0 }
 /** 最近一次唤起时间与"是否真正拿到过焦点"，用于区分"用户点走"和"系统没给焦点" */
 let launcherShownAt = 0
 let launcherFocused = false
@@ -689,6 +708,19 @@ function desktopPreferenceConfig() {
     // D278：语音唤醒默认关闭——开着就会常驻占用麦克风，必须用户自己点头。
     voiceWake: value.voiceWake === true,
     wakeName: typeof value.wakeName === 'string' ? value.wakeName : '',
+    // D378：唤醒后默认进语音对话；选 input 就维持老的「只做语音输入」。
+    wakeAction: value.wakeAction === 'input' ? 'input' : 'conversation',
+    // D363 语音半句早动作：默认关闭——开着就会在你还没说完时先开应用或网站。
+    voiceEarlyAction: value.voiceEarlyAction === true,
+    // D375 半句投机：在早动作之上多给模型一次「猜一步」的机会，默认开启。
+    // 只在 voiceEarlyAction 打开时才真的生效（关掉早动作就完全不联网、不猜）。
+    voiceSpeculate: value.voiceSpeculate !== false,
+    // D386 播报分段：默认 hybrid（首句按 40 字切保证开口快，之后按整句保语气连贯）；
+    // short 全短句、sentence 全整句。
+    speechSegmentMode:
+      value.speechSegmentMode === 'short' || value.speechSegmentMode === 'sentence'
+        ? value.speechSegmentMode
+        : 'hybrid',
     notificationCategories: notificationCategoryConfig(value.notificationCategories),
     quietHours: quietHoursConfig(value.quietHours),
   }
@@ -771,6 +803,12 @@ function setDesktopPreferences(patch = {}) {
   }
   if (typeof patch.voiceWake === 'boolean') next.voiceWake = patch.voiceWake
   if (typeof patch.wakeName === 'string') next.wakeName = patch.wakeName.trim().slice(0, 24)
+  if (patch.wakeAction === 'conversation' || patch.wakeAction === 'input') next.wakeAction = patch.wakeAction
+  if (typeof patch.voiceEarlyAction === 'boolean') next.voiceEarlyAction = patch.voiceEarlyAction
+  if (typeof patch.voiceSpeculate === 'boolean') next.voiceSpeculate = patch.voiceSpeculate
+  if (patch.speechSegmentMode === 'short' || patch.speechSegmentMode === 'sentence' || patch.speechSegmentMode === 'hybrid') {
+    next.speechSegmentMode = patch.speechSegmentMode
+  }
   if (typeof patch.taskNotifications === 'boolean') next.taskNotifications = patch.taskNotifications
   if (typeof patch.notificationSound === 'boolean') next.notificationSound = patch.notificationSound
   if (typeof patch.terminalInheritEnv === 'boolean') {
@@ -2061,6 +2099,8 @@ function openVirtualDesktopPreview(desktopName = '', options = {}) {
   virtualPreviewWindow = win
   virtualPreviewDesktopName = name
   virtualPreviewProvider = provider
+  // 预览窗是「人跟 Agent 一起看的那块屏」，它换屏时顶部条也要跟过去。
+  attachComputerBarFollow(win)
   let revealed = false
   const reveal = () => {
     if (revealed || win.isDestroyed()) return
@@ -2084,6 +2124,8 @@ function openVirtualDesktopPreview(desktopName = '', options = {}) {
 /** Agent 首次进入虚拟桌面时自动把画面摆出来，但不抢用户当前焦点。 */
 function revealVirtualDesktopPreview(desktopName) {
   try {
+    // D350：应用内右栏面板正在看这块桌面，就不要再凭空弹一个独立窗口。
+    if (virtualDesktopWatchers > 0) return
     // Agent 调 virtualCreate 时常不带 desktopName，服务端/宿主会落到默认桌面；
     // 预览 URL 必须也用同一个默认名，否则页面的 input/status 全都会报“还没启动”。
     const name = String(desktopName || '').trim() || DEFAULT_VIRTUAL_DESKTOP_NAME
@@ -2100,6 +2142,138 @@ function revealVirtualDesktopPreview(desktopName) {
   } catch (error) {
     writeDesktopLog('warn', ['[virtual-desktop] preview auto open failed', String(error?.message || error)])
   }
+}
+
+/** 动作名 → 用户看得懂的两个字。Agent 每步都往这里过一遍。 */
+const VIRTUAL_DESKTOP_ACTION_LABELS = {
+  click: '点击',
+  move: '移动',
+  drag: '拖动',
+  scroll: '滚动',
+  type: '输入',
+  key: '按键',
+  keyDown: '按键',
+  keyUp: '按键',
+  screenshot: '截屏',
+  observe: '观察',
+  launch: '启动',
+  virtualLaunch: '启动',
+  virtualCreate: '建桌面',
+  virtualStatus: '读窗口',
+  menu: '菜单',
+  menuClick: '菜单',
+  menuBar: '菜单',
+  menuCommand: '菜单',
+  window: '切窗口',
+  focus: '切窗口',
+  axClick: '点控件',
+  axInvoke: '调控件',
+  axSetValue: '填控件',
+  axToggle: '切开关',
+  axSelect: '选择',
+  axFocus: '聚焦',
+  axSnapshot: '读界面',
+  axFind: '找控件',
+  wait: '等待',
+  fsList: '列文件',
+  fsRead: '读文件',
+  fsWrite: '写文件',
+  fsEdit: '改文件',
+  waitForChange: '等画面变化',
+}
+
+function virtualDesktopActionLabel(action, args) {
+  const base = VIRTUAL_DESKTOP_ACTION_LABELS[action] || String(action || '操作')
+  const x = Number(args?.x)
+  const y = Number(args?.y)
+  if ((action === 'click' || action === 'move' || action === 'drag') && Number.isFinite(x) && Number.isFinite(y)) {
+    return `${base} ${Math.round(x)},${Math.round(y)}`
+  }
+  if (action === 'type' && args?.text) return `${base}「${String(args.text).replace(/\s+/g, ' ').slice(0, 18)}」`
+  if (action === 'key' && args?.key) return `${base} ${String(args.key).replace(/\s+/g, ' ').slice(0, 20)}`
+  if (action === 'scroll' && args?.delta) return `${base} ${args.delta > 0 ? '下滑' : '上滑'}`
+  if (action === 'launch' || action === 'virtualLaunch') {
+    const tail = String(args?.target || '').split(/[\\/]/).filter(Boolean).pop()
+    if (tail) return `${base} ${tail.replace(/\.(exe|lnk)$/i, '').slice(0, 20)}`
+  }
+  if ((action === 'menu' || action === 'menuClick') && args?.menu) return `${base} ${String(args.menu).slice(0, 20)}`
+  if ((action === 'fsList' || action === 'fsRead' || action === 'fsWrite' || action === 'fsEdit') && args?.path) {
+    const tail = String(args.path).replace(/\\/g, '/').split('/').filter(Boolean).slice(-2).join('/')
+    return `${base} ${tail.slice(0, 28)}`
+  }
+  if (action === 'focus' || action === 'window') {
+    const title = String(args?.window || args?.title || '').slice(0, 20)
+    if (title) return `${base} ${title}`
+  }
+  return base
+}
+
+function broadcastVirtualDesktopActivity() {
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed()) return
+  try {
+    virtualPreviewWindow.webContents.send('eab:vd-agent-activity', {
+      action: virtualDesktopAgentActivity.action,
+      label: virtualDesktopAgentActivity.label,
+      desktopName: virtualDesktopAgentActivity.desktopName,
+      sessionId: virtualDesktopAgentActivity.sessionId,
+      active: Date.now() - virtualDesktopAgentActivity.at < 12_000,
+      paused: Boolean(virtualDesktopAgentActivity.paused),
+      takeover: Boolean(virtualDesktopTakeover.sessionId && virtualDesktopTakeover.sessionId === virtualDesktopAgentActivity.sessionId),
+    })
+  } catch { }
+}
+
+/**
+ * Agent 动一次虚拟桌面就记一次，并把窗口顶上来。
+ * 主窗口常年最大化，只 showInactive 的话预览窗会被压在后面，用户根本看不见 Agent 在干嘛。
+ */
+function noteVirtualDesktopAgentActivity(action, args, sessionId) {
+  virtualDesktopAgentActivity = {
+    at: Date.now(),
+    action: String(action || ''),
+    label: virtualDesktopActionLabel(action, args),
+    desktopName: String(args?.desktopName || '').trim() || DEFAULT_VIRTUAL_DESKTOP_NAME,
+    sessionId: String(sessionId || virtualDesktopAgentActivity.sessionId || ''),
+    paused: virtualDesktopTakeover.sessionId === String(sessionId || ''),
+  }
+  broadcastVirtualDesktopActivity()
+  bumpPreviewWindow()
+  // Agent 第一次动这块桌面时把窗口带出来：用户不需要预先打开，也不会错过 Agent 在干什么。
+  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed()) {
+    revealVirtualDesktopPreview(virtualDesktopAgentActivity.desktopName)
+  }
+  clearTimeout(virtualDesktopAgentTimer)
+  virtualDesktopAgentTimer = setTimeout(() => {
+    virtualDesktopAgentActivity = { ...virtualDesktopAgentActivity, at: 0, action: '', label: '' }
+    broadcastVirtualDesktopActivity()
+  }, 12_000)
+}
+
+/** Agent 干活期间让预览窗浮在最上层，停手 12 秒后自动撤掉置顶。 */
+function bumpPreviewWindow() {
+  const win = virtualPreviewWindow
+  if (!win || win.isDestroyed()) return
+  try {
+    if (!win.isVisible()) win.showInactive()
+    if (!virtualDesktopTakeover.sessionId) {
+      win.setAlwaysOnTop(true, 'floating')
+      win.moveTop()
+    }
+  } catch { }
+  clearTimeout(virtualDesktopTopTimer)
+  virtualDesktopTopTimer = setTimeout(() => {
+    try {
+      if (win && !win.isDestroyed()) win.setAlwaysOnTop(false)
+    } catch { }
+  }, 12_000)
+}
+
+/** 用户接管中：同一会话的隔离桌面动作一律退回，不跟用户抢鼠标键盘。 */
+function virtualDesktopTakeoverFor(sessionId) {
+  const holder = virtualDesktopTakeover.sessionId
+  if (!holder) return false
+  if (!sessionId) return true
+  return holder === String(sessionId)
 }
 
 function refreshTrayStatus() {
@@ -2686,6 +2860,9 @@ function setComputerControl(payload = {}) {
   }
   writeLocalConfig({ computerControl: next })
   if (mode === 'off') oneShotGrants = {}
+  // 关掉接管时顶部条没有存在意义，直接收起；其它档位把结论推给条。
+  if (mode === 'off') hideComputerBar()
+  else pushComputerBarState()
   syncComputerAwake(computerControlState(sessionId).enabled)
   try {
     mainWindow?.webContents?.send('eab:computer-control-changed')
@@ -2781,12 +2958,249 @@ function setComputerPause(payload = {}) {
     delete next.paused[sessionId]
   }
   writeLocalConfig({ computerControl: next })
+  // 顶部控制条与主窗口胶囊同源：任一处切暂停，另一处立刻跟着变。
+  syncComputerBarPaused(paused)
+  // 虚拟桌面预览窗的头顶状态位也要跟着走：条上按了暂停，那扇窗里就该看到「已暂停」。
+  if (virtualDesktopAgentActivity.sessionId) {
+    virtualDesktopAgentActivity = { ...virtualDesktopAgentActivity, paused }
+    broadcastVirtualDesktopActivity()
+  }
   try {
     mainWindow?.webContents?.send('eab:computer-control-changed')
   } catch {
     // 窗口关闭时不广播
   }
+  // 顶部控制条也要立刻反映同一结论：暂停位、授权档位都是一处改、处处一致。
+  pushComputerBarState()
   return computerControlState(sessionId)
+}
+
+/* -------------------------------------------------------------------------- */
+/* D353 屏幕顶部「电脑接管」控制条                                              */
+/* -------------------------------------------------------------------------- */
+
+const COMPUTER_BAR_WIDTH = 520
+const COMPUTER_BAR_HEIGHT = 44
+// 停手 20 秒后自动收起：条只兜住「Agent 正在动手」这段时间，不当常驻面板。
+const COMPUTER_BAR_IDLE_MS = 20_000
+
+let computerBarWindow = null
+let computerBarSessionId = ''
+let computerBarDetail = ''
+let computerBarIdleTimer = null
+let computerBarDisplayHooked = false
+let computerBarRepositionTimer = null
+let computerBarTickTimer = null
+// 这一轮接管已经做了几步、从什么时候开始算：条上给「第几步 · 已多久」，用户一眼知道节奏。
+let computerBarSteps = 0
+let computerBarStartedAt = 0
+// 当前这条动作是不是打在隔离桌面（虚拟桌面）上：只有那块桌面的动作才吃「接管」。
+let computerBarIsolated = false
+// 已经挂过移动监听的目标窗口：同一条只挂一次，避免开合多次后监听器堆叠。
+const computerBarFollowTargets = new WeakSet()
+
+function computerBarState() {
+  const sessionId = computerBarSessionId
+  const state = sessionId ? computerControlState(sessionId) : computerControlState()
+  const takeover = Boolean(sessionId && virtualDesktopTakeover.sessionId === sessionId)
+  return {
+    ok: true,
+    visible: Boolean(computerBarWindow && !computerBarWindow.isDestroyed() && computerBarWindow.isVisible()),
+    paused: Boolean(state.paused),
+    enabled: Boolean(state.enabled),
+    // 接管期间 Agent 已被实体拦住，暂停位没有意义；两枚按钮互斥，界面只留「交还」。
+    canPause: Boolean(state.enabled) && Boolean(sessionId) && !takeover,
+    canTakeover: Boolean(sessionId) && computerBarIsolated,
+    takeover,
+    authorization: state.authorization,
+    mode: state.mode,
+    label: computerBarDetail,
+    steps: computerBarSteps,
+    elapsedMs: computerBarStartedAt ? Date.now() - computerBarStartedAt : 0,
+    sessionId,
+    liveChanging: liveFrameFresh(sessionId, 2600),
+  }
+}
+
+/** 主屏顶部居中；副屏插拔、改分辨率后跟着回位。 */
+/**
+ * 条跟着「人正在用的那块屏」走，而不是死钉主屏：
+ * 有虚拟桌面预览窗时跟它（Agent 就在那块屏上动手），否则跟主窗口，都没有才落回主屏。
+ */
+function computerBarDisplay() {
+  const candidates = []
+  if (virtualPreviewWindow && !virtualPreviewWindow.isDestroyed()) candidates.push(virtualPreviewWindow)
+  if (mainWindow && !mainWindow.isDestroyed()) candidates.push(mainWindow)
+  for (const target of candidates) {
+    try {
+      const bounds = target.getBounds()
+      if (!bounds || bounds.width <= 0) continue
+      const display = screen.getDisplayMatching(bounds)
+      if (display) return display
+    } catch { }
+  }
+  return screen.getPrimaryDisplay()
+}
+
+function positionComputerBar() {
+  const win = computerBarWindow
+  if (!win || win.isDestroyed()) return
+  try {
+    const display = computerBarDisplay()
+    const area = display.workArea || display.bounds
+    win.setBounds({
+      x: Math.round(area.x + (area.width - COMPUTER_BAR_WIDTH) / 2),
+      y: Math.round(area.y + 12),
+      width: COMPUTER_BAR_WIDTH,
+      height: COMPUTER_BAR_HEIGHT,
+    })
+  } catch { }
+}
+
+/** 窗口换屏 / 拖到副屏时条要跟过去；拖动期间节流，别每帧都 setBounds。 */
+function attachComputerBarFollow(target) {
+  if (!target || target.isDestroyed?.() || computerBarFollowTargets.has(target)) return
+  computerBarFollowTargets.add(target)
+  const schedule = () => {
+    clearTimeout(computerBarRepositionTimer)
+    computerBarRepositionTimer = setTimeout(() => positionComputerBar(), 180)
+  }
+  try { target.on('move', schedule) } catch { }
+  try { target.on('resize', schedule) } catch { }
+}
+
+function pushComputerBarState() {
+  const win = computerBarWindow
+  if (!win || win.isDestroyed()) return
+  try {
+    win.webContents.send('eab:computer-bar-state-changed', computerBarState())
+  } catch { }
+}
+
+function ensureComputerBarWindow() {
+  if (computerBarWindow && !computerBarWindow.isDestroyed()) return computerBarWindow
+  const win = new BrowserWindow({
+    width: COMPUTER_BAR_WIDTH,
+    height: COMPUTER_BAR_HEIGHT,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    show: false,
+    alwaysOnTop: true,
+    title: 'EAB 电脑接管',
+    webPreferences: {
+      preload: path.join(here, 'computer-bar-preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+  computerBarWindow = win
+  // screen-saver 级别才压得住最大化的主窗口和全屏应用；normal 级会被它们盖住。
+  try { win.setAlwaysOnTop(true, 'screen-saver') } catch { }
+  try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }) } catch { }
+  win.on('closed', () => {
+    if (computerBarWindow === win) computerBarWindow = null
+    clearTimeout(computerBarIdleTimer)
+    computerBarIdleTimer = null
+  })
+  win.once('ready-to-show', () => { pushComputerBarState() })
+  if (!computerBarDisplayHooked) {
+    computerBarDisplayHooked = true
+    screen.on('display-metrics-changed', () => positionComputerBar())
+    screen.on('display-added', () => positionComputerBar())
+    screen.on('display-removed', () => positionComputerBar())
+  }
+  attachComputerBarFollow(mainWindow)
+  void win.loadURL(pathToFileURL(path.join(here, 'computer-bar.html')).href)
+  return win
+}
+
+function showComputerBar(sessionId, detail) {
+  const id = String(sessionId || computerBarSessionId || '')
+  if (!id) return
+  computerBarSessionId = id
+  if (typeof detail === 'string') computerBarDetail = detail.slice(0, 40)
+  const win = ensureComputerBarWindow()
+  positionComputerBar()
+  if (!win.isVisible()) {
+    // showInactive：Agent 正在别的应用里打字，条不能把它顶下去。
+    win.showInactive()
+  }
+  // 秒级心跳：条上「已多久」得自己走，不能只在动作到来时跳一次。
+  if (!computerBarTickTimer) {
+    computerBarTickTimer = setInterval(() => {
+      if (computerBarWindow && !computerBarWindow.isDestroyed() && computerBarWindow.isVisible()) pushComputerBarState()
+    }, 1000)
+  }
+  pushComputerBarState()
+}
+
+/** Agent 每动一次就喂一次：条出现、细节刷新、空闲计时重置。 */
+function noteComputerBarActivity(sessionId, action, args, options = {}) {
+  let detail = String(action || '')
+  try {
+    detail = virtualDesktopActionLabel(String(action || ''), args || {})
+  } catch { }
+  // 只有打在隔离桌面上的动作才给「接管」：本机屏幕上的动作接管没有落点。
+  computerBarIsolated = options.isolated === undefined
+    ? Boolean(args && (args.desktopName || args.virtual === true))
+    : Boolean(options.isolated)
+  // 换了对话就重新计步与计时，不要把上一场的节奏带到这一场。
+  if (String(sessionId || '') !== String(computerBarSessionId || '')) {
+    computerBarSteps = 0
+    computerBarStartedAt = 0
+  }
+  if (!computerBarStartedAt) computerBarStartedAt = Date.now()
+  computerBarSteps += 1
+  showComputerBar(sessionId, detail)
+  clearTimeout(computerBarIdleTimer)
+  computerBarIdleTimer = setTimeout(() => {
+    // 暂停着就留着：用户要能看见「已暂停」并点继续。
+    const pausedNow = Boolean(computerControlConfig().paused[String(computerBarSessionId || '')])
+    if (pausedNow) return
+    // 接管着也留着：方向盘在用户手里，条是「交还」的唯一系统级入口。
+    if (virtualDesktopTakeover.sessionId) return
+    hideComputerBar()
+  }, COMPUTER_BAR_IDLE_MS)
+}
+
+/** 暂停态变化也要让条跟着动：暂停时留着，恢复后 20 秒无动作再收。 */
+function syncComputerBarPaused(paused) {
+  if (!computerBarWindow || computerBarWindow.isDestroyed()) return
+  if (!computerBarSessionId) return
+  clearTimeout(computerBarIdleTimer)
+  computerBarIdleTimer = null
+  if (paused) {
+    if (!computerBarWindow.isVisible()) showComputerBar(computerBarSessionId, computerBarDetail)
+    pushComputerBarState()
+    return
+  }
+  pushComputerBarState()
+  computerBarIdleTimer = setTimeout(() => hideComputerBar(), COMPUTER_BAR_IDLE_MS)
+}
+
+function hideComputerBar() {
+  clearTimeout(computerBarIdleTimer)
+  computerBarIdleTimer = null
+  clearInterval(computerBarTickTimer)
+  computerBarTickTimer = null
+  computerBarDetail = ''
+  computerBarIsolated = false
+  computerBarSteps = 0
+  computerBarStartedAt = 0
+  const win = computerBarWindow
+  if (win && !win.isDestroyed() && win.isVisible()) win.hide()
+}
+
+function isComputerBarClient(event) {
+  return Boolean(computerBarWindow && !computerBarWindow.isDestroyed() && event.sender === computerBarWindow.webContents)
 }
 
 function isComputerControlAllowed(sessionId) {
@@ -2832,7 +3246,108 @@ function logComputerAction(sessionId, args, outcome) {
   }
 }
 
-function runComputerHelper(payload, timeoutMs = 20_000) {
+// D359：动作走常驻宿主。原来每条动作现起一次 pwsh（实测 3.7s 固定开销），
+// 现在首次拉起之后一条动作只要几十毫秒；宿主起不来才退回下面的一次性 CLI。
+let computerActionHost = null
+
+function noteComputerHost(message) {
+  try {
+    appendFileSync(
+      COMPUTER_LOG_FILE,
+      `${JSON.stringify({
+        at: new Date().toISOString(),
+        kind: 'host',
+        message: String(message || '').slice(0, 300),
+      })}\n`,
+      'utf8',
+    )
+  } catch {
+    // 日志写失败不影响动作
+  }
+}
+
+/**
+ * D366：宿主启动的历史。落进本机配置（和 desktopPrefs 同一份文件，但独立一个键），
+ * 只记「最慢一次启动」与次数，用来把启动时限按机器实际情况放宽——固定 20 秒在慢机器上会一直踩线。
+ */
+function computerHostBootStats() {
+  const raw = readLocalConfig().computerHostBoot
+  const value = raw && typeof raw === 'object' ? raw : {}
+  return {
+    slowestBootMs: Number(value.slowestBootMs) > 0 ? Number(value.slowestBootMs) : 0,
+    lastBootMs: Number(value.lastBootMs) > 0 ? Number(value.lastBootMs) : 0,
+    boots: Number(value.boots) > 0 ? Math.floor(Number(value.boots)) : 0,
+    failures: Number(value.failures) > 0 ? Math.floor(Number(value.failures)) : 0,
+    lastBootAt: typeof value.lastBootAt === 'string' ? value.lastBootAt : '',
+  }
+}
+
+function computerHostBootTimeout() {
+  // 环境变量优先，方便真机压测时直接钉住某一档。
+  const forced = Number(process.env.EAB_HOST_BOOT_TIMEOUT_MS)
+  if (forced > 0) return forced
+  return adaptiveBootTimeoutMs(computerHostBootStats().slowestBootMs)
+}
+
+function recordComputerHostBoot(info) {
+  if (!info || typeof info !== 'object') return
+  const stats = computerHostBootStats()
+  const next = info.ok
+    ? {
+      slowestBootMs: Math.max(stats.slowestBootMs, Number(info.ms) || 0),
+      lastBootMs: Number(info.ms) || 0,
+      boots: stats.boots + 1,
+      failures: stats.failures,
+      lastBootAt: new Date().toISOString(),
+    }
+    : {
+      slowestBootMs: stats.slowestBootMs,
+      lastBootMs: stats.lastBootMs,
+      boots: stats.boots + 1,
+      failures: stats.failures + 1,
+      lastBootAt: new Date().toISOString(),
+    }
+  try {
+    writeLocalConfig({ computerHostBoot: next })
+  } catch { /* 记录失败不影响动作 */ }
+}
+
+function computerHost() {
+  if (computerActionHost) return computerActionHost
+  computerActionHost = createComputerHostManager({
+    helperPath: path.join(here, 'computer-control.ps1'),
+    resolveShell: terminalPowerShellSpec,
+    log: noteComputerHost,
+    // D365：启动单独给宽时限，慢启动就地重来，别一超时就把活儿甩给一次性 CLI 重编译一遍。
+    bootTimeoutMs: 20_000,
+    // D366：时限按机器历史自适应（最慢一次 × 2.5，夹在 20–60 秒）。
+    resolveBootTimeout: computerHostBootTimeout,
+    onBoot: recordComputerHostBoot,
+    bootAttempts: Number(process.env.EAB_HOST_BOOT_ATTEMPTS) || 2,
+    // 刚启动失败过就先走一次性 CLI，别让每条动作都白等一个启动时限。
+    bootCooldownMs: Number(process.env.EAB_HOST_BOOT_COOLDOWN_MS) >= 0
+      ? Number(process.env.EAB_HOST_BOOT_COOLDOWN_MS)
+      : 30_000,
+    // 仅自检：人为拖慢启动，验证「慢启动时排队等宿主，而不是立刻降级」。
+    bootDelayMs: Number(process.env.EAB_HOST_BOOT_DELAY_MS) || 0,
+  })
+  return computerActionHost
+}
+
+async function runComputerHelper(payload, timeoutMs = 20_000) {
+  try {
+    return await computerHost().execute(payload, timeoutMs)
+  } catch (error) {
+    if (error?.code !== HOST_UNAVAILABLE) throw error
+    // 只有「动作还没发出去」才允许回退，发出去之后再失败不重放，避免同一个点击被执行两次。
+    // D365：宿主已经自己重试过启动轮，到这里说明真的起不来（脚本缺失/PowerShell 被拦），
+    // 才退回一次性 CLI——它是最后兜底，不是「慢一点就换路」。
+    noteComputerHost(`宿主启动重试后仍不可用，退回一次性 CLI：${error.message || error}`)
+    return runComputerHelperOnce(payload, timeoutMs)
+  }
+}
+
+function runComputerHelperOnce(payload, timeoutMs = 20_000) {
   return new Promise((resolve, reject) => {
     const helper = path.join(here, 'computer-control.ps1')
     if (!existsSync(helper)) {
@@ -2932,8 +3447,51 @@ function isIsolatedDesktop(args) {
   return String(args?.desktop || '').trim().toLowerCase() === 'isolated'
 }
 
+/** 不驱动鼠标键盘、不启动应用的动作：用户接管虚拟桌面时仍然放行，方便 Agent 继续读画面等交还。 */
+const COMPUTER_READONLY_ACTIONS = new Set([
+  'recall',
+  'memoryStats',
+  'screenshot',
+  'observe',
+  'axSnapshot',
+  'axFind',
+  'status',
+  // 枚举窗口只是读一遍当前桌面有什么，不动鼠标键盘：接管期间 Agent 也要能看现场。
+  'windows',
+  'virtualStatus',
+  'virtualProbe',
+  'virtualFrame',
+  'wait',
+  // 文件只读动作不动鼠标键盘，接管期间照样可以看：用户接管时 Agent 至少还能读现状。
+  'fsList',
+  'fsRead',
+  // 等画面变化只看不动手：用户接管时 Agent 仍可继续等画面。
+  'waitForChange',
+  // D360 可见层：画光标、框重点，不动鼠标键盘，接管期间照常画给用户看。
+  'pointer',
+  'annotate',
+  'pointerHide',
+  'overlayStatus',
+])
+
 async function runComputerAction(action, args, sessionId, timeoutMs = 20_000) {
   const name = args?.desktopName
+  // 用户按了「接管」就把方向盘交给人：驱动类动作直接退回，让模型自己等用户交还。
+  // 但只读动作（看窗口、截屏、读文件、画光标）不抢鼠标键盘，接管期间照样放行——
+  // 不然 Agent 连「现在桌面长什么样」都读不到，交还后也没法接着干。
+  if (isIsolatedDesktop(args) && virtualDesktopTakeoverFor(sessionId) && !COMPUTER_READONLY_ACTIONS.has(action)) {
+    return {
+      ok: false,
+      error: {
+        status: 'blocked',
+        message: '用户已经从 EAB 手里接管了这块虚拟桌面',
+        hint: '先停手，等用户在虚拟桌面窗口里点「交还」后再继续；期间可以先说明你在等什么。',
+      },
+    }
+  }
+  if (action === 'virtualCreate' || action === 'virtualLaunch' || isIsolatedDesktop(args)) {
+    noteVirtualDesktopAgentActivity(action, args, sessionId)
+  }
   if (VIRTUAL_DESKTOP_ACTIONS.has(action)) {
     // status/close 在宿主没开时仍走原 helper：它们要能读到/清掉旧路径留下的桌面。
     if (action === 'virtualStatus' && !virtualDesktops.has(name)) {
@@ -3135,6 +3693,466 @@ function rememberComputerCapture(sessionId, capture) {
   }
 }
 
+// ── 电脑记忆（D361）────────────────────────────────────────
+// Agent 见过的画面按「画面变了才存」落盘，之后「三分钟前那个报错窗口写了什么」可以按时间段回捞。
+// 只在电脑接管开着的时候写，且默认只落在本机 logs 隔壁的 computer-memory 目录。
+const COMPUTER_MEMORY_DIR = path.join(DESKTOP_LOG_DIR, '..', 'computer-memory')
+const COMPUTER_MEMORY_MIN_GAP_MS = 12_000
+const COMPUTER_MEMORY_EDGE = 1280
+const COMPUTER_MEMORY_ACTIONS = new Set(['recall', 'memoryStats'])
+
+function computerMemoryPref() {
+  const raw = readLocalConfig().computerMemory
+  // 没写过配置就是开：这是「能不能回看刚才的屏幕」的能力，默认给上，关掉时顺手清空。
+  return { enabled: !(raw && raw.enabled === false) }
+}
+
+const computerMemoryStore = createComputerMemory({ dir: COMPUTER_MEMORY_DIR, log: writeDesktopLog })
+const computerMemoryLastPrint = new Map()
+
+let memoryForeground = { at: 0, title: '', pid: 0, pending: false }
+
+/** 前台窗口标题只用来给记忆帧打标签：8 秒最多问一次宿主，问不到就留空，不阻塞任何动作。 */
+function refreshMemoryForeground() {
+  if (memoryForeground.pending || Date.now() - memoryForeground.at < 8000) return
+  memoryForeground = { ...memoryForeground, pending: true }
+  runComputerHelper({ action: 'windows', limit: 8 }, 8000)
+    .then((reply) => {
+      const list = Array.isArray(reply?.result?.windows)
+        ? reply.result.windows
+        : (Array.isArray(reply?.windows) ? reply.windows : [])
+      const active = list.find((item) => item && item.active) || list[0]
+      memoryForeground = {
+        at: Date.now(),
+        title: String(active?.title || ''),
+        pid: Number(active?.pid) || 0,
+        pending: false,
+      }
+    })
+    .catch(() => {
+      memoryForeground = { ...memoryForeground, at: Date.now(), pending: false }
+    })
+}
+
+/**
+ * 写一帧进电脑记忆。同一画面（指纹相同、且在最小间隔内）不重复写，
+ * 静态屏幕不会把磁盘写满；编码只做 1280 长边 JPEG(70)，一帧约 60–120KB。
+ */
+function rememberComputerMemoryFrame(sessionId, capture, source) {
+  try {
+    if (!computerMemoryPref().enabled) return
+    if (!capture || !capture.screenshotBase64) return
+    const image = nativeImage.createFromBuffer(Buffer.from(capture.screenshotBase64, 'base64'))
+    if (image.isEmpty()) return
+    const size = image.getSize()
+    const edge = Math.max(size.width, size.height) || 1
+    const fit = edge > COMPUTER_MEMORY_EDGE ? COMPUTER_MEMORY_EDGE / edge : 1
+    const scaled = fit < 1
+      ? image.resize({ width: Math.max(1, Math.round(size.width * fit)), height: Math.max(1, Math.round(size.height * fit)), quality: 'good' })
+      : image
+    const print = frameFingerprint(scaled)
+    const key = String(sessionId || '')
+    const last = computerMemoryLastPrint.get(key)
+    if (last && sameFingerprint(last.print, print) && Date.now() - last.at < COMPUTER_MEMORY_MIN_GAP_MS) return
+    const buffer = scaled.toJPEG(70)
+    computerMemoryLastPrint.set(key, { print, at: Date.now() })
+    refreshMemoryForeground()
+    const scaledSize = scaled.getSize()
+    const result = computerMemoryStore.record({
+      ts: Date.now(),
+      buffer,
+      sessionId: key,
+      width: scaledSize.width,
+      height: scaledSize.height,
+      windowTitle: memoryForeground.title,
+      pid: memoryForeground.pid,
+      source: String(source || 'capture'),
+      print: crypto.createHash('sha1').update(buffer).digest('hex').slice(0, 16),
+    })
+    if (!result.ok) writeDesktopLog('warn', ['[memory] 落盘失败', String(result.reason || '')])
+  } catch (error) {
+    // 记忆是旁路：写失败绝不能影响正在跑的动作
+    writeDesktopLog('warn', ['[memory] 写入异常', String(error?.message || error)])
+  }
+}
+
+function runComputerMemoryAction(action, args = {}, sessionId = '') {
+  if (action === 'memoryStats') {
+    return { ...computerMemoryStore.stats(), enabled: computerMemoryPref().enabled }
+  }
+  const toTs = Number(args.toTs) || Date.now()
+  const fromTs = Number(args.fromTs) || toTs - 15 * 60 * 1000
+  const limit = Math.max(1, Math.min(12, Number(args.limit) || 4))
+  const found = computerMemoryStore.query({
+    fromTs,
+    toTs,
+    limit,
+    windowTitle: args.windowTitle,
+    sessionId,
+  })
+  const frames = []
+  for (const entry of found.entries) {
+    const bytes = computerMemoryStore.readBytes(entry)
+    if (!bytes) {
+      computerMemoryStore.forgetMissed(entry)
+      continue
+    }
+    frames.push({
+      at: new Date(entry.ts).toISOString(),
+      ts: entry.ts,
+      windowTitle: entry.title,
+      pid: entry.pid,
+      width: entry.width,
+      height: entry.height,
+      screenshotMime: 'image/jpeg',
+      screenshotBase64: bytes.toString('base64'),
+    })
+  }
+  return {
+    fromTs,
+    toTs,
+    matched: found.matched,
+    brokenLines: found.brokenLines,
+    frames,
+    enabled: computerMemoryPref().enabled,
+    note: frames.length
+      ? undefined
+      : found.matched
+        ? '这些记录的画面文件已经不在了（可能被清空或超出保留期）'
+        : '这段时间没有记录到画面；开着电脑接管、屏幕有变化时才会存帧',
+  }
+}
+
+// ── 画面变化门（D358）────────────────────────────────────────
+// 回合制的最大浪费是「睡固定时间再截一张」：睡短了没渲染完，睡长了白等。
+// 这里改成先比画面指纹——同一块屏缩到 64×36 再逐像素比，变到阈值立刻返回，
+// 也可以反过来等画面「稳住」（页面加载完、动画停了）。
+const COMPUTER_WATCH_ACTIONS = new Set(['waitForChange'])
+const frameFingerprints = new Map()
+let computerFrameSeq = 0
+const WATCH_GRID_WIDTH = 64
+const WATCH_GRID_HEIGHT = 36
+
+function frameFingerprint(image) {
+  const small = image.resize({ width: WATCH_GRID_WIDTH, height: WATCH_GRID_HEIGHT, quality: 'good' })
+  return small.toBitmap()
+}
+
+// 逐像素比亮度差；菜单栏时钟、光标闪烁这类单格抖动不算「画面变了」。
+function fingerprintChangeRatio(prev, current) {
+  if (!prev || !current || prev.length !== current.length) return 1
+  const total = WATCH_GRID_WIDTH * WATCH_GRID_HEIGHT
+  let changed = 0
+  for (let i = 0; i < prev.length; i += 4) {
+    const delta = Math.abs(prev[i] - current[i]) + Math.abs(prev[i + 1] - current[i + 1]) + Math.abs(prev[i + 2] - current[i + 2])
+    if (delta >= 36) changed += 1
+  }
+  return changed / total
+}
+
+function clampNumber(value, min, max, fallback) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return fallback
+  return Math.min(max, Math.max(min, num))
+}
+
+async function runComputerWatch(args, sessionId) {
+  const timeoutMs = clampNumber(args.timeoutMs, 200, 8000, 2500)
+  const pollMs = clampNumber(args.pollMs, 120, 1500, 320)
+  const minRatio = clampNumber(args.minRatio, 0.002, 0.9, 0.02)
+  const until = String(args.until || 'change').trim().toLowerCase() === 'settle' ? 'settle' : 'change'
+  const displayId = args.displayId
+  // 轮询用 1280 长边就够看变化和取坐标，比默认 2560 省一半编码时间；显式传了 maxDimension 就照传。
+  const maxDimension = args.maxDimension ? args.maxDimension : 1280
+  const key = `display:${displayId || 'primary'}`
+  const startedAt = Date.now()
+  let baseline = frameFingerprints.get(key) || null
+  let stablePolls = 0
+  let polls = 0
+  let ratio = 0
+  let changed = false
+  let settled = false
+  let shot = null
+  while (true) {
+    shot = await captureDesktopScreenshot({ displayId, maxDimension })
+    polls += 1
+    computerFrameSeq += 1
+    const print = frameFingerprint(nativeImage.createFromBuffer(Buffer.from(shot.screenshotBase64, 'base64')))
+    if (!baseline) {
+      baseline = print
+      frameFingerprints.set(key, print)
+    } else {
+      ratio = fingerprintChangeRatio(baseline, print)
+      frameFingerprints.set(key, print)
+      if (until === 'change' && ratio >= minRatio) {
+        changed = true
+        break
+      }
+      if (until === 'settle') {
+        if (ratio < minRatio) {
+          stablePolls += 1
+          // 连续两帧都几乎不动才算稳住：单帧静止可能只是动画的一帧。
+          if (stablePolls >= 2) {
+            settled = true
+            break
+          }
+        } else {
+          stablePolls = 0
+        }
+      }
+    }
+    if (Date.now() - startedAt >= timeoutMs) break
+    await new Promise((resolve) => setTimeout(resolve, pollMs))
+  }
+  const elapsedMs = Date.now() - startedAt
+  const payload = {
+    ...shot,
+    ok: true,
+    until,
+    changed,
+    settled,
+    changeRatio: Number(ratio.toFixed(4)),
+    elapsedMs,
+    polls,
+    frameSeq: computerFrameSeq,
+    minRatio,
+    note: changed
+      ? '画面已经变了，按这张新截图取坐标'
+      : settled
+        ? '画面已经稳住，按这张截图取坐标'
+        : '到时间画面也没达到阈值，可能一直在动或根本没动，按这张截图判断下一步',
+  }
+  if (args.withShot === false) {
+    delete payload.screenshotBase64
+  }
+  logComputerAction(sessionId, { action: 'waitForChange', ...args }, { ok: true, result: { changed, settled, elapsedMs, polls, changeRatio: payload.changeRatio } })
+  return payload
+}
+
+// ── 运行期持续看屏（D362）────────────────────────────────────
+// 回合制的另一处浪费：Agent 在「想」的那几十秒里，屏幕往往已经变了（应用起完了、页面加载完了、
+// 报错弹窗跳出来了），但下一次 screenshot 只能给「现在」，模型多半还会再补一条 waitForChange。
+// 这里在电脑任务进行中按 500ms 采样一帧 1280 长边的画面，变化超阈值就推进 liveFrame 槽（只留最新一帧）：
+// 下一次 screenshot 若「最近一次采样确认」距今 < 800ms 且指纹与上次交出去的图不同，直接用槽里这一帧，
+// 画面也比「思考开始时」更新。没有变化就不走缓存，免得给模型一张过期的图。
+const LIVE_FRAME_TTL_MS = 800
+const LIVE_FRAME_EDGE = 1600      // 交给模型看屏的那一帧长边：1280 读中文太小
+const LIVE_WATCH_THUMB_EDGE = 640 // 只算指纹的缩略图长边：便宜
+const LIVE_WATCH_INTERVAL_MS = 700 // 画面在动时的采样间隔
+const LIVE_WATCH_SLOW_INTERVAL_MS = 1400 // 静下来之后的退避间隔
+const LIVE_WATCH_BACKOFF_AFTER_MS = 8000 // 连续这么久没变化就退避
+const LIVE_WATCH_STOP_AFTER_MS = 20_000
+const LIVE_WATCH_MIN_RATIO = 0.02
+
+const liveFrames = new Map()       // sessionId -> { at, capture, print, ratio, frameSeq }
+const liveWatchers = new Map()     // sessionId -> { timer, lastActivityAt, lastPrint, busy, captures, changes }
+const screenshotPrints = new Map() // sessionId -> 上一次交给模型的那张图的指纹
+
+function liveFrameFresh(sessionId, withinMs = 2000) {
+  const slot = liveFrames.get(String(sessionId || ''))
+  if (!slot) return false
+  return Date.now() - slot.at <= withinMs
+}
+
+// 判定「是不是同一画面」不能用逐字节相等：槽里的指纹来自原图缩略图，
+// 交给模型的那一帧是 JPEG 重编码过的，字节必然不同。用变化比例判等才稳。
+const SAME_FRAME_RATIO = 0.004
+function sameFingerprint(a, b) {
+  if (!a || !b || a.length !== b.length) return false
+  return fingerprintChangeRatio(a, b) < SAME_FRAME_RATIO
+}
+
+function fingerprintOfCapture(capture) {
+  try {
+    return frameFingerprint(nativeImage.createFromBuffer(Buffer.from(capture.screenshotBase64, 'base64')))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 采样只要一张小缩略图：指纹在缩略图上算，变了才编码。
+ * 每 500ms 走一次 captureDesktopScreenshot 的代价在「每帧都 PNG+base64」上，
+ * 空闲时那部分纯属白烧 CPU，所以这里绕开编码。
+ */
+async function liveThumbnail(displayId, maxEdge = LIVE_FRAME_EDGE) {
+  const allDisplays = screen.getAllDisplays()
+  const requestedId = String(displayId ?? '').trim()
+  const primary = screen.getPrimaryDisplay()
+  const display = requestedId
+    ? allDisplays.find((item) => String(item.id) === requestedId) || primary
+    : primary
+  const scale = Number(display.scaleFactor) || 1
+  const physicalWidth = Math.max(640, Math.round(display.size.width * scale))
+  const physicalHeight = Math.max(480, Math.round(display.size.height * scale))
+  const maxDimension = Math.max(320, Number(maxEdge) || LIVE_FRAME_EDGE)
+  const fit = Math.min(1, maxDimension / physicalWidth, maxDimension / physicalHeight)
+  const width = Math.max(480, Math.round(physicalWidth * fit))
+  const height = Math.max(360, Math.round(physicalHeight * fit))
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width, height },
+    fetchWindowIcons: false,
+  })
+  const displayIndex = allDisplays.findIndex((item) => item.id === display.id)
+  const source = sources.find((item) => String(item.display_id || '') === String(display.id))
+    || sources[displayIndex]
+    || sources[0]
+  if (!source) throw new Error('没有可用的屏幕画面')
+  return { image: source.thumbnail, display, allDisplays, primary, physicalWidth, physicalHeight, maxDimension }
+}
+
+/** 变化命中时才把这一帧编成截图回包，字段和 captureDesktopScreenshot 对齐，坐标换算才通用。 */
+function liveCapture(thumb) {
+  const encoded = thumb.image.toJPEG(82)
+  const size = thumb.image.getSize()
+  return {
+    ok: true,
+    screenshotBase64: encoded.toString('base64'),
+    screenshotMime: 'image/jpeg',
+    screenshotWidth: size.width,
+    screenshotHeight: size.height,
+    physicalWidth: thumb.physicalWidth,
+    physicalHeight: thumb.physicalHeight,
+    maxDimension: thumb.maxDimension,
+    display: {
+      id: thumb.display.id,
+      scaleFactor: Number(thumb.display.scaleFactor) || 1,
+      width: thumb.display.size.width,
+      height: thumb.display.size.height,
+    },
+    displays: thumb.allDisplays.map((item) => ({
+      id: item.id,
+      primary: item.id === thumb.primary.id,
+      scaleFactor: Number(item.scaleFactor) || 1,
+      x: item.bounds.x,
+      y: item.bounds.y,
+      width: item.bounds.width,
+      height: item.bounds.height,
+    })),
+  }
+}
+
+/**
+ * 每 700ms 抓一次整屏缩略图并不便宜：实测主进程要占掉约 7% 单核。
+ * 画面一直在动的时候保持 700ms，连续 8s 没变化就退到 1400ms，
+ * 一旦又有变化立刻回快档 —— 真要跟手的时候不拖，闲下来不烧 CPU。
+ */
+function scheduleLiveTick(watcher) {
+  if (watcher.stopped) return
+  const quietSince = watcher.lastChangeAt || watcher.startedAt || Date.now()
+  const quiet = Date.now() - quietSince > LIVE_WATCH_BACKOFF_AFTER_MS
+  const delay = quiet ? LIVE_WATCH_SLOW_INTERVAL_MS : LIVE_WATCH_INTERVAL_MS
+  watcher.interval = delay
+  watcher.timer = setTimeout(() => { void liveWatchTick(watcher).finally(() => scheduleLiveTick(watcher)) }, delay)
+  if (watcher.timer.unref) watcher.timer.unref()
+}
+
+async function liveWatchTick(watcher) {
+  if (watcher.busy) return
+  // 任务结束 30s 就停采样：常驻采样和电池、风扇过不去，只在这段任务里开
+  if (Date.now() - watcher.lastActivityAt >= LIVE_WATCH_STOP_AFTER_MS) {
+    stopLiveWatch(watcher.sessionId, 'idle')
+    return
+  }
+  // 暂停或用户接管期间不采样：屏幕是人在动，采了也用不上
+  const state = computerControlState(watcher.sessionId)
+  if (state.paused || virtualDesktopTakeoverFor(watcher.sessionId)) return
+  watcher.busy = true
+  try {
+    // 采样这一档只用来算指纹：640 长边抓一次比 1600 便宜一个数量级，
+    // 空闲时每 700ms 都要走一遍，档位开大了主进程直接烧到 12% 单核。
+    const thumb = await liveThumbnail(watcher.displayId, LIVE_WATCH_THUMB_EDGE)
+    watcher.captures += 1
+    const print = frameFingerprint(thumb.image)
+    if (!print) return
+    if (!watcher.lastPrint) {
+      watcher.lastPrint = print
+      return
+    }
+    const ratio = fingerprintChangeRatio(watcher.lastPrint, print)
+    watcher.lastPrint = print
+    const existing = liveFrames.get(watcher.sessionId)
+    if (ratio < LIVE_WATCH_MIN_RATIO) {
+      // 画面没变：槽里的帧仍然是当前画面，把「已确认时刻」往前推一格。
+      // 有效期跟采样器活着走，而不是跟变化那一刻走 —— 否则思考结束后再截图基本都超时，这个功能等于没用。
+      if (existing) existing.checkedAt = Date.now()
+      return
+    }
+    watcher.changes += 1
+    watcher.lastChangeAt = Date.now()
+    computerFrameSeq += 1
+    // 变化命中是少数事件，这时候才多抓一张交付档给模型看
+    let shot = thumb
+    try {
+      shot = await liveThumbnail(watcher.displayId, LIVE_FRAME_EDGE)
+    } catch {
+      shot = thumb
+    }
+    liveFrames.set(watcher.sessionId, {
+      at: Date.now(),
+      checkedAt: Date.now(),
+      capture: liveCapture(shot),
+      print,
+      ratio: Number(ratio.toFixed(4)),
+      frameSeq: computerFrameSeq,
+    })
+    rememberComputerMemoryFrame(watcher.sessionId, liveFrames.get(watcher.sessionId)?.capture, 'live')
+    // 顶部条只改状态点颜色（桌面端不加提示语），所以这里只推一次状态
+    pushComputerBarState()
+  } catch {
+    // 采样失败不能打断正在跑的任务
+  } finally {
+    watcher.busy = false
+  }
+}
+
+/** Agent 每动一次就续一次命；同一个会话只留一个采样器。 */
+function touchLiveWatch(sessionId) {
+  const id = String(sessionId || '')
+  if (!id) return
+  const existing = liveWatchers.get(id)
+  if (existing) {
+    existing.lastActivityAt = Date.now()
+    return
+  }
+  const watcher = {
+    sessionId: id,
+    timer: null,
+    lastActivityAt: Date.now(),
+    lastPrint: null,
+    lastChangeAt: 0,
+    startedAt: Date.now(),
+    stopped: false,
+    busy: false,
+    captures: 0,
+    changes: 0,
+  }
+  scheduleLiveTick(watcher)
+  liveWatchers.set(id, watcher)
+}
+
+function stopLiveWatch(sessionId, reason = '') {
+  const id = String(sessionId || '')
+  const watcher = liveWatchers.get(id)
+  if (!watcher) return
+  watcher.stopped = true
+  clearTimeout(watcher.timer)
+  liveWatchers.delete(id)
+  liveFrames.delete(id)
+  screenshotPrints.delete(id)
+  if (reason) {
+    writeDesktopLog('info', ['[live-watch] stop', id, reason, String(watcher.captures) + ' captures / ' + String(watcher.changes) + ' changes'])
+  }
+  pushComputerBarState()
+}
+
+function stopAllLiveWatches(reason) {
+  for (const id of Array.from(liveWatchers.keys())) {
+    stopLiveWatch(id, reason)
+  }
+}
+
 function mapComputerPoint(args, xKey, yKey, sessionId) {
   const capture = lastComputerCapture
   if (!capture) return
@@ -3216,6 +4234,113 @@ async function confirmComputerStep(reason, detail) {
   }
   const result = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options)
   return result.response === 1
+}
+
+// 电脑接管里的文件动作：不碰鼠标键盘，直接在本机项目工作区里读、列、写。
+// 落点只有「已绑定的本机项目」或「本会话临时引用根」两条路，没有就拒绝——绝不在系统盘上乱写。
+const COMPUTER_FS_ACTIONS = new Set(['fsList', 'fsRead', 'fsWrite', 'fsEdit'])
+
+function resolveComputerFsRoot(args, sessionId) {
+  const fsApi = ensureLocalProjectFs()
+  const projectId = String((args && args.projectId) || '').trim()
+  if (projectId && fsApi.bindings[projectId]) {
+    return { rootRealPath: fsApi.bindings[projectId], projectId, scope: 'project' }
+  }
+  const ref = fsApi.resolveLocalRef(sessionId)
+  if (ref && ref.rootRealPath) return { rootRealPath: ref.rootRealPath, projectId: '', scope: 'conversation' }
+  return null
+}
+
+async function runComputerFsAction(action, args, sessionId) {
+  const root = resolveComputerFsRoot(args, sessionId)
+  if (!root) {
+    return {
+      ok: false,
+      error: {
+        status: 'no_workspace',
+        message: '这个对话还没有可用的本机项目工作区',
+        hint: '先给对话选一个本机项目（或在对话里引用一个本机文件夹），再让我读写文件；没有工作区时我不会直接写到系统盘上。',
+      },
+    }
+  }
+  const indexDir = path.join(DESKTOP_LOG_DIR, '..', 'file-index')
+  const rawPath = String(args.path || '').trim()
+  const opId = String(args.opId || '').trim() || `fs_${Date.now().toString(36)}`
+  try {
+    if (action === 'fsList') {
+      const listing = listEntries(root.rootRealPath, rawPath, {
+        depth: Number(args.depth ?? 1),
+        limit: Math.min(400, Math.max(1, Number(args.limit ?? 200))),
+      })
+      return {
+        ok: true,
+        result: {
+          scope: root.scope,
+          root: root.rootRealPath,
+          path: listing.path,
+          truncated: listing.truncated,
+          total: listing.total,
+          entries: listing.entries.slice(0, 200).map((entry) => ({
+            name: entry.name,
+            path: entry.path,
+            type: entry.type,
+            size: entry.size,
+          })),
+        },
+      }
+    }
+    if (action === 'fsRead') {
+      const read = readText(root.rootRealPath, rawPath, {
+        offset: args.offset,
+        limit: args.limit,
+      })
+      return { ok: true, result: { scope: root.scope, root: root.rootRealPath, ...read } }
+    }
+    if (action === 'fsWrite') {
+      if (args.text === undefined) {
+        return {
+          ok: false,
+          error: { status: 'invalid', message: 'action=fsWrite 需要 text', hint: '把要写入的完整文本放进 text。' },
+        }
+      }
+      const written = writeText(root.rootRealPath, rawPath, String(args.text ?? ''), { indexDir, opId })
+      return {
+        ok: true,
+        result: { scope: root.scope, root: root.rootRealPath, ...written },
+      }
+    }
+    if (action === 'fsEdit') {
+      // 局部改：edits 数组，每项 { find, replace, occurrence? }；只给一对 find/replace 时自动包一条。
+      const edits = Array.isArray(args.edits)
+        ? args.edits
+        : (args.find !== undefined ? [{ find: args.find, replace: args.replace ?? '' }] : null)
+      if (!edits || edits.length === 0) {
+        return {
+          ok: false,
+          error: {
+            status: 'invalid',
+            message: 'action=fsEdit 需要 edits（每项含 find 与 replace）',
+            hint: '按原文精确匹配替换：edits: [{ find: "旧文本", replace: "新文本" }]；要只改第 N 处就加 occurrence: N。',
+          },
+        }
+      }
+      const edited = editText(root.rootRealPath, rawPath, edits, { indexDir, opId })
+      return {
+        ok: true,
+        result: { scope: root.scope, root: root.rootRealPath, ...edited },
+      }
+    }
+    return { ok: false, error: { status: 'invalid', message: `不支持的文件动作：${action}` } }
+  } catch (error) {
+    return {
+      ok: false,
+      error: {
+        status: String(error?.status || 'invalid'),
+        message: String(error?.message || '文件动作失败'),
+        hint: String(error?.hint || ''),
+      },
+    }
+  }
 }
 
 async function executeComputerBridgeJob(job) {
@@ -3304,12 +4429,71 @@ async function executeComputerBridgeJob(job) {
     consumeOneShotGrant(grantIdToConsume)
     return outcome
   }
+  // D352：用户在虚拟桌面上按了「接管」，这块桌面就交给人工；Agent 的驱动类动作一律退回，
+  // 只放行读画面/读状态的只读动作，免得一边显示“你已接管”一边还在动鼠标。
+  if (isIsolatedDesktop(args) && virtualDesktopTakeoverFor(sessionId) && !COMPUTER_READONLY_ACTIONS.has(action)) {
+    const outcome = {
+      ok: false,
+      error: {
+        status: 'blocked',
+        message: '用户已经从 EAB 手里接管了这块虚拟桌面',
+        hint: '先停手，等用户在虚拟桌面窗口里点「交还」后再继续；期间可以先说明你在等什么，不要重试这条动作。',
+      },
+    }
+    logComputerAction(sessionId, args, outcome)
+    consumeOneShotGrant(grantIdToConsume)
+    return outcome
+  }
+  // Agent 真的动手了：顶部控制条出现并刷新当前动作，用户随时能暂停或停止。
+  touchLiveWatch(sessionId)
+  noteComputerBarActivity(sessionId, action, args, { isolated: isIsolatedDesktop(args) })
   let outcome
   let fingerprint = null
   try {
-    if (action === 'screenshot') {
-      outcome = await captureComputerShot(args, sessionId)
+    if (COMPUTER_MEMORY_ACTIONS.has(action)) {
+      // 回捞画面只读本地索引，不进 helper、不碰前台，也不会动用户的桌面
+      outcome = { ok: true, ...runComputerMemoryAction(action, args, sessionId) }
+    } else if (COMPUTER_FS_ACTIONS.has(action)) {
+      // 文件动作直接在主进程落盘，不进 helper：不用抢前台，也不占独立桌面。
+      outcome = await runComputerFsAction(action, args, sessionId)
+    } else if (COMPUTER_WATCH_ACTIONS.has(action)) {
+      // 画面变化门在主进程里直接跑：它只读屏，不进 helper、不抢前台、不占独立桌面。
+      outcome = await runComputerWatch(args, sessionId)
       rememberComputerCapture(sessionId, outcome)
+    } else if (action === 'screenshot') {
+      // 槽里的帧比「上一次交出去的图」新，才值得复用：同一帧重复给没意义，
+      // 画面没变也不该走缓存，否则模型会拿到一张过期的画面。
+      const live = liveFrames.get(String(sessionId || ''))
+      const liveCheckedAt = Number(live?.checkedAt || live?.at || 0)
+      const requestedDisplay = String(args?.displayId ?? '').trim()
+      const requestedMax = Number(args?.maxDimension) || 0
+      // 槽只装得下「主屏 1280 长边」这一档：要别的显示器、或要更清楚的图，就现截
+      const displayCompatible = !requestedDisplay || requestedDisplay === String(live?.capture?.display?.id ?? '')
+      const sizeCompatible = requestedMax > 0 && live?.capture
+        ? requestedMax <= Number(live.capture.maxDimension || 1280)
+        : true
+      const reusable = Boolean(live)
+        && (Date.now() - liveCheckedAt) <= LIVE_FRAME_TTL_MS
+        && displayCompatible
+        && sizeCompatible
+        && !sameFingerprint(screenshotPrints.get(String(sessionId || '')), live.print)
+      if (reusable) {
+        outcome = {
+          ...live.capture,
+          ok: true,
+          source: 'live',
+          liveAgeMs: Date.now() - live.at,
+          liveCheckedAgeMs: Date.now() - liveCheckedAt,
+          liveRatio: live.ratio,
+          frameSeq: live.frameSeq,
+        }
+      } else {
+        outcome = await captureComputerShot(args, sessionId)
+      }
+      const print = fingerprintOfCapture(outcome)
+      if (print) screenshotPrints.set(String(sessionId || ''), print)
+      rememberComputerCapture(sessionId, outcome)
+      rememberComputerMemoryFrame(sessionId, outcome, outcome.source === 'live' ? 'live' : 'capture')
     } else {
       if (state.confirmSensitive && !state.approvalOverride && !state.oneShotOverride && computerActionNeedsConfirmation(action, args)) {
         const allowed = await confirmComputerAction(action, args)
@@ -3385,6 +4569,7 @@ async function executeComputerBridgeJob(job) {
         await new Promise((resolve) => setTimeout(resolve, 260))
         const observation = await captureComputerShot(args, sessionId)
         rememberComputerCapture(sessionId, observation)
+        rememberComputerMemoryFrame(sessionId, observation, 'observe')
         outcome = {
           ...outcome,
           observedAt: new Date().toISOString(),
@@ -3434,13 +4619,20 @@ function desktopInfo() {
 /* -------------------------------------------------------------------------- */
 
 const terminalSessions = new Map()
+/**
+ * 每条会话（conversationId）默认有一条「主终端」：Agent 跑命令、adopt 都落在它上面。
+ * 用户可以在同一对话里多开终端页签，那些附加终端按 tabKey 单独记账，绝不覆盖主终端映射。
+ */
 const terminalByConversation = new Map()
+/** 右栏终端页签 → PTY：同一个页签反复挂载只会拿到原来那条壳，新页签才是新壳。 */
+const terminalByTab = new Map()
 const terminalHostPending = new Map()
 let terminalHost = null
 let terminalHostSeq = 0
 let terminalSeq = 0
-/** 每个对话一个终端；切走不杀进程，超过上限只回收最久未用的那个。 */
-const TERMINAL_RETAIN_LIMIT = 4
+/** 每个对话一个终端；切走不杀进程，超过上限只回收最久未用的那个。
+ *  页签终端（带 tabKey）是用户眼前开着的，回收区只处理没有页签归属的壳，免得把打开的那几枚悄悄关掉。 */
+const TERMINAL_RETAIN_LIMIT = 8
 const TERMINAL_HISTORY_LIMIT = 256 * 1024
 const TERMINAL_OUTPUT_LIMIT = 64 * 1024
 const TERMINAL_SHELL_DEFAULT = 'powershell'
@@ -3480,7 +4672,7 @@ function touchTerminalSession(session) {
 function trimTerminalSessions(keepId = '') {
   if (terminalSessions.size <= TERMINAL_RETAIN_LIMIT) return
   const candidates = [...terminalSessions.values()]
-    .filter((session) => session.id !== keepId)
+    .filter((session) => session.id !== keepId && !session.tabKey)
     .sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0))
   for (const session of candidates) {
     if (terminalSessions.size <= TERMINAL_RETAIN_LIMIT) break
@@ -3892,6 +5084,7 @@ function ensureTerminalHost() {
       if (session.conversationId && terminalByConversation.get(session.conversationId) === id) {
         terminalByConversation.delete(session.conversationId)
       }
+      if (session.tabKey && terminalByTab.get(session.tabKey) === id) terminalByTab.delete(session.tabKey)
       terminalSessions.delete(id)
       terminalSend('eab:terminal-exit', {
         id,
@@ -3960,6 +5153,7 @@ function terminalSessionView(session) {
 async function createTerminalSession(options = {}) {
   const conversationId = String(options.conversationId || '').trim()
   const resumeId = String(options.resumeId || '').trim()
+  const tabKey = String(options.tabKey || '').trim()
   const requestedShellId = options.shellId ? normalizeTerminalShellId(options.shellId) : ''
   const resumed = resumeId ? terminalSessions.get(resumeId) : null
   if (resumed && !resumed.closed && !resumed.exited) {
@@ -3970,7 +5164,29 @@ async function createTerminalSession(options = {}) {
     touchTerminalSession(resumed)
     return terminalSessionView(resumed)
   }
-  const existingForConversation = terminalSessionForConversation(conversationId)
+  /**
+   * 同一个终端页签重新挂载时先认出它自己那条壳：不能去复用别的页签的壳，
+   * 否则两个页签会写同一块屏幕。
+   */
+  if (tabKey) {
+    const boundId = terminalByTab.get(tabKey)
+    const bound = boundId ? terminalSessions.get(boundId) : null
+    if (bound && !bound.closed && !bound.exited) {
+      if (!requestedShellId || bound.shellId === requestedShellId) {
+        touchTerminalSession(bound)
+        if (conversationId && !terminalByConversation.has(conversationId)) {
+          terminalByConversation.set(conversationId, bound.id)
+        }
+        return terminalSessionView(bound)
+      }
+      if (bound.activeRun) return { ok: false, error: '终端正在执行命令，请等命令结束后再切换 shell' }
+      closeTerminalSession(bound.id)
+    } else if (boundId) {
+      terminalByTab.delete(tabKey)
+    }
+  }
+  // 按页签开终端时不许复用对话里别人的壳；没有 tabKey 的老路径（Agent、单终端）保持原样。
+  const existingForConversation = tabKey ? null : terminalSessionForConversation(conversationId)
   if (existingForConversation && (!requestedShellId || existingForConversation.shellId === requestedShellId)) {
     touchTerminalSession(existingForConversation)
     return terminalSessionView(existingForConversation)
@@ -4015,6 +5231,7 @@ async function createTerminalSession(options = {}) {
   if (!result?.ok) return { ok: false, error: String(result?.error || '终端启动失败') }
   const session = {
     id,
+    tabKey,
     pid: Number(result.pid) || 0,
     shell: shell.label,
     shellId: shell.id,
@@ -4036,7 +5253,13 @@ async function createTerminalSession(options = {}) {
     lastActiveAt: Date.now(),
   }
   terminalSessions.set(id, session)
-  if (conversationId) terminalByConversation.set(conversationId, id)
+  if (tabKey) terminalByTab.set(tabKey, id)
+  if (conversationId) {
+    // 第一条终端占住「主终端」：Agent 的命令、adopt 都走它；后开的页签不许把它顶掉。
+    const primaryId = terminalByConversation.get(conversationId)
+    const primary = primaryId ? terminalSessions.get(primaryId) : null
+    if (!primary || primary.closed || primary.exited) terminalByConversation.set(conversationId, id)
+  }
   trimTerminalSessions(id)
   terminalProbeStage('create-return', { id, backend: session.backend, pid: session.pid })
   return terminalSessionView(session)
@@ -4310,6 +5533,7 @@ function closeTerminalSession(id) {
   if (conversationId && terminalByConversation.get(conversationId) === key) {
     terminalByConversation.delete(conversationId)
   }
+  if (session.tabKey && terminalByTab.get(session.tabKey) === key) terminalByTab.delete(session.tabKey)
   terminalSessions.delete(key)
   if (session.flushTimer) {
     clearTimeout(session.flushTimer)
@@ -7789,6 +9013,109 @@ ipcMain.handle('eab:computer-control-pause', (event, payload) => {
   return setComputerPause(payload)
 })
 
+/* D361 电脑记忆：设置页只给统计与开关，画面本体不给渲染层，免得整目录被页面读走。 */
+ipcMain.handle('eab:computer-memory-get', () => ({
+  enabled: computerMemoryPref().enabled,
+  ...computerMemoryStore.stats(),
+}))
+ipcMain.handle('eab:computer-memory-set', (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以修改电脑记忆')
+  }
+  const enabled = Boolean(payload?.enabled)
+  writeLocalConfig({ computerMemory: { enabled } })
+  // 关掉即清空：用户的画面不该在「已经关掉」之后还留在磁盘上。
+  if (!enabled) computerMemoryStore.clear()
+  return { ok: true, enabled, stats: computerMemoryStore.stats() }
+})
+ipcMain.handle('eab:computer-memory-clear', (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('只有 EAB 工作台可以清空电脑记忆')
+  }
+  const result = computerMemoryStore.clear()
+  return { ...result, stats: computerMemoryStore.stats() }
+})
+
+/* D353：屏幕顶部控制条的两个入口 —— 读状态、暂停/继续/停止。
+   条是独立小窗，只认它自己的 webContents，主窗口不走这条路。 */
+ipcMain.handle('eab:computer-bar-state', (event) => {
+  if (!isComputerBarClient(event)) return { ok: false, error: '只有顶部控制条可以读取接管状态' }
+  return computerBarState()
+})
+ipcMain.handle('eab:computer-bar-action', (event, payload = {}) => {
+  if (!isComputerBarClient(event)) return { ok: false, error: '只有顶部控制条可以操作接管状态' }
+  const kind = String(payload?.kind || '')
+  const sessionId = String(computerBarSessionId || '').trim()
+  if (kind === 'pause' || kind === 'resume') {
+    if (!sessionId) return { ok: false, error: '当前没有正在接管的对话', state: computerBarState() }
+    try {
+      setComputerPause({ sessionId, paused: kind === 'pause' })
+    } catch (err) {
+      // 没授权时暂停位写不进去：把真实结论回给条，别在界面上装作按下了。
+      return { ok: false, error: err?.message || '暂停失败', state: computerBarState() }
+    }
+    return { ok: true, state: computerBarState() }
+  }
+  if (kind === 'takeover' || kind === 'release') {
+    // 「接管」是条上的第三个语义：不是踩刹车，是把方向盘直接拿过来 —— 与预览窗里的
+    // 「接管 / 交还」同一份状态（virtualDesktopTakeover），Agent 下一步动作会被拦回。
+    if (!sessionId) return { ok: false, error: '当前没有正在接管的对话', state: computerBarState() }
+    const take = kind === 'takeover'
+    virtualDesktopTakeover = take ? { sessionId, at: Date.now() } : { sessionId: '', at: 0 }
+    virtualDesktopAgentActivity = { ...virtualDesktopAgentActivity, sessionId, paused: take }
+    broadcastVirtualDesktopActivity()
+    if (take) {
+      // 接管之后人要用鼠标键盘，窗口必须真的在前面并拿到焦点，这里不能 showInactive。
+      try {
+        const name = virtualDesktopAgentActivity.desktopName || DEFAULT_VIRTUAL_DESKTOP_NAME
+        openVirtualDesktopPreview(name, { focus: true })
+      } catch (error) {
+        writeDesktopLog('warn', ['[computer-bar] takeover focus failed', String(error?.message || error)])
+      }
+    } else {
+      try {
+        if (virtualPreviewWindow && !virtualPreviewWindow.isDestroyed()) virtualPreviewWindow.setAlwaysOnTop(false)
+      } catch { }
+    }
+    // 接管期间条不自动收（20 秒空转只能收起「Agent 在干活」那条），交还后才恢复计时。
+    clearTimeout(computerBarIdleTimer)
+    computerBarIdleTimer = null
+    if (!take && computerBarSessionId) {
+      computerBarIdleTimer = setTimeout(() => hideComputerBar(), COMPUTER_BAR_IDLE_MS)
+    } else if (take && !computerBarWindow?.isVisible()) {
+      showComputerBar(sessionId, computerBarDetail || '你已接管')
+    }
+    pushComputerBarState()
+    return { ok: true, takeover: take, state: computerBarState() }
+  }
+  if (kind === 'stop') {
+    // 停止 = 真的收回授权，不只是踩个刹车：主窗口「操作授权」随之回到未授权，
+    // Agent 下一条动作会被闸门挡回，用户重新点授权就能接着做。
+    setComputerControl({ mode: 'off' })
+    if (virtualDesktopTakeover.sessionId) {
+      virtualDesktopTakeover = { sessionId: '', at: 0 }
+    }
+    virtualDesktopAgentActivity = { ...virtualDesktopAgentActivity, at: 0, action: '', label: '', paused: false }
+    broadcastVirtualDesktopActivity()
+    hideComputerBar()
+    return { ok: true, stopped: true, state: computerBarState() }
+  }
+  return { ok: false, error: '未知的控制条动作' }
+})
+
+/**
+ * D350：虚拟桌面画面与输入的合法调用方。
+ * 独立预览窗和右栏「虚拟桌面」面板看的是同一块隐藏桌面，两边都放行；
+ * 主窗口渲染层与预览窗共用同一份 preload 能力，不存在越权扩大。
+ */
+function isVirtualDesktopClient(event) {
+  const sender = event?.sender
+  if (!sender) return false
+  if (virtualPreviewWindow && !virtualPreviewWindow.isDestroyed() && sender === virtualPreviewWindow.webContents) return true
+  if (mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents) return true
+  return false
+}
+
 ipcMain.handle('eab:virtual-desktop-preview-open', (_event, payload = {}) => {
   const name = String(payload?.desktopName || '').trim()
   const provider = normalizeDesktopSessionKind(payload?.provider)
@@ -7799,8 +9126,81 @@ ipcMain.handle('eab:virtual-desktop-preview-open', (_event, payload = {}) => {
   return { ok: true, provider }
 })
 
+/**
+ * D350：右栏面板登记「我正在看这块桌面」。
+ * 有观察者时不再自动弹独立预览窗，也不再让独立窗抢焦点。
+ */
+ipcMain.handle('eab:virtual-desktop-watch', (event, payload = {}) => {
+  if (!isVirtualDesktopClient(event)) return { ok: false, watching: virtualDesktopWatchers > 0, error: '只有 EAB 窗口可以登记虚拟桌面观察者' }
+  if (payload?.watching === false) virtualDesktopWatchers = Math.max(0, virtualDesktopWatchers - 1)
+  else if (payload?.watching === true) virtualDesktopWatchers += 1
+  return { ok: true, watching: virtualDesktopWatchers > 0, watchers: virtualDesktopWatchers }
+})
+
+/**
+ * D352：把方向盘接过来 / 交还。
+ * 接管只拦同一会话的隔离桌面动作，不碰权限档位，也不影响别的会话；
+ * 用户在窗口里点一下就生效，Agent 下一步会被退回并被告知在等人。
+ */
+/* D352：预览窗刚打开时拉一次当前活动，避免「Agent 早就在动、窗口后开」时状态位空白。 */
+ipcMain.handle('eab:virtual-desktop-agent-state', (event) => {
+  if (!isVirtualDesktopClient(event)) return { ok: false }
+  const active = Date.now() - virtualDesktopAgentActivity.at < 12_000
+  return {
+    ok: true,
+    active,
+    label: active ? virtualDesktopAgentActivity.label : '',
+    sessionId: virtualDesktopAgentActivity.sessionId,
+    takeover: Boolean(virtualDesktopTakeover.sessionId),
+  }
+})
+ipcMain.handle('eab:virtual-desktop-takeover', (event, payload = {}) => {
+  if (!isVirtualDesktopClient(event)) return { ok: false, error: '只有 EAB 窗口可以接管虚拟桌面' }
+  const sessionId = String(payload?.sessionId || virtualDesktopAgentActivity.sessionId || '').trim()
+  const take = payload?.takeover !== false
+  if (take) {
+    virtualDesktopTakeover = { sessionId, at: Date.now() }
+  } else {
+    virtualDesktopTakeover = { sessionId: '', at: 0 }
+  }
+  virtualDesktopAgentActivity = { ...virtualDesktopAgentActivity, sessionId, paused: take }
+  broadcastVirtualDesktopActivity()
+  try {
+    if (!take && virtualPreviewWindow && !virtualPreviewWindow.isDestroyed()) virtualPreviewWindow.setAlwaysOnTop(false)
+  } catch { }
+  return { ok: true, takeover: take, sessionId }
+})
+
+/** 正在运行的虚拟桌面清单：面板据此在多个桌面之间切换。 */
+ipcMain.handle('eab:virtual-desktop-list', () => ({
+  ok: true,
+  provider: virtualPreviewProvider,
+  desktops: virtualDesktops.list().filter((item) => virtualDesktops.has(item.name)),
+}))
+
+/**
+ * D350：面板里的「新建桌面」。
+ * 之前只能等 Agent 调 virtualCreate 才起得来，用户自己想看一块干净桌面时没有入口。
+ * target 为空就只起整块桌面（宿主自带 Explorer shell）。
+ */
+ipcMain.handle('eab:virtual-desktop-ensure', async (_event, payload = {}) => {
+  const name = String(payload?.desktopName || '').trim() || DEFAULT_VIRTUAL_DESKTOP_NAME
+  try {
+    const existing = virtualDesktops.has(name)
+    const result = existing
+      ? await virtualDesktops.status(name)
+      : await virtualDesktops.create(name, {
+        target: String(payload?.target || ''),
+        arguments: String(payload?.arguments || ''),
+      })
+    return { ...result, created: !existing, desktopName: name }
+  } catch (error) {
+    return { ok: false, desktopName: name, error: String(error?.message || error) }
+  }
+})
+
 ipcMain.handle('eab:virtual-desktop-share-start', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以发起共享' }
   }
   try {
@@ -7811,7 +9211,7 @@ ipcMain.handle('eab:virtual-desktop-share-start', async (event, payload = {}) =>
 })
 
 ipcMain.handle('eab:virtual-desktop-share-stop', async (event) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以停止共享' }
   }
   try {
@@ -7822,14 +9222,14 @@ ipcMain.handle('eab:virtual-desktop-share-stop', async (event) => {
 })
 
 ipcMain.handle('eab:virtual-desktop-share-status', (event) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以读取共享状态' }
   }
   return virtualShareState()
 })
 
 ipcMain.handle('eab:virtual-desktop-share-copy', (event) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以复制共享链接' }
   }
   const viewUrl = String(virtualShare?.viewUrl || '')
@@ -7898,7 +9298,7 @@ ipcMain.handle('eab:virtual-desktop-frame', async (_event, payload = {}) => {
 })
 
 ipcMain.handle('eab:virtual-desktop-input', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以发送输入' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -7907,6 +9307,13 @@ ipcMain.handle('eab:virtual-desktop-input', async (event, payload = {}) => {
   }
   if (virtualShare && !virtualShare.stopped && virtualShare.controlActive) {
     return { ok: false, error: '远程操作端正在控制，请先停止共享或等待租约结束' }
+  }
+  // 用户亲手上手就默认「接管」：Agent 刚动过（12 秒内）说明两边在抢同一块桌面，
+  // 直接接管，免得它下一步又把窗口点走。
+  if (!virtualDesktopTakeover.sessionId && Date.now() - virtualDesktopAgentActivity.at < 12_000 && virtualDesktopAgentActivity.sessionId) {
+    virtualDesktopTakeover = { sessionId: virtualDesktopAgentActivity.sessionId, at: Date.now() }
+    virtualDesktopAgentActivity = { ...virtualDesktopAgentActivity, paused: true }
+    broadcastVirtualDesktopActivity()
   }
   const kind = String(payload?.kind || 'pointer')
   try {
@@ -7938,7 +9345,7 @@ ipcMain.handle('eab:virtual-desktop-input', async (event, payload = {}) => {
 })
 
 ipcMain.handle('eab:virtual-desktop-menu-bar', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以读取菜单栏' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -7953,7 +9360,7 @@ ipcMain.handle('eab:virtual-desktop-menu-bar', async (event, payload = {}) => {
 })
 
 ipcMain.handle('eab:virtual-desktop-menu-command', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以执行菜单命令' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -7972,7 +9379,7 @@ ipcMain.handle('eab:virtual-desktop-menu-command', async (event, payload = {}) =
 
 // 预览窗的「已开窗口」切换：只允许预览窗调用，目标窗口必须仍在当前虚拟桌面里。
 ipcMain.handle('eab:virtual-desktop-focus-window', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以切换窗口' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -7989,7 +9396,7 @@ ipcMain.handle('eab:virtual-desktop-focus-window', async (event, payload = {}) =
 })
 
 ipcMain.handle('eab:virtual-desktop-stats', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以读取资源曲线' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -8002,7 +9409,7 @@ ipcMain.handle('eab:virtual-desktop-stats', async (event, payload = {}) => {
 })
 
 ipcMain.handle('eab:virtual-desktop-open-computer', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以打开此电脑' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -8016,7 +9423,7 @@ ipcMain.handle('eab:virtual-desktop-open-computer', async (event, payload = {}) 
 })
 
 ipcMain.handle('eab:virtual-desktop-start-apps', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以读取应用清单' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -8029,7 +9436,7 @@ ipcMain.handle('eab:virtual-desktop-start-apps', async (event, payload = {}) => 
 })
 
 ipcMain.handle('eab:virtual-desktop-open-app', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以启动应用' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -8045,7 +9452,7 @@ ipcMain.handle('eab:virtual-desktop-open-app', async (event, payload = {}) => {
 })
 
 ipcMain.handle('eab:virtual-desktop-app-icons', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以读取应用图标' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -8060,7 +9467,7 @@ ipcMain.handle('eab:virtual-desktop-app-icons', async (event, payload = {}) => {
 })
 
 ipcMain.handle('eab:virtual-desktop-open-apps', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以打开所有应用' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -8074,7 +9481,7 @@ ipcMain.handle('eab:virtual-desktop-open-apps', async (event, payload = {}) => {
 })
 
 ipcMain.handle('eab:virtual-desktop-open-file', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以打开文件' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -8094,7 +9501,7 @@ ipcMain.handle('eab:virtual-desktop-open-file', async (event, payload = {}) => {
 })
 
 ipcMain.handle('eab:virtual-desktop-open-recent', async (event, payload = {}) => {
-  if (!virtualPreviewWindow || virtualPreviewWindow.isDestroyed() || event.sender !== virtualPreviewWindow.webContents) {
+  if (!isVirtualDesktopClient(event)) {
     return { ok: false, error: '只有虚拟桌面预览窗口可以打开最近文档' }
   }
   const name = String(payload?.desktopName || '').trim()
@@ -8149,9 +9556,13 @@ ipcMain.handle('eab:virtual-desktop-close', async (_event, payload = {}) => {
 })
 
 ipcMain.handle('eab:virtual-desktop-status', async (_event, payload = {}) => {
-  const name = String(payload?.desktopName || '').trim()
-  if (!virtualDesktops.has(name)) {
-    return { ok: true, exists: false, windowCount: 0, windows: [], desktopName: name || 'EAB-Agent-VD', provider: virtualPreviewProvider }
+  // 面板不带桌面名时跟最近活跃的那块走，和设置页自检同一口径。
+  const requested = String(payload?.desktopName || '').trim()
+  const name = requested || virtualDesktops.list()
+    .filter((item) => virtualDesktops.has(item.name))
+    .sort((a, b) => (b.lastActiveAt || 0) - (a.lastActiveAt || 0))[0]?.name || ''
+  if (!name || !virtualDesktops.has(name)) {
+    return { ok: true, exists: false, windowCount: 0, windows: [], desktopName: requested || DEFAULT_VIRTUAL_DESKTOP_NAME, provider: virtualPreviewProvider }
   }
   try {
     const result = await currentPreviewProvider(name).status()
@@ -8373,6 +9784,8 @@ ipcMain.handle('eab:terminal-create', async (_event, options) => {
     conversationId: options?.conversationId,
     resumeId: options?.resumeId,
     shellId: options?.shellId,
+    // 右栏一枚终端页签一个 tabKey：同一个对话多开终端时各连各的壳。
+    tabKey: options?.tabKey,
   })
   terminalProbeStage('ipc-create-return', { ok: result?.ok, id: result?.id, error: result?.error })
   return result
@@ -8399,8 +9812,10 @@ ipcMain.handle('eab:terminal-restart', async (_event, id) => {
   const cwd = previous?.cwd || ''
   const conversationId = previous?.conversationId || ''
   const shellId = previous?.shellId || TERMINAL_SHELL_DEFAULT
+  // 重启要留在原页签上：带住 tabKey，新的壳才不会被当成别人那一页。
+  const tabKey = previous?.tabKey || ''
   closeTerminalSession(id)
-  return createTerminalSession({ cwd, conversationId, shellId })
+  return createTerminalSession({ cwd, conversationId, shellId, tabKey })
 })
 
 ipcMain.handle('eab:terminal-copy', (_event, text) => {
@@ -10549,12 +11964,31 @@ function clearVoiceTimers() {
   voiceMaxTimer = null
 }
 
+function voiceHudBoundsFor(extraRows = 0) {
+  const base = voiceHudBounds()
+  const rows = Math.max(0, Math.min(8, Number(extraRows) || 0))
+  // D373 候选列表：窗口向下长高，但底边位置不动，避免挡住用户刚看的输入框
+  const extra = rows ? 10 + rows * 30 : 0
+  return { ...base, y: base.y - extra, height: base.height + extra }
+}
+
+function resizeVoiceHud(extraRows = 0) {
+  const win = voiceWindow
+  if (!win || win.isDestroyed()) return
+  try {
+    win.setBounds(voiceHudBoundsFor(extraRows))
+    if (extraRows > 0) win.moveTop()
+  } catch {
+    // 窗口正在销毁时忽略
+  }
+}
+
 function pushVoiceCommand(command) {
   if (!voiceWindow || voiceWindow.isDestroyed()) return
   try {
     voiceWindow.webContents.send('eab:voice-command', command)
   } catch {
-    // 悬浮窗正在销毁时忽略
+    // 悬浮窗销毁时忽略
   }
 }
 
@@ -10629,8 +12063,15 @@ async function showVoiceHud() {
   }
   if (win.isDestroyed()) return null
   win.setBounds(voiceHudBounds())
+  pushVoiceCommand({ type: 'candidates', query: '', items: [] })
   // showInactive：悬浮窗可见但不激活，前台应用焦点保持不变
   win.showInactive()
+  // D373 每次显示都重新压一次顶层：主窗口或别的置顶层抢到前面时，
+  // 悬浮窗会整块藏进后面（截图里根本看不到），这一句把它拎回最上。
+  try {
+    win.setAlwaysOnTop(true, 'screen-saver')
+    win.moveTop()
+  } catch { /* 窗口销毁中忽略 */ }
   return win
 }
 
@@ -10650,7 +12091,48 @@ function wakeNames() {
 }
 
 function wakeStatus() {
-  return { enabled: desktopPreferenceConfig().voiceWake === true, active: wakeStarted, error: wakeLastError }
+  return { enabled: desktopPreferenceConfig().voiceWake === true, active: wakeStarted, error: wakeLastError, action: wakeHitAction() }
+}
+
+/**
+ * D378：唤醒后默认「直接进语音对话」（与网页端口径一致：说助手名字就开始对话）；
+ * 想保留老的「只做语音输入」可以在设置页把唤醒后切成 input。
+ */
+function wakeHitAction() {
+  return desktopPreferenceConfig().wakeAction === 'input' ? 'input' : 'conversation'
+}
+
+/**
+ * 唤醒那句话说出来的东西里，去掉唤醒词本身和口头前缀，剩下的当这一轮的指令。
+ * 只说了名字（rest 太短）就进对话先听下一句，不硬发一条空消息。
+ */
+function wakeCommandFrom(text) {
+  let rest = String(text || '')
+  for (const name of wakeNames()) {
+    if (!name) continue
+    const escaped = name.replace(/[.*+?^${}(\)\[\]\\|]/g, '\\$&')
+    rest = rest.replace(new RegExp(escaped, 'gi'), ' ')
+  }
+  rest = rest.replace(/[\s，。、！？,.!?：:；;“”"'（）()【】\-]/g, '').trim()
+  rest = rest.replace(/^(帮我|请|麻烦你|麻烦|那个|嗯|我想|我要)/, '').trim()
+  return rest.length >= 2 ? rest.slice(0, 120) : ''
+}
+
+/** 把「进语音对话」这件事交给工作台：窗口先亮到前面，再由渲染层起引擎。 */
+function openVoiceConversationFromWake(command) {
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+  if (!win) return false
+  try {
+    if (win.isMinimized()) win.restore()
+    if (!win.isVisible()) win.show()
+    win.focus()
+    win.webContents.send('eab:voice-conversation-open', { command, at: Date.now() })
+    writeDesktopLog('info', ['[wake] open voice conversation', command ? `command ${command.slice(0, 40)}` : 'listen'])
+    return true
+  } catch (error) {
+    writeDesktopLog('warn', ['[wake] open conversation failed', String(error?.message || error)])
+    return false
+  }
 }
 
 function isWakeSender(event) {
@@ -10745,9 +12227,609 @@ function scheduleWakeResume() {
   }, 900)
 }
 
+// D363 语音半句早动作：一句一 gate，半句里出现「打开某应用/某网站」就先开，
+// 整句到达时把已动过的动作交给调用方，避免重复执行。
+let voiceEarlyGate = null
+let voiceEarlyBusy = false
+let voiceEarlyLastMs = 0
+let voiceEarlyStats = { fired: 0, partials: 0, decodeMs: 0 }
+// D367：本机已装应用表（开始菜单快捷方式），开录时后台扫一次，之后 10 分钟复用。
+let installedAppIndex = null
+let voiceInstalledApps = []
+const VOICE_EARLY_MIN_GAP_MS = 400
+
+function voiceInstalledAppIndex() {
+  if (!installedAppIndex) installedAppIndex = createInstalledAppIndex()
+  return installedAppIndex
+}
+
+// D379：渲染层的语音对话相位（listening/transcribing/thinking/speaking/…）。
+// 主进程只关心「有没有在跑」，用来给语音输入与半句早动作让位。
+let voiceConversationState = { active: false, phase: '', at: 0 }
+
+function voiceConversationActive() {
+  return voiceConversationState.active === true
+}
+
+function voiceEarlyEnabled() {
+  // D379：语音对话进行中不给半句早动作——那一路是「边听边提前动手」，
+  // 对话里同一个人正在被连续收声，再让它抢一次应用/网站会和「按句播报」打架。
+  return desktopPreferenceConfig().voiceEarlyAction === true && !voiceConversationActive()
+}
+
+// D375 半句投机：本地规则表认得的那几类（站点/设置页/本机文件/窗口/已装应用/检索）是毫秒级快路。
+// 规则表认不出的半句——「帮我把刚才那个报价表……」——按 MiniSkydive 的做法送一次快模型，
+// 只要模型给出一条白名单内的短动作就先生效，整句到了再纠正。
+// 默认开着（它依赖 voiceEarlyAction，后者默认关），关掉就只走本地规则表。
+function voiceSpeculateEnabled() {
+  if (!voiceEarlyEnabled()) return false
+  if (desktopPreferenceConfig().voiceSpeculate === false) return false
+  return Boolean(serverBaseUrl())
+}
+
+// 一句里最多猜两次、两次之间至少 900ms：投机是「顺手提前」，不该把模型当成常驻通道狂打。
+const VOICE_SPECULATE_MIN_GAP_MS = 900
+const VOICE_SPECULATE_MAX_PER_UTTERANCE = 2
+/** 低于这个把握就当没猜过。模型自报的 confidence 只在 0–1 之间有意义。 */
+const VOICE_SPECULATE_MIN_CONFIDENCE = 0.75
+let voiceSpeculateState = { seq: 0, count: 0, lastAt: 0, modelCalls: 0, lastAction: null, lastText: '', lastModel: '', lastMs: 0 }
+
+function resetVoiceSpeculateState() {
+  // modelCalls 是累计计数（日志口径），一句话开始时只清「这句猜了几次 / 上次猜的是什么」；
+  // seq 每句 +1：慢模型猜回来时靠它判断「这一拍还是不是同一句」
+  voiceSpeculateState = {
+    seq: (voiceSpeculateState.seq || 0) + 1,
+    count: 0,
+    lastAt: 0,
+    modelCalls: voiceSpeculateState.modelCalls,
+    lastAction: null,
+    lastText: '',
+    lastModel: '',
+    lastMs: 0,
+  }
+}
+
+function voiceEarlyTargetError(target) {
+  return String(target || '').trim() ? '' : '早动作缺少目标'
+}
+
+// D372：早动作能「打开」的本机文件类型——都是「看一眼 / 播一下」的东西。
+const VOICE_EARLY_FILE_EXTS = new Set([
+  'txt', 'md', 'markdown', 'log', 'csv', 'json', 'xml', 'ini', 'yml', 'yaml',
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf',
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'psd',
+  'mp4', 'mov', 'avi', 'mkv', 'mp3', 'wav', 'flac', 'm4a',
+  'zip', 'rar', '7z', 'html', 'htm', 'dwg', 'chm',
+])
+// 这些文件内容就是纯文本：系统没配默认打开程序时退一步用记事本，比什么都不做更接近用户预期。
+const VOICE_EARLY_TEXT_EXTS = new Set(['txt', 'md', 'markdown', 'log', 'csv', 'json', 'xml', 'ini', 'yml', 'yaml'])
+// 这些文件「打开」等于「执行」：半句听错就变成跑脚本，一律不早动，交给整句确认。
+const VOICE_EARLY_BLOCK_EXTS = new Set([
+  'exe', 'lnk', 'bat', 'cmd', 'ps1', 'psm1', 'vbs', 'vbe', 'msi', 'scr',
+  'reg', 'msc', 'hta', 'cpl', 'jar', 'com', 'js', 'jse', 'py', 'sh',
+])
+
+/**
+ * 把半句里那句「打开 D:\…」变成一个能真开的绝对路径。
+ * 只做三件事：剥口语尾巴 → 校验存在 → 校验类型；任何一步不成立就返回原因，由调用方当没听到。
+ */
+function resolveVoiceLocalFileTarget(raw) {
+  let target = String(raw || '').trim().replace(/^[“"「『]+/, '').replace(/[”"」』]+$/, '').trim()
+  // 句尾口语：语音转写常把「这个文件」「看看」缀在路径后面
+  const tails = ['这个文件', '那个文件', '这个文件夹', '那个文件夹', '文件夹', '文件', '目录', '看看', '看一眼', '看一下', '一下', '吧', '了', '吗', '呢']
+  let stripping = true
+  while (stripping) {
+    stripping = false
+    for (const tail of tails) {
+      if (target.endsWith(tail) && target.length > tail.length) {
+        target = target.slice(0, -tail.length).trim()
+        stripping = true
+      }
+    }
+    target = target.trim()
+  }
+  if (!target) return { ok: false, error: '没听出路径' }
+  const candidates = [target]
+  if (target.includes('/')) candidates.push(target.replace(/\//g, path.sep))
+  if (target.startsWith('.' + path.sep) || target.startsWith('./')) {
+    // 相对写法不猜基准目录：没有确定的工作区上下文，宁可不动
+    return { ok: false, error: '相对路径不早动' }
+  }
+  for (const candidate of candidates) {
+    let stat
+    try {
+      stat = statSync(candidate)
+    } catch {
+      continue
+    }
+    if (stat.isDirectory()) return { ok: true, path: candidate, kind: 'dir' }
+    if (!stat.isFile()) return { ok: false, error: '不是普通文件' }
+    const ext = path.extname(candidate).replace('.', '').toLowerCase()
+    if (VOICE_EARLY_BLOCK_EXTS.has(ext)) return { ok: false, error: `.${ext} 是程序或脚本类，不早动` }
+    if (!VOICE_EARLY_FILE_EXTS.has(ext)) return { ok: false, error: `.${ext || '无扩展名'} 这类文件不早动` }
+    return { ok: true, path: candidate, kind: 'file' }
+  }
+  return { ok: false, error: '本机没有这个路径' }
+}
+
+// D373 半句检索：结果只放进这个缓存，点哪一条由用户决定（半句绝不替用户打开）
+let voiceSearchCache = { query: '', items: [], at: 0 }
+
+// 半句检索要的是「用户记得的那个文件」，缓存/依赖/构建产物一律不进候选。
+const VOICE_SEARCH_NOISE = /[\\/](?:node_modules|\.pnpm-store|\.git|dist|release|logs|\.cache|AppData[\\/]Local[\\/]Temp)[\\/]/i
+
+function voiceSearchItems(result, limit = 8) {
+  return (result?.results || [])
+    .filter((item) => {
+      const full = String(item?.path || '')
+      return full && !VOICE_SEARCH_NOISE.test(full)
+    })
+    .slice(0, limit)
+    .map((item) => ({
+      name: String(item.name || path.basename(String(item.path || ''))),
+      path: String(item.path || ''),
+      updatedAt: Number(item.updatedAt || 0),
+    }))
+}
+
+async function runVoiceFileSearch(query) {
+  const startedAt = Date.now()
+  const clean = String(query || '').trim()
+  if (clean.length < 2) return { ok: false, status: 'search', error: '检索词太短' }
+  const indexDir = path.join(DESKTOP_LOG_DIR, '..', 'file-index')
+  // 两段检索：先给 420ms 的正常速度预算，桌面/下载/文档命中就直接出候选；
+  // 一个都没有再往后拖到 1.2s 全盘补一遍——半句话不该等两秒。
+  let result = await searchMachineByName({ query: clean, limit: 24, timeBudgetMs: 420, indexDir })
+  let items = voiceSearchItems(result)
+  let phase = 'quick'
+  if (items.length === 0) {
+    const second = await searchMachineByName({ query: clean, limit: 40, timeBudgetMs: 1200, indexDir })
+    const more = voiceSearchItems(second, 8)
+    if (more.length) {
+      items = more
+      result = second
+      phase = 'deep'
+    }
+  }
+  voiceSearchCache = { query: clean, items, at: Date.now() }
+  writeDesktopLog('info', [
+    '[voice] early search',
+    clean,
+    `hits ${items.length}`,
+    `matched ${result?.matched ?? '-'}`,
+    `${phase}`,
+    `${Date.now() - startedAt}ms`,
+  ])
+  return { ok: true, count: items.length, items, ms: Date.now() - startedAt, scanned: result?.scanned, source: result?.source, phase }
+}
+
+/** 点选候选：只有缓存里出现过的路径能开，别的传什么都拒绝。 */
+async function openVoiceCandidate(index) {
+  const items = voiceSearchCache?.items || []
+  const item = items[Number(index)]
+  if (!item || !item.path) return { ok: false, error: '候选已失效' }
+  const resolved = resolveVoiceLocalFileTarget(item.path)
+  if (!resolved.ok) return { ok: false, error: resolved.error }
+  const startedAt = Date.now()
+  const result = await runComputerHelper({ action: 'launch', target: resolved.path, noWait: true }, 15_000)
+  if (!result || result.ok !== true) {
+    writeDesktopLog('warn', ['[voice] pick open failed', String(result?.error || '未知原因').slice(0, 120)])
+    return { ok: false, error: String(result?.error || '打开失败') }
+  }
+  writeDesktopLog('info', ['[voice] pick open', path.basename(resolved.path).slice(0, 60), `${Date.now() - startedAt}ms`])
+  voiceSettle('done', '先打开这个', path.basename(resolved.path).slice(0, 40), { hideAfter: 1800 })
+  return { ok: true, ms: Date.now() - startedAt, path: resolved.path }
+}
+
+// D374「切到 xxx」：先找活着的同名窗口切成前台；没这个窗口就退回「开应用」。
+// 只换前台，不关、不最小化、不写——所以可以抢在整句前做。
+const VOICE_OPEN_VERB = /(?:打开|启动|开一下|开个)/i
+
+async function focusVoiceWindow(target) {
+  const startedAt = Date.now()
+  const want = String(target || '').toLowerCase().replace(/[\s　]/g, '')
+  if (want.length < 2) return { ok: false, status: 'window', error: '窗口名太短' }
+  let snapshot = null
+  try {
+    snapshot = await runComputerHelper({ action: 'windows' }, 8000)
+  } catch (error) {
+    writeDesktopLog('warn', ['[voice] focus windows failed', String(error?.message || error).slice(0, 120)])
+  }
+  const list = Array.isArray(snapshot?.windows) ? snapshot.windows : []
+  let best = null
+  let bestScore = 0
+  for (const win of list) {
+    const title = String(win?.title || '').toLowerCase().replace(/[\s　]/g, '')
+    if (!title) continue
+    let score = 0
+    if (title === want) score = 100
+    else if (title.startsWith(want)) score = 80
+    else if (title.includes(want)) score = 60
+    else continue
+    // 语音悬浮窗自己不能当切换目标；EAB 主窗口可以（「回到 EAB」是回到工作台）
+    if (String(win?.title || '').includes('语音输入')) score -= 90
+    // 已经是前台的那个不必再切
+    if (win?.active) score -= 5
+    if (score > bestScore) { best = win; bestScore = score }
+  }
+  if (best && bestScore >= 30) {
+    // D374：宿主回 ok 不等于真换前台（SetForegroundWindow 被系统拒时也回 true）。
+    // 现在宿主会回 foreground 字段，判一次；没切过去立刻重试一次，还不成按失败报。
+    let focused = null
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      focused = await runComputerHelper({ action: 'focus', windowId: best.windowId }, 8000)
+      if (focused && focused.ok === true && focused.foreground !== false) break
+      if (!focused || focused.ok !== true) break
+      await new Promise((resolve) => setTimeout(resolve, 120))
+    }
+    if (focused && focused.ok === true) {
+      if (focused.foreground === false) {
+        writeDesktopLog('warn', ['[voice] early focus refused', `${want} → ${String(best.title || '').slice(0, 40)}`])
+        return { ok: false, status: 'window', error: '没能把窗口切到前台' }
+      }
+      writeDesktopLog('info', ['[voice] early focus', `${want} → ${String(best.title || '').slice(0, 40)}`, `${Date.now() - startedAt}ms`])
+      return { ok: true, ms: Date.now() - startedAt, kind: 'focus', window: String(best.title || '') }
+    }
+    writeDesktopLog('warn', ['[voice] early focus failed', String(focused?.error || '未知原因').slice(0, 100)])
+  }
+  // 没有这个窗口：按「打开这个名字的应用」再解析一次，走同一条 launch 通道
+  const apps = voiceInstalledApps?.length ? voiceInstalledApps : voiceInstalledAppIndex().list()
+  const probe = `打开${target}`
+  const resolved = matchInstalledApp(probe, apps, VOICE_OPEN_VERB) || matchAliasApp(probe, apps, VOICE_OPEN_VERB)
+  if (!resolved || !resolved.target) {
+    writeDesktopLog('info', ['[voice] early focus not found', want])
+    return { ok: false, status: 'window', error: '没有这个窗口，也不是已装应用' }
+  }
+  if (isSensitiveAppTarget({ verb: 'open_app', target: resolved.target })) {
+    return { ok: false, status: 'sensitive', error: '系统管理类工具不早动' }
+  }
+  const opened = await runComputerHelper({ action: 'launch', target: resolved.target, noWait: true }, 15_000)
+  if (opened && opened.ok === true) {
+    writeDesktopLog('info', ['[voice] early focus opened', `${want} → ${resolved.label || resolved.target}`.slice(0, 100), `${Date.now() - startedAt}ms`])
+    return { ok: true, ms: Date.now() - startedAt, kind: 'open', label: resolved.label || '' }
+  }
+  return { ok: false, status: 'window', error: String(opened?.error || '没有这个窗口，也开不起来') }
+}
+
+/**
+ * 早动作只走「开应用 / 开网站 / 开设置页 / 开本机文件 / 检索文件 / 切窗口」这一条：可逆、失败也只当没开。
+ * 走的是电脑接管的 launch，和模型自己开应用是同一条通道，
+ * 授权档位、虚拟桌面隔离、日志口径全部一致。
+ */
+async function runVoiceEarlyAction(action) {
+  const error = voiceEarlyTargetError(action?.target)
+  if (error) return { ok: false, error }
+  // D373「找一下 xxx」：只检索 + 弹候选，绝不自动打开
+  if (action.verb === 'search_files') {
+    try {
+      const found = await runVoiceFileSearch(action.target)
+      if (!found.ok) return { ok: false, status: found.status || 'search', error: found.error }
+      if (found.count > 0) {
+        pushVoiceCommand({ type: 'candidates', query: voiceSearchCache.query, items: voiceSearchCache.items })
+        resizeVoiceHud(found.items.length)
+      } else {
+        // 没命中就把上一次的候选收干净，别让旧列表挂在那儿
+        pushVoiceCommand({ type: 'candidates', query: '', items: [] })
+        resizeVoiceHud(0)
+        pushVoiceCommand({ type: 'state', state: 'recording', title: '听你说…', sub: `没找到「${voiceSearchCache.query}」` })
+      }
+      return { ok: true, ms: found.ms, count: found.count, kind: 'search' }
+    } catch (failed) {
+      const message = String(failed?.message || failed)
+      writeDesktopLog('warn', ['[voice] early search error', message.slice(0, 160)])
+      return { ok: false, status: 'search', error: message }
+    }
+  }
+  // D374「切到 xxx」：只换前台，找不到窗口就按应用名开一个
+  if (action.verb === 'focus_window') {
+    const outcome = await focusVoiceWindow(action.target)
+    if (outcome.ok) voiceEarlyStats.fired += 1
+    return outcome
+  }
+  // D372：本机文件 / 文件夹——先落成一个真实存在的路径，再走同一条 launch 通道。
+  let launchTarget = String(action.target || '')
+  if (action.verb === 'open_local') {
+    const resolved = resolveVoiceLocalFileTarget(action.target)
+    if (!resolved.ok) {
+      writeDesktopLog('info', ['[voice] early local file skipped', String(resolved.error || '').slice(0, 80)])
+      return { ok: false, status: 'local-file', error: resolved.error }
+    }
+    launchTarget = resolved.path
+        // 目录也走 launch：`cmd /c start` 打开资源管理器，和「开应用」同一条路
+    writeDesktopLog('info', ['[voice] early local file', `${resolved.kind} ${path.basename(resolved.path)}`.slice(0, 120)])
+  }
+  // D370 第二道闸：系统管理类工具即使漏过 gate（比如旧配置、别的调用方），这里也不开，
+  // 整句那条路会把这类 launch 交给确认弹窗。
+  if (isSensitiveAppTarget({ ...action, target: launchTarget })) {
+    writeDesktopLog('warn', ['[voice] early launch blocked sensitive', String(action?.label || launchTarget || '').slice(0, 80)])
+    return { ok: false, status: 'sensitive', error: '系统管理类工具不早动，交由整句确认后执行' }
+  }
+  const startedAt = Date.now()
+  try {
+    // noWait：早动作只要「已经开始打开」就够，不值得为拿 windowId 多等一秒
+    const result = await runComputerHelper({ action: 'launch', target: launchTarget, noWait: true }, 15_000)
+    const elapsed = Date.now() - startedAt
+    if (!result || result.ok !== true) {
+      writeDesktopLog('warn', ['[voice] early launch failed', String(result?.error || '未知原因').slice(0, 120)])
+      // D372：纯文本类文件在没装默认打开程序的机器上会报「系统找不到所需的全部信息」
+      // （实测 .md 就是这样），记事本是必装的，退一步用记事本打开——比什么都不做更接近用户预期。
+      if (action.verb === 'open_local') {
+        const ext = path.extname(launchTarget).replace('.', '').toLowerCase()
+        if (VOICE_EARLY_TEXT_EXTS.has(ext)) {
+          const retriedAt = Date.now()
+          const retry = await runComputerHelper({ action: 'launch', target: 'notepad.exe', arguments: `"${launchTarget}"`, noWait: true }, 15_000)
+          if (retry && retry.ok === true) {
+            voiceEarlyStats.fired += 1
+            writeDesktopLog('info', ['[voice] early local file via notepad', path.basename(launchTarget), `${Date.now() - retriedAt}ms`])
+            return { ok: true, ms: Date.now() - startedAt, viaNotepad: true }
+          }
+          writeDesktopLog('warn', ['[voice] early local file notepad failed', String(retry?.error || '未知原因').slice(0, 120)])
+        }
+        return { ok: false, status: 'local-file', error: String(result?.error || '打开失败'), ms: elapsed }
+      }
+      // D369：别名命中过 `.lnk` 但这条链路起不来（如资源管理器的 File Explorer.lnk 报
+      // 「系统找不到所需的全部信息」），用别名自带的兜底命令再开一次，成功就当开到了。
+      const fallback = String(action?.fallback || '').trim()
+      if (fallback && fallback !== action.target) {
+        const retriedAt = Date.now()
+        const retry = await runComputerHelper({ action: 'launch', target: fallback, noWait: true }, 15_000)
+        if (retry && retry.ok === true) {
+          voiceEarlyStats.fired += 1
+          writeDesktopLog('info', ['[voice] early launch fallback', `${action.target} → ${fallback}`, `${Date.now() - retriedAt}ms`])
+          return { ok: true, ms: Date.now() - startedAt, viaFallback: true }
+        }
+        writeDesktopLog('warn', ['[voice] early launch fallback failed', String(retry?.error || '未知原因').slice(0, 120)])
+      }
+      return { ok: false, error: String(result?.error || '打开失败'), ms: elapsed }
+    }
+    voiceEarlyStats.fired += 1
+    writeDesktopLog('info', ['[voice] early launch', action.raw, `${elapsed}ms`])
+    return { ok: true, ms: elapsed }
+  } catch (failed) {
+    const message = String(failed?.message || failed)
+    writeDesktopLog('warn', ['[voice] early launch error', message.slice(0, 160)])
+    return { ok: false, error: message }
+  }
+}
+
+/**
+ * D375：把模型猜出来的短动作落到本机。
+ * 模型只回「动词 + 目标」，这里再做一遍规则表那套校验——白名单外的动词直接丢，
+ * 目标不存在 / 是脚本类文件 / 是系统管理工具一律不动。模型猜错最多不动，绝不多动。
+ */
+async function runVoiceSpeculatedAction(action) {
+  const verb = String(action?.verb || '')
+  const target = String(action?.target || '').trim()
+  if (!verb || !target) return { ok: false, status: 'speculate', error: '猜出来的动作不完整' }
+  if (!['open_app', 'open_url', 'open_local', 'search_files', 'focus_window'].includes(verb)) {
+    return { ok: false, status: 'speculate', error: '这个动词不进投机白名单' }
+  }
+  if (verb === 'open_app') {
+    const apps = voiceInstalledApps?.length ? voiceInstalledApps : voiceInstalledAppIndex().list()
+    const probe = /^(?:打开|启动)/.test(target) ? target : `打开${target}`
+    const resolved = matchInstalledApp(probe, apps, VOICE_OPEN_VERB) || matchAliasApp(probe, apps, VOICE_OPEN_VERB)
+    if (!resolved || !resolved.target) {
+      // 猜出来的应用本机没有：不开一个同名的不存在东西，也没必要退化成搜索
+      return { ok: false, status: 'speculate', error: `本机没有「${target}」` }
+    }
+    return runVoiceEarlyAction({
+      verb: 'open_app',
+      target: resolved.target,
+      label: resolved.label,
+      fallback: resolved.fallback,
+    })
+  }
+  return runVoiceEarlyAction({ verb, target })
+}
+
+/**
+ * D375 半句投机（对应 MiniSkydive 的 submit_partial_speech → early_acting）。
+ * 只在本地规则表判定「这一拍没有可动的规则」时才问模型：规则表已经能动手时不必再花一次调用。
+ * 返回口径和早动作一致：{fired:false} 表示这一拍什么都没动。
+ */
+async function maybeSpeculateVoice(text, reason) {
+  if (!voiceSpeculateEnabled()) return { ok: false, fired: false, reason: 'disabled' }
+  // 规则表没命中、但半句已经带别的动作词（删除/发送/复制…）时不猜：这类动作猜错代价太大
+  if (isSpeculateBlocked(text)) return { ok: false, fired: false, reason: 'unsafe-text' }
+  const clean = cleanSpeculateText(text)
+  if (clean.length < 4) return { ok: false, fired: false, reason: 'too-short' }
+  // 半句没说出新东西（和上一拍一模一样）时不必重问一遍模型
+  if (clean === voiceSpeculateState.lastText) return { ok: false, fired: false, reason: 'same-text' }
+  const now = Date.now()
+  // 一句话已经说了 4 秒以上，用户马上就说完了：这时候再花 1–3 秒猜一步没有意义，
+  // 结果回来时整句已经在跑，反而多开一个东西。
+  if (voiceStartedAt && now - voiceStartedAt > 4000) return { ok: false, fired: false, reason: 'late' }
+  if (voiceSpeculateState.count >= VOICE_SPECULATE_MAX_PER_UTTERANCE) {
+    return { ok: false, fired: false, reason: 'quota' }
+  }
+  if (now - voiceSpeculateState.lastAt < VOICE_SPECULATE_MIN_GAP_MS) {
+    return { ok: false, fired: false, reason: 'gap' }
+  }
+  voiceSpeculateState.lastAt = now
+  voiceSpeculateState.count += 1
+  voiceSpeculateState.lastText = clean
+  // 这一拍属于哪一句：猜回来时若已经换了一句（或这句已经结束、整句链路接管），这一步作废
+  const utterance = voiceSpeculateState.seq
+  const startedAt = now
+  let payload = null
+  try {
+    const response = await bridgeRequest('/api/voice/speculate', {
+      method: 'POST',
+      // 服务端预算 4.6s（首候选 0.9s 拿不到就换小模型续上），这里多给 0.4s 收尾。
+      // 猜得慢不一定要扔：只要这句话还没说完，猜中的那一步依然能抢在整句之前动。
+      timeoutMs: 5000,
+      body: {
+        text: clean,
+        // 只带应用名（不带路径），既让模型更容易猜中，也不把本机目录结构发出去
+        apps: (voiceInstalledApps || []).slice(0, 40).map((item) => String(item?.label || item?.name || '')).filter(Boolean),
+      },
+    })
+    payload = response?.data || response
+  } catch (error) {
+    writeDesktopLog('warn', ['[voice] speculate failed', String(error?.message || error).slice(0, 120)])
+    return { ok: false, fired: false, reason: 'request-failed' }
+  }
+  voiceSpeculateState.modelCalls += 1
+  const ms = Number(payload?.ms) || Date.now() - startedAt
+  voiceSpeculateState.lastModel = String(payload?.modelName || '')
+  voiceSpeculateState.lastMs = ms
+  if (!payload?.available) {
+    writeDesktopLog('info', ['[voice] speculate unavailable', String(payload?.reason || '').slice(0, 80)])
+    return { ok: false, fired: false, reason: 'unavailable' }
+  }
+  if (!payload?.ok) {
+    writeDesktopLog('info', ['[voice] speculate miss', String(payload?.reason || '').slice(0, 80), `${ms}ms`])
+    return { ok: false, fired: false, reason: 'model-miss' }
+  }
+  const action = String(payload.action || 'none')
+  const confidence = Number(payload.confidence) || 0
+  const target = String(payload.target || '').trim()
+  if (action === 'none' || !target) {
+    writeDesktopLog('info', ['[voice] speculate none', clean.slice(0, 40), `${ms}ms`])
+    return { ok: false, fired: false, reason: 'model-none' }
+  }
+  if (confidence < VOICE_SPECULATE_MIN_CONFIDENCE) {
+    writeDesktopLog('info', ['[voice] speculate low', `${action} ${target}`.slice(0, 60), confidence.toFixed(2), `${ms}ms`])
+    return { ok: false, fired: false, reason: 'low-confidence', confidence }
+  }
+  // 动词白名单与目标形态在纯函数里判（voice-early-action.mjs，有单测）
+  const mapped = mapSpeculateAction(payload)
+  if (!mapped) {
+    writeDesktopLog('info', ['[voice] speculate not-whitelisted', `${action} ${target}`.slice(0, 60)])
+    return { ok: false, fired: false, reason: 'not-whitelisted', confidence }
+  }
+  // 同一动作 8 秒内已经动过一次就不再动（模型连续两拍猜同一条时兜底）
+  const last = voiceSpeculateState.lastAction
+  if (last && last.verb === mapped.verb && last.target === mapped.target && now - last.at < 8000) {
+    return { ok: false, fired: false, reason: 'duplicate' }
+  }
+  // 猜得慢没关系，但回来时这句已经换掉/结束了就不再动：整句链路已经在跑同一件事，
+  // 再动一次就是重复执行（这也是把预算放宽到 4.6s 的前提）。
+  if (voiceSpeculateState.seq !== utterance) {
+    writeDesktopLog('info', ['[voice] speculate stale', clean.slice(0, 40), `${ms}ms`])
+    return { ok: false, fired: false, reason: 'stale-utterance' }
+  }
+  const outcome = await runVoiceSpeculatedAction(mapped)
+  if (!outcome.ok) {
+    writeDesktopLog('warn', ['[voice] speculate blocked', `${action} ${target}`.slice(0, 60), String(outcome.error || outcome.status || '')])
+    return { ok: false, fired: false, reason: outcome.status || 'action-failed', confidence }
+  }
+  voiceSpeculateState.lastAction = { ...mapped, at: Date.now() }
+  voiceEarlyStats.fired += 1
+  writeDesktopLog('info', [
+    '[voice] speculate fired',
+    `${action} ${target}`.slice(0, 70),
+    confidence.toFixed(2),
+    `model ${ms}ms`,
+    `total ${Date.now() - startedAt}ms`,
+  ])
+  return {
+    ok: true,
+    fired: true,
+    action: mapped,
+    confidence,
+    modelMs: ms,
+    ms: Date.now() - startedAt,
+    reason: `speculate:${reason || 'no-instant'}`,
+  }
+}
+
+/**
+ * 收到半句：本地识别 → gate 判定 → 命中才开。
+ * 上一拍还没识别完就跳过这一拍，绝不排队堆积（说话时最长 6 秒的音频重识别本来就慢）。
+ */
+async function handleVoicePartial(payload = {}) {
+  if (voicePhase !== 'recording') return { ok: false, reason: 'not-recording' }
+  const gate = voiceEarlyGate
+  if (!gate) return { ok: false, reason: 'no-gate' }
+  const pcm = String(payload?.pcm || '')
+  if (!pcm) return { ok: false, reason: 'empty-pcm' }
+  const now = Date.now()
+  if (voiceEarlyBusy || now - voiceEarlyLastMs < VOICE_EARLY_MIN_GAP_MS) {
+    return { ok: false, reason: 'busy' }
+  }
+  voiceEarlyBusy = true
+  voiceEarlyLastMs = now
+  try {
+    let text = ''
+    const decodeStartedAt = Date.now()
+    try {
+      text = await transcribeVoiceLocal(pcm)
+    } catch (error) {
+      // 半句识别失败是常态（音节没说完、模型在后半句才成词），
+      // 这里只记一笔，绝不因此打断整句识别。
+      writeDesktopLog('info', ['[voice] partial decode failed', String(error?.message || error).slice(0, 80)])
+      return { ok: false, reason: 'decode-failed' }
+    }
+    const decodeMs = Date.now() - decodeStartedAt
+    voiceEarlyStats.partials += 1
+    voiceEarlyStats.decodeMs = decodeMs
+    const decision = gate.decide(text)
+    writeDesktopLog('info', [
+      '[voice] partial',
+      `chars ${text.length}`,
+      `decode ${decodeMs}ms`,
+      `reason ${decision.reason}`,
+    ])
+    if (!decision.fire) {
+      // D375：本地规则表这一拍没东西可动，再给模型一次「猜一步」的机会。
+      // 猜一步要 1–3 秒，先把 busy 放掉——否则这 3 秒里后面每一拍半句都被挡掉，
+      // 用户说着「打开记事本」的下一拍连规则表都跑不起来。
+      voiceEarlyBusy = false
+      const speculated = await maybeSpeculateVoice(text, decision.reason)
+      if (!speculated.fired) {
+        return { ok: true, fired: false, reason: decision.reason, text, speculate: speculated.reason }
+      }
+      const label = speculated.action.verb === 'search_files' ? '检索' : (speculated.action.verb === 'open_local' ? '文件' : '应用')
+      // 猜回来的时候用户可能已经说完了（悬浮窗已切到识别中），这时只动不推 UI
+      if (voicePhase === 'recording') {
+        pushVoiceCommand({
+          type: 'state',
+          state: 'recording',
+          title: '听你说…',
+          sub: speculated.action.verb === 'search_files' ? '先检索一版' : `先猜一步：${label}`,
+        })
+      }
+      return { ok: true, fired: true, action: speculated.action, ms: speculated.ms, confidence: speculated.confidence, text, speculative: true }
+    }
+    const outcome = await runVoiceEarlyAction(decision.action)
+    if (!outcome.ok) {
+      // D375：规则表把「切到那个正在放歌的窗口」猜成了窗口名，结果本机没这个窗口。
+      // 这种「规则认得出动词但目标认错」的情形再给模型一次机会，其它拦截（敏感工具、
+      // 不存在的路径、脚本类文件）不让模型接手——那类动作猜错代价太大。
+      if (outcome.status === 'window') {
+        const speculated = await maybeSpeculateVoice(text, 'window-miss')
+        if (speculated.fired) {
+          pushVoiceCommand({ type: 'state', state: 'recording', title: '听你说…', sub: '先猜一步：应用' })
+          return { ok: true, fired: true, action: speculated.action, ms: speculated.ms, confidence: speculated.confidence, text, speculative: true }
+        }
+      }
+      // 早动被拦（敏感工具 / 路径不存在 / 脚本类文件）：按「没动」上报，别让 UI 显示已提前打开
+      return { ok: true, fired: false, reason: outcome.status || 'action-failed', action: decision.action, text }
+    }
+    {
+      const verb = decision.action.verb
+      if (verb === 'search_files') {
+        // 候选已经推到 HUD 上了，别再盖一层「已提前打开」文案
+        pushVoiceCommand({ type: 'state', state: 'recording', title: '听你说…', sub: `先检索到 ${outcome.count ?? 0} 个` })
+      } else {
+        const label = verb === 'open_url' ? '网站' : (verb === 'open_local' ? '文件' : '应用')
+        pushVoiceCommand({ type: 'state', state: 'recording', title: '听你说…', sub: `已提前打开${label}` })
+      }
+    }
+    return { ok: true, fired: true, action: decision.action, ms: outcome.ms, text }
+  } finally {
+    voiceEarlyBusy = false
+  }
+}
+
 function voiceSettle(state, title, sub, options = {}) {
   voicePhase = state
+  broadcastVoicePhase()
   pushVoiceCommand({ type: 'state', state, title, sub })
+  // D373：这一轮结束就把候选收掉、窗口高度收回去，下一轮从头开始
+  resizeVoiceHud(0)
+  pushVoiceCommand({ type: 'candidates', query: '', items: [] })
   if (options.hideAfter === false) return
   clearVoiceTimers()
   voiceHideTimer = setTimeout(() => {
@@ -10757,23 +12839,64 @@ function voiceSettle(state, title, sub, options = {}) {
     if (!win || win.isDestroyed()) return
     win.hide()
     voicePhase = 'idle'
+    broadcastVoicePhase()
     scheduleWakeResume()
   }, options.hideAfter ?? 1400)
 }
 
 async function startVoiceInput() {
   if (voicePhase === 'recording' || voicePhase === 'thinking') return { ok: false, error: '已经在录音' }
+  // D379：语音对话进行中不开第二路麦（悬浮窗那条链路含半句早动作，一起让位）
+  if (voiceConversationActive()) return { ok: false, error: '语音对话进行中，先退出再录音' }
   // 录音要独占麦克风：先把唤醒监听收掉，说完由 scheduleWakeResume 接回来
   if (wakeStarted) stopWakeListener('voice-input')
   clearVoiceTimers()
   voicePhase = 'recording'
+  broadcastVoicePhase()
   voiceStartedAt = Date.now()
   voiceLastResult = null
   const win = await showVoiceHud()
   if (!win) return { ok: false, error: '语音悬浮窗不可用' }
   // D18：装着离线模型就采 PCM 走本地；没装就照旧录 webm 交给服务端
   const mode = voiceLocalModel.present ? 'local' : 'server'
-  pushVoiceCommand({ type: 'start', mode })
+  // D363：只有本地识别才能在半句里拿到文字，早动作因此也只挂在 local 上
+  const earlyAction = mode === 'local' && voiceEarlyEnabled()
+  if (earlyAction) {
+    if (!voiceEarlyGate) voiceEarlyGate = createEarlyActionGate()
+    else voiceEarlyGate.begin()
+    voiceEarlyStats = { fired: 0, partials: 0, decodeMs: 0 }
+    // D375：一句开始时把投机额度清零（一句最多猜两次）
+    resetVoiceSpeculateState()
+    // D367：先把上次扫好的表塞回去（没有就是空表，等后台这次扫完再补）。
+    voiceEarlyGate.setApps?.(voiceInstalledApps || [])
+    // 扫开始菜单大约几十毫秒到一两百毫秒，趁用户还在说话后台扫；扫完塞给 gate。
+    void (async () => {
+      try {
+        const list = voiceInstalledAppIndex().list()
+        voiceInstalledApps = list
+        if (voiceEarlyGate) voiceEarlyGate.setApps?.(list)
+        writeDesktopLog('info', ['[voice] installed apps', `count ${list.length}`])
+      } catch { /* 扫不到就当没有这一路 */ }
+      // D368：Store/UWP 那一层要起一次 PowerShell（约 0.9 秒），只在第一次真扫，
+      // 之后 30 分钟内直接读缓存；扫完把合并表换上去，不影响已经在跑的半句判断。
+      try {
+        const merged = await voiceInstalledAppIndex().listAsync()
+        voiceInstalledApps = merged
+        if (voiceEarlyGate) voiceEarlyGate.setApps?.(merged)
+        writeDesktopLog('info', ['[voice] installed apps + store', `count ${merged.length}`])
+      } catch { /* 拿不到 Store 表就只认 .lnk */ }
+    })()
+  } else {
+    voiceEarlyGate = null
+  }
+  pushVoiceCommand({ type: 'start', mode, earlyAction })
+  // 早动作要在半句里就出结果：识别宿主冷启动 1–2 秒，先把进程焐热
+  if (earlyAction) void ensureAsrHost().catch(() => {})
+  // D366：开录就把动作宿主一起焐热。用户说完半句（约 1.2 秒）时宿主已经热着，
+  // 早动作就不用再等那 0.6–1 秒的启动，和豆包那边「说完就动」的手感对齐。
+  if (earlyAction && computerControlConfig().mode !== 'off') {
+    void computerHost().ensureReady().catch(() => { /* 起不来就等真正动作时再降级 */ })
+  }
   clearTimeout(voiceMaxTimer)
   voiceMaxTimer = setTimeout(() => {
     if (voicePhase !== 'recording') return
@@ -10786,6 +12909,7 @@ async function startVoiceInput() {
 function stopVoiceInput() {
   if (voicePhase !== 'recording') return { ok: false, error: '当前没有在录音', phase: voicePhase }
   voicePhase = 'thinking'
+  broadcastVoicePhase()
   if (voiceMaxTimer) clearTimeout(voiceMaxTimer)
   voiceMaxTimer = null
   pushVoiceCommand({ type: 'stop' })
@@ -10796,7 +12920,13 @@ function stopVoiceInput() {
 function cancelVoiceInput() {
   clearVoiceTimers()
   voicePhase = 'idle'
+  broadcastVoicePhase()
+  voiceEarlyGate = null
+  voiceEarlyBusy = false
   pushVoiceCommand({ type: 'cancel' })
+  resizeVoiceHud(0)
+  resetVoiceSpeculateState()
+  voiceSearchCache = { query: '', items: [], at: 0 }
   if (voiceWindow && !voiceWindow.isDestroyed()) voiceWindow.hide()
   scheduleWakeResume()
   return { ok: true }
@@ -11045,17 +13175,25 @@ async function removeVoiceModel() {
 }
 
 /**
- * 把文字送进当前焦点输入框：复用电脑接管的 type 通道
- * （剪贴板 SetText → ctrl+v → 恢复原剪贴板）。
+ * 把识别结果送进输入框。
+ *
+ * D376：EAB 自己在最前面时直接把文字推给工作台（IPC 追加草稿），不再走
+ * 「剪贴板 SetText → ctrl+v」——那条路会动系统剪贴板，焦点一偏就把字打进别的窗口。
+ * 只有 EAB 不在前台时才退回按键通道，那才是真正的跨应用语音输入。
  */
 async function injectVoiceText(text) {
   const value = String(text || '').replace(/\s+$/, '')
   if (!value) throw new Error('没有要写入的文字')
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+  if (win && win.isVisible() && win.isFocused()) {
+    win.webContents.send('eab:voice-text', { text: value, at: Date.now() })
+    return { ok: true, via: 'composer' }
+  }
   const result = await runComputerHelper({ action: 'type', text: value }, 15_000)
   if (!result || result.ok !== true) {
     throw new Error(String(result?.error || '写入当前输入框失败'))
   }
-  return result
+  return { ...result, via: 'keyboard' }
 }
 
 async function handleVoiceAudio(payload = {}) {
@@ -11093,6 +13231,9 @@ async function handleVoiceAudio(payload = {}) {
     const injectStartedAt = Date.now()
     await injectVoiceText(text)
     const injectMs = Date.now() - injectStartedAt
+    // D363：整句到达，收掉这一句的早动作记录；已开过的应用不再重复开
+    const earlySettled = voiceEarlyGate?.settle(text) || null
+    voiceEarlyGate = null
     voiceLastResult = { ok: true, chars: text.length, at: new Date().toISOString() }
     voiceSettle('done', '已写入', `写进当前输入框 ${text.length} 字`, { hideAfter: 1200 })
     // 日志只记字数和耗时，转写文本本身不入日志。
@@ -11103,6 +13244,7 @@ async function handleVoiceAudio(payload = {}) {
       `asr ${transcribeMs}ms`,
       `inject ${injectMs}ms`,
       `chars ${text.length}`,
+      `early ${earlySettled?.actedCount || 0}`,
     ])
     return { ok: true, chars: text.length }
   } catch (error) {
@@ -11144,6 +13286,21 @@ function applyVoiceHotkey(enabled) {
   return voiceHotkeyRegistered
 }
 
+/**
+ * D376：语音状态要回推工作台。
+ * 输入框那颗麦克风原来接的是浏览器 SpeechRecognition——Electron 里根本没有这个 API，
+ * 点了只会弹「没有可用的语音识别」。现在它和快捷键、唤醒走同一条主进程链路，
+ * 所以主进程每次换相都要把状态告诉工作台，按钮的亮/灭由它决定。
+ */
+function broadcastVoicePhase() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  try {
+    mainWindow.webContents.send('eab:voice-phase', { phase: voicePhase, at: Date.now() })
+  } catch {
+    /* 工作台在关的时候发不出去不算错 */
+  }
+}
+
 function voiceInputStatus() {
   const win = voiceWindow && !voiceWindow.isDestroyed() ? voiceWindow : null
   return {
@@ -11152,6 +13309,8 @@ function voiceInputStatus() {
     registered: voiceHotkeyRegistered,
     phase: voicePhase,
     lastResult: voiceLastResult,
+    // D379：语音对话开着时这条链路（含半句早动作）整体让位
+    conversationActive: voiceConversationActive(),
     // D18：本地模型在不在，决定这次说话走不走网络
     local: voiceModelStatus(),
     // 悬浮窗「可见但不聚焦」是这条链路成立的前提，自检时要能直接看到。
@@ -11162,6 +13321,29 @@ function voiceInputStatus() {
 ipcMain.handle('eab:voice-status', (event) => {
   assertMainWindowSender(event)
   return voiceInputStatus()
+})
+
+// D379：语音对话相位回推给主进程。对话是渲染层自己开麦（不经悬浮窗），
+// 主进程原来完全不知道它在跑，半句早动作/投机仍可能被语音输入那条链路触发。
+ipcMain.handle('eab:voice-conversation-state', (event, payload = {}) => {
+  assertMainWindowSender(event)
+  const active = payload?.active === true
+  const phase = String(payload?.phase || '')
+  if (voiceConversationState.active !== active || voiceConversationState.phase !== phase) {
+    writeDesktopLog('info', ['[voice] conversation', active ? 'on' : 'off', phase])
+  }
+  voiceConversationState = { active, phase, at: Date.now() }
+  return { ok: true, active, phase }
+})
+
+// 工作台重载/换页后渲染层那份引擎没了，别让主进程一直以为「对话还在跑」而挡住语音输入。
+app.on('browser-window-created', (_event, window) => {
+  if (!window || window.isDestroyed()) return
+  window.webContents.on('did-start-loading', () => {
+    if (!mainWindow || mainWindow.isDestroyed() || window !== mainWindow) return
+    if (voiceConversationState.active) writeDesktopLog('info', ['[voice] conversation reset', 'reload'])
+    voiceConversationState = { active: false, phase: '', at: Date.now() }
+  })
 })
 
 ipcMain.handle('eab:voice-toggle', (event) => {
@@ -11189,11 +13371,37 @@ ipcMain.handle('eab:wake-status', async (event) => {
   return { ...wakeStatus(), modelPresent: voiceLocalModel.present }
 })
 
+// D378：语音对话要独占麦克风，进对话先收唤醒监听，退出再按偏好接回来。
+ipcMain.handle('eab:wake-pause', (event) => {
+  assertMainWindowSender(event)
+  if (wakeStarted) stopWakeListener('voice-conversation')
+  return { ok: true, ...wakeStatus() }
+})
+
+ipcMain.handle('eab:wake-resume', (event) => {
+  assertMainWindowSender(event)
+  scheduleWakeResume()
+  return { ok: true, ...wakeStatus() }
+})
+
+function handleWakeHit(text) {
+  const spoken = String(text || '')
+  writeDesktopLog('info', ['[wake] hit', spoken.slice(0, 40)])
+  stopWakeListener('hit')
+  if (wakeHitAction() === 'input') {
+    void startVoiceInput()
+    return 'input'
+  }
+  // D378：唤醒直接进语音对话；说了名字之后那句一起当指令发出去，只喊名字就先听着。
+  if (openVoiceConversationFromWake(wakeCommandFrom(spoken))) return 'conversation'
+  // 工作台还没起来（或刚在关）时退回老的语音输入，不把这次唤醒丢掉。
+  void startVoiceInput()
+  return 'fallback-input'
+}
+
 ipcMain.on('eab:wake-hit', (event, payload = {}) => {
   if (!isWakeSender(event)) return
-  writeDesktopLog('info', ['[wake] hit', String(payload.text || '').slice(0, 40)])
-  stopWakeListener('hit')
-  void startVoiceInput()
+  handleWakeHit(payload?.text)
 })
 
 ipcMain.on('eab:wake-failed', (event, payload = {}) => {
@@ -11478,6 +13686,23 @@ ipcMain.on('eab:voice-ready', (event, payload) => {
   writeDesktopLog('info', ['[voice] capture ready', String(payload?.mime || '')])
 })
 
+// D363 半句早动作：录音途中的半句话。只认语音悬浮窗这一个发信人，
+// 半句识别与早动都在主进程做，窗口拿不到任何动作能力。
+ipcMain.on('eab:voice-partial', (event, payload) => {
+  if (!voiceWindow || voiceWindow.isDestroyed() || event.sender !== voiceWindow.webContents) return
+  void handleVoicePartial(payload || {}).catch((error) => {
+    writeDesktopLog('warn', ['[voice] partial handler failed', String(error?.message || error).slice(0, 160)])
+  })
+})
+
+// D373 候选点选：只认语音悬浮窗，只认缓存里的路径。
+ipcMain.on('eab:voice-pick', (event, payload) => {
+  if (!voiceWindow || voiceWindow.isDestroyed() || event.sender !== voiceWindow.webContents) return
+  void openVoiceCandidate(payload?.index).catch((error) => {
+    writeDesktopLog('warn', ['[voice] pick failed', String(error?.message || error).slice(0, 160)])
+  })
+})
+
 ipcMain.on('eab:voice-audio', (event, payload) => {
   if (!voiceWindow || voiceWindow.isDestroyed() || event.sender !== voiceWindow.webContents) return
   // 只留音频体积与时长，音频本体与转写文本都不写日志。
@@ -11498,8 +13723,14 @@ ipcMain.on('eab:voice-failed', (event, payload) => {
   writeDesktopLog('warn', ['[voice] capture failed', message.slice(0, 200)])
 })
 
-// 仅开发自检：不经过麦克风也能验「转写 + 写入」，打包版不注册。
-if (!app.isPackaged) {
+// 仅开发自检：不经过麦克风也能验「转写 + 写入」，打包版不注册（除非显式开 EAB_DEV_IPC）。
+if (!app.isPackaged || process.env.EAB_DEV_IPC === '1') {
+  // D378：唤醒这条链路没法在无人值守的机器上真喊，留一个只走生产路径的模拟入口。
+  ipcMain.handle('eab:dev-wake-hit', async (event, payload = {}) => {
+    assertMainWindowSender(event)
+    const action = handleWakeHit(String(payload?.text || 'EAB'))
+    return { ok: true, action, wake: wakeStatus() }
+  })
   ipcMain.handle('eab:dev-voice', async (event, payload) => {
     if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
       throw new Error('只有工作台页面可以执行语音自检')
@@ -11620,6 +13851,126 @@ if (!app.isPackaged || process.env.EAB_DEV_IPC === '1') {
     }
     return executeNativeBrowserJob({ kind: 'browser', args: args && typeof args === 'object' ? args : {} })
   })
+  // D363 自检通道：把一段 PCM 当作「录音途中的半句」走一遍 gate 与早动作，
+  // 用来验半句链路。simulate 时临时把语音相位当成录音中，结束后立即还原。
+  ipcMain.handle('eab:dev-voice-partial', async (event, args) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以执行语音半句自检')
+    }
+    const pcm = String(args?.pcm || '')
+    const text = String(args?.text || '')
+    const simulate = args?.simulate === true
+    const previousPhase = voicePhase
+    if (simulate) {
+      voicePhase = 'recording'
+      voiceEarlyGate = createEarlyActionGate()
+      // D367：模拟也要带上本机已装应用表，否则这一路验不到。
+      try {
+        const devApps = voiceInstalledAppIndex().list()
+        voiceEarlyGate.setApps?.(devApps)
+        writeDesktopLog('info', ['[voice] dev apps', `count ${devApps.length}`])
+      } catch (error) { writeDesktopLog('error', ['[voice] dev apps failed', String(error?.message || error)]) }
+      // D368：自检要等 Store 表一起进来（缓存命中时几乎不耗时，第一次约 0.9 秒）。
+      try {
+        const devMerged = await voiceInstalledAppIndex().listAsync()
+        voiceInstalledApps = devMerged
+        voiceEarlyGate.setApps?.(devMerged)
+      } catch { /* Store 表拿不到就只认 .lnk */ }
+      voiceEarlyLastMs = 0
+      voiceEarlyBusy = false
+    }
+    try {
+      if (text) {
+        // D367：无麦克风也能验早动作——直接把「半句文字」喂进同一个 gate 与执行入口。
+        const decision = voiceEarlyGate.decide(text)
+        writeDesktopLog('info', ['[voice] early text', `apps ${voiceInstalledApps.length}`, `reason ${decision.reason}`])
+        // 文字自检里每一次调用都算「新的一句」，把投机额度清零，和真录音一致
+        if (args?.speculate === true) {
+          resetVoiceSpeculateState()
+          voiceStartedAt = Date.now()
+        }
+        if (!decision.fire) {
+          // D375 自检：文字模式下也能验「规则表没命中 → 送模型猜一步」
+          if (args?.speculate === true) {
+            const speculated = await maybeSpeculateVoice(text, decision.reason)
+            return {
+              ok: true,
+              fired: speculated.fired === true,
+              speculative: speculated.fired === true,
+              reason: speculated.reason || decision.reason,
+              action: speculated.action || null,
+              confidence: speculated.confidence ?? null,
+              modelMs: speculated.modelMs ?? null,
+              ms: speculated.ms ?? null,
+              text,
+            }
+          }
+          return { ok: true, fired: false, reason: decision.reason, text }
+        }
+        const outcome = await runVoiceEarlyAction(decision.action)
+        // D372：动作在最后一刻被拦（路径不存在 / 脚本类文件 / 敏感工具）时如实报「没动」
+        if (!outcome.ok) {
+          // D375：规则猜错窗口（没有这个窗口）时让模型补一次，自检里也要能验到这条路
+          if (outcome.status === 'window' && args?.speculate === true) {
+            const speculated = await maybeSpeculateVoice(text, 'window-miss')
+            if (speculated.fired) {
+              return {
+                ok: true,
+                fired: true,
+                speculative: true,
+                reason: speculated.reason,
+                action: speculated.action,
+                confidence: speculated.confidence ?? null,
+                modelMs: speculated.modelMs ?? null,
+                ms: speculated.ms ?? null,
+                text,
+              }
+            }
+          }
+          return { ok: true, fired: false, reason: outcome.status || 'action-failed', error: String(outcome.error || ''), action: decision.action, text }
+        }
+        return { ok: true, fired: true, action: decision.action, ms: outcome.ms, count: outcome.count ?? null, phase: outcome.phase ?? null, text }
+      }
+      return await handleVoicePartial({ pcm })
+    } finally {
+      if (simulate) {
+        voicePhase = previousPhase === 'recording' ? 'idle' : previousPhase
+        voiceEarlyGate = null
+      }
+    }
+  })
+  // D373 自检：模拟用户点选候选（真机上点浮层里的那一行走的是同一条 openVoiceCandidate）。
+  ipcMain.handle('eab:dev-voice-pick', async (event, args) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以执行语音候选自检')
+    }
+    return openVoiceCandidate(args?.index)
+  })
+  ipcMain.handle('eab:dev-voice-search-cache', (event) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以读取语音检索缓存')
+    }
+    return { query: voiceSearchCache.query, count: voiceSearchCache.items.length, items: voiceSearchCache.items, at: voiceSearchCache.at }
+  })
+  // D373 自检：悬浮窗在哪、有没有显示出来（截图取景要靠这个坐标）
+  ipcMain.handle('eab:dev-voice-speculate', (event) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以读取半句投机状态')
+    }
+    return {
+      enabled: voiceSpeculateEnabled(),
+      ...voiceSpeculateState,
+      early: { ...voiceEarlyStats },
+    }
+  })
+  ipcMain.handle('eab:dev-voice-hud', (event) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以读取语音悬浮窗几何')
+    }
+    const win = voiceWindow
+    if (!win || win.isDestroyed()) return { ok: false }
+    return { ok: true, bounds: win.getBounds(), visible: win.isVisible(), phase: voicePhase }
+  })
   // D11 自检通道：按和线上完全一样的入口（executeComputerBridgeJob）跑一条电脑接管任务，
   // 用来验证 UIA 动作能从 IPC 一路走到 helper；打包版不注册。
   ipcMain.handle('eab:dev-computer-job', (event, args) => {
@@ -11627,6 +13978,35 @@ if (!app.isPackaged || process.env.EAB_DEV_IPC === '1') {
       throw new Error('只有工作台页面可以执行电脑接管自检')
     }
     return executeComputerBridgeJob({ kind: 'computer', args: args && typeof args === 'object' ? args : {} })
+  })
+  // D352 自检：把一条 Agent 活动灌进虚拟桌面预览窗，用来验证活动位与接管按钮。打包版不注册。
+  // D364 自检：直接置/清「用户接管」，用来验收接管期间驱动类动作被拦的客观返回。
+  ipcMain.handle('eab:dev-vd-takeover', (event, args) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以执行接管自检')
+    }
+    const take = args?.takeover === true
+    const sessionId = String(args?.sessionId || 's_dev')
+    virtualDesktopTakeover = take ? { sessionId, at: Date.now() } : { sessionId: '', at: 0 }
+    virtualDesktopAgentActivity = { ...virtualDesktopAgentActivity, sessionId, paused: take }
+    return { ok: true, takeover: take, sessionId }
+  })
+  ipcMain.handle('eab:dev-vd-activity', (event, args) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以灌虚拟桌面自检活动')
+    }
+    const payload = args && typeof args === 'object' ? args : {}
+    noteVirtualDesktopAgentActivity(String(payload.action || 'click'), payload, String(payload.sessionId || 's_dev'))
+    return { ok: true, preview: Boolean(virtualPreviewWindow && !virtualPreviewWindow.isDestroyed()) }
+  })
+  // D353 自检：直接喂一次「Agent 正在动手」，用来验顶部控制条的出现、暂停、继续、停止。打包版不注册。
+  ipcMain.handle('eab:dev-computer-bar', (event, args) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('只有工作台页面可以喂顶部控制条自检活动')
+    }
+    const payload = args && typeof args === 'object' ? args : {}
+    noteComputerBarActivity(String(payload.sessionId || 's_dev_bar'), String(payload.action || 'click'), payload, { isolated: payload.isolated === true })
+    return { ok: true, state: computerBarState() }
   })
   // D7 自检：跳过保存对话框直接落盘，用来验证诊断包确实带上了体检结论。
   ipcMain.handle('eab:dev-doctor-export', async (event, filePath) => {
@@ -12120,6 +14500,23 @@ app.whenReady().then(async () => {
   installServerFetchBridge()
   // 上次退出时如果接管还停在「始终允许」，这次一起启动就把屏幕保持唤醒接回来。
   syncComputerAwake(computerControlConfig().mode === 'always')
+  // D359：上一代进程被强杀时会留下孤儿动作宿主（没走 before-quit），启动时按命令行认人清一次。
+  // 放到后台做：它要起一个 PowerShell 查询，不能拖慢首屏。
+  void Promise.resolve()
+    .then(() => reapStaleComputerHosts({ resolveShell: terminalPowerShellSpec }))
+    .then(() => computerMemoryStore.prune())
+    .then((result) => {
+      if (result && result.killed > 0) console.log(`[eab-desktop] 清掉孤儿动作宿主 ${result.killed} 个`)
+    })
+    // D364：动作宿主冷起要 0.8–1 秒、首个动作还要连 UIA 一起初始化，实测开机后第一条动作 5 秒。
+    // 接管开着就（并且只在这种时候）后台先焐热一个宿主，第一次点/开应用就落到热路径上。
+    .then(() => {
+      if (computerControlConfig().mode === 'off') return null
+      return runComputerHelper({ action: 'status' }, 20_000)
+        .then(() => writeDesktopLog('info', ['[computer-host] prewarmed']))
+        .catch((error) => writeDesktopLog('info', ['[computer-host] prewarm skipped', String(error?.message || error).slice(0, 80)]))
+    })
+    .catch(() => { /* 清理失败不影响启动 */ })
   // 内置工具先进 PATH：终端宿主与各类子进程都继承 process.env，之后一律可直接调 ffmpeg。
   const bundledDirs = installBundledToolsPath()
   if (bundledDirs.length > 0) console.log(`[eab-desktop] bundled tools on PATH: ${bundledDirs.join(';')}`)
@@ -12937,6 +15334,9 @@ app.on('before-quit', () => {
     voiceHotkeyRegistered = false
     // D18：识别宿主是独立进程，退出主进程时要主动收掉，别留孤儿
     stopAsrHost('quit')
+    // D359：动作宿主同理，退出时立刻收，不靠空闲超时
+    stopAllLiveWatches('quit')
+    computerActionHost?.shutdown('主进程退出')
   } catch {
     // 退出路径上不抛错
   }

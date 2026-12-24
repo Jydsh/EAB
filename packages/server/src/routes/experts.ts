@@ -37,7 +37,7 @@ export function registerExpertRoutes(app: FastifyInstance, deps: ServerDeps): vo
     const actor = resolveActor(deps.db, deps.config, req)
     const companyId = actor.subject.companyId
 
-    const internal: InternalExpert[] = listAgentCards(deps.db, companyId)
+    const internal: InternalExpert[] = listAgentCards(deps.db, companyId, { ownerUserId: actor.subject.userId })
       .filter((card) => card.kind !== 'a2a' && card.enabled && card.health !== 'offline')
       .slice()
       .sort((a, b) => {

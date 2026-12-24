@@ -21,4 +21,17 @@ contextBridge.exposeInMainWorld('eabVirtualDesktop', {
   shareCopy: (payload) => ipcRenderer.invoke('eab:virtual-desktop-share-copy', payload),
   windowAction: (payload) => ipcRenderer.invoke('eab:virtual-desktop-window-action', payload),
   close: (payload) => ipcRenderer.invoke('eab:virtual-desktop-close', payload),
+  takeover: (payload) => ipcRenderer.invoke('eab:virtual-desktop-takeover', payload),
+  // 窗口是后开的，活动事件可能已经发过了；打开时先拉一次当前状态，避免状态位一片空白。
+  agentState: (payload) => ipcRenderer.invoke('eab:virtual-desktop-agent-state', payload),
+  onAgentActivity: (callback) => {
+    if (typeof callback !== 'function') return () => { }
+    const listener = (_event, payload) => {
+      try {
+        callback(payload && typeof payload === 'object' ? payload : {})
+      } catch { }
+    }
+    ipcRenderer.on('eab:vd-agent-activity', listener)
+    return () => ipcRenderer.removeListener('eab:vd-agent-activity', listener)
+  },
 })

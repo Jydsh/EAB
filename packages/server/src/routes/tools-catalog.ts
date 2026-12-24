@@ -224,7 +224,7 @@ export const TOOLS: readonly ToolDef[] = [
     id: 'computer',
     name: '电脑接管',
     description:
-      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用；授权来自设置 → 客户端的“电脑接管”，或输入区「操作授权」胶囊（本机会话级，8 小时）。胶囊只有两档：完全访问=全部直接执行、不用再问；按需确认=由你自己判断要不要问，拿不准或有不可逆影响时先调 action=confirm 让用户点头，其余直接做，不要每步都问。优先走控件路径（AX-first）：知道控件名时先用 axFind（query 传名称/文字片段，或 automationId / controlType；返回少量带 ref 的匹配，不必读整窗），不知道就先 axSnapshot 取目标窗口的控件快照（每个元素带 ref（e1、e2…）、控件类型、名称、automationId、可用 patterns、当前状态和屏幕坐标），再用 axInvoke（按钮/菜单项）、axSetValue（输入框写值）、axToggle（勾选）、axSelect（下拉选项）、axFocus（聚焦）按 ref 操作；控件没有任何可用模式时这几个动作会自动退回点击它的中心（返回 via=coords、fallback=true）。ref 跨调用有效，失效时重新 axFind 或 axSnapshot。只有 UIA 覆盖不到（自绘、游戏、网页画布）才用 action=screenshot 看画面 + click 坐标兜底。action=status 检查授权并返回显示器、光标、前台窗口、approvalTrust（allow=完全访问 / smart=按需确认）和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=confirm 在按需确认档里先问用户一步（reason 写清要做什么、为什么拿不准，detail 写影响面），返回 allowed=true/false，被取消就停下来说明、换法子重试没有意义；完全访问档不用调它；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置），模态对话框也在里面（dialog=true，主窗口被置灰时先处理对话框）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击（传 ref 或坐标都行：坐标会先按 UIA 命中控件原地触发，不移动鼠标不激活窗口，返回 via=ax；控件没有可调用模式才用真实鼠标，返回 via=input）；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文，默认按字符直发、不占用剪贴板：给了 ref 就直接写控件 value，不给 ref 就写前台焦点控件，写不进去才聚焦目标窗口用键盘输入并返回 focused=true）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter，快捷键必须落在前台，目标窗口不在前台时会被提上来并返回 focused=true）；action=clipboardRead / clipboardWrite 读写剪贴板（desktop=isolated 下禁用：隐藏桌面与用户桌面共用同一份系统剪贴板）；action=move 移动鼠标。action=observe 看一眼当前屏幕，返回一段你看得懂的文字：有视觉模型时给「界面 / 前台窗口 / 可交互元素带坐标 / 建议」，没有视觉模型时自动退回 UIA 元素树给「可交互元素 ref + 名称 + 中心坐标」，两种情况都一定有结果，不要在失败后反复重试。拿不准界面上有什么、或者刚打开一个陌生窗口时，先用 observe 再动手。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。用户在输入框上方状态条点了「暂停」时，任何动作都会失败并返回错误信息里的「用户暂停了电脑接管」；这时不要重试，停下来问用户要不要继续（用户点「继续」后同一件事可以接着做）。需要「悄悄干、不抢用户鼠标键盘、不切屏」时不需要用户选：EAB 桌面端默认就走 desktop=isolated 的独立虚拟桌面。先 virtualCreate（可带 target 直接起应用或打开文件），再照常用 axSnapshot / type / screenshot（都在这个桌面上生效），收尾用 virtualClose。独立桌面自动起 Explorer shell，预览窗显示整块桌面，用户可以直接点击、输入、拖动；target 可以传完整 exe 路径或任意文件路径，文件走系统默认应用。只有用户明确要求操作自己当前屏幕时才传 desktop=current，并在回复里说明。独立桌面里 launch 支持确定的 exe 和文件路径，协议地址（ms-settings: 等）开不了；key 只支持单键。记事本这类经典 Win32 应用的菜单栏不在 UIA 里（axSnapshot 只看得到编辑区和状态栏），要用 action=menuList 先读菜单树（返回每个菜单栏项的 label 和下拉项 text/command/id/是否可用），再用 action=menuClick 传 menu=“格式/自动换行”直接触发，返回 via=wmcommand：菜单不展开、不点坐标、不抢焦点，前台和独立桌面都有效。menuClick 会带回 newWindows（dialog=true 就是弹出了模态对话框，主窗口这时是灰的，必须先在对话框上操作）和 mainWindowDisabled；勾选类命令（状态栏、自动换行、缩放）没有弹窗是正常的，用 screenshot 确认状态。Office、新版资源管理器、自绘界面的菜单 GetMenu 拿不到（menuList 返回 menuCount=0），改走 axSnapshot 或 key。',
+      '操作用户本机电脑的鼠标、键盘、窗口和应用。只在 EAB 桌面端可用；授权来自设置 → 客户端的“电脑接管”，或输入区「操作授权」胶囊（本机会话级，8 小时）。胶囊只有两档：完全访问=全部直接执行、不用再问；按需确认=由你自己判断要不要问，拿不准或有不可逆影响时先调 action=confirm 让用户点头，其余直接做，不要每步都问。优先走控件路径（AX-first）：知道控件名时先用 axFind（query 传名称/文字片段，或 automationId / controlType；返回少量带 ref 的匹配，不必读整窗），不知道就先 axSnapshot 取目标窗口的控件快照（每个元素带 ref（e1、e2…）、控件类型、名称、automationId、可用 patterns、当前状态和屏幕坐标），再用 axInvoke（按钮/菜单项）、axSetValue（输入框写值）、axToggle（勾选）、axSelect（下拉选项）、axFocus（聚焦）按 ref 操作；控件没有任何可用模式时这几个动作会自动退回点击它的中心（返回 via=coords、fallback=true）。ref 跨调用有效，失效时重新 axFind 或 axSnapshot。只有 UIA 覆盖不到（自绘、游戏、网页画布）才用 action=screenshot 看画面 + click 坐标兜底。action=status 检查授权并返回显示器、光标、前台窗口、approvalTrust（allow=完全访问 / smart=按需确认）和是否确认高危操作；status 返回 authorized=true 或 enabled=true 就表示已获授权，mode=always 是长期授权，sessionEnabled 只是“本次对话单次授权”的标记，不要因为 sessionEnabled=false 就判断没有权限或反复询问用户；action=confirm 在按需确认档里先问用户一步（reason 写清要做什么、为什么拿不准，detail 写影响面），返回 allowed=true/false，被取消就停下来说明、换法子重试没有意义；完全访问档不用调它；action=screenshot 截屏（可传 displayId 截指定显示器，maxDimension 控制最长边，默认 2560）并返回真实截图尺寸，之后按截图坐标点击；action=windows 列出可见窗口（标题、进程、位置），模态对话框也在里面（dialog=true，主窗口被置灰时先处理对话框）；action=focus 聚焦窗口；action=window 最小化/最大化/还原/关闭；action=launch 启动 exe、文件或网址；action=click 单击/右键/双击（传 ref 或坐标都行：坐标会先按 UIA 命中控件原地触发，不移动鼠标不激活窗口，返回 via=ax；控件没有可调用模式才用真实鼠标，返回 via=input）；action=drag 拖拽；action=scroll 滚轮；action=type 输入文字（支持中文，默认按字符直发、不占用剪贴板：给了 ref 就直接写控件 value，不给 ref 就写前台焦点控件，写不进去才聚焦目标窗口用键盘输入并返回 focused=true）；action=key 发送快捷键（如 ctrl+s、alt+tab、enter，快捷键必须落在前台，目标窗口不在前台时会被提上来并返回 focused=true）；action=clipboardRead / clipboardWrite 读写剪贴板（desktop=isolated 下禁用：隐藏桌面与用户桌面共用同一份系统剪贴板）；action=move 移动鼠标。action=observe 看一眼当前屏幕，返回一段你看得懂的文字：有视觉模型时给「界面 / 前台窗口 / 可交互元素带坐标 / 建议」，没有视觉模型时自动退回 UIA 元素树给「可交互元素 ref + 名称 + 中心坐标」，两种情况都一定有结果，不要在失败后反复重试。拿不准界面上有什么、或者刚打开一个陌生窗口时，先用 observe 再动手。任何动作传 observe=true 会在执行后自动截屏，返回截图文件，便于确认结果。坐标以截图像素为准，支持副屏。不要用它替代浏览器工具操作网页，也不要绕过用户关闭的接管开关。用户在输入框上方状态条点了「暂停」时，任何动作都会失败并返回错误信息里的「用户暂停了电脑接管」；这时不要重试，停下来问用户要不要继续（用户点「继续」后同一件事可以接着做）。需要「悄悄干、不抢用户鼠标键盘、不切屏」时不需要用户选：EAB 桌面端默认就走 desktop=isolated 的独立虚拟桌面。先 virtualCreate（可带 target 直接起应用或打开文件），再照常用 axSnapshot / type / screenshot（都在这个桌面上生效），收尾用 virtualClose。独立桌面自动起 Explorer shell，预览窗显示整块桌面，用户可以直接点击、输入、拖动；target 可以传完整 exe 路径或任意文件路径，文件走系统默认应用。只有用户明确要求操作自己当前屏幕时才传 desktop=current，并在回复里说明。独立桌面里 launch 支持确定的 exe 和文件路径，协议地址（ms-settings: 等）开不了；key 只支持单键。记事本这类经典 Win32 应用的菜单栏不在 UIA 里（axSnapshot 只看得到编辑区和状态栏），要用 action=menuList 先读菜单树（返回每个菜单栏项的 label 和下拉项 text/command/id/是否可用），再用 action=menuClick 传 menu=“格式/自动换行”直接触发，返回 via=wmcommand：菜单不展开、不点坐标、不抢焦点，前台和独立桌面都有效。menuClick 会带回 newWindows（dialog=true 就是弹出了模态对话框，主窗口这时是灰的，必须先在对话框上操作）和 mainWindowDisabled；勾选类命令（状态栏、自动换行、缩放）没有弹窗是正常的，用 screenshot 确认状态。Office、新版资源管理器、自绘界面的菜单 GetMenu 拿不到（menuList 返回 menuCount=0），改走 axSnapshot 或 key。文件类工作不要靠记事本敲：action=fsList 列本机项目工作区的目录（返回 name/path/type/size）、fsRead 读文本（可带 offset/limit 分段）、fsWrite 写文本（path 相对项目根，text 是全文，带 opId 便于「改动视图」撤销）、fsEdit 局部替换（edits 里每项按原文精确匹配 find→replace，只改第 N 处传 occurrence，一次最多 50 项；改一行不要整篇重写）——它们不抢前台、不占虚拟桌面、不在系统盘乱写：没有绑定项目或会话临时引用根时直接返回 no_workspace，先让用户给对话选一个本机项目再重试。要等渲染完、等页面加载、等弹窗动画结束，不要 sleep 固定时长：action=waitForChange 拿画面指纹比对，until=change 等出现新画面（minRatio 默认 2%）、until=settle 等画面连续两帧几乎不动，一满足就立刻带回新截图（默认 timeoutMs 2500，轮询 320ms），比「睡再截」快且不靠猜；连续几步内画面没变化的截图不要重复截，直接用返回的这张。',
     scope: SC.AGENT_TOOL_INVOKE,
     dangerous: false,
     concurrency: 'write',
@@ -236,7 +236,7 @@ export const TOOLS: readonly ToolDef[] = [
     input: {
       action: {
         type: 'string',
-        description: '推荐先定位控件再按 ref 操作：知道名字用 axFind（query / automationId / controlType），不知道用 axSnapshot 读整窗；再用 axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick；经典菜单栏：menuList / menuClick；看一眼屏幕：observe（截图转文字）；坐标兜底：status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move；虚拟桌面（默认自动）：virtualCreate / virtualLaunch / virtualStatus / virtualClose',
+        description: '推荐先定位控件再按 ref 操作：知道名字用 axFind（query / automationId / controlType），不知道用 axSnapshot 读整窗；再用 axInvoke / axSetValue / axFocus / axSelect / axToggle / axClick；经典菜单栏：menuList / menuClick；看一眼屏幕：observe（截图转文字）；坐标兜底：status / screenshot / windows / focus / window / launch / click / drag / scroll / type / key / clipboardRead / clipboardWrite / move；虚拟桌面（默认自动）：virtualCreate / virtualLaunch / virtualStatus / virtualClose；等画面：waitForChange（不要用固定 sleep 猜渲染时间）；文件（不碰鼠标键盘，落在本机项目工作区）：fsList / fsRead / fsWrite / fsEdit',
         required: true,
       },
       desktop: {
@@ -300,6 +300,46 @@ export const TOOLS: readonly ToolDef[] = [
       noFocus: { type: 'boolean', description: '默认 true：click/type 优先走 UI 自动化（不移动鼠标、不激活窗口），只有控件没有可用模式时才退回真实输入并返回 via=input；传 false 强制真实输入' },
       reason: { type: 'string', description: 'action=confirm 要问用户的那句话：要做什么、为什么这一步拿不准，最多 400 字' },
       detail: { type: 'string', description: 'action=confirm 的补充说明：影响面、会被改动的对象、是否可撤回，最多 800 字' },
+      path: { type: 'string', description: 'action=fsList / fsRead / fsWrite / fsEdit 的相对路径（相对本机项目工作区根，如 src/app.ts；fsList 省略即项目根）' },
+      projectId: { type: 'string', description: 'fs 动作可选：指定本机项目标识（lp_ 开头）；省略时用本场对话已绑定的项目根' },
+      opId: { type: 'string', description: 'action=fsWrite / fsEdit 的改动批次标识（用于「改动视图」撤销）；省略自动生成' },
+      edits: {
+        type: 'array',
+        description: 'action=fsEdit 的替换列表，一次最多 50 项；按原文精确匹配，全部替换时省略 occurrence',
+        minItems: 1,
+        maxItems: 50,
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            find: { type: 'string', description: '要替换的原文片段，必须与文件内容完全一致（含缩进与换行）' },
+            replace: { type: 'string', description: '替换成的新文本；删掉这段就传空字符串' },
+            occurrence: { type: 'number', description: '可选：只替换第几处匹配（从 1 开始）；省略则替换全部匹配' },
+          },
+          required: ['find', 'replace'],
+        },
+      },
+      until: {
+        type: 'string',
+        description: 'action=waitForChange 等什么：change（默认，画面变化达到 minRatio 就返回）/ settle（等画面连续两帧几乎不动，适合等页面加载、弹窗动画结束）',
+        enum: ['change', 'settle'],
+      },
+      minRatio: {
+        type: 'number',
+        description: 'action=waitForChange 的判定阈值：画面变动格子占比，默认 0.02（2%），范围 0.002–0.9',
+      },
+      timeoutMs: {
+        type: 'number',
+        description: 'action=waitForChange 最多等多久，默认 2500，范围 200–8000；到点没等到也会回一张截图和 changed=false',
+      },
+      pollMs: {
+        type: 'number',
+        description: 'action=waitForChange 的采样间隔，默认 320，范围 120–1500；越小越跟手、越费 CPU',
+      },
+      withShot: {
+        type: 'boolean',
+        description: 'action=waitForChange 是否随结果回一张新截图，默认 true；只想等个信号、不想传图时可传 false',
+      },
     },
   },
 

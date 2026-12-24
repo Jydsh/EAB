@@ -14,16 +14,6 @@ interface McpIcon {
   readonly src?: string
 }
 
-interface McpServer {
-  readonly name?: string
-  readonly title?: string
-  readonly description?: string
-  readonly version?: string
-  readonly websiteUrl?: string
-  readonly repository?: string
-  readonly icons?: readonly McpIcon[]
-}
-
 interface McpRegistryResponse {
   readonly servers?: ReadonlyArray<{ readonly server?: McpServer }>
 }
@@ -45,9 +35,32 @@ async function fetchJson<T>(url: string, timeoutMs = 20_000): Promise<T> {
   return JSON.parse(text) as T
 }
 
+interface McpRemote {
+  readonly type?: string
+  readonly url?: string
+}
+
+interface McpServer {
+  readonly name?: string
+  readonly title?: string
+  readonly description?: string
+  readonly version?: string
+  readonly websiteUrl?: string
+  readonly repository?: string
+  readonly icons?: readonly McpIcon[]
+  readonly remotes?: readonly McpRemote[]
+}
+
+function transportOf(type?: string): string {
+  const t = String(type ?? '').toLowerCase()
+  return t === 'sse' ? 'sse' : 'http'
+}
+
 function toItem(server: McpServer): MarketItem | null {
   const name = (server.name ?? '').trim()
   if (!name) return null
+  const remote = (server.remotes ?? []).find((entry) => (entry.url ?? '').trim())
+  const endpoint = (remote?.url ?? '').trim()
   return {
     id: name,
     kind: 'connector',
@@ -61,6 +74,9 @@ function toItem(server: McpServer): MarketItem | null {
     source: 'mcp-registry',
     sourceRef: name,
     installed: false,
+    endpoint,
+    transport: endpoint ? transportOf(remote?.type) : '',
+    authType: '',
   }
 }
 
@@ -75,12 +91,8 @@ export const mcpRegistryAdapter: MarketAdapter = {
     const params = new URLSearchParams({ limit: String(limit) })
     if (q) params.set('search', q)
     const url = `${REGISTRY_URL}?${params.toString()}`
-    let body: McpRegistryResponse
-    try {
-      body = await fetchJson<McpRegistryResponse>(url)
-    } catch {
-      return []
-    }
+    // 来源侧错误向上抛：由路由按来源隔离（部分失败仍返回其它来源结果，全挂才回退快照）。
+    const body = await fetchJson<McpRegistryResponse>(url)
     const seen = new Set<string>()
     const items: MarketItem[] = []
     for (const entry of body.servers ?? []) {

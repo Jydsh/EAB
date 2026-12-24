@@ -7,7 +7,7 @@
 <meta name="format-detection" content="telephone=no" />
 <title>EAB 工作台</title>
 <link rel="icon" href="data:," />
-<link rel="stylesheet" href="./app.css?v=20261220w106" />
+<link rel="stylesheet" href="./app.css?v=20261224w147" />
 <script src="./vendor/pbkdf2-sha256.js?v=20261211ft"></script>
 <script src="./vendor/chart-runtime.js?v=20261212vx"></script>
 </head>
@@ -416,6 +416,9 @@
         <h2 class="chat-title">插件·技能</h2>
       </div>
       <div class="bar-right">
+        <button class="icon-btn" id="btn-search-any" type="button" aria-label="搜索插件市场">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="m20 20-3.4-3.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
         <button class="icon-btn" id="btn-add-any" type="button" aria-label="安装插件">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         </button>
@@ -425,17 +428,11 @@
       <button type="button" data-tab="plugins" class="is-on">插件</button>
       <button type="button" data-tab="skills">技能</button>
       <button type="button" data-tab="connectors">连接器</button>
+      <button type="button" data-tab="experts">专家</button>
     </div>
     <div class="scroll" id="plugins-scroll">
       <div id="plugins-pane">
         <div id="plugins-list"></div>
-        <div class="market-pane">
-          <div class="conn-searchbar">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
-            <input id="plugin-market-search" class="drawer-find" type="search" placeholder="搜索插件市场" aria-label="搜索插件市场" autocomplete="off" />
-          </div>
-          <div id="plugins-market-list"></div>
-        </div>
         <div class="empty" id="plugins-empty" hidden>
           <div class="empty-art" aria-hidden="true">
             <svg viewBox="0 0 24 24"><path d="M12 3.8 20 8l-8 4.2L4 8zM4 12l8 4.2 8-4.2M4 16l8 4.2 8-4.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
@@ -446,13 +443,6 @@
       </div>
       <div id="skills-pane" hidden>
         <div id="skills-list"></div>
-        <div class="market-pane">
-          <div class="conn-searchbar">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
-            <input id="skill-market-search" class="drawer-find" type="search" placeholder="搜索技能市场" aria-label="搜索技能市场" autocomplete="off" />
-          </div>
-          <div id="skills-market-list"></div>
-        </div>
         <div class="empty" id="skills-empty" hidden>
           <div class="empty-art" aria-hidden="true">
             <svg viewBox="0 0 24 24"><path d="M12 3.8 20 8l-8 4.2L4 8zM4 12l8 4.2 8-4.2M4 16l8 4.2 8-4.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
@@ -461,11 +451,16 @@
           <button class="btn-primary empty-act" id="skills-empty-add" type="button">安装技能</button>
         </div>
       </div>
-      <div id="connectors-pane" hidden>
-        <div class="conn-searchbar">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
-          <input id="conn-search" class="drawer-find" type="search" placeholder="搜索连接器" aria-label="搜索连接器" autocomplete="off" />
+      <div id="experts-pane" hidden>
+        <div id="experts-list"></div>
+        <div class="empty" id="experts-empty" hidden>
+          <div class="empty-art" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 3.8 20 8l-8 4.2L4 8zM4 12l8 4.2 8-4.2M4 16l8 4.2 8-4.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+          </div>
+          <p class="empty-t">暂无可用专家</p>
         </div>
+      </div>
+      <div id="connectors-pane" hidden>
         <div class="page-seg" id="conn-tabs">
           <button type="button" data-conn-tab="market" class="is-on">市场</button>
           <button type="button" data-conn-tab="installed">已安装</button>
@@ -482,6 +477,33 @@
           </div>
           <p class="empty-t" id="connectors-empty-t">还没有接入的连接器</p>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ 插件·技能 搜索页：页头放大镜进来，三个页签共用 ══════════ -->
+  <section class="screen" id="screen-plugsearch" data-screen="plugsearch" hidden>
+    <header class="bar bar-chat">
+      <div class="bar-left">
+        <button class="icon-btn" id="btn-plugsearch-back" type="button" aria-label="返回">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+      <div class="bar-mid">
+        <h2 class="chat-title" id="plugsearch-title">搜索插件市场</h2>
+      </div>
+    </header>
+    <div class="conn-searchbar">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
+      <input id="plugsearch-input" class="drawer-find" type="search" placeholder="搜索插件市场" aria-label="搜索插件市场" autocomplete="off" />
+    </div>
+    <div class="scroll" id="plugsearch-scroll">
+      <div id="plugsearch-list"></div>
+      <div class="empty" id="plugsearch-empty" hidden>
+        <div class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m20 20-3.2-3.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </div>
+        <p class="empty-t" id="plugsearch-empty-t">没有找到匹配的结果</p>
       </div>
     </div>
   </section>
@@ -553,6 +575,7 @@
       <button type="button" data-src="catalog" class="is-on">货架</button>
       <button type="button" data-src="github">GitHub</button>
       <button type="button" data-src="npm">npm</button>
+      <button type="button" data-src="archive">压缩包</button>
     </div>
     <div class="scroll">
       <div class="form">
@@ -571,6 +594,10 @@
         <label class="form-row" data-for="npm" hidden>
           <span class="form-k">版本</span>
           <input class="form-v" id="pa-npm-ver" placeholder="latest" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        </label>
+        <label class="form-row" data-for="archive" hidden>
+          <span class="form-k">链接</span>
+          <input class="form-v" id="pa-archive-url" placeholder="https://example.com/plugin.tgz" autocapitalize="off" autocorrect="off" spellcheck="false" />
         </label>
       </div>
       <p class="form-err" id="pa-err" hidden></p>
@@ -661,6 +688,10 @@
         <label class="form-row">
           <span class="form-k">链接</span>
           <input class="form-v" id="sk-url" placeholder="https://" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        </label>
+        <label class="form-row">
+          <span class="form-k">npm 包</span>
+          <input class="form-v" id="sk-npm" placeholder="scope/package" autocapitalize="off" autocorrect="off" spellcheck="false" />
         </label>
       </div>
       <p class="form-err" id="sk-err" hidden></p>
@@ -942,19 +973,45 @@
     <header class="bar bar-chat">
       <!-- 抽屉两条路都留着：左上这枚 ≡ 点开，页面任意位置右滑也能拉出（豆包同款手感） -->
       <div class="bar-left">
+        <!-- §281 照豆包：抽屉是两道等长横线，不再是三横 -->
         <button class="icon-btn" id="btn-chat-drawer" type="button" aria-label="打开对话导航" aria-expanded="false">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.6h16M4 14.4h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         </button>
         <button class="icon-btn" id="btn-chat-new" type="button" aria-label="新建对话">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 5.6h8.6M4.6 5.6v12.8h12.8V11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.2 4.4l5.2 5.2-7.4 7.4H6.8v-4.2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.6 7.2H6.4a2 2 0 0 0-2 2v8.4a2 2 0 0 0 2 2h8.4a2 2 0 0 0 2-2v-1.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M20.1 6.5a2.1 2.1 0 0 0-3-3l-8.2 8.2v2.9h2.9z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
       </div>
       <div class="bar-mid">
-        <h2 class="chat-title" id="chat-title">新对话</h2>
+        <span class="chat-title-wrap">
+          <h2 class="chat-title" id="chat-title">新对话</h2>
+          <!-- §281 标题右侧那颗 ›：原来 ⋯ 的三件事挪到这儿，位置照豆包 -->
+          <button class="chat-more" id="btn-chat-more" type="button" aria-label="会话更多">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.8 5.6L16 12l-6.2 6.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </span>
       </div>
       <div class="bar-right">
-        <button class="icon-btn" id="btn-chat-more" type="button" aria-label="更多">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/></svg>
+        <!-- §281 照豆包：右上是「语音」与「朗读」两颗；喇叭两态 = 停/正在读 -->
+        <button class="icon-btn" id="btn-chat-call" type="button" aria-label="语音">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.6 4.2l2.6-.6 1.5 3.3-1.8 1.3a11.4 11.4 0 0 0 5.9 5.9l1.3-1.8 3.3 1.5-.6 2.6a1.6 1.6 0 0 1-1.7 1.2C9.9 17 5 12.1 4.4 5.9a1.6 1.6 0 0 1 1.2-1.7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-chat-speak" type="button" aria-label="朗读这条回答" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <defs>
+              <mask id="spk-gap" maskUnits="userSpaceOnUse" x="-4" y="-4" width="32" height="32">
+                <rect x="-4" y="-4" width="32" height="32" fill="#fff" />
+                <path d="M2.7 2.7 20.7 21.5" fill="none" stroke="#000" stroke-width="3.45" stroke-linecap="round" />
+              </mask>
+            </defs>
+            <g mask="url(#spk-gap)">
+              <path class="spk-body" d="M9 6.6 12.2 2.5 16.6 3.3 16.6 15.2" fill="none" stroke="currentColor" stroke-width="2.35" stroke-linejoin="round" stroke-linecap="round" />
+              <path class="spk-body" d="M5.7 7.7V14.2L14.9 20.4" fill="none" stroke="currentColor" stroke-width="2.35" stroke-linejoin="round" stroke-linecap="round" />
+            </g>
+            <path class="spk-wave" d="M16.9 9.4a4.2 4.2 0 0 1 0 5.2" fill="none" stroke="currentColor" stroke-width="2.35" stroke-linecap="round" />
+            <path class="spk-wave2" d="M19.6 7a7.4 7.4 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="2.35" stroke-linecap="round" />
+            <path class="spk-fill" d="M14.6 3.6 8.4 7.9Q7.8 8.3 7.1 8.3H5.4A1.9 1.9 0 0 0 3.5 10.2v3.6A1.9 1.9 0 0 0 5.4 15.7h1.7Q7.8 15.7 8.4 16.1L14.6 20.4V3.6z" fill="currentColor" stroke="none" />
+            <path class="spk-slash" d="M2.7 2.7 20.7 21.5" fill="none" stroke="currentColor" stroke-width="2.35" stroke-linecap="round" />
+          </svg>
         </button>
       </div>
     </header>
@@ -994,28 +1051,29 @@
         <button type="button" class="model-chip" id="cap-computer" aria-haspopup="dialog">
           <span class="cap-ico" id="cap-computer-ico" aria-hidden="true"></span>
           <span class="model-chip-t" id="cap-computer-t">对话</span>
+          <i class="chip-chev" aria-hidden="true">›</i>
         </button>
         <button type="button" class="model-chip" id="cap-project" aria-haspopup="dialog">
           <span class="cap-ico" id="cap-project-ico" aria-hidden="true"></span>
           <span class="model-chip-t" id="cap-project-t">项目</span>
+          <i class="chip-chev" aria-hidden="true">›</i>
         </button>
         <button type="button" class="model-chip" id="cap-mode" aria-haspopup="dialog">
           <span class="cap-ico" id="cap-mode-ico" aria-hidden="true"></span>
           <span class="model-chip-t" id="cap-mode-t">执行</span>
+          <i class="chip-chev" aria-hidden="true">›</i>
         </button>
         <button type="button" class="model-chip" id="btn-model" aria-haspopup="dialog">
           <span class="model-chip-t" id="model-chip-t">自动选择</span>
+          <i class="chip-chev" aria-hidden="true">›</i>
         </button>
       </div>
-      <!-- 待发送附件：上传完才允许发出去 -->
-      <div class="attach-strip" id="attach-strip" hidden></div>
-      <!-- 录音中：只报状态和留一个取消，不占对话区 -->
-      <div class="voice-bar" id="voice-bar" hidden>
-        <span class="voice-dot" aria-hidden="true"></span>
-        <span class="voice-t" id="voice-t">0:00</span>
-        <span class="voice-state" id="voice-state">正在听…</span>
-        <button class="voice-cancel" id="btn-voice-cancel" type="button">取消</button>
-      </div>
+      <!-- 输入卡（§270）：待发附件、能力 chips、输入行装进同一张卡，节与节之间只留一条发丝线 -->
+      <div class="card" id="composer-card">
+        <!-- 待发送附件：缩略图 + 末尾一枚「＋」，上传完才允许发出去 -->
+        <div class="attach-strip" id="attach-strip" hidden></div>
+        <!-- 附件就绪后给的一排「一句话就发」 -->
+        <div class="cue-row" id="cue-row" hidden></div>
       <!-- 朗读中才出现：语速四档随手换，右边一颗停 -->
       <div class="speech-bar" id="speech-bar" hidden>
         <span class="speech-state">朗读中</span>
@@ -1041,18 +1099,32 @@
       </div>
       <form class="composer" id="composer" autocomplete="off">
         <div class="field" id="field">
-          <button class="plus" id="btn-plus" type="button" aria-label="添加图片或文件">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5.6v12.8M5.6 12h12.8" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg>
+          <!-- 拍照 / 相册 / 文件都在这颗键背后的选择器里 -->
+          <button class="plus" id="btn-plus" type="button" aria-label="拍照、相册或文件">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.3 7.6c1.6 0 2.7-.7 3.3-2 .5-1.1 1.4-1.6 2.4-1.6s1.9.5 2.4 1.6c.6 1.3 1.7 2 3.3 2 2.2 0 3.7 1.4 3.7 3.6v5.8c0 2.2-1.5 3.6-3.7 3.6H6.3c-2.2 0-3.7-1.4-3.7-3.6v-5.8c0-2.2 1.5-3.6 3.7-3.6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="14.1" r="3.9" fill="none" stroke="currentColor" stroke-width="2.2"/></svg>
           </button>
           <div class="ed">
             <div class="ed-mirror" id="input-mirror" aria-hidden="true"></div>
-            <textarea id="input" class="editor" rows="1" placeholder="给 EAB 发消息" aria-label="输入消息" aria-multiline="true" enterkeyhint="send" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+            <textarea id="input" class="editor" rows="1" placeholder="给 EAB 发消息" aria-label="输入消息" aria-multiline="true" enterkeyhint="enter" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+          </div>
+          <!-- 语音态：中间换成「按住说话」，按下去录、松开转写回填。
+               录音时的样子和状态都长在下面那张 #rec-panel 上，这一格只负责接手指 -->
+          <div class="talk" id="hold-talk" role="button" tabindex="0" aria-label="按住说话" hidden>
+            <span class="talk-label" id="talk-label">按住说话</span>
           </div>
           <button class="mic" id="btn-mic" type="button" aria-label="语音输入" hidden>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10.2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="7.9" cy="12" r="1.15" fill="currentColor"/><path d="M10.6 9.4a3.6 3.6 0 0 1 0 5.2M13.4 7.1a7 7 0 0 1 0 9.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+          </button>
+          <!-- 空输入时占住发送键那一格：相册 / 文件 / 拍照都在这里（豆包那枚「＋」） -->
+          <button class="more" id="btn-more" type="button" aria-label="相册、文件或拍照">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 7.9v8.2M7.9 12h8.2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+          </button>
+          <!-- 语音态右侧的键盘键：切回打字（§275 照豆包：细圈里 6 个键点 + 一条空格杠） -->
+          <button class="kb" id="btn-kb" type="button" aria-label="切到键盘" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10.2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="9" cy="9.2" r="1.25" fill="currentColor"/><circle cx="12" cy="9.2" r="1.25" fill="currentColor"/><circle cx="15" cy="9.2" r="1.25" fill="currentColor"/><circle cx="9" cy="12.2" r="1.25" fill="currentColor"/><circle cx="12" cy="12.2" r="1.25" fill="currentColor"/><circle cx="15" cy="12.2" r="1.25" fill="currentColor"/><path d="M9.2 15.7h5.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
           </button>
           <button class="send is-off" id="btn-send" type="button" aria-label="发送" aria-disabled="true">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19.4V4.6M5.6 11 12 4.6 18.4 11" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
           <!-- 放大编辑：写到第二行才浮出来，点开是全屏写，写完回填 -->
           <button class="expand" id="btn-expand" type="button" aria-label="放大编辑">
@@ -1060,6 +1132,16 @@
           </button>
         </div>
       </form>
+      <!-- 按住说话时盖住整张卡的录音面板：抬手发送、上滑取消（豆包同款） -->
+      <div class="rec-panel" id="rec-panel" hidden>
+        <div class="voice-bar" id="voice-bar" hidden>
+          <span class="voice-t" id="voice-t">0:00</span>
+          <span class="voice-state" id="voice-state"></span>
+        </div>
+        <p class="rec-hint" id="rec-hint">松手发送，上移取消</p>
+        <div class="rec-bars" id="rec-bars" aria-hidden="true"></div>
+      </div>
+      </div>
       <!-- 双击正文选中的那一句：色块自己画，浮条跟着选区走 -->
       <div class="sel-layer" id="msel-layer" aria-hidden="true" hidden></div>
       <div class="sel-bar" id="msel-bar" role="dialog" aria-label="选中文字的操作" hidden>
@@ -1201,9 +1283,58 @@
       <div class="ask-body" id="ask-body"></div>
     </div>
   </div>
+
 </main>
 
-<script src="./app.js?v=20261220w106"></script>
+  <!-- 语音通话（顶栏那颗电话）：说完自动发、回复自动读，一句话一轮接着聊 -->
+  <!-- §288 照豆包那一屏重排：顶上一行标题 + 右侧字幕开关，中间一颗圆与状态，底部一排圆钮 -->
+  <div class="call-layer" id="call-layer" hidden>
+    <!-- §291 摄像头画面自己铺在最底下，上面的字与按钮浮着才能同时看清 -->
+    <video class="call-video" id="call-video" playsinline muted autoplay></video>
+    <div class="call-veil" aria-hidden="true"></div>
+    <header class="call-top">
+      <button class="call-scene" id="call-scene" type="button" aria-haspopup="true" aria-expanded="false" aria-label="选择情景">
+        <span id="call-scene-t">日常聊天</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10.2l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <!-- §294 照豆包：右上三颗挨在一起 —— 闪光灯、切镜头、字幕，机子有哪样才出现哪颗 -->
+      <div class="call-tools">
+        <button class="call-tool" id="call-torch" type="button" aria-label="闪光灯" aria-pressed="false" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.6 2.8 5.2 13.2h5.4l-.9 8 8.4-10.4h-5.4z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="call-tool" id="call-flip" type="button" aria-label="切换镜头" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.6 12a7.6 7.6 0 0 1-12.9 5.6M4.4 12a7.6 7.6 0 0 1 12.9-5.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M20 5.9v4.3h-4.3M4 18.1v-4.3h4.3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="call-tool" id="call-cc" type="button" aria-label="字幕" aria-pressed="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5.2" width="18" height="13.6" rx="3.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7.2 12.4h4.4M14.4 12.4h2.4M7.2 15.6h6.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+    <div class="call-mid">
+      <button class="call-orb" id="call-orb" type="button" aria-label="打断并开始说话">
+        <svg class="call-ico is-mic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.6" width="6" height="11.2" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5.4 11.2a6.6 6.6 0 0 0 13.2 0M12 17.8V21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        <svg class="call-ico is-wave" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.4v3.2M8 7.2v9.6M12 4.6v14.8M16 8.4v7.2M20 10.6v2.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+      </button>
+      <!-- §294 只看画面的时候，中间那颗大圆会压住取景：改成豆包那种三颗跳动的点 -->
+      <div class="call-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+      <p class="call-state" id="call-state">正在听…</p>
+      <p class="call-line" id="call-line"></p>
+    </div>
+    <div class="call-foot">
+      <!-- §294 照豆包：底部三颗 —— 麦克风、摄像头（开着是白底主键）、挂断；闪光灯与切镜头挪到右上 -->
+      <button class="call-btn" id="call-mic" type="button" aria-label="关闭麦克风">
+        <svg class="call-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.6" width="6" height="11.2" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5.4 11.2a6.6 6.6 0 0 0 13.2 0M12 17.8V21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path class="mic-off" d="M4.4 3.6l15.2 16.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+      </button>
+      <button class="call-btn" id="call-cam" type="button" aria-label="打开摄像头" aria-pressed="false">
+        <svg class="call-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.8" y="6.2" width="12.4" height="11.6" rx="3.4" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M15.2 11.2l4-2.4a1 1 0 0 1 1.5.86v4.7a1 1 0 0 1-1.5.86l-4-2.4z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="call-btn is-hang" id="call-hang" type="button" aria-label="挂断">
+        <svg class="call-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h3.2l1.9 4.7-2.1 1.4a12.6 12.6 0 0 0 5.9 5.9l1.4-2.1L20 15.8V19a15 15 0 0 1-15-15z" fill="currentColor"/></svg>
+      </button>
+    </div>
+  </div>
+
+<script src="./app.js?v=20261224w147"></script>
 </body>
 </html>
 

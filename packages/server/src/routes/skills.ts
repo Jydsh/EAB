@@ -40,7 +40,7 @@ import {
   uninstallPersonalSkill,
   type SkillRecord,
 } from '../skill/skills.js'
-import { stageSkillFromArchive, stageSkillFromGithub } from '../skill/skill-network.js'
+import { stageSkillFromArchive, stageSkillFromGithub, stageSkillFromNpm } from '../skill/skill-network.js'
 
 function ensureConsole(req: FastifyRequest, deps: ServerDeps): void {
   if (!isConsoleRequest(req, deps.config)) throw new EabError(EC.AUTH_REQUIRED, '需要控制台会话（请先在 /admin 登录）')
@@ -127,12 +127,15 @@ type SkillInstallBody = {
   subdir?: unknown
   url?: unknown
   files?: unknown
+  package?: unknown
+  version?: unknown
+  registry?: unknown
   overwrite?: unknown
 }
 
 interface StagedSkillInstallSource {
   readonly dir: string
-  readonly source: 'server-path' | 'browser-dir' | 'git' | 'http'
+  readonly source: 'server-path' | 'browser-dir' | 'git' | 'http' | 'npm'
   readonly sourceRef: string
   readonly label: string
   readonly fileCount?: number
@@ -151,6 +154,7 @@ const SKILL_SOURCE_ALIASES: Record<string, StagedSkillInstallSource['source']> =
   url: 'http',
   http: 'http',
   archive: 'http',
+  npm: 'npm',
 }
 
 /** 统一解析安装来源；网络来源先下载解包到临时目录，本地/浏览器来源保持原路径。 */
@@ -164,6 +168,8 @@ async function stageSkillInstallSource(
     source = SKILL_SOURCE_ALIASES[raw] ?? (raw as StagedSkillInstallSource['source'])
   } else if (typeof body.repo === 'string' && body.repo.trim()) {
     source = 'git'
+  } else if (typeof body.package === 'string' && body.package.trim()) {
+    source = 'npm'
   } else if (typeof body.url === 'string' && body.url.trim()) {
     source = 'http'
   } else if (typeof body.path === 'string' && body.path.trim()) {
@@ -226,6 +232,21 @@ async function stageSkillInstallSource(
     return {
       dir: staged.dir,
       source: 'http',
+      sourceRef: staged.sourceRef,
+      label: staged.label,
+      cleanup: staged.cleanup,
+    }
+  }
+
+  if (source === 'npm') {
+    const staged = await stageSkillFromNpm({
+      packageName: String(body.package ?? ''),
+      version: String(body.version ?? ''),
+      registry: String(body.registry ?? ''),
+    })
+    return {
+      dir: staged.dir,
+      source: 'npm',
       sourceRef: staged.sourceRef,
       label: staged.label,
       cleanup: staged.cleanup,

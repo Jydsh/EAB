@@ -42,6 +42,11 @@ export interface ChatAttachmentInput {
   conversationIsCurrent?: boolean
   /** 会话级常驻引用：用户未点 × 删除前，每一轮都继续注入。 */
   persistent?: boolean
+  /**
+   * §295 临时画面（语音通话里抓的一帧，照豆包）：只当作这一轮提问的“眼睛”，
+   * 用完即弃——不落云空间、不进消息 meta、历史里也不回放。
+   */
+  ephemeral?: boolean
   workspaceStatus?: 'active' | 'deleted' | 'forbidden'
   /** 历史消息卡片用：文件当前名称/大小/更新时间，避免软删或改名后仍显示旧值。 */
   workspaceName?: string
@@ -92,7 +97,8 @@ function modeBRef(item: Record<string, unknown>): {
 }
 
 function attachmentMeta(list: ChatAttachmentInput[]): Array<Record<string, unknown>> {
-  return list.map((item) => {
+  // §295 临时画面不入库：它在库里没有身份（没有文件、没有 ID），刷新后也不该冒出来
+  return list.filter((item) => !item.ephemeral).map((item) => {
     const { dataUrl, text, conversationText, ...base } = item
     return {
       ...base,
@@ -176,7 +182,9 @@ function buildAttachmentText(text: string, list: ChatAttachmentInput[]): string 
       const parseNote = item.parseWarning ? `\n\n【解析提示：${item.parseWarning}】` : ''
       chunks.push(`【附件：${item.name}${parseLabel}】\n${visible}${clipped}${parseNote}${attachmentBatchNote(item)}`)
     } else if (item.dataUrl) {
-      chunks.push(`【图片附件：${item.name}】图片已随消息附带，请直接查看图片内容后回答。`)
+      chunks.push(item.ephemeral
+        ? '【实时画面】随这句话一起发来的一帧通话画面，就是用户此刻正对着的东西。先看清画面里有什么再回答，不要反问用户拍了什么，也不要说自己"看不到"。'
+        : `【图片附件：${item.name}】图片已随消息附带，请直接查看图片内容后回答。`)
     } else if (item.workspaceKind === 'folder' && item.workspaceFolderPath) {
       chunks.push(`【云空间文件夹：${item.name}】完整路径=${item.workspaceFolderPath}。用户说“这个文件夹 / 这个目录 / 它”时默认指这个文件夹；查看内容用 workspace.list，删除用 workspace.folder 且 action=delete、path 直接传上面的完整路径，不要重新猜路径或反问是哪个文件夹。`)
     } else if (item.workspaceFileId) {

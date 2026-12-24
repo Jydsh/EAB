@@ -329,9 +329,10 @@ export interface MySkill {
 }
 
 export interface LibraryInstallInput {
-  source: 'browser-dir' | 'npm' | 'github' | 'url'
+  source: 'browser-dir' | 'npm' | 'github' | 'url' | 'archive'
   files?: Array<{ path: string; data: string }>
   packageName?: string
+  package?: string
   version?: string
   registry?: string
   repo?: string
@@ -380,9 +381,25 @@ export interface MyConnector {
   connectionId?: string | null
   accounts: MyConnectorAccount[]
   tools: MyConnectorTool[]
+  /** true 表示归属当前员工个人，仅本人可见、可解绑。 */
+  personal?: boolean
 }
 
-export type MarketKind = 'plugin' | 'connector' | 'skill'
+export type MarketKind = 'plugin' | 'connector' | 'skill' | 'expert'
+
+/** 市场取数元信息：stale 表示外部来源本轮全部失败、结果回退到最近一次成功快照。 */
+export interface MarketMeta {
+  /** 结果时间（毫秒）：实时抓取为本轮时间，命中缓存为写入时间，回退快照为快照时间。 */
+  fetchedAt: number
+  /** 本轮是否没有实时打外部源（命中进程缓存、冷却期或快照）。 */
+  cached: boolean
+  /** 结果是否来自最近快照。 */
+  stale: boolean
+  /** 命中总数：只有能给出总数的来源（专家索引）才有。 */
+  total?: number
+  /** 是否还有下一页：同样只在能给总数时出现。 */
+  hasMore?: boolean
+}
 
 /** 外部市场条目：服务端代理现成 registry 检索结果；安装仍走既有安装链路。 */
 export interface MarketItem {
@@ -395,9 +412,21 @@ export interface MarketItem {
   author: string
   icon: string
   websiteUrl: string
-  source: 'npm' | 'github' | 'mcp-registry'
+  source: 'npm' | 'github' | 'mcp-registry' | 'mcp-community' | 'internal' | 'expert-catalog'
   sourceRef: string
   installed: boolean
+  /** 已采用的外部索引候选：索引当前提示词与采用时不一致，可一键更新到当前版本。 */
+  updateAvailable?: boolean
+  /** true 表示归属当前员工个人，仅本人可见、可解除。 */
+  personal?: boolean
+  /** 来源侧排序权重（0~1），仅内部排序用，不强制展示。 */
+  score?: number
+  /** GitHub 星标数；缺省为空。 */
+  stars?: number
+  /** 可直连的远程端点（MCP 官方 Registry）；缺省只能走官网外链。 */
+  endpoint?: string
+  transport?: string
+  authType?: string
 }
 
 export interface PermissionPolicyView {
@@ -936,6 +965,8 @@ export interface SpeechClip {
   audio: string
   modelId?: string
   modelName?: string
+  /** 音色方案指纹（端点 + 声音 + 描述 + seed + 格式），用于本地音频缓存分桶。 */
+  scheme?: string
 }
 
 export type SsoProvider = 'dingtalk' | 'feishu' | 'wecom'
@@ -1018,7 +1049,7 @@ export class ApiError extends Error {
   }
 }
 
-const clientVersion = '2026.12.20'
+const clientVersion = '2026.12.24'
 
 /** 允许远程执行：服务端 assertDesktopOrigin 认 `x-eab-desktop`，设备 id 决定改的是哪台机器。 */
 export interface RemoteExecState {
@@ -1163,6 +1194,16 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
     voiceSettings(): Promise<VoiceSettings> {
       return request('/api/me/voice')
     },
+    /**
+     * 语音对话的转写入口：与网页端 `POST /api/chat/transcribe { dataUrl }` 同一条服务端接口。
+     * 传 data URL（base64）而不是二进制，是为了和网页端共用同一套 MIME 收敛逻辑。
+     */
+    transcribeVoice(dataUrl: string): Promise<{ text?: string }> {
+      return request('/api/chat/transcribe', {
+        method: 'POST',
+        body: JSON.stringify({ dataUrl }),
+      })
+    },
     updateVoice(patch: { enabled?: boolean; activeVoiceId?: string; speechMode?: 'stream' | 'whole' }): Promise<VoiceSettings> {
       return request('/api/me/voice', {
         method: 'PATCH',
@@ -1190,11 +1231,78 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
         body: JSON.stringify(input),
       })
     },
-    speak(text: string): Promise<SpeechClip> {
-      return request('/api/chat/speech', {
-        method: 'POST',
-        body: JSON.stringify({ text }),
-      })
+    /**
+     * 流式合成：一句一次请求，服务端回裸 PCM（s16le / 单声道 / 24kHz），首块音频几百毫秒就回来。
+     * 桌面端边收边播，不用等整句合成完；配置的 TTS 不支持裸 PCM 时服务端会报错，上层退回整段 mp3。
+     */
+    async streamSpeech(text: string, opts: { signal?: AbortSignal } = {}): Promise<{ sampleRate: number; scheme: string; body: ReadableStream<Uint8Array> }> {
+      const headers = new Headers({ accept: 'audio/pcm', 'x-eab-client': 'desktop', 'x-eab-client-version': clientVersion })
+      headers.set('content-type', 'application/json')
+      if (currentToken) headers.set('authorization', `Bearer ${currentToken}`)
+      let response: Response
+      try {
+        response = await fetch(new URL('/api/chat/speech/stream', origin), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ text }),
+          signal: opts.signal,
+          cache: 'no-store',
+        })
+      } catch (error) {
+        if ((error as Error)?.name === 'AbortError') throw error
+        throw new ApiError(0, `无法连接到 EAB 服务：${(error as Error).message}`, 'NETWORK')
+      }
+      if (!response.ok || !response.body) {
+        let message = `语音合成失败（HTTP ${response.status}）`
+        try {
+          const body = await response.json() as Envelope<unknown>
+          message = body?.error?.message || body?.message || message
+        } catch {
+          // 非 JSON 错误页保留状态码文案。
+        }
+        if (response.status === 401 && !unauthorizedNotified) {
+          unauthorizedNotified = true
+          options.onUnauthorized?.()
+        }
+        throw new ApiError(response.status, message, 'SPEECH_STREAM')
+      }
+      const sampleRate = Number(response.headers.get('x-audio-sample-rate') || '') || 24000
+      // 服务端给这一轮合成算的音色方案指纹；拿不到（旧服务端）就留空，缓存只能按声音 id 分桶。
+      const scheme = (response.headers.get('x-tts-scheme') || '').trim()
+      return { sampleRate, scheme, body: response.body }
+    },
+    /**
+     * 语音合成预热：进语音对话时先热一句最短的话。
+     * 第一次合成常要 3–7 秒（上游模型冷 / 连接重建），之后只要 300ms 上下；
+     * 让这次冷启落在“用户还在说话”的空档里，第一句回答就不用等。
+     */
+    warmSpeech(): Promise<{
+      warmed: boolean
+      reason?: string
+      firstChunkMs?: number | null
+      scheme?: string
+      stageMs?: { actor: number; profile: number; anchor?: number; tts?: number; read?: number }
+    }> {
+      return request('/api/chat/speech/warm', { method: 'POST', body: JSON.stringify({}) })
+    },
+    async speak(text: string): Promise<SpeechClip> {
+      // 上游 TTS 引擎同一时刻只合成一路，忙时会回 409/429。服务端已做排队与退避重试，
+      // 这里再兜一层：跨进程/跨设备仍撞上的时候不该让用户看到一条红色「朗读失败」。
+      let lastError: unknown = null
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          return await request<SpeechClip>('/api/chat/speech', {
+            method: 'POST',
+            body: JSON.stringify({ text }),
+          })
+        } catch (error) {
+          lastError = error
+          const message = String((error as Error)?.message || '')
+          if (attempt >= 2 || !/被占用|冲突|409|429|限流|busy/i.test(message)) throw error
+          await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)))
+        }
+      }
+      throw lastError
     },
     async changePassword(oldVerifier: string, newVerifier: string): Promise<{ changed: boolean; firstSet: boolean }> {
       const data = await request<{ changed: boolean; firstSet: boolean; token?: string }>('/api/auth/password', {
@@ -1469,14 +1577,75 @@ export function createClient(baseUrl: string, token: string, options: { onUnauth
     listExperts(): Promise<{ experts: { internal: MyExpert[]; remote: MyExpert[] } }> {
       return request('/api/experts')
     },
+    /** 员工个人采用内置专家模板；个人模板仅本人可见、可解除。 */
+    adoptExpertTemplate(templateKey: string): Promise<{ card: unknown }> {
+      return request('/api/my/experts/templates/adopt', {
+        method: 'POST',
+        body: JSON.stringify({ templateKey }),
+      })
+    },
+    removeExpertTemplate(templateKey: string): Promise<{ removed: boolean }> {
+      return request(`/api/my/experts/templates/${encodeURIComponent(templateKey)}`, { method: 'DELETE' })
+    },
+    /** 采用外部提示词索引里的候选专家：只传条目 id，提示词由服务端回索引取。 */
+    adoptCatalogExpert(id: string): Promise<{ card: unknown }> {
+      return request('/api/my/experts/catalog/adopt', {
+        method: 'POST',
+        body: JSON.stringify({ id }),
+      })
+    },
+    /** 批量收录外部索引候选（一次最多 50 位）：已采用或同名由服务端跳过，不覆盖。 */
+    adoptCatalogBatch(ids: string[]): Promise<{
+      cards: unknown[]
+      count: number
+      adopted: string[]
+      skipped: Array<{ id: string; reason: 'already' | 'missing' }>
+    }> {
+      return request('/api/my/experts/catalog/adopt-batch', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      })
+    },
+    /** 已采用的索引候选跟随远端更新：只更新真正采用过的条目。 */
+    refreshCatalogExperts(ids: string[]): Promise<{
+      cards: unknown[]
+      count: number
+      updated: string[]
+      skipped: Array<{ id: string; reason: 'missing' | 'not-adopted' | 'up-to-date' }>
+    }> {
+      return request('/api/my/experts/catalog/refresh', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      })
+    },
+    /** 员工个人导入专家模板（JSON / Markdown / CSV / 纯文本）；个人模板仅本人可见、可解除。 */
+    importExpertTemplate(payload: Record<string, unknown>): Promise<{ card: unknown; cards?: unknown[]; count?: number }> {
+      return request('/api/my/experts/templates/import', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    },
     listConnectors(): Promise<{ connectors: MyConnector[] }> {
       return request('/api/connectors')
     },
+    /** 员工个人接入远程 MCP；个人接入仅本人可见。 */
+    installPersonalMcp(input: { name: string; transport: string; endpoint: string; authType: string }): Promise<{ server: MyConnector }> {
+      return request('/api/my/mcp', { method: 'POST', body: JSON.stringify({ ...input, enabled: true }) })
+    },
+    removePersonalMcp(serverId: string): Promise<unknown> {
+      return request(`/api/my/mcp/${encodeURIComponent(serverId)}`, { method: 'DELETE' })
+    },
     /** 外部市场检索：按类别查现成 registry，返回条目与当前主体安装态。 */
-    listMarket(kind: MarketKind, q?: string): Promise<{ items: MarketItem[] }> {
+    listMarket(
+      kind: MarketKind,
+      q?: string,
+      page?: { limit?: number; offset?: number },
+    ): Promise<{ items: MarketItem[]; meta?: MarketMeta }> {
       const query = new URLSearchParams({ kind })
       const keyword = (q ?? '').trim()
       if (keyword) query.set('q', keyword)
+      if (page?.limit !== undefined) query.set('limit', String(page.limit))
+      if (page?.offset !== undefined) query.set('offset', String(page.offset))
       return request(`/api/my/market?${query.toString()}`)
     },
     revokeConnectorConnection(connectionId: string): Promise<unknown> {
